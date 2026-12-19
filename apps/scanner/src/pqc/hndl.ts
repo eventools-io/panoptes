@@ -8,7 +8,15 @@
 // (zero ReDoS), and native SARIF 2.1.0 + Markdown roadmap output.
 
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+} from 'node:fs';
 import path from 'node:path';
 import type {
   PqcAssetType,
@@ -956,29 +964,77 @@ export function parseHndlPolicyText(text: string): HndlPolicy {
   return parseHndlPolicy(raw);
 }
 
+type BoundedReadResult =
+  | { status: 'ok'; text: string }
+  | { status: 'missing' }
+  | { status: 'symlink' }
+  | { status: 'not_regular' }
+  | { status: 'too_large' }
+  | { status: 'error'; error: unknown };
+
+/**
+ * Atomically opens a regular file without following symlinks (`O_NOFOLLOW`), verifies inode
+ * metadata via `fstatSync(fd)`, and reads at most `maxBytes` directly from the open descriptor
+ * to prevent TOCTOU file-system races.
+ */
+function readRegularFileNoFollowSync(filePath: string, maxBytes: number): BoundedReadResult {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'missing' };
+    if (code === 'ELOOP' || code === 'EMLINK') return { status: 'symlink' };
+    if (code === 'EISDIR') return { status: 'not_regular' };
+    return { status: 'error', error: err };
+  }
+
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      return { status: 'not_regular' };
+    }
+    if (stats.size > maxBytes) {
+      return { status: 'too_large' };
+    }
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, null);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset > maxBytes) {
+      return { status: 'too_large' };
+    }
+    return { status: 'ok', text: buf.subarray(0, offset).toString('utf8') };
+  } catch (err) {
+    return { status: 'error', error: err };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Reads and validates `.panoptes-hndl.json` from `rootDir` if present (refuses symlinks). */
 export function loadHndlPolicySync(rootDir: string): HndlPolicy | null {
   const policyPath = path.join(path.resolve(rootDir), HNDL_POLICY_FILENAME);
-  let stats;
-  try {
-    stats = lstatSync(policyPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
-    throw new HndlPolicyError(`Failed to inspect ${HNDL_POLICY_FILENAME}: ${String(err)}`);
-  }
-  if (stats.isSymbolicLink() || !stats.isFile()) {
+  const res = readRegularFileNoFollowSync(policyPath, HNDL_MAX_POLICY_BYTES);
+  if (res.status === 'missing') return null;
+  if (res.status === 'symlink' || res.status === 'not_regular') {
     throw new HndlPolicyError(
       `Invalid HNDL policy: ${HNDL_POLICY_FILENAME} must be a regular file, not a symlink or directory.`
     );
   }
-  if (stats.size > HNDL_MAX_POLICY_BYTES) {
+  if (res.status === 'too_large') {
     throw new HndlPolicyError(
       `Invalid HNDL policy: ${HNDL_POLICY_FILENAME} exceeds ${HNDL_MAX_POLICY_BYTES} bytes.`
     );
   }
-  const text = readFileSync(policyPath, 'utf8');
-  return parseHndlPolicyText(text);
+  if (res.status === 'error') {
+    throw new HndlPolicyError(`Failed to read ${HNDL_POLICY_FILENAME}: ${String(res.error)}`);
+  }
+  return parseHndlPolicyText(res.text);
 }
 
 /** Resolves an optional `HndlPolicy` into concrete Mosca defaults and overrides. */
@@ -1207,17 +1263,9 @@ function collectDiskContextFiles(rootDir: string): { path: string; content: stri
         const nextRel = relDir ? `${relDir}/${entry.name}` : entry.name;
         if (!isContextReadablePath(nextRel)) continue;
         const fullPath = path.join(absDir, entry.name);
-        try {
-          const st = lstatSync(fullPath);
-          if (st.isSymbolicLink() || !st.isFile() || st.size > HNDL_MAX_CONTEXT_FILE_BYTES) {
-            continue;
-          }
-          const realFile = realpathSync(fullPath);
-          if (realFile !== rootReal && !realFile.startsWith(rootReal + path.sep)) continue;
-          const content = readFileSync(fullPath, 'utf8');
-          files.push({ path: normalizePosixPath(nextRel), content });
-        } catch {
-          // Skip unreadable files cleanly.
+        const res = readRegularFileNoFollowSync(fullPath, HNDL_MAX_CONTEXT_FILE_BYTES);
+        if (res.status === 'ok') {
+          files.push({ path: normalizePosixPath(nextRel), content: res.text });
         }
       }
     }
