@@ -78,6 +78,29 @@ export async function openShared(api: Pick<ApiClient, 'openAccess'>) {
   });
 }
 
+export function gatewayMetaInfo(): {
+  providerName: string;
+  logoutUrl: string | null;
+  logoutNote: string | null;
+} {
+  if (typeof document !== 'undefined') {
+    const meta = document.head?.querySelector('meta[name="panoptes-auth"]');
+    if (meta?.getAttribute('content') === 'gateway-access') {
+      return {
+        providerName: meta.getAttribute('data-provider') || 'Access Gateway',
+        logoutUrl: meta.getAttribute('data-logout-url') || null,
+        logoutNote: meta.getAttribute('data-logout-note') || null,
+      };
+    }
+  }
+  return {
+    providerName: 'Cloudflare Access',
+    logoutUrl: '/cdn-cgi/access/logout',
+    logoutNote:
+      'Signing out also ends your other Cloudflare Access sessions. You will need to sign in again to use those apps.',
+  };
+}
+
 export async function signOutOfAccess(revoke?: () => Promise<void>) {
   await exclusive(async () => {
     await revoke?.();
@@ -85,7 +108,7 @@ export async function signOutOfAccess(revoke?: () => Promise<void>) {
     advance(signouts);
     accountChanged('signed-out');
     // Begin leaving Access before any asynchronous storage cleanup.
-    window.location.replace('/cdn-cgi/access/logout');
+    window.location.replace(gatewayMetaInfo().logoutUrl ?? '/');
   });
 }
 
