@@ -12,9 +12,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
   existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   linkSync,
   lstatSync,
@@ -1199,25 +1199,47 @@ function copySecretFileOnce(sourcePath, destPath) {
     }
     return 'preserved';
   }
-  const srcStat = statSync(sourcePath, { throwIfNoEntry: false });
-  if (!srcStat || !srcStat.isFile() || srcStat.size === 0 || srcStat.size > 64 * 1024) {
+  let rawBytes;
+  let srcFd = -1;
+  try {
+    srcFd = openSync(sourcePath, 'r');
+    const srcStat = fstatSync(srcFd);
+    if (!srcStat.isFile() || srcStat.size === 0 || srcStat.size > 64 * 1024) {
+      throw new WizardError(
+        'invalid_secret_file',
+        `Secret file ${sourcePath} is missing, empty, or larger than 64 KiB.`
+      );
+    }
+    rawBytes = readFileSync(srcFd);
+  } catch (error) {
+    if (error instanceof WizardError) throw error;
     throw new WizardError(
       'invalid_secret_file',
-      `Secret file ${sourcePath} is missing, empty, or larger than 64 KiB.`
+      `Secret file ${sourcePath} is missing, unreadable, or larger than 64 KiB.`
     );
+  } finally {
+    if (srcFd >= 0) closeSync(srcFd);
   }
   const dir = dirname(destPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tempPath = join(dir, `.${basename(destPath)}.${randomUUID()}.tmp`);
+  const dstFd = openSync(tempPath, 'wx', 0o600);
   try {
-    copyFileSync(sourcePath, tempPath);
-    if (process.platform !== 'win32') chmodSync(tempPath, 0o400);
+    try {
+      if (process.platform !== 'win32') fchmodSync(dstFd, 0o600);
+      writeFileSync(dstFd, rawBytes);
+      if (process.platform !== 'win32') fchmodSync(dstFd, 0o400);
+      fsyncSync(dstFd);
+    } finally {
+      closeSync(dstFd);
+    }
     linkSync(tempPath, destPath);
     return 'created';
   } catch (error) {
     if (error?.code === 'EEXIST') return 'preserved';
     throw error;
   } finally {
+    rawBytes.fill(0);
     try {
       unlinkSync(tempPath);
     } catch {

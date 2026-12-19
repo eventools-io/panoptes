@@ -1,9 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   statSync,
@@ -47,6 +50,17 @@ function makeTempDir(prefix = 'panoptes-wizard-test-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function readFileWithMode(filePath: string): { content: string; mode: number } {
+  const fd = openSync(filePath, 'r');
+  try {
+    const mode = fstatSync(fd).mode & 0o777;
+    const content = readFileSync(fd, 'utf8');
+    return { content, mode };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function stageComposeFiles(targetDir: string): void {
@@ -234,9 +248,11 @@ describe('non-interactive flows, security invariants, and real compose validatio
     const overlayPath = join(dir, 'compose.local.yaml');
     const mcpPath = join(dir, 'mcp-quickstart.json');
 
-    const vaultKey = readFileSync(vaultPath, 'utf8').trim();
+    const vaultFile = readFileWithMode(vaultPath);
+    const vaultKey = vaultFile.content.trim();
     expect(vaultKey).toMatch(/^[0-9a-f]{64}$/);
-    const envText = readFileSync(envPath, 'utf8');
+    const envFile = readFileWithMode(envPath);
+    const envText = envFile.content;
     expect(envText).not.toContain(vaultKey);
     expect(out.text()).not.toContain(vaultKey);
 
@@ -251,16 +267,18 @@ describe('non-interactive flows, security invariants, and real compose validatio
     expect(envMap.PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE).toBe('');
     expect(out.text()).not.toContain(envMap.POSTGRES_PASSWORD ?? 'never');
 
+    const overlayFile = readFileWithMode(overlayPath);
+    const mcpFile = readFileWithMode(mcpPath);
     if (POSIX) {
       expect(statSync(dir).mode & 0o777).toBe(0o700);
       expect(statSync(join(dir, 'secrets')).mode & 0o777).toBe(0o700);
-      expect(statSync(vaultPath).mode & 0o777).toBe(0o400);
-      expect(statSync(envPath).mode & 0o777).toBe(0o600);
-      expect(statSync(overlayPath).mode & 0o777).toBe(0o600);
-      expect(statSync(mcpPath).mode & 0o777).toBe(0o600);
+      expect(vaultFile.mode).toBe(0o400);
+      expect(envFile.mode).toBe(0o600);
+      expect(overlayFile.mode).toBe(0o600);
+      expect(mcpFile.mode).toBe(0o600);
     }
 
-    const mcpDoc = JSON.parse(readFileSync(mcpPath, 'utf8')) as {
+    const mcpDoc = JSON.parse(mcpFile.content) as {
       endpoint: string;
       claudeCode: { command: string };
     };
@@ -268,7 +286,7 @@ describe('non-interactive flows, security invariants, and real compose validatio
     expect(mcpDoc.claudeCode.command).toContain('<PASTE_TOKEN_FROM_/tokens>');
 
     // Idempotent re-run must preserve existing vault key, .env, and compose.local.yaml byte-for-byte.
-    const originalOverlay = readFileSync(overlayPath, 'utf8');
+    const originalOverlay = overlayFile.content;
     const out2 = captureOutput();
     const rerun = await runWizard(
       parseWizardArgs([
@@ -650,8 +668,9 @@ describe('Access, OIDC SSO, reverse proxy, and MCP quick-config', () => {
     expect(envMap.PANOPTES_OIDC_LABEL).toBe('Okta SSO');
 
     const secretDest = join(dir, 'secrets', 'oidc-client-secret.private');
-    expect(readFileSync(secretDest, 'utf8').trim()).toBe(syntheticOidcSecret);
-    if (POSIX) expect(statSync(secretDest).mode & 0o777).toBe(0o400);
+    const oidcSecretFile = readFileWithMode(secretDest);
+    expect(oidcSecretFile.content.trim()).toBe(syntheticOidcSecret);
+    if (POSIX) expect(oidcSecretFile.mode).toBe(0o400);
 
     const overlay = readFileSync(join(dir, 'compose.local.yaml'), 'utf8');
     expect(overlay).toContain(
@@ -844,12 +863,14 @@ describe('interactive TTY flows: masked secrets, AI providers, and Cloud/SCM/Net
     const gcpSaDest = join(dir, 'secrets', 'gcp-sa.json');
     const awsCredsDest = join(dir, 'secrets', 'aws-creds.json');
     const azureCredsDest = join(dir, 'secrets', 'azure-creds.json');
+    const secretContents = new Map<string, string>();
     for (const path of [openrouterPath, ghSecretPath, gcpSaDest, awsCredsDest, azureCredsDest]) {
-      expect(existsSync(path), path).toBe(true);
-      if (POSIX) expect(statSync(path).mode & 0o777, path).toBe(0o400);
+      const file = readFileWithMode(path);
+      if (POSIX) expect(file.mode, path).toBe(0o400);
+      secretContents.set(path, file.content);
     }
-    expect(readFileSync(openrouterPath, 'utf8').trim()).toBe(syntheticOpenRouterKey);
-    expect(readFileSync(ghSecretPath, 'utf8').trim()).toBe(syntheticGhToken);
+    expect(secretContents.get(openrouterPath)?.trim()).toBe(syntheticOpenRouterKey);
+    expect(secretContents.get(ghSecretPath)?.trim()).toBe(syntheticGhToken);
 
     // Verify scanner.env has passive Nuclei + Netlify hosted drift hosts
     const scannerEnv = parseEnv(readFileSync(join(dir, 'scanner.env'), 'utf8'));
@@ -860,8 +881,9 @@ describe('interactive TTY flows: masked secrets, AI providers, and Cloud/SCM/Net
 
     // Verify generated worker.env passes the REAL Panoptes worker provider settings parser!
     const workerEnvPath = join(dir, 'worker.env');
-    if (POSIX) expect(statSync(workerEnvPath).mode & 0o777).toBe(0o600);
-    const workerEnv = parseEnv(readFileSync(workerEnvPath, 'utf8'));
+    const workerEnvFile = readFileWithMode(workerEnvPath);
+    if (POSIX) expect(workerEnvFile.mode).toBe(0o600);
+    const workerEnv = parseEnv(workerEnvFile.content);
     const feeds = configuredFeeds({
       ...workerEnv,
       // Container mounts ./secrets/gcp-sa.json at /run/secrets/gcp_sa; point to host path for unit parse check.
@@ -1044,14 +1066,14 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
     expect(existsSync(join(dir, 'scripts', 'backup.mjs'))).toBe(true);
     expect(existsSync(join(dir, 'scripts', 'restore.mjs'))).toBe(true);
     expect(existsSync(join(dir, 'infra', 'systemd', 'panoptes-autoupdate.timer'))).toBe(true);
-    expect(existsSync(join(dir, 'secrets', 'model-key-encryption.private'))).toBe(true);
-    expect(existsSync(join(dir, '.env'))).toBe(true);
     expect(existsSync(join(dir, 'mcp-quickstart.json'))).toBe(true);
+    const stagedVault = readFileWithMode(join(dir, 'secrets', 'model-key-encryption.private'));
+    const stagedEnv = readFileWithMode(join(dir, '.env'));
+    expect(stagedVault.content.trim()).toMatch(/^[0-9a-f]{64}$/);
+    expect(stagedEnv.content).toContain('PANOPTES_PORT=');
     if (POSIX) {
-      expect(statSync(join(dir, 'secrets', 'model-key-encryption.private')).mode & 0o777).toBe(
-        0o400
-      );
-      expect(statSync(join(dir, '.env')).mode & 0o777).toBe(0o600);
+      expect(stagedVault.mode).toBe(0o400);
+      expect(stagedEnv.mode).toBe(0o600);
     }
   });
 
@@ -1103,16 +1125,20 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
       const envPath = join(dir, '.env');
       const overlayPath = join(dir, 'compose.local.yaml');
       const scannerEnvPath = join(dir, 'scanner.env');
-      expect(statSync(vaultPath).mode & 0o777).toBe(0o400);
-      expect(statSync(envPath).mode & 0o777).toBe(0o600);
-      expect(statSync(overlayPath).mode & 0o777).toBe(0o600);
-      expect(statSync(scannerEnvPath).mode & 0o777).toBe(0o600);
-      const vaultKey = readFileSync(vaultPath, 'utf8').trim();
+      const vaultFile = readFileWithMode(vaultPath);
+      const envFile = readFileWithMode(envPath);
+      const overlayFile = readFileWithMode(overlayPath);
+      const scannerEnvFile = readFileWithMode(scannerEnvPath);
+      expect(vaultFile.mode).toBe(0o400);
+      expect(envFile.mode).toBe(0o600);
+      expect(overlayFile.mode).toBe(0o600);
+      expect(scannerEnvFile.mode).toBe(0o600);
+      const vaultKey = vaultFile.content.trim();
       expect(vaultKey).toMatch(/^[0-9a-f]{64}$/);
-      expect(readFileSync(envPath, 'utf8')).not.toContain(vaultKey);
-      expect(
-        parseEnv(readFileSync(scannerEnvPath, 'utf8')).PANOPTES_SCANNER_NUCLEI_PASSIVE_ENABLED
-      ).toBe('false');
+      expect(envFile.content).not.toContain(vaultKey);
+      expect(parseEnv(scannerEnvFile.content).PANOPTES_SCANNER_NUCLEI_PASSIVE_ENABLED).toBe(
+        'false'
+      );
       if (HAS_DOCKER) {
         const validate = spawnSync(
           'docker',
