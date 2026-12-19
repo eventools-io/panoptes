@@ -2,7 +2,8 @@
 // Intent-Drift rule engine. Pure TypeScript with zero external dependencies, bounded file and
 // byte budgets, symlink-safe traversal, and calibrated low-noise heuristics.
 
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   type DependencyDelta,
@@ -1010,7 +1011,10 @@ export async function extractCapabilitiesFromDirectory(
       truncated = true;
       return;
     }
-    const entries = await readdir(currentDir, { withFileTypes: true });
+    const realDir = await realpath(currentDir);
+    const relFromRoot = path.relative(resolvedRoot, realDir);
+    if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) return;
+    const entries = await readdir(realDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
@@ -1019,38 +1023,55 @@ export async function extractCapabilitiesFromDirectory(
         return;
       }
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
-      const fullPath = path.join(currentDir, entry.name);
-      const st = await lstat(fullPath);
-      // Symlink-safe: skip symlinks and non-regular/non-directory nodes completely.
-      if (st.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) continue;
 
+      const fullPath = path.join(realDir, entry.name);
       const relPath = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`;
-      if (st.isDirectory()) {
+      if (entry.isDirectory()) {
         await walk(fullPath, relPath, depth + 1);
         continue;
       }
-      if (!st.isFile()) continue;
+      if (!entry.isFile()) continue;
 
-      const realFile = await realpath(fullPath);
-      const relativeFromRoot = path.relative(resolvedRoot, realFile);
-      if (relativeFromRoot.startsWith('..') || path.isAbsolute(relativeFromRoot)) {
+      // Open atomically with O_NOFOLLOW and inspect/read strictly through the open descriptor
+      // so a concurrent symlink swap between check and read is impossible (TOCTOU-free).
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      let handle;
+      try {
+        handle = await open(fullPath, openFlags);
+      } catch {
         continue;
       }
+      try {
+        const st = await handle.stat();
+        if (!st.isFile()) continue;
 
-      if (st.size > maxFileBytes) {
-        truncated = true;
-        if (hasNativeBinaryExtension(relPath)) {
-          collected.push({ path: relPath, content: new Uint8Array(0) });
+        if (st.size > maxFileBytes) {
+          truncated = true;
+          if (hasNativeBinaryExtension(relPath)) {
+            collected.push({ path: relPath, content: new Uint8Array(0) });
+          }
+          continue;
         }
-        continue;
+        if (totalBytes + st.size > maxTotalBytes) {
+          truncated = true;
+          continue;
+        }
+
+        const budget = Math.min(st.size, maxFileBytes, maxTotalBytes - totalBytes);
+        const buf = Buffer.alloc(budget);
+        let offset = 0;
+        while (offset < budget) {
+          const { bytesRead } = await handle.read(buf, offset, budget - offset, offset);
+          if (bytesRead === 0) break;
+          offset += bytesRead;
+        }
+        const raw = offset === budget ? buf : buf.subarray(0, offset);
+        totalBytes += raw.byteLength;
+        collected.push({ path: relPath, content: raw });
+      } finally {
+        await handle.close();
       }
-      if (totalBytes + st.size > maxTotalBytes) {
-        truncated = true;
-        continue;
-      }
-      const raw = await readFile(fullPath);
-      totalBytes += raw.byteLength;
-      collected.push({ path: relPath, content: raw });
     }
   };
 
