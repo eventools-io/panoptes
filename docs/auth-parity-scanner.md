@@ -87,6 +87,6 @@ const sarif = authParityToSarif(report);
 ## Security and performance guarantees
 
 - **Zero external runtime dependencies:** Uses Node.js built-ins (`node:crypto`, `node:fs/promises`, `node:path`) only.
-- **Symlink-safe and bounded:** Never follows symbolic links (`entry.isSymbolicLink()` and `lstat` checks), skips build/dependency trees (`node_modules`, `.git`, `dist`, `vendor`), and enforces hard limits on file count (`10,000`), per-file bytes (`512 KiB`), and recursion depth (`24`).
+- **Symlink-safe and bounded:** Never follows symbolic links (`entry.isSymbolicLink()` and single-fd `O_NOFOLLOW` + `fstat` reads with zero TOCTOU race), skips build/dependency trees (`node_modules`, `.git`, `dist`, `vendor`), and enforces hard limits on file count (`10,000`), per-file bytes (`512 KiB`), and recursion depth (`24`).
 - **Linear-time parsing:** Comment/string blanking, delimiter balancing, and config parsers run in bounded O(n) time with zero polynomial ReDoS patterns.
 - **Whole-tree accuracy in `code.scan`:** Runs automatically during full branch `code.scan` jobs and is skipped on partial PR diff scans so changed-file slices are never misjudged without their sibling routes.

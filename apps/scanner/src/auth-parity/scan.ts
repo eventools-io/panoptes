@@ -4,7 +4,8 @@
 // Zero external dependencies. Symlink-safe, bounded filesystem walking, 100% deterministic.
 
 import { createHash } from 'node:crypto';
-import { lstat, readFile, readdir } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { type ExtractedProxyRule, extractProxyRules, isProxyConfigPath } from './extract-proxy.js';
 import {
@@ -292,6 +293,38 @@ interface CollectedFiles {
   truncated: boolean;
 }
 
+async function readBoundedRegularFile(
+  absPath: string,
+  maxFileBytes: number
+): Promise<string | undefined> {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle;
+  try {
+    handle = await open(absPath, flags);
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > maxFileBytes) return undefined;
+    // Read up to maxFileBytes + 1 bytes directly from the open fd (zero TOCTOU race).
+    const cap = Math.min(st.size + 1, maxFileBytes + 1);
+    const buf = Buffer.allocUnsafe(cap);
+    let offset = 0;
+    while (offset < cap) {
+      const { bytesRead } = await handle.read(buf, offset, cap - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > maxFileBytes) return undefined;
+    return buf.subarray(0, offset).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function collectFilesFromDisk(
   rootDir: string,
   options: AuthParityOptions
@@ -327,18 +360,12 @@ async function collectFilesFromDisk(
         }
         files.push({ path: rel, content });
       } else {
-        const full = path.join(rootDir, rel);
-        try {
-          const st = await lstat(full);
-          if (st.isSymbolicLink() || !st.isFile() || st.size > maxFileBytes) {
-            skipped += 1;
-            continue;
-          }
-          const content = await readFile(full, 'utf8');
-          files.push({ path: rel, content });
-        } catch {
+        const content = await readBoundedRegularFile(path.join(rootDir, rel), maxFileBytes);
+        if (content === undefined) {
           skipped += 1;
+          continue;
         }
+        files.push({ path: rel, content });
       }
     }
     return { files, skipped, truncated };
@@ -389,17 +416,12 @@ async function collectFilesFromDisk(
         return;
       }
 
-      try {
-        const st = await lstat(absPath);
-        if (st.isSymbolicLink() || !st.isFile() || st.size > maxFileBytes) {
-          skipped += 1;
-          continue;
-        }
-        const content = await readFile(absPath, 'utf8');
-        files.push({ path: relPath, content });
-      } catch {
+      const content = await readBoundedRegularFile(absPath, maxFileBytes);
+      if (content === undefined) {
         skipped += 1;
+        continue;
       }
+      files.push({ path: relPath, content });
     }
   };
 
