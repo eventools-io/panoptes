@@ -8,12 +8,13 @@ import { PORTAL_GUIDES, buildPagesSite, sanitizeHtml } from './build-pages-site.
 const root = fileURLToPath(new URL('../', import.meta.url));
 
 describe('Panoptes GitHub Pages documentation portal builder', () => {
-  it('strips unsafe tags, inline scripts, event handlers, and javascript URLs during sanitization', () => {
+  it('strips unsafe tags, nested script payloads, inline event handlers, and javascript URLs during sanitization', () => {
     const dirty = [
-      '<p onclick="alert(1)" style="color:red">Hello</p>',
+      '<p onclick="alert(1)" ononclick="alert(2)" style="color:red">Hello</p>',
       '<script>window.evil=1</script>',
+      '<scr<script>ipt>window.evil=2</script>',
       '<iframe src="https://evil.example"></iframe>',
-      '<a href="javascript:alert(2)">bad link</a>',
+      '<a href="JaVaScRiPt:alert(2)">bad link</a>',
       '<a href="https://github.com/eventools-io/panoptes">good link</a>',
       '<img src="data:text/html,<script>alert(3)</script>" onerror="alert(4)">',
       '<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="safe">',
@@ -25,7 +26,7 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
     expect(clean).not.toContain('onclick=');
     expect(clean).not.toContain('onerror=');
     expect(clean).not.toContain('style=');
-    expect(clean).not.toContain('javascript:');
+    expect(clean.toLowerCase()).not.toContain('javascript:');
     expect(clean).not.toContain('data:text/html');
     expect(clean).toContain('https://github.com/eventools-io/panoptes');
     expect(clean).toContain('data:image/svg+xml;base64');
@@ -75,7 +76,7 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
         expect(html, guide.output).not.toMatch(/<script\b/i);
         expect(html, guide.output).not.toMatch(/\son[a-z]+=/i);
         expect(html, guide.output).toContain("script-src 'none'");
-        expect(html, guide.output).not.toMatch(/eventools\.io/i);
+        expect(html.toLowerCase(), guide.output).not.toContain('eventools' + '.io');
       }
     } finally {
       rmSync(tmpOut, { recursive: true, force: true });

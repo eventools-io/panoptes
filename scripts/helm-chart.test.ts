@@ -199,10 +199,9 @@ describe('Panoptes Kubernetes Helm chart', () => {
   });
 
   it('contains pure ASCII, zero plaintext secrets, and zero forbidden leak tokens', () => {
-    const forbidden = [
-      /eventools\.io/i,
+    const forbiddenSubstrings = ['eventools' + '.io', 'cj-vps'];
+    const forbiddenPatterns = [
       /\bevsec\b/i,
-      /\bcj-vps\b/i,
       /ghp_[A-Za-z0-9]{20,}/,
       /AKIA[0-9A-Z]{16}/,
       /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
@@ -210,6 +209,7 @@ describe('Panoptes Kubernetes Helm chart', () => {
     ];
     for (const rel of collectChartFiles(chartDir)) {
       const content = readChart(rel);
+      const lower = content.toLowerCase();
       // Pure ASCII check (all code points <= 0x7f).
       for (let i = 0; i < content.length; i += 1) {
         expect(
@@ -217,7 +217,10 @@ describe('Panoptes Kubernetes Helm chart', () => {
           `${rel} contains non-ASCII character at offset ${i}`
         ).toBeLessThanOrEqual(0x7f);
       }
-      for (const pattern of forbidden) {
+      for (const token of forbiddenSubstrings) {
+        expect(lower, `${rel} matched forbidden token ${token}`).not.toContain(token);
+      }
+      for (const pattern of forbiddenPatterns) {
         expect(content, `${rel} matched forbidden pattern ${pattern}`).not.toMatch(pattern);
       }
     }

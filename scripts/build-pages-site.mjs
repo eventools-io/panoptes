@@ -88,46 +88,273 @@ export function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
+const ALLOWED_TAGS = new Set([
+  'a',
+  'blockquote',
+  'br',
+  'code',
+  'del',
+  'details',
+  'div',
+  'em',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'hr',
+  'img',
+  'li',
+  'ol',
+  'p',
+  'pre',
+  'span',
+  'strong',
+  'summary',
+  'table',
+  'tbody',
+  'td',
+  'th',
+  'thead',
+  'tr',
+  'ul',
+]);
+
+const VOID_TAGS = new Set(['br', 'hr', 'img']);
+
+const DROP_CONTENT_TAGS = new Set([
+  'script',
+  'style',
+  'iframe',
+  'object',
+  'embed',
+  'noscript',
+  'template',
+  'title',
+]);
+
+const ALLOWED_ATTRS_BY_TAG = {
+  a: new Set(['href', 'title', 'id']),
+  img: new Set(['src', 'alt', 'title', 'width', 'height']),
+  th: new Set(['colspan', 'rowspan', 'align', 'id']),
+  td: new Set(['colspan', 'rowspan', 'align', 'id']),
+  details: new Set(['open', 'id']),
+  p: new Set(['align', 'id']),
+  div: new Set(['align', 'id']),
+};
+
+const DEFAULT_ALLOWED_ATTRS = new Set(['id', 'title']);
+
+function isAsciiLetter(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code) {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function isAttrNameChar(code) {
+  return isTagNameChar(code) || code === 95;
+}
+
+function isSafeUrl(rawUrl) {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) return false;
+  let normalized = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code > 32 && code !== 127) {
+      normalized += trimmed[i].toLowerCase();
+    }
+  }
+  if (normalized.startsWith('#') || normalized.startsWith('/')) return true;
+  if (
+    normalized.startsWith('https://') ||
+    normalized.startsWith('http://') ||
+    normalized.startsWith('mailto:')
+  ) {
+    return true;
+  }
+  if (
+    normalized.startsWith('data:image/png;base64,') ||
+    normalized.startsWith('data:image/jpeg;base64,') ||
+    normalized.startsWith('data:image/webp;base64,') ||
+    normalized.startsWith('data:image/svg+xml;base64,')
+  ) {
+    return true;
+  }
+  const colonIdx = normalized.indexOf(':');
+  const slashIdx = normalized.indexOf('/');
+  const queryIdx = normalized.indexOf('?');
+  const hashIdx = normalized.indexOf('#');
+  const firstDelimiter = [slashIdx, queryIdx, hashIdx]
+    .filter((idx) => idx >= 0)
+    .reduce((min, idx) => Math.min(min, idx), normalized.length);
+  // Relative path without a URL scheme before its first delimiter.
+  return colonIdx < 0 || colonIdx > firstDelimiter;
+}
+
+function parseAttributes(rawAttrs) {
+  const attrs = [];
+  let i = 0;
+  const len = rawAttrs.length;
+  while (i < len) {
+    while (i < len && rawAttrs.charCodeAt(i) <= 32) i += 1;
+    if (i >= len || rawAttrs[i] === '/') break;
+    const nameStart = i;
+    while (i < len && isAttrNameChar(rawAttrs.charCodeAt(i))) i += 1;
+    const name = rawAttrs.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i += 1;
+      continue;
+    }
+    while (i < len && rawAttrs.charCodeAt(i) <= 32) i += 1;
+    let value = '';
+    if (i < len && rawAttrs[i] === '=') {
+      i += 1;
+      while (i < len && rawAttrs.charCodeAt(i) <= 32) i += 1;
+      if (i < len && (rawAttrs[i] === '"' || rawAttrs[i] === "'")) {
+        const quote = rawAttrs[i];
+        i += 1;
+        const valStart = i;
+        while (i < len && rawAttrs[i] !== quote) i += 1;
+        value = rawAttrs.slice(valStart, i);
+        if (i < len && rawAttrs[i] === quote) i += 1;
+      } else {
+        const valStart = i;
+        while (i < len && rawAttrs.charCodeAt(i) > 32 && rawAttrs[i] !== '>') i += 1;
+        value = rawAttrs.slice(valStart, i);
+      }
+    }
+    attrs.push([name, value]);
+  }
+  return attrs;
+}
+
+function findTagClose(source, start) {
+  let quote = '';
+  for (let i = start; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
 /**
- * Strip unsafe tags, inline event handlers, and dangerous URL protocols from rendered HTML.
+ * Deterministic allowlist HTML tokenizer and re-serializer.
+ * Drops disallowed tags (and bodies of script/style/iframe/object/embed),
+ * permits only explicit safe attributes, and enforces URL scheme allowlists.
  */
 export function sanitizeHtml(html) {
-  let clean = String(html ?? '');
-  // Drop dangerous element blocks completely.
-  clean = clean.replace(
-    /<(script|iframe|object|embed|style|form|textarea|select|option|button|input|meta|link|base)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    ''
-  );
-  clean = clean.replace(
-    /<\/?(script|iframe|object|embed|style|form|textarea|select|option|button|input|meta|link|base)\b[^>]*\/?>/gi,
-    ''
-  );
-  // Strip inline event handlers (onclick=, onload=, onerror=, etc.).
-  clean = clean.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // Strip inline style attributes so CSP style-src 'self' holds strictly.
-  clean = clean.replace(/\s+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // Neutralize javascript:, vbscript:, or non-safe data: URLs in href/src.
-  clean = clean.replace(
-    /\b(href|src)\s*=\s*("([^"]*)"|'([^']*)')/gi,
-    (match, attr, _quoted, dbl, sgl) => {
-      const url = (dbl ?? sgl ?? '').trim();
-      const lower = url.replace(/\s+/g, '').toLowerCase();
-      if (
-        lower.startsWith('javascript:') ||
-        lower.startsWith('vbscript:') ||
-        (lower.startsWith('data:') && !lower.startsWith('data:image/'))
-      ) {
-        return `${attr}="#"`;
-      }
-      return match;
+  const input = String(html ?? '');
+  let out = '';
+  let i = 0;
+  let skipUntilTag = '';
+
+  while (i < input.length) {
+    const lt = input.indexOf('<', i);
+    if (lt < 0) {
+      if (!skipUntilTag) out += input.slice(i);
+      break;
     }
-  );
-  return clean;
+    if (!skipUntilTag && lt > i) {
+      out += input.slice(i, lt);
+    }
+    if (input.startsWith('<!--', lt)) {
+      const commentEnd = input.indexOf('-->', lt + 4);
+      i = commentEnd < 0 ? input.length : commentEnd + 3;
+      continue;
+    }
+    const gt = findTagClose(input, lt + 1);
+    if (gt < 0) {
+      break;
+    }
+    const rawInside = input.slice(lt + 1, gt).trim();
+    i = gt + 1;
+    if (!rawInside) continue;
+
+    const isClosing = rawInside.startsWith('/');
+    const body = isClosing ? rawInside.slice(1).trim() : rawInside;
+    let nameEnd = 0;
+    while (nameEnd < body.length && isTagNameChar(body.charCodeAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    const tagName = body.slice(0, nameEnd).toLowerCase();
+    if (!tagName) continue;
+
+    if (skipUntilTag) {
+      if (isClosing && tagName === skipUntilTag) {
+        skipUntilTag = '';
+      }
+      continue;
+    }
+
+    if (DROP_CONTENT_TAGS.has(tagName)) {
+      if (!isClosing && !body.endsWith('/')) {
+        skipUntilTag = tagName;
+      }
+      continue;
+    }
+
+    if (!ALLOWED_TAGS.has(tagName)) {
+      continue;
+    }
+
+    if (isClosing) {
+      if (!VOID_TAGS.has(tagName)) {
+        out += `</${tagName}>`;
+      }
+      continue;
+    }
+
+    const allowedAttrs = ALLOWED_ATTRS_BY_TAG[tagName] ?? DEFAULT_ALLOWED_ATTRS;
+    const rawAttrs = body.slice(nameEnd);
+    const parsedAttrs = parseAttributes(rawAttrs);
+    let serializedAttrs = '';
+    for (const [attrName, attrVal] of parsedAttrs) {
+      if (!allowedAttrs.has(attrName)) continue;
+      if (attrName === 'href' || attrName === 'src') {
+        const safeVal = isSafeUrl(attrVal) ? attrVal.trim() : '#';
+        serializedAttrs += ` ${attrName}="${escapeHtml(safeVal)}"`;
+      } else if (attrName === 'open') {
+        serializedAttrs += ' open';
+      } else {
+        serializedAttrs += ` ${attrName}="${escapeHtml(attrVal)}"`;
+      }
+    }
+    out += `<${tagName}${serializedAttrs}>`;
+  }
+
+  return out;
+}
+
+function stripTagsPlainText(html) {
+  let plain = '';
+  let inTag = false;
+  for (let i = 0; i < html.length; i += 1) {
+    const ch = html[i];
+    if (ch === '<') {
+      inTag = true;
+    } else if (ch === '>') {
+      inTag = false;
+    } else if (!inTag) {
+      plain += ch;
+    }
+  }
+  return plain;
 }
 
 function headingSlug(text) {
-  return text
-    .replace(/<[^>]+>/g, '')
+  return stripTagsPlainText(text)
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_ -]/g, '')

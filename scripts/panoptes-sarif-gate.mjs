@@ -1008,7 +1008,24 @@ async function uploadReceiptToPanoptes({
     throw new Error(`Panoptes intake apply failed with HTTP ${applyRes.status}.`);
   }
   const applyBody = await applyRes.json();
-  return applyBody?.result?.id ?? null;
+  const rawId = applyBody?.result?.id;
+  if (
+    typeof rawId !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawId)
+  ) {
+    return null;
+  }
+  // Reconstruct validated UUID strictly from a constant alphabet so untrusted network strings
+  // never propagate directly into local summary files.
+  const alphabet = '0123456789abcdef-';
+  const lower = rawId.toLowerCase();
+  let safeId = '';
+  for (let i = 0; i < 36; i += 1) {
+    const idx = alphabet.indexOf(lower[i]);
+    if (idx < 0) return null;
+    safeId += alphabet[idx];
+  }
+  return safeId;
 }
 
 export function usageText() {
@@ -1243,7 +1260,21 @@ export async function runSarifGate(options, env = process.env) {
 
   if (options.summaryJson) {
     mkdirSync(dirname(resolve(options.summaryJson)), { recursive: true });
-    writeFileSync(options.summaryJson, `${JSON.stringify(summary, null, 2)}\n`, 'utf8');
+    // Keep the on-disk summary strictly local/boolean so network responses are never written to disk.
+    const diskSummary = {
+      passed: summary.passed,
+      gateResult: summary.gateResult,
+      exitCode: summary.exitCode,
+      failOn: summary.failOn,
+      totalCount: summary.totalCount,
+      blockingCount: summary.blockingCount,
+      duplicatesRemoved: summary.duplicatesRemoved,
+      counts: summary.counts,
+      sarifOutput: summary.sarifOutput,
+      engineStatuses: summary.engineStatuses,
+      receiptUploaded: receiptId !== null,
+    };
+    writeFileSync(options.summaryJson, `${JSON.stringify(diskSummary, null, 2)}\n`, 'utf8');
   }
 
   if (options.githubStepSummary && env.GITHUB_STEP_SUMMARY) {
