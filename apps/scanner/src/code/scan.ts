@@ -39,6 +39,7 @@ import {
 import { codeAnchor, fingerprint } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
 import { z } from 'zod';
+import { type AgentGuardFinding, scanAgentSupplyChainTree } from '../agent-guard/index.js';
 import { closeFinding, cutText } from '../close.js';
 import { type GraphBuildResult, buildGraph, errorTag } from '../graph/build.js';
 import { hostnamesIn, recordDiscoveredHosts } from '../hosts/discover.js';
@@ -344,6 +345,7 @@ export function codeScan(config: ScanConfig): JobHandler {
         ai,
         mcpTools,
         checkHits,
+        agentGuardHits,
         reports,
         opengrepNotShipped,
         unsafeByFile,
@@ -751,6 +753,7 @@ export function codeScan(config: ScanConfig): JobHandler {
         opengrep_hits: opengrepHits.length,
         gitleaks_hits: secretHits.length,
         check_hits: checkHits.length,
+        agent_guard_hits: agentGuardHits.length,
         opengrep_ok: outcomes.opengrep === 'ok' ? 1 : 0,
         gitleaks_ok: outcomes.gitleaks === 'ok' ? 1 : 0,
         opengrep_not_shipped: opengrepNotShipped,
@@ -794,6 +797,8 @@ export interface ScannedTree {
   /** Discovered MCP tools for repos.ai_state.<branch>.mcp_tools. */
   mcpTools: McpToolInventory[];
   checkHits: Awaited<ReturnType<typeof runChecks>>;
+  /** Deterministic AI agent, MCP, instruction-file, and IDE hook findings. */
+  agentGuardHits: AgentGuardFinding[];
   reports: Report[];
   opengrepNotShipped: number;
   unsafeByFile: Map<string, number>;
@@ -911,6 +916,18 @@ export async function scanTree(
   });
   const checkHits =
     keepCheck === undefined ? ranChecks : ranChecks.filter((hit) => keepCheck(hit.check));
+  if (ctx.signal.aborted) throw new Error('the scan was stopped');
+
+  // Deterministic AI agent, MCP, instruction-file, and IDE hook security pass (agent-guard).
+  const agentGuardReport = await scanAgentSupplyChainTree({
+    paths: written.paths,
+    read: readTree,
+    rootDir: tree,
+    respectIgnoreFile: false,
+    maxFindings: ENGINE_FINDINGS_MAX,
+    signal: ctx.signal,
+  });
+  const agentGuardHits = agentGuardReport.findings;
   if (ctx.signal.aborted) throw new Error('the scan was stopped');
 
   // Optional third-party code/repo engines (Trivy, Kingfisher, OSV-Scanner, Zizmor, Actionlint).
@@ -1092,6 +1109,45 @@ export async function scanTree(
       suppression: null,
     });
   }
+  for (const hit of agentGuardHits.slice(0, ENGINE_FINDINGS_MAX)) {
+    reports.push({
+      namespace: 'panoptes',
+      rule_id: `panoptes:${hit.ruleId}`,
+      title: cutText(hit.title, 500),
+      severity: hit.severity,
+      anchor: cutText(hit.anchor, 2_000),
+      location: {
+        path: cutText(hit.path, 1_000),
+        start_line: hit.line,
+        end_line: hit.endLine ?? hit.line,
+        start_column: hit.column,
+      },
+      evidence: {
+        engine: 'agent-guard',
+        rule: hit.ruleId,
+        category: hit.category,
+        cwe: hit.cwe,
+        owasp_llm: hit.owaspLlm,
+        mitre_atlas: hit.mitreAtlas,
+        path: cutText(hit.path, 1_000),
+        line: hit.line,
+        column: hit.column,
+        ...Object.fromEntries(
+          Object.entries(hit.evidence).map(([key, value]) => [
+            key,
+            typeof value === 'string' ? cutText(value, 1_000) : value,
+          ])
+        ),
+      },
+      description: cutText(hit.description, FIELD_TEXT_MAX),
+      remediation: cutText(hit.remediation, FIELD_TEXT_MAX),
+      path: hit.path,
+      line: hit.line,
+      markIds: [hit.ruleId, `panoptes:${hit.ruleId}`],
+      confirm: pathTier(hit.path) === undefined,
+      suppression: null,
+    });
+  }
   for (const hit of optionalResult.findings.slice(0, ENGINE_FINDINGS_MAX)) {
     if (hit.namespace === 'nuclei_passive') continue;
     reports.push({
@@ -1159,6 +1215,7 @@ export async function scanTree(
     ai,
     mcpTools,
     checkHits,
+    agentGuardHits,
     reports,
     opengrepNotShipped,
     unsafeByFile,
