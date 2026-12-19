@@ -242,17 +242,35 @@ function readGithubToken(env = process.env) {
   return fromEnv || null;
 }
 
-async function fetchWithRetry(url, init = {}, attempts = 3) {
+export async function fetchWithRetry(url, init = {}, attempts = 3, fetchImpl = fetch) {
   let lastError;
+  let currentInit = init;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const response = await fetch(url, {
-        ...init,
+      const response = await fetchImpl(url, {
+        ...currentInit,
         signal: globalThis.AbortSignal.timeout(120_000),
       });
       if (response.ok) return response;
-      const retryable = response.status === 429 || response.status >= 500;
       const detail = await response.text().catch(() => '');
+      // Some public upstream GitHub orgs (e.g. aquasecurity) enforce an org IP allowlist
+      // on authenticated requests carrying another repo's GITHUB_TOKEN while permitting
+      // anonymous reads of public releases. Drop Authorization once and retry immediately.
+      const headers =
+        currentInit.headers && typeof currentInit.headers === 'object' ? currentInit.headers : null;
+      const hasAuth =
+        headers !== null &&
+        Object.keys(headers).some(
+          (key) => key.toLowerCase() === 'authorization' && Boolean(headers[key])
+        );
+      if (response.status === 403 && hasAuth && /ip allow list|saml/i.test(detail)) {
+        const strippedHeaders = Object.fromEntries(
+          Object.entries(headers).filter(([key]) => key.toLowerCase() !== 'authorization')
+        );
+        currentInit = { ...currentInit, headers: strippedHeaders };
+        continue;
+      }
+      const retryable = response.status === 429 || response.status >= 500;
       lastError = new Error(`HTTP ${response.status} for ${url}: ${detail.slice(0, 200)}`);
       if (!retryable || attempt === attempts) throw lastError;
     } catch (error) {

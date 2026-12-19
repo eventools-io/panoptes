@@ -75,6 +75,10 @@ export function inspectPlainTextReflection(canary) {
 
 export function patchButtonmashCli(source) {
   const patches = [
+    // 0. Run buttonmash@0.5.0's Zod v3 schemas on patched zod@4.6.7's built-in zod/v3 subpath
+    //    so pnpm-lock.yaml never installs vulnerable zod@3.x (GHSA-mrhx-c7xc-m3w5).
+    ['import { z } from "zod";', 'import { z } from "zod/v3";'],
+    ['import { z as z2 } from "zod";', 'import { z as z2 } from "zod/v3";'],
     // 1. Honor aria-disabled="true" and pointer-events: none alongside native :disabled
     //    (Panoptes Button preserves focus with aria-disabled="true", and floating filter
     //    labels use pointer-events: none so clicks pass directly to the native control).

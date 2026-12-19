@@ -30,3 +30,9 @@ export function selectReleaseAsset(
 export function parseApiDigest(digest: unknown): string | null;
 export function parseChecksumFile(text: string, assetName: string): string | null;
 export function verifyBufferSha256(buffer: Buffer, expectedHex: string, label: string): string;
+export function fetchWithRetry(
+  url: string,
+  init?: RequestInit,
+  attempts?: number,
+  fetchImpl?: typeof fetch
+): Promise<Response>;

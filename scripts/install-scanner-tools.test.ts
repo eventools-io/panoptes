@@ -4,6 +4,7 @@ import {
   SCANNER_TOOLS,
   assertSafeReleaseUrl,
   buildReleaseApiUrl,
+  fetchWithRetry,
   normalizeArch,
   parseApiDigest,
   parseChecksumFile,
@@ -134,5 +135,38 @@ describe('install-scanner-tools', () => {
     ).toContain('https://github.com/');
     expect(() => assertSafeReleaseUrl('http://github.com/org/repo/a.tgz')).toThrow(/Refusing/);
     expect(() => assertSafeReleaseUrl('https://evil.example/a.tgz')).toThrow(/Refusing/);
+  });
+
+  it('falls back to unauthenticated public fetch when an org enforces an IP allow list on GITHUB_TOKEN', async () => {
+    const seenAuth: boolean[] = [];
+    const fakeFetch = ((_input: string | URL | Request, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+      seenAuth.push(hasAuth);
+      if (hasAuth) {
+        return Promise.resolve({
+          ok: false,
+          status: 403,
+          text: () =>
+            Promise.resolve(
+              '{"message":"Although you appear to have the correct authorization credentials, the `aquasecurity` organization has an IP allow list enabled"}'
+            ),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve('{"tag_name":"v0.77.0"}'),
+      } as Response);
+    }) as typeof fetch;
+
+    const resp = await fetchWithRetry(
+      'https://api.github.com/repos/aquasecurity/trivy/releases/latest',
+      { headers: { authorization: 'Bearer ghs_fake', 'user-agent': 'panoptes-test' } },
+      3,
+      fakeFetch
+    );
+    expect(resp.ok).toBe(true);
+    expect(seenAuth).toEqual([true, false]);
   });
 });
