@@ -3,6 +3,7 @@
 // symlink traversal protection, bounded file/byte/finding limits, and `.panoptes-ignore` support)
 // and `scanAgentSupplyChainTree(input)` for direct in-process integration with Panoptes `code.scan`.
 
+import { constants as fsConstants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { auditIdeHookFile } from './ide-hooks.js';
@@ -389,7 +390,8 @@ export async function scanAgentSupplyChainTree(
 }
 
 /**
- * Reads a regular file safely inside `realRoot`, refusing symlinks and files over `maxFileBytes`.
+ * Reads a regular file safely inside `realRoot` using a single `O_NOFOLLOW` file descriptor
+ * (preventing symlink traversal and TOCTOU races) and refusing files over `maxFileBytes`.
  */
 async function readSafeFile(
   realRoot: string,
@@ -398,20 +400,11 @@ async function readSafeFile(
 ): Promise<{ text: string; bytes: number } | undefined> {
   const resolved = path.resolve(realRoot, relPath);
   if (!resolved.startsWith(`${realRoot}${path.sep}`)) return undefined;
-  let info;
-  try {
-    info = await lstat(resolved);
-  } catch {
-    return undefined;
-  }
-  if (info.isSymbolicLink() || !info.isFile()) return undefined;
-  if (info.size > maxFileBytes) return undefined;
 
   let handle;
   try {
-    const realFile = await realpath(resolved);
-    if (!realFile.startsWith(`${realRoot}${path.sep}`)) return undefined;
-    handle = await open(realFile, 'r');
+    const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW;
+    handle = await open(resolved, flags);
     const statAfterOpen = await handle.stat();
     if (!statAfterOpen.isFile() || statAfterOpen.size > maxFileBytes) return undefined;
     const buf = await handle.readFile();
