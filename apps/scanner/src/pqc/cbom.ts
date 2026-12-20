@@ -5,7 +5,8 @@
 // NSA CNSA 2.0 timelines, and file or close `pqc:*` findings (`source: 'pqc'`).
 
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
   branchSchema,
@@ -785,6 +786,30 @@ export interface PqcScanConfig {
   now?: () => Date;
 }
 
+async function readBoundedRegularFile(
+  filePath: string,
+  maxBytes: number
+): Promise<{ content: string; size: number } | null> {
+  const fh = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const info = await fh.stat();
+    if (!info.isFile() || info.size > maxBytes) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 1, 65_536));
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return { content: Buffer.concat(chunks, total).toString('utf8'), size: total };
+  } finally {
+    await fh.close();
+  }
+}
+
 /** `pqc.scan` job handler: builds CBOM, persists `pqc_crypto_assets` + `sbom_snapshots`, files findings. */
 export function pqcScan(config: PqcScanConfig): JobHandler {
   const now = config.now ?? ((): Date => new Date());
@@ -844,16 +869,14 @@ export function pqcScan(config: PqcScanConfig): JobHandler {
         }
         const fullPath = path.join(tree, rel);
         try {
-          const info = await stat(fullPath);
-          if (!info.isFile()) continue;
           const maxReadBytes = isPolicy
             ? HNDL_MAX_POLICY_BYTES
             : isScannable
               ? PQC_MAX_FILE_BYTES
               : HNDL_MAX_CONTEXT_FILE_BYTES;
-          if (info.size > maxReadBytes) continue;
-
-          const content = await readFile(fullPath, 'utf8');
+          const readResult = await readBoundedRegularFile(fullPath, maxReadBytes);
+          if (readResult === null) continue;
+          const { content, size } = readResult;
           if (isPolicy) {
             try {
               repoHndlPolicy = parseHndlPolicyText(content);
@@ -872,7 +895,7 @@ export function pqcScan(config: PqcScanConfig): JobHandler {
 
           if (
             (addedAssets > 0 || isSchemaContext) &&
-            info.size <= HNDL_MAX_CONTEXT_FILE_BYTES &&
+            size <= HNDL_MAX_CONTEXT_FILE_BYTES &&
             Buffer.byteLength(content, 'utf8') <= HNDL_MAX_CONTEXT_FILE_BYTES &&
             hndlContextFiles.length < HNDL_MAX_CONTEXT_FILES
           ) {
