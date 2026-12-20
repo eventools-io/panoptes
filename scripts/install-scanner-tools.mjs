@@ -322,11 +322,18 @@ export async function fetchWithRetry(url, init = {}, attempts = 3, fetchImpl = f
       }
       const retryable = response.status === 429 || response.status >= 500;
       lastError = new Error(`HTTP ${response.status} for ${url}: ${detail.slice(0, 200)}`);
-      if (!retryable || attempt === attempts) throw lastError;
+      if (!retryable || attempt === attempts) {
+        if (!retryable) lastError.nonRetryable = true;
+        throw lastError;
+      }
     } catch (error) {
       lastError = error;
-      // Never retry explicit URL/redirect policy refusals.
-      if (attempt === attempts || (error instanceof Error && /^Refusing /.test(error.message))) {
+      // Never retry explicit URL/redirect policy refusals or non-retryable HTTP 4xx errors.
+      if (
+        attempt === attempts ||
+        (error instanceof Error &&
+          (/^Refusing /.test(error.message) || error.nonRetryable === true))
+      ) {
         throw error;
       }
     }
@@ -374,6 +381,94 @@ async function resolveExpectedSha256(asset, releaseAssets, downloadHeaders) {
   return parsed;
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function fetchWebReleaseMetadata(repo, requestedVersion, downloadHeaders, fetchImpl = fetch) {
+  let tag = requestedVersion;
+  if (tag === 'latest') {
+    const latestUrl = assertSafeReleaseUrl(`https://github.com/${repo}/releases/latest`);
+    const resp = await fetchImpl(latestUrl, {
+      headers: downloadHeaders,
+      redirect: 'manual',
+      signal: globalThis.AbortSignal.timeout(120_000),
+    });
+    const location = resp.headers?.get?.('location');
+    if (resp.status < 300 || resp.status >= 400 || !location) {
+      throw new Error(`Unable to resolve latest release redirect for ${repo}: HTTP ${resp.status}`);
+    }
+    const targetUrl = assertSafeReleaseUrl(new URL(location, latestUrl).toString());
+    const parsedTarget = new URL(targetUrl);
+    const tagMatch = new RegExp(`^/${escapeRegExp(repo)}/releases/tag/([^/?#]+)$`, 'i').exec(
+      parsedTarget.pathname
+    );
+    if (!tagMatch?.[1]) {
+      throw new Error(`Unexpected release redirect path for ${repo}: ${targetUrl}`);
+    }
+    tag = decodeURIComponent(tagMatch[1]);
+  }
+
+  const expandedUrl = assertSafeReleaseUrl(
+    `https://github.com/${repo}/releases/expanded_assets/${encodeURIComponent(tag)}`
+  );
+  const expandedResp = await fetchWithRetry(
+    expandedUrl,
+    { headers: downloadHeaders },
+    3,
+    fetchImpl
+  );
+  const html = await expandedResp.text();
+  const escapedRepo = escapeRegExp(repo);
+  const escapedTag = escapeRegExp(tag);
+  const escapedEncodedTag = escapeRegExp(encodeURIComponent(tag));
+  const tagPattern =
+    escapedTag === escapedEncodedTag ? escapedTag : `(?:${escapedTag}|${escapedEncodedTag})`;
+  const hrefRe = new RegExp(
+    `href=["']/${escapedRepo}/releases/download/${tagPattern}/([^"'/?#]+)["']`,
+    'gi'
+  );
+  const seen = new Set();
+  const assets = [];
+  for (const match of html.matchAll(hrefRe)) {
+    const rawName = match[1];
+    if (!rawName) continue;
+    const name = decodeURIComponent(rawName);
+    if (seen.has(name) || name.includes('/')) continue;
+    seen.add(name);
+    assets.push({
+      name,
+      browser_download_url: assertSafeReleaseUrl(
+        `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`
+      ),
+    });
+  }
+  if (assets.length === 0) {
+    throw new Error(`No release assets parsed from ${expandedUrl}`);
+  }
+  return { tag_name: tag, assets };
+}
+
+export async function fetchReleaseMetadata(
+  repo,
+  requestedVersion,
+  apiHeaders,
+  downloadHeaders,
+  fetchImpl = fetch
+) {
+  const apiUrl = buildReleaseApiUrl(repo, requestedVersion);
+  try {
+    const releaseResp = await fetchWithRetry(apiUrl, { headers: apiHeaders }, 3, fetchImpl);
+    return await releaseResp.json();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/^HTTP (?:403|429) for https:\/\/api\.github\.com\//.test(message)) {
+      throw error;
+    }
+    return await fetchWebReleaseMetadata(repo, requestedVersion, downloadHeaders, fetchImpl);
+  }
+}
+
 export async function installAllScannerTools({ arch, outDir, env = process.env }) {
   const normalizedArch = normalizeArch(arch);
   const targetDir = resolve(outDir);
@@ -402,9 +497,12 @@ export async function installAllScannerTools({ arch, outDir, env = process.env }
     const installed = await Promise.all(
       SCANNER_TOOLS.map(async (tool) => {
         const requestedVersion = resolveToolVersion(tool, env);
-        const apiUrl = buildReleaseApiUrl(tool.repo, requestedVersion);
-        const releaseResp = await fetchWithRetry(apiUrl, { headers: apiHeaders });
-        const release = await releaseResp.json();
+        const release = await fetchReleaseMetadata(
+          tool.repo,
+          requestedVersion,
+          apiHeaders,
+          downloadHeaders
+        );
         const tag = String(release.tag_name ?? '');
         if (!tag) throw new Error(`Missing tag_name in release metadata for ${tool.repo}`);
 

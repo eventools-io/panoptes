@@ -4,6 +4,7 @@ import {
   SCANNER_TOOLS,
   assertSafeReleaseUrl,
   buildReleaseApiUrl,
+  fetchReleaseMetadata,
   fetchWithRetry,
   normalizeArch,
   parseApiDigest,
@@ -249,5 +250,59 @@ describe('install-scanner-tools', () => {
         downgradeRedirectFetch
       )
     ).rejects.toThrow(/Refusing download URL outside GitHub release hosts/);
+  });
+
+  it('falls back to github.com web release endpoints when api.github.com returns HTTP 403 rate limit', async () => {
+    const calls: string[] = [];
+    const fakeFetch = ((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      if (url === 'https://api.github.com/repos/aquasecurity/trivy/releases/latest') {
+        return Promise.resolve(
+          new Response('{"message":"API rate limit exceeded"}', { status: 403 })
+        );
+      }
+      if (url === 'https://github.com/aquasecurity/trivy/releases/latest') {
+        return Promise.resolve(
+          new Response('', {
+            status: 302,
+            headers: { location: 'https://github.com/aquasecurity/trivy/releases/tag/v0.77.0' },
+          })
+        );
+      }
+      if (url === 'https://github.com/aquasecurity/trivy/releases/expanded_assets/v0.77.0') {
+        return Promise.resolve(
+          new Response(
+            `<ul>
+              <li><a href="/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz">bin</a></li>
+              <li><a href="/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt">sums</a></li>
+            </ul>`,
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    }) as typeof fetch;
+
+    const release = await fetchReleaseMetadata(
+      'aquasecurity/trivy',
+      'latest',
+      { authorization: 'Bearer test-token' },
+      { 'user-agent': 'panoptes-test' },
+      fakeFetch
+    );
+    expect(release.tag_name).toBe('v0.77.0');
+    expect(release.assets.map((a) => a.name)).toEqual([
+      'trivy_0.77.0_Linux-64bit.tar.gz',
+      'trivy_0.77.0_checksums.txt',
+    ]);
+    expect(release.assets[0]?.browser_download_url).toBe(
+      'https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz'
+    );
+    expect(calls).toEqual([
+      'https://api.github.com/repos/aquasecurity/trivy/releases/latest',
+      'https://github.com/aquasecurity/trivy/releases/latest',
+      'https://github.com/aquasecurity/trivy/releases/expanded_assets/v0.77.0',
+    ]);
   });
 });
