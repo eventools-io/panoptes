@@ -997,10 +997,11 @@ describe('Live database-backed OIDC SSO, hot-reload, multi-replica, and discover
       fetcher: (input, init) => {
         const raw =
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-        const rewritten = raw.startsWith(publicIssuer)
-          ? liveIdp.localOrigin + raw.slice(publicIssuer.length)
-          : raw;
-        return fetch(rewritten, init);
+        const parsed = new URL(raw);
+        if (parsed.origin !== publicIssuer) {
+          throw new Error(`Unexpected mock OIDC fetch origin: ${parsed.origin}`);
+        }
+        return fetch(`${liveIdp.localOrigin}${parsed.pathname}${parsed.search}`, init);
       },
       jwksRefreshCooldownMs: 0,
     };
