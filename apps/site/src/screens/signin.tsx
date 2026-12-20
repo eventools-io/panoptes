@@ -390,7 +390,7 @@ export function SigninScreen({
                 <p>
                   Configure OpenRouter, Anthropic, OpenAI, Google Gemini, or local Ollama in{' '}
                   <strong>Models &amp; budget</strong>, or pair a workstation runner in{' '}
-                  <strong>Investigations</strong>. You can work cases without connecting an AI
+                  <strong>Investigations</strong>. You can review cases without connecting an AI
                   provider.
                 </p>
               </div>
