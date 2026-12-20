@@ -169,4 +169,85 @@ describe('install-scanner-tools', () => {
     expect(resp.ok).toBe(true);
     expect(seenAuth).toEqual([true, false]);
   });
+
+  it('validates redirect targets manually against allowed GitHub hosts and strips Authorization across hosts', async () => {
+    const visited: Array<{ url: string; hasAuth: boolean; redirect: string | undefined }> = [];
+    const safeRedirectFetch = ((input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      visited.push({
+        url,
+        hasAuth: Object.keys(headers).some((k) => k.toLowerCase() === 'authorization'),
+        redirect: init?.redirect,
+      });
+      if (url.startsWith('https://github.com/')) {
+        return Promise.resolve({
+          ok: false,
+          status: 302,
+          headers: new Headers({
+            location:
+              'https://objects.githubusercontent.com/github-production-release-asset/bin.tgz',
+          }),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+      } as Response);
+    }) as typeof fetch;
+
+    const okResp = await fetchWithRetry(
+      'https://github.com/org/repo/releases/download/v1/bin.tgz',
+      { headers: { authorization: 'Bearer ghs_secret', 'user-agent': 'panoptes-test' } },
+      2,
+      safeRedirectFetch
+    );
+    expect(okResp.ok).toBe(true);
+    expect(visited).toEqual([
+      {
+        url: 'https://github.com/org/repo/releases/download/v1/bin.tgz',
+        hasAuth: true,
+        redirect: 'manual',
+      },
+      {
+        url: 'https://objects.githubusercontent.com/github-production-release-asset/bin.tgz',
+        hasAuth: false,
+        redirect: 'manual',
+      },
+    ]);
+
+    const evilRedirectFetch = (() =>
+      Promise.resolve({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://evil.example/payload.tgz' }),
+      } as Response)) as unknown as typeof fetch;
+
+    await expect(
+      fetchWithRetry(
+        'https://github.com/org/repo/releases/download/v1/bin.tgz',
+        { headers: { 'user-agent': 'panoptes-test' } },
+        2,
+        evilRedirectFetch
+      )
+    ).rejects.toThrow(/Refusing download URL outside GitHub release hosts/);
+
+    const downgradeRedirectFetch = (() =>
+      Promise.resolve({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'http://objects.githubusercontent.com/bin.tgz' }),
+      } as Response)) as unknown as typeof fetch;
+
+    await expect(
+      fetchWithRetry(
+        'https://github.com/org/repo/releases/download/v1/bin.tgz',
+        { headers: { 'user-agent': 'panoptes-test' } },
+        2,
+        downgradeRedirectFetch
+      )
+    ).rejects.toThrow(/Refusing download URL outside GitHub release hosts/);
+  });
 });

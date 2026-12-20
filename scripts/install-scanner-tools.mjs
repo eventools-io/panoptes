@@ -150,6 +150,17 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'release-assets.githubusercontent.com',
 ]);
 
+const ALLOWED_API_HOSTS = new Set(['api.github.com', ...ALLOWED_DOWNLOAD_HOSTS]);
+const MAX_REDIRECTS = 5;
+
+function assertSafeApiOrReleaseUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' || !ALLOWED_API_HOSTS.has(parsed.hostname)) {
+    throw new Error(`Refusing URL outside GitHub API/release hosts: ${rawUrl}`);
+  }
+  return parsed.toString();
+}
+
 export function normalizeArch(raw) {
   const value = String(raw || '').toLowerCase();
   if (value === 'amd64' || value === 'x64' || value === 'x86_64') return 'amd64';
@@ -245,12 +256,51 @@ function readGithubToken(env = process.env) {
 export async function fetchWithRetry(url, init = {}, attempts = 3, fetchImpl = fetch) {
   let lastError;
   let currentInit = init;
+  const isApiRequest = new URL(url).hostname === 'api.github.com';
+  const validateUrl = isApiRequest ? assertSafeApiOrReleaseUrl : assertSafeReleaseUrl;
+  validateUrl(url);
+
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const response = await fetchImpl(url, {
-        ...currentInit,
-        signal: globalThis.AbortSignal.timeout(120_000),
-      });
+      let currentUrl = url;
+      let requestInit = currentInit;
+      let response;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+        response = await fetchImpl(currentUrl, {
+          ...requestInit,
+          redirect: 'manual',
+          signal: globalThis.AbortSignal.timeout(120_000),
+        });
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers?.get?.('location');
+          if (!location) {
+            throw new Error(
+              `Redirect (${response.status}) missing Location header for ${currentUrl}`
+            );
+          }
+          if (hop === MAX_REDIRECTS) {
+            throw new Error(`Too many redirects while fetching ${url}`);
+          }
+          const nextUrl = validateUrl(new URL(location, currentUrl).toString());
+          const prevHost = new URL(currentUrl).hostname;
+          const nextHost = new URL(nextUrl).hostname;
+          if (
+            prevHost !== nextHost &&
+            requestInit.headers &&
+            typeof requestInit.headers === 'object'
+          ) {
+            const strippedHeaders = Object.fromEntries(
+              Object.entries(requestInit.headers).filter(
+                ([key]) => key.toLowerCase() !== 'authorization'
+              )
+            );
+            requestInit = { ...requestInit, headers: strippedHeaders };
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
       if (response.ok) return response;
       const detail = await response.text().catch(() => '');
       // Some public upstream GitHub orgs (e.g. aquasecurity) enforce an org IP allowlist
@@ -275,7 +325,10 @@ export async function fetchWithRetry(url, init = {}, attempts = 3, fetchImpl = f
       if (!retryable || attempt === attempts) throw lastError;
     } catch (error) {
       lastError = error;
-      if (attempt === attempts) throw error;
+      // Never retry explicit URL/redirect policy refusals.
+      if (attempt === attempts || (error instanceof Error && /^Refusing /.test(error.message))) {
+        throw error;
+      }
     }
     await new Promise((r) => globalThis.setTimeout(r, 1000 * attempt));
   }
