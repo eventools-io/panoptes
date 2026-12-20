@@ -1058,25 +1058,18 @@ function atomicWritePrivateFile(targetPath: string, content: string): void {
 export function ensureDogfoodStoreDir(baseDir: string): string {
   const absBase = resolve(baseDir);
   const stateDir = join(absBase, DOGFOOD_DIR_NAME);
+
   try {
-    const existing = lstatSync(stateDir);
-    if (existing.isSymbolicLink() || !existing.isDirectory()) {
-      throw new DogfoodValidationError(
-        'SYMLINK_REFUSED',
-        `Refused non-directory or symlink state directory: ${stateDir}`
-      );
-    }
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   } catch (error) {
-    if (error instanceof DogfoodValidationError) throw error;
     const code =
       error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code) : '';
-    if (code !== 'ENOENT') {
+    if (code !== 'EEXIST') {
       throw new DogfoodValidationError(
         'STORAGE_ERROR',
-        `Unable to inspect state directory: ${stateDir}`
+        `Unable to create state directory: ${stateDir}`
       );
     }
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   }
 
   if (POSIX) {
@@ -1095,10 +1088,10 @@ export function ensureDogfoodStoreDir(baseDir: string): string {
       if (error instanceof DogfoodValidationError) throw error;
       const code =
         error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code) : '';
-      if (code === 'ELOOP') {
+      if (code === 'ELOOP' || code === 'ENOTDIR') {
         throw new DogfoodValidationError(
           'SYMLINK_REFUSED',
-          `Refused symlink state directory: ${stateDir}`
+          `Refused symlink or non-directory state directory: ${stateDir}`
         );
       }
       throw new DogfoodValidationError(
@@ -1113,6 +1106,22 @@ export function ensureDogfoodStoreDir(baseDir: string): string {
           // Ignore close error.
         }
       }
+    }
+  } else {
+    let existing;
+    try {
+      existing = lstatSync(stateDir);
+    } catch {
+      throw new DogfoodValidationError(
+        'STORAGE_ERROR',
+        `Unable to inspect state directory: ${stateDir}`
+      );
+    }
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new DogfoodValidationError(
+        'SYMLINK_REFUSED',
+        `Refused non-directory or symlink state directory: ${stateDir}`
+      );
     }
   }
 
