@@ -17,6 +17,7 @@ import {
   VEX_MAX_BYTES,
   VEX_STATUSES,
   parseVexDocument,
+  sanitizeVexText,
   type VexFormat,
   type VexJustification,
   type VexStatus,
@@ -146,6 +147,10 @@ const EMPTY_FILTER: VexFilterState = {
   includeRevoked: false,
 };
 
+export function normalizeVexFilterVulnId(raw: string): string {
+  return sanitizeVexText(raw).slice(0, 120).toUpperCase();
+}
+
 export function VexPanel(): ReactNode {
   const { api, account, analytics } = useApp();
   const importHeadingId = useId();
@@ -201,8 +206,12 @@ export function VexPanel(): ReactNode {
   );
 
   function applyFilter(next: VexFilterState): void {
-    setDraftFilter(next);
-    setFilter(next);
+    const normalized: VexFilterState = {
+      ...next,
+      vulnId: normalizeVexFilterVulnId(next.vulnId),
+    };
+    setDraftFilter(normalized);
+    setFilter(normalized);
     setCursors([]);
     statements.reload();
   }
@@ -294,7 +303,7 @@ export function VexPanel(): ReactNode {
   async function confirmRevoke(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (revokeBusy || !revokeTarget) return;
-    const trimmed = revokeReason.trim();
+    const trimmed = sanitizeVexText(revokeReason);
     if (trimmed.length === 0) {
       setRevokeProblem('Enter a reason for revoking this vendor VEX statement.');
       return;

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  normalizeVexFilterVulnId,
   vexForFindingClientSchema,
   vexFormatLabel,
   vexImportResponseClientSchema,
@@ -78,6 +79,8 @@ describe('VEX panel client schemas and helpers', () => {
     expect(vexStatusTone('not_affected')).toBe('neutral');
     expect(vexJustificationLabel('component_not_present')).toBe('Component not present');
     expect(vexJustificationLabel(null)).toBeNull();
+    expect(normalizeVexFilterVulnId('  cve-2026-1001\u0007 ')).toBe('CVE-2026-1001');
+    expect(normalizeVexFilterVulnId('   \u0000\u001f  ')).toBe('');
   });
 
   it('keeps vex-panel.tsx strictly ASCII-only and free of raw hex colors', () => {
