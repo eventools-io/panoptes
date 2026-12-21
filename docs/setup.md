@@ -135,19 +135,26 @@ On non-gateway installations (`PANOPTES_LOCAL_AUTH_ENABLED` enabled by default),
 - For a new installation, expand **Setting up this installation?** on `/signin` to copy the exact bootstrap command for **Local checkout** (`pnpm admin:create`), **Docker Compose** (`docker compose exec -T api node /opt/desk/api/bin/admin-create.js --email ... --name "..." --password-stdin`), or **Kubernetes** (`kubectl exec -i deploy/panoptes-api -- node /opt/desk/api/bin/admin-create.js --email ... --name "..." --password-stdin`).
 
 ```sh
-# Recommended for Docker Compose (internal db:5432, zero host DB port, zero host Node/pnpm):
-printf '%s\n' 'REPLACE_WITH_STRONG_PASSWORD' | docker compose exec -T api \
-  node /opt/desk/api/bin/admin-create.js --email owner@example.test --name "Desk owner" --password-stdin
+# Recommended for Docker Compose (internal db:5432, zero host DB port, hidden prompt via stdin):
+printf 'Admin password: ' && IFS= read -rs pw && printf '\n' && printf '%s\n' "$pw" | docker compose exec -T api \
+  node /opt/desk/api/bin/admin-create.js --email owner@example.test --name "Desk owner" --password-stdin; unset pw
 
-# Optional one-time link inside the read-only API container (must write to /tmp tmpfs, then delete):
+# Optional one-time link inside the read-only API container (use a fresh unique filename, then delete):
+link_file="/tmp/first-$(date +%s).signin"
 docker compose exec -T api node /opt/desk/api/bin/admin-create.js \
-  --email owner@example.test --name "Desk owner" --out /tmp/first.signin
+  --email owner@example.test --name "Desk owner" --out "$link_file"
+docker compose exec -T api cat "$link_file"
+docker compose exec -T api rm -f "$link_file"
 
 # Local checkout host CLI (only when compose.db-loopback.yaml is layered or on bare-metal Postgres):
-pnpm admin:create --email owner@example.test --name "Desk owner" --out "$HOME/first.signin"
+pnpm admin:create --email owner@example.test --name "Desk owner" --out "$HOME/first-$(date +%s).signin"
 ```
 
-When using `--out`, open the URL in the private file locally, then discard the file (inside the hardened read-only API container, only `/tmp` is writable, so delete `/tmp/first.signin` after opening it). The command creates an administrator or updates/issues credentials for the same active administrator; it refuses to promote a member or reactivate a suspended account, and refuses to overwrite an existing `--out` path. One-time links work once for 15 minutes (issuing a newer link immediately invalidates any prior unused link for that account), sessions last 12 hours, and no email is sent. Note that when an external access gateway (Cloudflare Access, Trusted Forward-Auth Proxy, or Gateway JWT) is enabled, one-time sign-in links and local passwords are disabled (`403`): create the admin account row and sign in through the gateway instead. For remote browsers, set `PANOPTES_PUBLIC_URL` to the exact HTTPS origin your browser opens (plain HTTP on a non-loopback host drops the `Secure` session cookie). Once signed in, open **Account menu -> Account security** to set or rotate your local password (12 to 128 characters, scrypt-hashed) and register up to 10 discoverable WebAuthn passkeys.
+When using `--password-stdin`, always pipe hidden input from the host shell (`IFS= read -rs pw ... | docker compose exec -T api ... --password-stdin`) rather than typing directly into `docker compose exec -T`: `-T` disables pseudo-TTY allocation so raw terminal typing echoes characters on screen. The CLI reads until the first newline (`\n` / `\r\n`) or EOF and exits immediately without waiting for `Ctrl+D`.
+
+When using `--out`, the CLI creates the file exclusively (`wx`, mode `0600`) and refuses to overwrite any existing file or symlink, so pass a fresh unique filename each time (for example `/tmp/first-$(date +%s).signin`, or `/var/lib/panoptes/plan/signin-$(date +%s).url` if you intentionally target the private API-only plan volume). Inside the hardened read-only API container, `/tmp` (ephemeral tmpfs) is preferred for temporary sign-in links; delete the file immediately after opening the URL. The command creates an administrator or updates/issues credentials for the same active administrator; it refuses to promote a member or reactivate a suspended account. One-time links work once for 15 minutes (issuing a newer link immediately invalidates any prior unused link for that account), sessions last 12 hours, and no email is sent. Note that when an external access gateway (Cloudflare Access, Trusted Forward-Auth Proxy, or Gateway JWT) is enabled, one-time sign-in links and local passwords are disabled (`403`): create the admin account row and sign in through the gateway instead.
+
+For remote browsers, set `PANOPTES_PUBLIC_URL` to the exact HTTPS origin your browser opens and terminate TLS in front of Panoptes. Panoptes always marks the `panoptes_session` cookie `Secure` on non-loopback hosts, so plain HTTP on a remote IP or LAN hostname causes browsers to drop the cookie immediately after sign-in (burning a one-time link without staying signed in). If you run behind a TLS reverse proxy, ensure it forwards `Cookie` and `Set-Cookie` headers unchanged for the exact `PANOPTES_PUBLIC_URL` host and path. For temporary remote access without TLS, use SSH local port forwarding (`ssh -L 58080:127.0.0.1:58080 <host>`) and open `http://127.0.0.1:58080` with `PANOPTES_PUBLIC_URL=http://127.0.0.1:58080`. Once signed in, open **Account menu -> Account security** to set or rotate your local password (12 to 128 characters, scrypt-hashed) and register up to 10 discoverable WebAuthn passkeys.
 
 Use [Team access](./access.md) to add members, issue private links, reset a teammate's local password or passkeys, change roles, and suspend access. Administrators can also configure live OIDC SSO without restarting containers under **Settings -> Integrations** (`/providers`; see [OIDC SSO](oidc-sso.md)). An administrator manages accounts, API tokens, workflow settings and approvals. A member can read shared evidence, triage work and use supported run operations. Changing a role or suspending access revokes that account's sign-in links, sessions and keys. Review [integration permissions](api.md) before issuing replacements. Connecting an [AI drafting provider](investigations.md) is a separate, optional step.
 

@@ -171,9 +171,34 @@ describe('one-time sign-in link lifecycle and auth mode boundaries', () => {
         })
       );
       expect(lanRes.status).toBe(200);
-      expect(lanRes.headers.get('set-cookie')).toContain('Secure');
+      const lanSetCookie = lanRes.headers.get('set-cookie') ?? '';
+      expect(lanSetCookie).toContain('panoptes_session=');
+      expect(lanSetCookie).toContain('HttpOnly');
+      expect(lanSetCookie).toContain('SameSite=Strict');
+      expect(lanSetCookie).toContain('Secure');
 
-      // Matching HTTPS public origin emits Secure cookie and succeeds cleanly.
+      // Reproduces the exact remote plain-HTTP browser drop: the one-time link is already burned,
+      // the browser drops the Secure cookie over http://, and immediate GET /api/v1/session gets 401.
+      const lanPostDropRes = await lanApp.request(
+        new Request(`${lanOrigin}/api/v1/session`, {
+          method: 'GET',
+        })
+      );
+      expect(lanPostDropRes.status).toBe(401);
+      expect(await lanPostDropRes.json()).toMatchObject({
+        error: { code: 'unauthenticated' },
+      });
+      const lanReplayRes = await lanApp.request(
+        new Request(`${lanOrigin}/api/v1/session`, {
+          method: 'POST',
+          headers: { origin: lanOrigin, 'content-type': 'application/json' },
+          body: JSON.stringify({ signin_token: issued.signin_token }),
+        })
+      );
+      expect(lanReplayRes.status).toBe(401);
+
+      // Matching HTTPS public origin emits Secure cookie, persists on immediate GET /api/v1/session,
+      // and surfaces 401 on GET /api/v1/session if a misconfigured proxy strips the Cookie header.
       const httpsOrigin = 'https://panoptes.northwind.example';
       const httpsApp = makeApp(db, { publicOrigin: httpsOrigin, now });
       const httpsLink = await issueAdminSigninLink(db, now, {
@@ -188,7 +213,60 @@ describe('one-time sign-in link lifecycle and auth mode boundaries', () => {
         })
       );
       expect(httpsRes.status).toBe(200);
-      expect(httpsRes.headers.get('set-cookie')).toContain('Secure');
+      const httpsSetCookie = httpsRes.headers.get('set-cookie') ?? '';
+      expect(httpsSetCookie).toContain('panoptes_session=');
+      expect(httpsSetCookie).toContain('HttpOnly');
+      expect(httpsSetCookie).toContain('SameSite=Strict');
+      expect(httpsSetCookie).toContain('Secure');
+
+      const httpsPersistRes = await httpsApp.request(
+        new Request(`${httpsOrigin}/api/v1/session`, {
+          method: 'GET',
+          headers: { cookie: cookiePair(httpsSetCookie) },
+        })
+      );
+      expect(httpsPersistRes.status).toBe(200);
+      expect(await httpsPersistRes.json()).toMatchObject({
+        account: { email: 'remote@acme.example', role: 'admin' },
+      });
+
+      const httpsProxyStrippedRes = await httpsApp.request(
+        new Request(`${httpsOrigin}/api/v1/session`, {
+          method: 'GET',
+        })
+      );
+      expect(httpsProxyStrippedRes.status).toBe(401);
+      expect(await httpsProxyStrippedRes.json()).toMatchObject({
+        error: { code: 'unauthenticated' },
+      });
+
+      // Local password login also preserves Secure cookies on HTTPS and persists on immediate GET /api/v1/session.
+      const pw = 'northwind-https-session-test-2026!';
+      await issueAdminAccount(db, now, {
+        email: 'remote@acme.example',
+        display_name: 'Remote Admin',
+        password: pw,
+      });
+      const pwRes = await httpsApp.request(
+        new Request(`${httpsOrigin}/api/v1/session/password`, {
+          method: 'POST',
+          headers: { origin: httpsOrigin, 'content-type': 'application/json' },
+          body: JSON.stringify({ email: 'remote@acme.example', password: pw }),
+        })
+      );
+      expect(pwRes.status).toBe(200);
+      const pwSetCookie = pwRes.headers.get('set-cookie') ?? '';
+      expect(pwSetCookie).toContain('Secure');
+      const pwPersistRes = await httpsApp.request(
+        new Request(`${httpsOrigin}/api/v1/session`, {
+          method: 'GET',
+          headers: { cookie: cookiePair(pwSetCookie) },
+        })
+      );
+      expect(pwPersistRes.status).toBe(200);
+      expect(await pwPersistRes.json()).toMatchObject({
+        account: { email: 'remote@acme.example', role: 'admin' },
+      });
     }));
 
   it('allows links in built-in / localAuthEnabled=false mode but refuses them under an external gateway', () =>
