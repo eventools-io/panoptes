@@ -12,7 +12,7 @@ This server-side path is separate from [personal workstation draft runners](./in
 
 ## Investigation retries
 
-[Investigation status](investigations.md#check-server-progress) reports the effective readiness reason and recent server outcomes. Retry guidance changes only the existing scheduled attempt. The same routing, cost limits and human review apply.
+[Investigation status](investigations.md#check-server-progress) reports the effective `blocker` (`unavailable_reason`), separated ready vs delayed vs manual-retry queue counts, recent server outcomes, and a sanitized `failure_breakdown` correlated with `model_calls` by `model_call_id` (distinguishing wire refusals from local validation rejections without ever storing raw provider text). Retry guidance changes only the existing scheduled attempt. The same routing, cost limits and human review apply.
 
 ## What leaves the installation
 
