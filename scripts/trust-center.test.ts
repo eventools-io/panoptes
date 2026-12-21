@@ -737,7 +737,7 @@ describe('fail-closed schema validation and CLI execution', () => {
     });
     expect(badFlag.status).toBe(2);
 
-    // Symlink target protection.
+    // Symlink target protection (both output and input via atomic O_NOFOLLOW).
     const symDir = makeTempDir('panoptes-trust-sym-');
     const dummyTarget = join(symDir, 'target.txt');
     writeFileSync(dummyTarget, 'untouched', 'utf8');
@@ -745,5 +745,13 @@ describe('fail-closed schema validation and CLI execution', () => {
     const generated = generateTrustCenter(makeRichPostureInput());
     expect(() => writeTrustCenter(symDir, generated)).toThrow(TrustCenterError);
     expect(readFileSync(dummyTarget, 'utf8')).toBe('untouched');
+
+    const symInput = join(symDir, 'input-link.json');
+    symlinkSync(inputPath, symInput);
+    expect(() =>
+      runTrustCenterCli(['--input', symInput, '--out', join(symDir, 'out-sym')], {
+        stdout: () => undefined,
+      })
+    ).toThrow(TrustCenterError);
   });
 });

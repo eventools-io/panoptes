@@ -13,7 +13,15 @@
 //   honest non-audit-attestation notice.
 
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { isIP } from 'node:net';
 import { basename, join, resolve } from 'node:path';
 import { isCommand } from './entrypoint.mjs';
@@ -2338,14 +2346,68 @@ export function generateTrustCenter(input, options = {}) {
   };
 }
 
-function assertNotSymlink(targetPath) {
-  if (!existsSync(targetPath)) return;
-  const stats = lstatSync(targetPath);
-  if (stats.isSymbolicLink()) {
+function readRegularFileNoFollow(filePath, maxBytes) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : null;
+    if (code === 'ENOENT') {
+      throw new TrustCenterError('INVALID_INPUT', `Input file not found: ${filePath}`);
+    }
+    if (code === 'ELOOP') {
+      throw new TrustCenterError('UNSAFE_PATH', `Refusing to read symbolic link: ${filePath}`);
+    }
+    throw new TrustCenterError(
+      'INVALID_INPUT',
+      `Failed to open input file: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new TrustCenterError('INVALID_INPUT', `Input path is not a regular file: ${filePath}`);
+    }
+    if (stats.size > maxBytes) {
+      throw new TrustCenterError(
+        'INVALID_INPUT',
+        `Input file exceeds maximum allowed size of ${maxBytes} bytes.`
+      );
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeRegularFileNoFollow(filePath, content) {
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_TRUNC |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(filePath, flags, 0o644);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : null;
+    if (code === 'ELOOP') {
+      throw new TrustCenterError('UNSAFE_PATH', `Refusing to overwrite symbolic link: ${filePath}`);
+    }
     throw new TrustCenterError(
       'UNSAFE_PATH',
-      `Refusing to read or overwrite symbolic link: ${targetPath}`
+      `Failed to open output file for writing: ${err instanceof Error ? err.message : String(err)}`
     );
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new TrustCenterError('UNSAFE_PATH', `Refusing to write non-regular file: ${filePath}`);
+    }
+    writeFileSync(fd, content, 'utf8');
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -2379,11 +2441,8 @@ export function writeTrustCenter(outDir, generated) {
   const jsonPath = join(resolvedOut, generated.files?.json ?? DEFAULT_JSON_FILENAME);
   const htmlPath = join(resolvedOut, generated.files?.html ?? DEFAULT_HTML_FILENAME);
 
-  assertNotSymlink(jsonPath);
-  assertNotSymlink(htmlPath);
-
-  writeFileSync(jsonPath, generated.summaryJson, { encoding: 'utf8', mode: 0o644 });
-  writeFileSync(htmlPath, generated.html, { encoding: 'utf8', mode: 0o644 });
+  writeRegularFileNoFollow(jsonPath, generated.summaryJson);
+  writeRegularFileNoFollow(htmlPath, generated.html);
 
   return {
     outDir: resolvedOut,
@@ -2493,22 +2552,7 @@ export function runTrustCenterCli(argv, deps = {}) {
     return { exitCode: 0, help: true };
   }
 
-  if (!existsSync(opts.input)) {
-    throw new TrustCenterError('INVALID_INPUT', `Input file not found: ${opts.input}`);
-  }
-  assertNotSymlink(opts.input);
-  const stats = lstatSync(opts.input);
-  if (!stats.isFile()) {
-    throw new TrustCenterError('INVALID_INPUT', `Input path is not a regular file: ${opts.input}`);
-  }
-  if (stats.size > MAX_INPUT_BYTES) {
-    throw new TrustCenterError(
-      'INVALID_INPUT',
-      `Input file exceeds maximum allowed size of ${MAX_INPUT_BYTES} bytes.`
-    );
-  }
-
-  const rawText = readFileSync(opts.input, 'utf8');
+  const rawText = readRegularFileNoFollow(opts.input, MAX_INPUT_BYTES);
   let parsed;
   try {
     parsed = JSON.parse(rawText);
