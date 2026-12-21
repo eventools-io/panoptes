@@ -102,6 +102,21 @@ export function truncateBriefText(text: string, maxLength: number): string {
   return head + ellipsis;
 }
 
+function hasPemOrControlMarker(text: string): boolean {
+  if (text.includes('-----') || /\p{Cf}/u.test(text)) return true;
+  const upper = text.toUpperCase();
+  let offset = upper.indexOf('BEGIN ');
+  while (offset !== -1) {
+    const keyPos = upper.indexOf('KEY', offset + 6);
+    if (keyPos !== -1 && keyPos - offset <= 64) {
+      const between = upper.slice(offset + 6, keyPos);
+      if (/^[A-Z ]*$/.test(between)) return true;
+    }
+    offset = upper.indexOf('BEGIN ', offset + 6);
+  }
+  return false;
+}
+
 /**
  * Flattens benign model formatting quirks (light markdown emphasis, inline backticks around
  * action or field names, ATX headings, leading bullet hyphens, space before heading colons, and
@@ -112,7 +127,7 @@ export function truncateBriefText(text: string, maxLength: number): string {
  * secret or credential value directly to `redactBriefProse`.
  */
 export function flattenBenignBriefProse(text: string): string {
-  if (/-----|BEGIN [A-Z ]*KEY|\p{Cf}/iu.test(text)) return text;
+  if (hasPemOrControlMarker(text)) return text;
 
   const rawLines = text.split(/\r?\n/);
   const cleanedLines: string[] = [];
@@ -124,14 +139,14 @@ export function flattenBenignBriefProse(text: string): string {
     // Strip ATX markdown headings and leading list bullets without altering horizontal rules/PEM.
     line = line.replace(/^#{1,6}[ \t]+/, '');
     line = line.replace(/^(?:[-*+]|\u2022)[ \t]+/, '');
-    // Unwrap light markdown bold/italic wrappers.
-    line = line.replace(/\*\*([^*\r\n]+?)\*\*/g, '$1');
-    line = line.replace(/(^|[\s(])__([^_\r\n]+?)__(?=$|[\s.,!?;:)])/g, '$1$2');
-    line = line.replace(/(^|[\s(])\*([^*\r\n]+?)\*(?=$|[\s.,!?;:)])/g, '$1$2');
+    // Unwrap light markdown bold/italic wrappers with bounded lengths to guarantee linear time.
+    line = line.replace(/\*\*([^*\r\n]{1,200})\*\*/g, '$1');
+    line = line.replace(/(^|[\s(])__([^_\r\n]{1,200})__(?=$|[\s.,!?;:)])/g, '$1$2');
+    line = line.replace(/(^|[\s(])\*([^*\r\n]{1,200})\*(?=$|[\s.,!?;:)])/g, '$1$2');
     // Unwrap single-backtick inline spans (for example `sign_in`, `ask_owner`).
     line = line.replace(/`([^`\r\n]{1,120})`/g, '$1');
     // Collapse stray space before a word heading colon ("Summary : ..." -> "Summary: ...").
-    line = line.replace(/\b([A-Za-z]{2,24})[ \t]+:(?=\s)/g, '$1:');
+    line = line.replace(/\b([A-Za-z]{2,24})[ \t]{1,8}:(?=\s)/g, '$1:');
     // Replace colons right after signal citations ("[1]: ...") or short plain labels ("(user): ...").
     line = line.replace(/(\[(?:[1-9]|[1-4]\d|50)\]):(?=\s)/g, '$1 -');
     line = line.replace(/(\([A-Za-z0-9 ]{1,32}\)):(?=\s)/g, '$1 -');
