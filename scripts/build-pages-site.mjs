@@ -460,13 +460,19 @@ export function sanitizeHtml(html) {
   return out;
 }
 
+const HTML_ENTITY_MAP = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+};
+
 function decodeHtmlEntities(text) {
-  return String(text ?? '')
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'");
+  return String(text ?? '').replace(
+    /&(?:amp|lt|gt|quot|#39);/g,
+    (entity) => HTML_ENTITY_MAP[entity] ?? entity
+  );
 }
 
 function stripTagsPlainText(html) {

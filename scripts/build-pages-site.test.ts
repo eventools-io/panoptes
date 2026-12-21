@@ -14,10 +14,37 @@ import {
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
+function extractScriptTags(html: string): Array<{ attrs: string; body: string }> {
+  const lower = html.toLowerCase();
+  const tags: Array<{ attrs: string; body: string }> = [];
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf('<script', pos);
+    if (start < 0) break;
+    const afterName = lower[start + 7] ?? '';
+    if (afterName && !/[\s/>]/.test(afterName)) {
+      pos = start + 7;
+      continue;
+    }
+    const openEnd = html.indexOf('>', start + 7);
+    if (openEnd < 0) break;
+    const attrs = html.slice(start + 7, openEnd);
+    const closeStart = lower.indexOf('</script', openEnd + 1);
+    if (closeStart < 0) {
+      tags.push({ attrs, body: html.slice(openEnd + 1) });
+      break;
+    }
+    const closeEnd = html.indexOf('>', closeStart + 8);
+    tags.push({ attrs, body: html.slice(openEnd + 1, closeStart) });
+    pos = closeEnd < 0 ? html.length : closeEnd + 1;
+  }
+  return tags;
+}
+
 function assertNoInlineScripts(html: string, pageName: string): void {
-  const scriptMatches = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  const scriptMatches = extractScriptTags(html);
   expect(scriptMatches.length, `${pageName} loads portal script`).toBeGreaterThanOrEqual(1);
-  for (const [, attrs = '', body = ''] of scriptMatches) {
+  for (const { attrs, body } of scriptMatches) {
     expect(attrs, `${pageName} script must use src`).toMatch(/\bsrc="[^"]+"/i);
     expect(attrs, `${pageName} script must not load external origin`).not.toMatch(
       /\bsrc="https?:\/\//i
@@ -304,7 +331,7 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
         {
           guide: sampleGuide,
           htmlWithIds:
-            '<h2 id="quick-start">Quick start</h2><p>Run Panoptes locally with Docker Compose.</p>',
+            '<h2 id="quick-start">Quick start</h2><p>Run Panoptes locally with &amp;lt;token&amp;gt; and Docker Compose.</p>',
         },
       ],
       {
@@ -334,6 +361,7 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
       kind: 'section',
       title: 'Quick start',
       href: `${sampleGuide.output}#quick-start`,
+      snippet: 'Run Panoptes locally with &lt;token&gt; and Docker Compose.',
     });
     expect(
       index.items.find((i) => i.id === 'api:POST:/api/v1/capabilities/overview.get')
