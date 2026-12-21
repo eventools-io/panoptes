@@ -113,8 +113,8 @@ const NON_SHIPPED_DIR_SEGMENTS = new Set([
   'playwright',
 ]);
 
-const NON_SHIPPED_FILE_RE =
-  /(?:\.(?:test|spec|stories|story|e2e|cy|mock|fixture)\.[a-z0-9]+|_test\.(?:go|py|rb|rs)|test_[^/]+\.py)$/i;
+const NON_SHIPPED_DOT_SUFFIX_RE = /\.(?:test|spec|stories|story|e2e|cy|mock|fixture)\.[a-z0-9]+$/i;
+const NON_SHIPPED_UNDERSCORE_SUFFIX_RE = /_test\.(?:go|py|rb|rs)$/i;
 
 /**
  * Deterministically identifies dev, test, fixture, example, or documentation paths that are
@@ -129,7 +129,13 @@ export function isNonShippedPath(rawPath: string): boolean {
     if (seg !== undefined && NON_SHIPPED_DIR_SEGMENTS.has(seg)) return true;
   }
   const base = segments[segments.length - 1] ?? '';
-  if (NON_SHIPPED_FILE_RE.test(base)) return true;
+  if (
+    NON_SHIPPED_DOT_SUFFIX_RE.test(base) ||
+    NON_SHIPPED_UNDERSCORE_SUFFIX_RE.test(base) ||
+    (base.startsWith('test_') && base.endsWith('.py'))
+  ) {
+    return true;
+  }
   return false;
 }
 

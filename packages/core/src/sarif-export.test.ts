@@ -393,5 +393,18 @@ describe('SARIF and CycloneDX VEX sanitization and redaction guarantees', () => 
     // Control and bidi override characters are stripped cleanly.
     const bidiCleaned = sanitizeExportText('safe\u202Eevil\u0000text');
     expect(bidiCleaned).toBe('safeeviltext');
+
+    // Adversarial repetitive URI / PEM inputs stay strictly linear-time (ReDoS-safe).
+    const adversarial = exportFindingsToSarif([
+      {
+        rule_id: 'panoptes:redos-check',
+        title: '-----BEGIN '.repeat(500),
+        severity: 'low',
+        path: 'src/index.ts' + '#'.repeat(20_000),
+      },
+    ]);
+    expect(adversarial.runs[0].results[0]?.locations[0].physicalLocation.artifactLocation.uri).toBe(
+      'src/index.ts'
+    );
   });
 });

@@ -265,31 +265,71 @@ export interface CycloneDxVexDocument {
 
 const REDACTED = '[REDACTED]';
 
-// Ordered secret-scrubbing patterns applied to all exported prose before serialization.
-const PEM_BLOCK_RE =
-  /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|KEY|CERTIFICATE|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/gi;
-
 const PREFIXED_SECRET_RE =
   /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|sk-(?:proj|ant)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{24,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|sbp_[A-Za-z0-9]{20,}|sb_secret_[A-Za-z0-9_-]{16,}|(?:panoptes|pansl)_[A-Za-z0-9_-]{12,}|age-secret-key-1[a-z0-9]{20,})/g;
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g;
 
-const URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]+)@/gi;
+const URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/)([^/\s@:]+:[^/\s@]+)@/gi;
 
 const QUERY_SECRET_RE =
   /([?&](?:token|access_token|refresh_token|api_key|apikey|secret|password|passwd|auth|signature|sig|key|client_secret|session_id|jwt)=)[^&\s#]+/gi;
 
 const AUTH_HEADER_RE =
-  /\b(Authorization|Proxy-Authorization)\s*:\s*(?:Bearer|Basic|Token|Digest)\s+[^\s,;]+/gi;
+  /\b(Authorization|Proxy-Authorization)[ \t]*:[ \t]*(?:Bearer|Basic|Token|Digest)[ \t]+[^\s,;]+/gi;
 
-const COOKIE_HEADER_RE = /\b(Cookie|Set-Cookie)\s*:\s*[^\r\n]+/gi;
+const COOKIE_HEADER_RE = /\b(Cookie|Set-Cookie)[ \t]*:[ \t]*[^\s\r\n][^\r\n]*/gi;
 
-const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/g;
+const BEARER_TOKEN_RE = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,}/g;
 
 const KV_SECRET_RE =
-  /\b(password|passwd|passphrase|secret|client_secret|api_key|apikey|access_key|secret_key|private_key|auth_token|access_token|refresh_token|bearer_token|session_token|signing_key|database_url|connection_string|dsn)\s*([:=])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi;
+  /\b(password|passwd|passphrase|secret|client_secret|api_key|apikey|access_key|secret_key|private_key|auth_token|access_token|refresh_token|bearer_token|session_token|signing_key|database_url|connection_string|dsn)[ \t]*([:=])[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi;
 
 const BIDI_FORMAT_RE = /\p{Cf}/gu;
+
+const PEM_SENSITIVE_LABELS = [
+  'PRIVATE KEY',
+  'KEY',
+  'CERTIFICATE',
+  'OPENSSH PRIVATE KEY',
+  'PGP PRIVATE KEY BLOCK',
+] as const;
+
+/** Linear-time O(n) PEM block redactor avoiding backtracking on repeated BEGIN markers. */
+function redactPemBlocks(input: string): string {
+  const upper = input.toUpperCase();
+  let out = '';
+  let pos = 0;
+  while (pos < input.length) {
+    const start = upper.indexOf('-----BEGIN ', pos);
+    if (start < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    const headerEnd = upper.indexOf('-----', start + 11);
+    if (headerEnd < 0) {
+      out += input.slice(pos);
+      break;
+    }
+    const label = upper.slice(start + 11, headerEnd);
+    const isSensitive =
+      /^[A-Z0-9 ]{1,64}$/.test(label) &&
+      PEM_SENSITIVE_LABELS.some((suffix) => label === suffix || label.endsWith(` ${suffix}`));
+    if (!isSensitive) {
+      out += input.slice(pos, headerEnd + 5);
+      pos = headerEnd + 5;
+      continue;
+    }
+    out += input.slice(pos, start);
+    out += REDACTED;
+    const endMarker = upper.indexOf('-----END ', headerEnd + 5);
+    if (endMarker < 0) break;
+    const endClose = upper.indexOf('-----', endMarker + 9);
+    if (endClose < 0) break;
+    pos = endClose + 5;
+  }
+  return out;
+}
 
 function stripControlChars(input: string): string {
   let out = '';
@@ -309,7 +349,7 @@ function stripControlChars(input: string): string {
 export function sanitizeExportText(raw: string | null | undefined, maxLength = 2_000): string {
   if (raw === null || raw === undefined) return '';
   let text = stripControlChars(raw.toWellFormed().replace(BIDI_FORMAT_RE, ''));
-  text = text.replace(PEM_BLOCK_RE, REDACTED);
+  text = redactPemBlocks(text);
   text = text.replace(AUTH_HEADER_RE, `$1: ${REDACTED}`);
   text = text.replace(COOKIE_HEADER_RE, `$1: ${REDACTED}`);
   text = text.replace(URL_CREDENTIALS_RE, `$1${REDACTED}@`);
@@ -337,9 +377,19 @@ function sanitizeRuleId(raw: string): string {
 
 function sanitizeSarifUri(rawPath: string | null | undefined, fallback: string): string {
   const candidate = rawPath === null || rawPath === undefined ? '' : rawPath.trim();
-  const stripped = candidate
-    .replace(/^[a-z][a-z0-9+.-]*:\/\/[^/\s]*\//i, '')
-    .replace(/[?#].*$/, '');
+  const qIdx = candidate.indexOf('?');
+  const hIdx = candidate.indexOf('#');
+  const cutIdx = qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : qIdx >= 0 ? qIdx : hIdx;
+  let stripped = cutIdx >= 0 ? candidate.slice(0, cutIdx) : candidate;
+  const schemeEnd = stripped.indexOf('://');
+  if (
+    schemeEnd > 0 &&
+    schemeEnd <= 16 &&
+    /^[a-z][a-z0-9+.-]*$/i.test(stripped.slice(0, schemeEnd))
+  ) {
+    const slashAfterHost = stripped.indexOf('/', schemeEnd + 3);
+    stripped = slashAfterHost >= 0 ? stripped.slice(slashAfterHost + 1) : '';
+  }
   const normalized = normalizeFindingPath(stripped);
   const safeSegments = normalized
     .split('/')
