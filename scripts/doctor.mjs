@@ -6,7 +6,7 @@
 // - Keeps pass, warn, fail, and not_run strictly distinct.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { constants as fsConstants, existsSync } from 'node:fs';
 import { lstat, open, readdir, readFile, stat, statfs } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
@@ -516,15 +516,33 @@ function isPrivateIpLiteral(host) {
 
 export async function checkEnvFile(options, deps = {}) {
   const lstatFn = deps.lstat ?? lstat;
-  const readFileFn = deps.readFile ?? readFile;
+  const openFn = deps.open ?? open;
   const readdirFn = deps.readdir ?? readdir;
   const platform = deps.platform ?? process.platform;
   const envPath = options.envFile || join(options.installDir, '.env');
   const checks = [];
 
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let envInfo;
+  let rawEnv;
+  let envHandle;
   try {
-    envInfo = await lstatFn(envPath);
+    envHandle = await openFn(envPath, openFlags);
+    envInfo = await envHandle.stat();
+    if (!envInfo.isFile()) {
+      checks.push(
+        makeCheck({
+          id: 'env.permissions',
+          title: 'Environment File (.env)',
+          status: 'fail',
+          summary: `${envPath} must be a regular file, not a symlink`,
+          detail: 'Non-regular environment files weaken secret boundaries.',
+          remediation: [`rm -f ${envPath} && sh install.sh --dir ${options.installDir}`],
+        })
+      );
+      return { checks, parsedEnv: null };
+    }
+    rawEnv = await envHandle.readFile('utf8');
   } catch (error) {
     if (error?.code === 'ENOENT') {
       checks.push(
@@ -539,21 +557,22 @@ export async function checkEnvFile(options, deps = {}) {
       );
       return { checks, parsedEnv: null };
     }
+    if (error?.code === 'ELOOP') {
+      checks.push(
+        makeCheck({
+          id: 'env.permissions',
+          title: 'Environment File (.env)',
+          status: 'fail',
+          summary: `${envPath} must be a regular file, not a symlink`,
+          detail: 'Symlinked environment files weaken secret boundaries.',
+          remediation: [`rm -f ${envPath} && sh install.sh --dir ${options.installDir}`],
+        })
+      );
+      return { checks, parsedEnv: null };
+    }
     throw error;
-  }
-
-  if (envInfo.isSymbolicLink() || !envInfo.isFile()) {
-    checks.push(
-      makeCheck({
-        id: 'env.permissions',
-        title: 'Environment File (.env)',
-        status: 'fail',
-        summary: `${envPath} must be a regular file, not a symlink`,
-        detail: 'Symlinked environment files weaken secret boundaries.',
-        remediation: [`rm -f ${envPath} && sh install.sh --dir ${options.installDir}`],
-      })
-    );
-    return { checks, parsedEnv: null };
+  } finally {
+    await envHandle?.close().catch(() => undefined);
   }
 
   // 1. Permission check (0600 expected on POSIX)
@@ -622,7 +641,6 @@ export async function checkEnvFile(options, deps = {}) {
     );
   }
 
-  const rawEnv = await readFileFn(envPath, 'utf8');
   const envMap = parseDotEnvText(rawEnv);
 
   // 2. Required variables + secret placement check (never print values!)
@@ -1435,17 +1453,6 @@ export async function checkHealthEndpoint(options, deps = {}) {
   return checks;
 }
 
-async function readGzipMagic(filePath, openFn) {
-  const handle = await openFn(filePath, 'r');
-  try {
-    const buf = Buffer.alloc(2);
-    const { bytesRead } = await handle.read(buf, 0, 2, 0);
-    return bytesRead === 2 && buf[0] === 0x1f && buf[1] === 0x8b;
-  } finally {
-    await handle.close();
-  }
-}
-
 export async function checkBackupFreshness(options, deps = {}) {
   const readdirFn = deps.readdir ?? readdir;
   const statFn = deps.stat ?? stat;
@@ -1499,34 +1506,50 @@ export async function checkBackupFreshness(options, deps = {}) {
   found.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
   const newest = found[0];
 
-  if (newest.size === 0) {
-    return makeCheck({
-      id: 'backup.freshness',
-      title: 'Backup Freshness',
-      status: 'fail',
-      summary: `Latest backup ${newest.name} is empty (0 bytes)`,
-      detail: `Archive path: ${newest.fullPath}`,
-      remediation: [`node ${join(options.installDir, 'scripts', 'backup.mjs')}`],
-      meta: { count: found.length, newest: newest.name, bytes: 0 },
-    });
-  }
-
-  let validGzip;
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let archiveHandle;
+  let archiveStat;
+  let archiveBytes;
   try {
-    validGzip = await readGzipMagic(newest.fullPath, openFn);
+    archiveHandle = await openFn(newest.fullPath, openFlags);
+    archiveStat = await archiveHandle.stat();
+    if (!archiveStat.isFile() || archiveStat.size === 0) {
+      return makeCheck({
+        id: 'backup.freshness',
+        title: 'Backup Freshness',
+        status: 'fail',
+        summary: `Latest backup ${newest.name} is empty (0 bytes)`,
+        detail: `Archive path: ${newest.fullPath}`,
+        remediation: [`node ${join(options.installDir, 'scripts', 'backup.mjs')}`],
+        meta: { count: found.length, newest: newest.name, bytes: 0 },
+      });
+    }
+    archiveBytes = await archiveHandle.readFile();
+    const validGzip =
+      archiveBytes.length >= 2 && archiveBytes[0] === 0x1f && archiveBytes[1] === 0x8b;
+    if (!validGzip) {
+      return makeCheck({
+        id: 'backup.freshness',
+        title: 'Backup Freshness',
+        status: 'fail',
+        summary: `Latest backup ${newest.name} is not a valid gzip archive`,
+        detail: `Archive failed gzip magic verification at ${newest.fullPath}.`,
+        remediation: [`node ${join(options.installDir, 'scripts', 'backup.mjs')}`],
+        meta: { count: found.length, newest: newest.name, validGzip: false },
+      });
+    }
   } catch {
-    validGzip = false;
-  }
-  if (!validGzip) {
     return makeCheck({
       id: 'backup.freshness',
       title: 'Backup Freshness',
       status: 'fail',
-      summary: `Latest backup ${newest.name} is not a valid gzip archive`,
-      detail: `Archive failed gzip magic verification at ${newest.fullPath}.`,
+      summary: `Latest backup ${newest.name} could not be read safely`,
+      detail: `Archive path: ${newest.fullPath}.`,
       remediation: [`node ${join(options.installDir, 'scripts', 'backup.mjs')}`],
       meta: { count: found.length, newest: newest.name, validGzip: false },
     });
+  } finally {
+    await archiveHandle?.close().catch(() => undefined);
   }
 
   // If a .sha256 sidecar exists, verify the digest matches the archive bytes.
@@ -1545,8 +1568,7 @@ export async function checkBackupFreshness(options, deps = {}) {
         meta: { count: found.length, newest: newest.name, sidecarVerified: false },
       });
     }
-    const bytes = await readFileFn(newest.fullPath);
-    const actualHash = createHash('sha256').update(bytes).digest('hex');
+    const actualHash = createHash('sha256').update(archiveBytes).digest('hex');
     if (actualHash !== expectedHash) {
       return makeCheck({
         id: 'backup.freshness',

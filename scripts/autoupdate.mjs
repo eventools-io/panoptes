@@ -267,12 +267,93 @@ export async function validateAndResolveWebhookUrl(rawUrl, deps = {}) {
   return { url: normalized, origin: parsed.origin };
 }
 
+const CHANNEL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-';
+const HEX_ALPHABET = '0123456789abcdef';
+const ALLOWED_WEBHOOK_STATUSES = new Set([
+  'updated',
+  'rolled_back',
+  'rollback_failed',
+  'migration_failed',
+  'insufficient_disk',
+  'pull_failed',
+  'attestation_failed',
+  'backup_failed',
+]);
+
+function rebuildFromAlphabet(raw, alphabet, maxLen) {
+  const input = String(raw ?? '').slice(0, maxLen);
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const idx = alphabet.indexOf(input[i]);
+    if (idx >= 0) out += alphabet[idx];
+  }
+  return out;
+}
+
+function canonicalizeChannelTag(raw) {
+  const text = String(raw ?? '').trim();
+  if (!CHANNEL_RE.test(text) || text.includes('..')) return DEFAULT_CHANNEL;
+  if (text === 'latest') return 'latest';
+  if (text === 'main') return 'main';
+  if (text === 'nightly') return 'nightly';
+  return rebuildFromAlphabet(text, CHANNEL_ALPHABET, 128) || DEFAULT_CHANNEL;
+}
+
+function canonicalizeDigest(raw) {
+  const text = String(raw ?? '').trim();
+  if (!DIGEST_RE.test(text)) return null;
+  const hex = rebuildFromAlphabet(text.slice('sha256:'.length), HEX_ALPHABET, 64);
+  return hex.length === 64 ? `sha256:${hex}` : null;
+}
+
+function canonicalizeSha256(raw) {
+  const text = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(text)) return null;
+  const hex = rebuildFromAlphabet(text, HEX_ALPHABET, 64);
+  return hex.length === 64 ? hex : null;
+}
+
+function buildOutboundWebhookPayload(summary) {
+  const status = [...ALLOWED_WEBHOOK_STATUSES].find((s) => s === summary?.status) ?? 'unknown';
+  const services = ['api', 'worker', 'scanner'].filter(
+    (svc) => Array.isArray(summary?.services) && summary.services.includes(svc)
+  );
+  return {
+    schemaVersion: 1,
+    event: 'panoptes.autoupdate',
+    status,
+    ok: status === 'updated',
+    channel: canonicalizeChannelTag(summary?.channel),
+    services,
+    previousDigests: {
+      desk: canonicalizeDigest(summary?.previousDigests?.desk),
+      scanner: canonicalizeDigest(summary?.previousDigests?.scanner),
+    },
+    targetDigests: {
+      desk: canonicalizeDigest(summary?.targetDigests?.desk),
+      scanner: canonicalizeDigest(summary?.targetDigests?.scanner),
+    },
+    migrationsAdvanced: Boolean(summary?.migrationsAdvanced),
+    dbRestored: Boolean(summary?.dbRestored),
+    backupVerified: Boolean(summary?.backupVerified),
+    backupSha256: canonicalizeSha256(summary?.backupSha256),
+    reason: summary?.reason ? sanitizeAutoupdateText(summary.reason) : null,
+    rollbackError: summary?.rollbackError ? sanitizeAutoupdateText(summary.rollbackError) : null,
+    startedAt: typeof summary?.startedAt === 'string' ? summary.startedAt.slice(0, 40) : null,
+    finishedAt: typeof summary?.finishedAt === 'string' ? summary.finishedAt.slice(0, 40) : null,
+    durationMs: Number.isFinite(summary?.durationMs) ? Math.max(0, Number(summary.durationMs)) : 0,
+  };
+}
+
 export async function sendWebhookNotification(rawWebhookUrl, summary, deps = {}) {
   if (!rawWebhookUrl) return { sent: false, skipped: true };
   const fetchFn = deps.fetch ?? fetch;
   const validated = await validateAndResolveWebhookUrl(rawWebhookUrl, deps);
   if (!validated) return { sent: false, skipped: true };
 
+  const payload = buildOutboundWebhookPayload(summary);
   const response = await fetchFn(validated.url, {
     method: 'POST',
     redirect: 'error',
@@ -280,7 +361,7 @@ export async function sendWebhookNotification(rawWebhookUrl, summary, deps = {})
       'content-type': 'application/json',
       'user-agent': 'panoptes-autoupdate/1',
     },
-    body: JSON.stringify(summary),
+    body: JSON.stringify(payload),
     signal: globalThis.AbortSignal.timeout(10_000),
   });
   return {
@@ -1329,8 +1410,8 @@ export async function runAutoupdate(options, deps = {}) {
       autoupdateEnvChannel &&
       CHANNEL_RE.test(autoupdateEnvChannel) &&
       !autoupdateEnvChannel.includes('..')
-        ? autoupdateEnvChannel
-        : options.channel;
+        ? canonicalizeChannelTag(autoupdateEnvChannel)
+        : canonicalizeChannelTag(options.channel);
 
     const autoupdateEnvWebhook =
       !options.webhookUrlFromCli && !options.webhookUrl

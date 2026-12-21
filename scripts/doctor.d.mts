@@ -82,7 +82,7 @@ export interface DoctorDeps {
   lstat?: (path: string) => Promise<Stats>;
   readFile?: (path: string, encoding?: BufferEncoding) => Promise<string | Buffer>;
   readdir?: (path: string, options: { withFileTypes: true }) => Promise<Dirent[]>;
-  open?: (path: string, flags: string) => Promise<FileHandle>;
+  open?: (path: string, flags: string | number) => Promise<FileHandle>;
   now?: () => Date;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
