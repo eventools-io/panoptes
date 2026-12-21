@@ -76,20 +76,20 @@ const SETUP_COMMANDS: Record<
   local: {
     label: 'Local checkout',
     intro:
-      'On the host, open the project folder. Replace the email and name in this command with your own.',
+      'For host checkouts using compose.db-loopback.yaml (or bare-metal PostgreSQL). For standard Docker Compose without a host database port, switch to the Docker Compose tab.',
     command:
       'pnpm admin:create --email you@example.com --name "Your name" --out "$HOME/first.signin"',
     outro:
-      'Open the link in the private file, then delete the file. Use a new filename to request another link.',
+      'Open the link in the private file within 15 minutes, then delete the file. Use a new filename to request another link.',
   },
   compose: {
     label: 'Docker Compose',
     intro:
-      'In the deployment folder, create an administrator with a local password read from standard input.',
+      'Recommended for Docker Compose: runs inside the API container over internal db:5432 with no host database port or host Node/pnpm required.',
     command:
       'docker compose exec -T api node /opt/desk/api/bin/admin-create.js --email you@example.com --name "Your name" --password-stdin',
     outro:
-      'Pipe a 12+ character password into standard input (never pass passwords as command-line arguments), then sign in above.',
+      'Pipe a 12+ character password into standard input (never pass passwords as command-line arguments), then sign in above. Pass --out /tmp/first.signin instead to issue a 15-minute one-time link inside container /tmp.',
   },
   k8s: {
     label: 'Kubernetes',

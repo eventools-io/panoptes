@@ -184,6 +184,54 @@ describe('adminCreate execution against PostgreSQL 17', () => {
           })
         ).rejects.toThrow('already exists');
 
+        // Refuses to follow a pre-existing symlink (or dangling symlink) at --out.
+        const decoyTarget = join(dir, 'decoy.txt');
+        await writeFile(decoyTarget, 'unchanged', { mode: 0o600 });
+        const symOut = join(dir, 'sym.signin');
+        await symlink(decoyTarget, symOut);
+        await expect(
+          adminCreate({
+            email: 'admin@acme.example',
+            name: 'Platform Admin',
+            out: symOut,
+            databaseUrl: url,
+            publicUrl: 'https://panoptes.example.com',
+          })
+        ).rejects.toThrow('already exists');
+        expect(await readFile(decoyTarget, 'utf8')).toBe('unchanged');
+
+        const danglingOut = join(dir, 'dangling.signin');
+        await symlink(join(dir, 'nonexistent.target'), danglingOut);
+        await expect(
+          adminCreate({
+            email: 'admin@acme.example',
+            name: 'Platform Admin',
+            out: danglingOut,
+            databaseUrl: url,
+            publicUrl: 'https://panoptes.example.com',
+          })
+        ).rejects.toThrow('already exists');
+
+        // Read-only parent directory fails cleanly (matching read_only container rootfs outside /tmp).
+        if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+          const roDir = join(dir, 'readonly');
+          await mkdir(roDir, { mode: 0o500 });
+          await chmod(roDir, 0o500);
+          try {
+            await expect(
+              adminCreate({
+                email: 'admin@acme.example',
+                name: 'Platform Admin',
+                out: join(roDir, 'blocked.signin'),
+                databaseUrl: url,
+                publicUrl: 'https://panoptes.example.com',
+              })
+            ).rejects.toThrow();
+          } finally {
+            await chmod(roDir, 0o700);
+          }
+        }
+
         // Refuses to promote a member and cleans up newly created --out on failure.
         await db`
           insert into accounts (email, display_name, role)
