@@ -8,10 +8,11 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
-  existsSync,
+  closeSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, posix, resolve } from 'node:path';
@@ -68,10 +69,46 @@ export const MAX_POLL_INTERVAL_MS = 10_000;
 export const DEFAULT_AUDIT_TIMEOUT_SECONDS = 300;
 const MAX_TOKEN_FILE_BYTES = 16 * 1024;
 const MAX_GITHUB_EVENT_BYTES = 10 * 1024 * 1024;
+const MAX_LOCAL_JSON_FILE_BYTES = 32 * 1024 * 1024;
+
+const PRINTABLE_ASCII =
+  ' !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
+const TOKEN_ASCII =
+  '!"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
+const HEX_LOWER_ASCII = '0123456789abcdef';
+
+const AUDIT_STATUS_ALLOWLIST = Object.freeze([
+  'skipped',
+  'cached',
+  'budget_exhausted',
+  'in_progress',
+  'queued',
+  'running',
+  'done',
+  'budget_capped',
+  'failed',
+  'timeout',
+]);
+const AUDIT_VERDICT_ALLOWLIST = Object.freeze([
+  'pass',
+  'fail',
+  'advisory',
+  'budget_capped',
+  'pending',
+  'failed',
+  'not_run',
+]);
+const FINDING_VERDICT_ALLOWLIST = Object.freeze([
+  'confirmed',
+  'primitive',
+  'refuted',
+  'not_security',
+  'unclear',
+]);
+const FINDING_CONFIDENCE_ALLOWLIST = Object.freeze(['high', 'medium', 'low']);
+const SEVERITY_ALLOWLIST = Object.freeze(['critical', 'high', 'medium', 'low', 'info']);
 
 const REPO_NAME_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
-const SHA_40_OR_64_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const SHA_64_LOWER_RE = /^[0-9a-f]{64}$/;
 const CVE_TOKEN_RE = /\bCVE-\d{4}-\d{4,7}\b/gi;
 const GHSA_TOKEN_RE = /\bGHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}\b/gi;
 const OSV_TOKEN_RE = /\b(?:PYSEC|RUSTSEC|GO|OSV)-[A-Za-z0-9-]{4,32}\b/gi;
@@ -98,6 +135,94 @@ function isObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// Reconstruct strings strictly from constant ASCII alphabets so untrusted file/network bytes
+// never propagate raw characters across file-to-HTTP or HTTP-to-file boundaries.
+function reconstructPrintableAscii(value, maxLen = 1000) {
+  const text = String(value ?? '');
+  let out = '';
+  for (let i = 0; i < text.length && out.length < maxLen; i += 1) {
+    const ch = text[i];
+    if (ch === '\t' || ch === '\n' || ch === '\r') {
+      out += ' ';
+      continue;
+    }
+    const idx = PRINTABLE_ASCII.indexOf(ch);
+    if (idx >= 0) {
+      out += PRINTABLE_ASCII[idx];
+    }
+  }
+  return out;
+}
+
+function reconstructTokenAscii(value, maxLen = 4096) {
+  const text = String(value ?? '');
+  if (!text || text.length > maxLen) return '';
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const idx = TOKEN_ASCII.indexOf(text[i]);
+    if (idx < 0) return '';
+    out += TOKEN_ASCII[idx];
+  }
+  return out;
+}
+
+function reconstructHexLower(value, allowedLengths) {
+  const lower = String(value ?? '')
+    .trim()
+    .toLowerCase();
+  if (!allowedLengths.includes(lower.length)) return '';
+  let out = '';
+  for (let i = 0; i < lower.length; i += 1) {
+    const idx = HEX_LOWER_ASCII.indexOf(lower[i]);
+    if (idx < 0) return '';
+    out += HEX_LOWER_ASCII[idx];
+  }
+  return out;
+}
+
+function reconstructFromAllowlist(value, allowlist, fallback) {
+  const candidate = String(value ?? '')
+    .trim()
+    .toLowerCase();
+  for (let i = 0; i < allowlist.length; i += 1) {
+    if (allowlist[i] === candidate) {
+      return allowlist[i];
+    }
+  }
+  return fallback;
+}
+
+function readBoundedRegularFile(filePath, maxBytes, label = 'file') {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : 'EIO';
+    return { ok: false, code, text: '', error: `Unable to open ${label} (${code}).` };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, code: 'EINVAL', text: '', error: `${label} must be a regular file.` };
+    }
+    if (st.size > maxBytes) {
+      return {
+        ok: false,
+        code: 'EFBIG',
+        text: '',
+        error: `${label} exceeds the ${maxBytes}-byte limit.`,
+      };
+    }
+    const text = readFileSync(fd, 'utf8');
+    return { ok: true, code: null, text, error: null };
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : 'EIO';
+    return { ok: false, code, text: '', error: `Unable to read ${label} (${code}).` };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Scrubs secret tokens, credential-like patterns, and control/non-ASCII characters from text.
  */
@@ -107,15 +232,7 @@ export function scrubSecretText(value, token = '', maxLen = 280) {
     text = text.split(token).join('[REDACTED]');
   }
   text = redactPrGateSecrets(text);
-  let ascii = '';
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code >= 0x20 && code <= 0x7e) {
-      ascii += text[i];
-    } else if (code === 0x09 || code === 0x0a || code === 0x0d) {
-      ascii += ' ';
-    }
-  }
+  const ascii = reconstructPrintableAscii(text, Math.max(maxLen * 2, 1024));
   const collapsed = ascii.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   return collapsed.length > maxLen
@@ -238,7 +355,7 @@ async function postPanoptesCapability(
   deps = {}
 ) {
   const origin = validatePanoptesUrl(url, 'panoptes-url');
-  const bearer = String(token ?? '').trim();
+  const bearer = reconstructTokenAscii(String(token ?? '').trim(), 4096);
   if (!bearer) {
     throw new CiGateUsageError(
       'Missing Panoptes bearer token. Provide PANOPTES_TOKEN or --token-file <path>.'
@@ -319,7 +436,11 @@ function normalizeRemotePolicy(rawPolicy) {
   const seenEngines = new Set();
   for (const item of rawEngines) {
     if (typeof item !== 'string') continue;
-    const normalized = normalizeEngineName(item);
+    const normalized = reconstructFromAllowlist(
+      normalizeEngineName(item),
+      SUPPORTED_CI_GATE_ENGINES,
+      ''
+    );
     if (normalized && !seenEngines.has(normalized)) {
       seenEngines.add(normalized);
       engines.push(normalized);
@@ -329,20 +450,21 @@ function normalizeRemotePolicy(rawPolicy) {
     engines.push(...DEFAULT_CI_GATE_ENGINES);
   }
 
-  const rawFailOn = String(rawPolicy.fail_on ?? 'high')
-    .trim()
-    .toLowerCase();
-  const fail_on = CI_GATE_FAIL_ON_LEVELS.includes(rawFailOn) ? rawFailOn : 'high';
-
-  const rawMode = String(rawPolicy.llm_audit_mode ?? 'off')
-    .trim()
-    .toLowerCase();
-  const llm_audit_mode = CI_LLM_AUDIT_MODES.includes(rawMode) ? rawMode : 'off';
-
-  const rawBlockOn = String(rawPolicy.llm_audit_block_on ?? 'advisory')
-    .trim()
-    .toLowerCase();
-  const llm_audit_block_on = CI_LLM_AUDIT_BLOCK_ON.includes(rawBlockOn) ? rawBlockOn : 'advisory';
+  const fail_on = reconstructFromAllowlist(
+    rawPolicy.fail_on ?? 'high',
+    CI_GATE_FAIL_ON_LEVELS,
+    'high'
+  );
+  const llm_audit_mode = reconstructFromAllowlist(
+    rawPolicy.llm_audit_mode ?? 'off',
+    CI_LLM_AUDIT_MODES,
+    'off'
+  );
+  const llm_audit_block_on = reconstructFromAllowlist(
+    rawPolicy.llm_audit_block_on ?? 'advisory',
+    CI_LLM_AUDIT_BLOCK_ON,
+    'advisory'
+  );
 
   const triggerLabel = scrubSecretText(
     rawPolicy.llm_audit_trigger_label || 'panoptes-audit',
@@ -417,14 +539,24 @@ function normalizeActiveExceptions(rawList, nowMs) {
   const valid = [];
   for (const item of rawList) {
     if (!isObject(item)) continue;
-    const ruleId = typeof item.rule_id === 'string' ? item.rule_id.trim() : '';
-    const path = typeof item.path === 'string' ? normalizePathForMatch(item.path) : '';
-    const expiresAt = typeof item.expires_at === 'string' ? item.expires_at.trim() : '';
+    const ruleId =
+      typeof item.rule_id === 'string' ? reconstructPrintableAscii(item.rule_id.trim(), 180) : '';
+    const path =
+      typeof item.path === 'string'
+        ? reconstructPrintableAscii(normalizePathForMatch(item.path), 500)
+        : '';
+    const expiresAt =
+      typeof item.expires_at === 'string'
+        ? reconstructPrintableAscii(item.expires_at.trim(), 64)
+        : '';
     if (!ruleId || !path || !expiresAt) continue;
     const expiresMs = Date.parse(expiresAt);
     if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) continue;
     valid.push({
-      finding_id: typeof item.finding_id === 'string' ? item.finding_id.trim() : '',
+      finding_id:
+        typeof item.finding_id === 'string'
+          ? reconstructPrintableAscii(item.finding_id.trim(), 80)
+          : '',
       rule_id: ruleId,
       path,
       expires_at: expiresAt,
@@ -440,7 +572,7 @@ function normalizeVexIds(rawIds) {
   const out = [];
   for (const raw of rawIds) {
     if (typeof raw !== 'string') continue;
-    const norm = raw.trim().toUpperCase();
+    const norm = reconstructPrintableAscii(raw.trim().toUpperCase(), 80).trim();
     if (!norm || norm.length > 80 || seen.has(norm)) continue;
     seen.add(norm);
     out.push(norm);
@@ -469,9 +601,13 @@ export async function fetchRemoteCiPolicy({ url, token, repo, requestTimeoutMs }
   const policy = normalizeRemotePolicy(data.policy);
   const active_exceptions = normalizeActiveExceptions(data.active_exceptions, nowMs);
   const vex_not_affected_ids = normalizeVexIds(data.vex_not_affected_ids);
+  const safeRepo =
+    typeof data.repo === 'string' && data.repo.trim()
+      ? reconstructPrintableAscii(data.repo.trim(), 100) || validRepo
+      : validRepo;
 
   return {
-    repo: typeof data.repo === 'string' && data.repo.trim() ? data.repo.trim() : validRepo,
+    repo: safeRepo,
     inherited_from_default: Boolean(data.inherited_from_default),
     policy,
     active_exceptions,
@@ -851,19 +987,30 @@ function normalizeAuditFindings(rawList) {
   const out = [];
   for (const item of rawList) {
     if (!isObject(item)) continue;
-    const verdict = String(item.verdict ?? 'unclear')
-      .trim()
-      .toLowerCase();
-    const severity = normalizeSeverity(item.severity, 'medium');
+    const verdict = reconstructFromAllowlist(
+      item.verdict ?? 'unclear',
+      FINDING_VERDICT_ALLOWLIST,
+      'unclear'
+    );
+    const severity = reconstructFromAllowlist(
+      normalizeSeverity(item.severity, 'medium'),
+      SEVERITY_ALLOWLIST,
+      'medium'
+    );
+    const confidence = reconstructFromAllowlist(
+      item.confidence ?? '',
+      FINDING_CONFIDENCE_ALLOWLIST,
+      ''
+    );
     const lineNum =
       typeof item.line === 'number' && Number.isInteger(item.line) && item.line >= 1
-        ? item.line
+        ? Math.floor(item.line)
         : null;
     out.push({
-      id: typeof item.id === 'string' ? item.id.trim() : '',
+      id: typeof item.id === 'string' ? reconstructPrintableAscii(item.id.trim(), 80) : '',
       verdict,
       severity,
-      confidence: typeof item.confidence === 'string' ? item.confidence.trim().toLowerCase() : '',
+      confidence,
       title: scrubSecretText(item.title || 'Deep audit finding', '', 200),
       file_path: scrubSecretText(item.file_path ?? item.path ?? 'repository', '', 300),
       line: lineNum,
@@ -881,6 +1028,7 @@ function normalizeAuditFindings(rawList) {
 }
 
 function normalizeAuditResponse(status, data, fallback = {}) {
+  const safeStatus = reconstructFromAllowlist(status, AUDIT_STATUS_ALLOWLIST, 'failed');
   const findings = normalizeAuditFindings(data.findings ?? fallback.findings ?? []);
   const confirmedFromFindings = findings.filter((f) => f.verdict === 'confirmed').length;
   const primitiveFromFindings = findings.filter((f) => f.verdict === 'primitive').length;
@@ -899,30 +1047,51 @@ function normalizeAuditResponse(status, data, fallback = {}) {
     data.monthly_budget_micros ?? fallback.monthly_budget_micros,
     0
   );
-  const rawVerdict = String(data.verdict ?? fallback.verdict ?? 'advisory')
-    .trim()
-    .toLowerCase();
+  const safeVerdict = reconstructFromAllowlist(
+    data.verdict ?? fallback.verdict ?? 'advisory',
+    AUDIT_VERDICT_ALLOWLIST,
+    'advisory'
+  );
+  const rawRunId =
+    typeof data.run_id === 'string' && data.run_id.trim()
+      ? data.run_id.trim()
+      : typeof fallback.run_id === 'string' && fallback.run_id.trim()
+        ? fallback.run_id.trim()
+        : '';
+  const safeRunId = rawRunId ? reconstructPrintableAscii(rawRunId, 80) : null;
+  const safeBlockOn = reconstructFromAllowlist(
+    data.block_on ?? fallback.block_on ?? '',
+    CI_LLM_AUDIT_BLOCK_ON,
+    null
+  );
+  const rawMatchedPaths = Array.isArray(data.matched_paths)
+    ? data.matched_paths
+    : Array.isArray(fallback.matched_paths)
+      ? fallback.matched_paths
+      : [];
+  const safeMatchedPaths = rawMatchedPaths
+    .filter((p) => typeof p === 'string' && p.trim().length > 0)
+    .map((p) => reconstructPrintableAscii(p.trim(), 500))
+    .filter(Boolean)
+    .slice(0, 100);
+  const safeReason =
+    typeof data.reason === 'string' && data.reason.trim()
+      ? scrubSecretText(data.reason, '', 180)
+      : typeof fallback.reason === 'string' && fallback.reason.trim()
+        ? scrubSecretText(fallback.reason, '', 180)
+        : null;
+  const safeWarning =
+    typeof fallback.warning === 'string' && fallback.warning.trim()
+      ? scrubSecretText(fallback.warning, '', 240)
+      : '';
 
   return {
-    status,
-    verdict: rawVerdict || 'advisory',
-    reason:
-      typeof data.reason === 'string' && data.reason.trim()
-        ? scrubSecretText(data.reason, '', 180)
-        : fallback.reason || null,
-    matched_paths: Array.isArray(data.matched_paths)
-      ? data.matched_paths.filter((p) => typeof p === 'string').slice(0, 100)
-      : Array.isArray(fallback.matched_paths)
-        ? fallback.matched_paths
-        : [],
-    run_id:
-      typeof data.run_id === 'string' && data.run_id.trim()
-        ? data.run_id.trim()
-        : (fallback.run_id ?? null),
-    block_on:
-      typeof data.block_on === 'string' && data.block_on.trim()
-        ? data.block_on.trim()
-        : (fallback.block_on ?? null),
+    status: safeStatus,
+    verdict: safeVerdict,
+    reason: safeReason,
+    matched_paths: safeMatchedPaths,
+    run_id: safeRunId,
+    block_on: safeBlockOn,
     spent_micros: spentMicros,
     spent_usd: formatMicrosToUsd(spentMicros),
     budget_micros: budgetMicros,
@@ -937,7 +1106,7 @@ function normalizeAuditResponse(status, data, fallback = {}) {
     unclear_count: nonNegInt(data.unclear_count, unclearFromFindings),
     findings,
     timed_out: Boolean(fallback.timed_out),
-    ...(fallback.warning ? { warning: fallback.warning } : {}),
+    ...(safeWarning ? { warning: safeWarning } : {}),
   };
 }
 
@@ -948,13 +1117,20 @@ function sanitizeDeterministicSummary(items) {
     if (!isObject(item) || out.length >= 40) continue;
     const engine = scrubSecretText(item.engine || 'scanner', '', 40);
     const ruleId = scrubSecretText(item.rule_id ?? item.ruleId ?? 'finding', '', 120);
-    const severity = normalizeSeverity(item.severity, 'medium');
+    const severity = reconstructFromAllowlist(
+      normalizeSeverity(item.severity, 'medium'),
+      SEVERITY_ALLOWLIST,
+      'medium'
+    );
     const path = scrubSecretText(normalizePathForMatch(item.path || 'repository'), '', 400);
     if (!engine || !ruleId || !path) continue;
     const rawLine = item.line ?? item.startLine;
     const line =
-      typeof rawLine === 'number' && Number.isInteger(rawLine) && rawLine >= 1
-        ? rawLine
+      typeof rawLine === 'number' &&
+      Number.isInteger(rawLine) &&
+      rawLine >= 1 &&
+      rawLine <= 10_000_000
+        ? Math.floor(rawLine)
         : undefined;
     out.push({
       engine,
@@ -1058,19 +1234,24 @@ export async function runBudgetedLlmAudit(
       ? Math.min(MAX_POLL_INTERVAL_MS, Math.floor(pollIntervalMs))
       : DEFAULT_POLL_INTERVAL_MS;
 
+  const safeBaseSha = typeof baseSha === 'string' ? reconstructHexLower(baseSha, [40, 64]) : '';
+  const safeHeadSha = typeof headSha === 'string' ? reconstructHexLower(headSha, [40, 64]) : '';
+  const safeDiffHash = typeof diffHash === 'string' ? reconstructHexLower(diffHash, [64]) : '';
+  const safePrNumber =
+    typeof prNumber === 'number' &&
+    Number.isInteger(prNumber) &&
+    prNumber >= 1 &&
+    prNumber <= 2_147_483_647
+      ? Math.floor(prNumber)
+      : null;
+
   const payload = {
-    repo: validRepo,
-    branch: validBranch,
-    base_branch: validBaseBranch,
-    ...(typeof baseSha === 'string' && SHA_40_OR_64_RE.test(baseSha.trim())
-      ? { base_sha: baseSha.trim().toLowerCase() }
-      : {}),
-    ...(typeof headSha === 'string' && SHA_40_OR_64_RE.test(headSha.trim())
-      ? { head_sha: headSha.trim().toLowerCase() }
-      : {}),
-    ...(typeof prNumber === 'number' && Number.isInteger(prNumber) && prNumber >= 1
-      ? { pr_number: prNumber }
-      : {}),
+    repo: reconstructPrintableAscii(validRepo, 100),
+    branch: reconstructPrintableAscii(validBranch, 200),
+    base_branch: reconstructPrintableAscii(validBaseBranch, 200),
+    ...(safeBaseSha ? { base_sha: safeBaseSha } : {}),
+    ...(safeHeadSha ? { head_sha: safeHeadSha } : {}),
+    ...(safePrNumber !== null ? { pr_number: safePrNumber } : {}),
     is_fork: Boolean(isFork),
     pr_labels: Array.isArray(prLabels)
       ? prLabels
@@ -1086,9 +1267,7 @@ export async function runBudgetedLlmAudit(
           .filter(Boolean)
           .slice(0, 2000)
       : [],
-    ...(typeof diffHash === 'string' && SHA_64_LOWER_RE.test(diffHash.trim())
-      ? { diff_hash: diffHash.trim() }
-      : {}),
+    ...(safeDiffHash ? { diff_hash: safeDiffHash } : {}),
     has_risk_signal: Boolean(hasRiskSignal),
     force_mode: safeForceMode,
     deterministic_summary: sanitizeDeterministicSummary(deterministicSummary),
@@ -1221,24 +1400,37 @@ export function readGithubEventMetadata(eventPath) {
     baseSha: '',
     headSha: '',
   };
-  if (typeof eventPath !== 'string' || !eventPath.trim() || !existsSync(eventPath)) {
+  if (typeof eventPath !== 'string' || !eventPath.trim()) {
+    return empty;
+  }
+  const fileRes = readBoundedRegularFile(
+    eventPath.trim(),
+    MAX_GITHUB_EVENT_BYTES,
+    'GitHub event file'
+  );
+  if (!fileRes.ok) {
     return empty;
   }
   try {
-    const st = statSync(eventPath);
-    if (!st.isFile() || st.size > MAX_GITHUB_EVENT_BYTES) return empty;
-    const raw = JSON.parse(readFileSync(eventPath, 'utf8'));
+    const raw = JSON.parse(fileRes.text);
     if (!isObject(raw)) return empty;
     const pr = isObject(raw.pull_request) ? raw.pull_request : null;
     if (!pr) return empty;
 
     const prNumber =
-      typeof pr.number === 'number' && Number.isInteger(pr.number) && pr.number >= 1
-        ? pr.number
+      typeof pr.number === 'number' &&
+      Number.isInteger(pr.number) &&
+      pr.number >= 1 &&
+      pr.number <= 2_147_483_647
+        ? Math.floor(pr.number)
         : null;
     const prLabels = Array.isArray(pr.labels)
       ? pr.labels
-          .map((item) => (isObject(item) && typeof item.name === 'string' ? item.name.trim() : ''))
+          .map((item) =>
+            isObject(item) && typeof item.name === 'string'
+              ? reconstructPrintableAscii(item.name.trim(), 100).trim()
+              : ''
+          )
           .filter(Boolean)
           .slice(0, 50)
       : [];
@@ -1260,9 +1452,10 @@ export function readGithubEventMetadata(eventPath) {
       prNumber,
       prLabels,
       isFork,
-      baseBranch: typeof baseObj.ref === 'string' ? baseObj.ref.trim() : '',
-      baseSha: typeof baseObj.sha === 'string' ? baseObj.sha.trim() : '',
-      headSha: typeof headObj.sha === 'string' ? headObj.sha.trim() : '',
+      baseBranch:
+        typeof baseObj.ref === 'string' ? reconstructPrintableAscii(baseObj.ref.trim(), 200) : '',
+      baseSha: typeof baseObj.sha === 'string' ? reconstructHexLower(baseObj.sha, [40, 64]) : '',
+      headSha: typeof headObj.sha === 'string' ? reconstructHexLower(headObj.sha, [40, 64]) : '',
     };
   } catch {
     return empty;
@@ -1270,9 +1463,15 @@ export function readGithubEventMetadata(eventPath) {
 }
 
 function readFindingsFromSarif(sarifPath) {
-  if (!sarifPath || !existsSync(sarifPath)) return [];
+  if (typeof sarifPath !== 'string' || !sarifPath.trim()) return [];
+  const fileRes = readBoundedRegularFile(
+    sarifPath.trim(),
+    MAX_LOCAL_JSON_FILE_BYTES,
+    'SARIF report'
+  );
+  if (!fileRes.ok) return [];
   try {
-    const doc = JSON.parse(readFileSync(sarifPath, 'utf8'));
+    const doc = JSON.parse(fileRes.text);
     if (!isObject(doc) || !Array.isArray(doc.runs)) return [];
     const findings = [];
     for (const run of doc.runs) {
@@ -1299,31 +1498,38 @@ function readFindingsFromSarif(sarifPath) {
         const reg = isObject(phys.region) ? phys.region : {};
         const startLine =
           typeof reg.startLine === 'number' && Number.isInteger(reg.startLine) && reg.startLine >= 1
-            ? reg.startLine
+            ? Math.floor(reg.startLine)
             : 1;
-        const path = normalizePathForMatch(art.uri ?? 'repository') || 'repository';
-        const severity = normalizeSeverity(
-          props.severity ?? props['security-severity'] ?? res.level,
+        const path =
+          reconstructPrintableAscii(normalizePathForMatch(art.uri ?? 'repository'), 500) ||
+          'repository';
+        const severity = reconstructFromAllowlist(
+          normalizeSeverity(props.severity ?? props['security-severity'] ?? res.level, 'medium'),
+          SEVERITY_ALLOWLIST,
           'medium'
         );
-        const engine = typeof props.engine === 'string' ? props.engine : 'panoptes';
+        const engine =
+          typeof props.engine === 'string'
+            ? reconstructPrintableAscii(props.engine.trim(), 48) || 'panoptes'
+            : 'panoptes';
+        const ruleId = reconstructPrintableAscii(res.ruleId.trim(), 180) || 'finding';
         const message =
           isObject(res.message) && typeof res.message.text === 'string'
-            ? res.message.text
-            : res.ruleId;
+            ? reconstructPrintableAscii(res.message.text, 500)
+            : ruleId;
         const title =
           isObject(ruleMeta) &&
           isObject(ruleMeta.shortDescription) &&
           typeof ruleMeta.shortDescription.text === 'string'
-            ? ruleMeta.shortDescription.text
-            : res.ruleId;
+            ? reconstructPrintableAscii(ruleMeta.shortDescription.text, 240)
+            : ruleId;
         const remediation =
           isObject(ruleMeta) && isObject(ruleMeta.help) && typeof ruleMeta.help.text === 'string'
-            ? ruleMeta.help.text
+            ? reconstructPrintableAscii(ruleMeta.help.text, 500)
             : undefined;
         findings.push({
           engine,
-          ruleId: res.ruleId,
+          ruleId,
           severity,
           path,
           startLine,
@@ -1343,27 +1549,29 @@ function readFindingsFromSarif(sarifPath) {
 function resolveBearerToken(tokenFile, env) {
   if (tokenFile && tokenFile.trim()) {
     const absPath = resolve(tokenFile.trim());
-    let st;
-    try {
-      st = statSync(absPath);
-    } catch {
-      throw new CiGateUsageError(`Unable to read --token-file "${tokenFile}".`);
+    const fileRes = readBoundedRegularFile(absPath, MAX_TOKEN_FILE_BYTES, '--token-file');
+    if (!fileRes.ok) {
+      throw new CiGateUsageError(
+        fileRes.code === 'EINVAL' || fileRes.code === 'EFBIG'
+          ? `--token-file "${tokenFile}" must be a small regular file.`
+          : `Unable to read --token-file "${tokenFile}".`
+      );
     }
-    if (!st.isFile() || st.size > MAX_TOKEN_FILE_BYTES) {
-      throw new CiGateUsageError(`--token-file "${tokenFile}" must be a small regular file.`);
-    }
-    const content = readFileSync(absPath, 'utf8').trim();
+    const content = fileRes.text.trim();
     const firstLine = content.split(/\r?\n/)[0]?.trim() ?? '';
-    if (!firstLine) {
-      throw new CiGateUsageError(`--token-file "${tokenFile}" is empty.`);
+    const safeToken = reconstructTokenAscii(firstLine, 4096);
+    if (!safeToken) {
+      throw new CiGateUsageError(`--token-file "${tokenFile}" is empty or invalid.`);
     }
-    return { token: firstLine, source: 'token-file' };
+    return { token: safeToken, source: 'token-file' };
   }
   if (typeof env.PANOPTES_TOKEN === 'string' && env.PANOPTES_TOKEN.trim()) {
-    return { token: env.PANOPTES_TOKEN.trim(), source: 'PANOPTES_TOKEN' };
+    const safeToken = reconstructTokenAscii(env.PANOPTES_TOKEN.trim(), 4096);
+    if (safeToken) return { token: safeToken, source: 'PANOPTES_TOKEN' };
   }
   if (typeof env.PANOPTES_MCP_TOKEN === 'string' && env.PANOPTES_MCP_TOKEN.trim()) {
-    return { token: env.PANOPTES_MCP_TOKEN.trim(), source: 'PANOPTES_MCP_TOKEN' };
+    const safeToken = reconstructTokenAscii(env.PANOPTES_MCP_TOKEN.trim(), 4096);
+    if (safeToken) return { token: safeToken, source: 'PANOPTES_MCP_TOKEN' };
   }
   throw new CiGateUsageError(
     'Missing Panoptes bearer token. Set PANOPTES_TOKEN (or pass --token-file <path>).'
@@ -1766,14 +1974,14 @@ function parseActionFinalizeArgs(argv) {
 async function runActionFinalize(opts, deps = {}) {
   const env = deps.env ?? process.env;
   const stdout = deps.stdout ?? process.stdout;
-  const summary =
-    opts.summaryJson && existsSync(opts.summaryJson)
-      ? JSON.parse(readFileSync(opts.summaryJson, 'utf8'))
-      : {};
-  const remotePolicyBundle =
-    opts.remotePolicyJson && existsSync(opts.remotePolicyJson)
-      ? JSON.parse(readFileSync(opts.remotePolicyJson, 'utf8'))
-      : null;
+  const summaryRead = opts.summaryJson
+    ? readBoundedRegularFile(opts.summaryJson, MAX_LOCAL_JSON_FILE_BYTES, 'summary JSON')
+    : { ok: false, text: '' };
+  const summary = summaryRead.ok ? JSON.parse(summaryRead.text) : {};
+  const remotePolicyRead = opts.remotePolicyJson
+    ? readBoundedRegularFile(opts.remotePolicyJson, MAX_LOCAL_JSON_FILE_BYTES, 'remote policy JSON')
+    : { ok: false, text: '' };
+  const remotePolicyBundle = remotePolicyRead.ok ? JSON.parse(remotePolicyRead.text) : null;
 
   const rawFindings = readFindingsFromSarif(opts.sarif);
   const policyObj = isObject(remotePolicyBundle?.policy)
@@ -1812,10 +2020,13 @@ async function runActionFinalize(opts, deps = {}) {
   const deterministicPassed = adjusted.passed && attackDeltaPassed && !partialEngineBlocked;
 
   let attackDeltaMarkdown = '';
-  if (opts.attackDelta && existsSync(opts.attackDelta)) {
+  const attackDeltaRead = opts.attackDelta
+    ? readBoundedRegularFile(opts.attackDelta, MAX_LOCAL_JSON_FILE_BYTES, 'attack-delta report')
+    : { ok: false, text: '' };
+  if (attackDeltaRead.ok) {
     try {
       const parsedDelta = parseAttackDeltaReport(
-        JSON.parse(readFileSync(opts.attackDelta, 'utf8')),
+        JSON.parse(attackDeltaRead.text),
         opts.gitRoot || ''
       );
       attackDeltaMarkdown = formatAttackDeltaMarkdownSection({
@@ -1866,7 +2077,7 @@ async function runActionFinalize(opts, deps = {}) {
     const baseRef = opts.baseRef || eventMeta.baseSha || '';
     const baseBranch = opts.baseBranch || eventMeta.baseBranch || 'main';
     const headSha = opts.headSha || eventMeta.headSha || '';
-    const baseSha = eventMeta.baseSha || (SHA_40_OR_64_RE.test(baseRef) ? baseRef : '');
+    const baseSha = eventMeta.baseSha || reconstructHexLower(baseRef, [40, 64]);
     const prNumber =
       opts.prNumber && /^[1-9][0-9]*$/.test(opts.prNumber.trim())
         ? Number.parseInt(opts.prNumber.trim(), 10)
