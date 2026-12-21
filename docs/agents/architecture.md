@@ -4,6 +4,10 @@
 
 Panoptes is a TypeScript ESM monorepo running on Node.js 24, pnpm workspaces, and PostgreSQL 17. Every user-facing screen, REST endpoint, MCP tool, CLI command, worker loop, and scanner lane shares one canonical domain and capability core.
 
+## Ticket and investigation reads
+
+The priority predicate in `workflow.ts` applies to both the page and its export count. Only priority pages join the finding and asset records for source hints. Receipt fields retain their original meaning. The investigator status query aggregates up to 25 recent server attempts without loading any draft prose.
+
 ## Monorepo map
 
 | Path                    | Package name             | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Allowed internal dependencies                                                  |

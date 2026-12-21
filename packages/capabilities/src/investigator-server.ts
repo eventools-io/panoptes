@@ -51,7 +51,7 @@ export function serverBriefWireSchemaFor(signalCount: number) {
   return z.strictObject({
     summary: z.string().trim().min(1).max(6_000),
     rationale: z.string().trim().min(1).max(8_000),
-    verdict: z.enum(ANALYSIS_VERDICTS),
+    verdict: signalCount === 0 ? z.enum(['needs_more_data']) : z.enum(ANALYSIS_VERDICTS),
     next_step: z.enum(['review_activity', 'ask_owner', 'check_deployment', 'collect_context']),
     evidence,
   });
@@ -173,6 +173,7 @@ interface ClaimedCase {
   readonly caseId: string;
   readonly evidenceHash: string;
   readonly evidence: CaseEvidence;
+  readonly retryInvalid: boolean;
 }
 
 function failureFromRefusal(
@@ -212,6 +213,13 @@ async function claimNextCase(db: Sql, now: Date): Promise<ClaimedCase | null> {
     if (!snap.open) return null;
     await tx`update investigator_runs set finished_at=${now},outcome='failed',failure='interrupted'
       where item_id=${item.id} and outcome='running'`;
+    // Never pass rejected model text back to the provider. Only change guidance
+    // on a scheduled retry of the same request against the same case snapshot.
+    const [previous] = await tx<{ retry: boolean }[]>`
+      select (runner_kind='model_provider' and outcome='failed' and failure='invalid'
+        and evidence_hash=${snap.hash}) as retry
+      from investigator_runs where item_id=${item.id}
+      order by started_at desc,id desc limit 1`;
     const runId = randomUUID();
     await tx`insert into investigator_runs
       (id,item_id,case_id,runner_id,runner_kind,started_at,evidence_hash,outcome)
@@ -228,6 +236,7 @@ async function claimNextCase(db: Sql, now: Date): Promise<ClaimedCase | null> {
       caseId: item.subject_id,
       evidenceHash: snap.hash,
       evidence: snap.evidence,
+      retryInvalid: previous?.retry === true,
     };
   });
 }
@@ -324,7 +333,7 @@ export async function runServerInvestigationCycle(
   const request: ModelRequest<ServerBriefWire> = {
     profile: 'investigation',
     purpose: 'case:' + claim.caseId,
-    messages: caseModelMessages(claim.evidence),
+    messages: caseModelMessages(claim.evidence, claim.retryInvalid),
     output: { name: 'case_brief', schema: serverBriefWireSchemaFor(claim.evidence.signals.length) },
     maxOutputTokens: INVESTIGATION_MAX_OUTPUT_TOKENS,
   };

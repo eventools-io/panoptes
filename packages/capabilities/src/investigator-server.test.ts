@@ -134,6 +134,11 @@ describe('server-side case investigator', () => {
       await seedOpenCase(db);
       const { provider, calls } = scriptedProvider({});
 
+      const availability = () => invoke(ctxFor(db, { kind: 'system' }), 'investigator.status', {});
+      expect(await availability()).toMatchObject({
+        unavailable_reason: 'switched_off',
+        recent_server_runs: [],
+      });
       // Default off: zero outbound calls, zero runs, zero model_calls.
       expect(await runServerInvestigationCycle({ db, provider, now: () => NOW })).toEqual({
         ran: false,
@@ -150,6 +155,7 @@ describe('server-side case investigator', () => {
         await runServerInvestigationCycle({ db, provider: missingKey.provider, now: () => NOW })
       ).toEqual({ ran: false, reason: 'key_missing' });
       expect(missingKey.calls).toHaveLength(0);
+      expect(await availability()).toMatchObject({ unavailable_reason: 'key_missing' });
 
       // Daily cap exhausted (0): skips before claiming.
       await db`update model_settings set daily_cap_micros=0,key_present=true`;
@@ -159,6 +165,7 @@ describe('server-side case investigator', () => {
       });
       expect(calls).toHaveLength(0);
 
+      expect(await availability()).toMatchObject({ unavailable_reason: 'budget_exceeded' });
       // Profile held after an anomaly: skips before claiming.
       await db`update model_settings set daily_cap_micros=10000000`;
       await owner`insert into model_calls (profile,purpose,router,requested_models,state,
@@ -169,6 +176,7 @@ describe('server-side case investigator', () => {
         ran: false,
         reason: 'profile_held',
       });
+      expect(await availability()).toMatchObject({ unavailable_reason: 'profile_held' });
       expect(calls).toHaveLength(0);
       expect(await db`select id from investigator_runs`).toHaveLength(0);
     }));
@@ -363,6 +371,15 @@ describe('server-side case investigator', () => {
         { status: 'open', verdict: 'undetermined' },
       ]);
 
+      const status = () =>
+        invoke(ctxFor(db, { kind: 'system' }, later(7 * 60_000)), 'investigator.status', {});
+      expect(await status()).toMatchObject({
+        unavailable_reason: null,
+        recent_server_runs: [{ outcome: 'failed', failure: 'invalid', count: 1 }],
+      });
+      expect(JSON.stringify(badCitation.calls[0]?.request.messages)).not.toContain(
+        'For this retry'
+      );
       // After 5-minute retry delay, provider returns invalid_output (not_json).
       const notJson = scriptedProvider({
         reply: () => ({
@@ -376,12 +393,55 @@ describe('server-side case investigator', () => {
         provider: notJson.provider,
         now: () => later(6 * 60_000),
       });
+      const messages = JSON.stringify(notJson.calls[0]?.request.messages);
+      expect(messages).toContain('For this retry');
+      expect(messages).not.toContain('Invalid citation test');
+      expect(await status()).toMatchObject({
+        recent_server_runs: [{ outcome: 'failed', failure: 'invalid', count: 2 }],
+      });
       expect(second).toMatchObject({
         ran: true,
         caseId,
         outcome: 'failed',
         failure: 'invalid',
       });
+    }));
+
+  it('keeps retry instructions local to the failed snapshot and recovers with fresh evidence', () =>
+    withRuntimeTestDb(async (db) => {
+      const caseId = await seedOpenCase(db);
+      const author = await insertAccount(db, { role: 'member' });
+      await db`update model_settings set enabled=true,key_present=true`;
+      const bad = scriptedProvider({
+        reply: () => ({
+          ok: false,
+          refusal: { kind: 'invalid_output', reason: 'not_json' },
+          charge: { sent: true, charge: 'unknown' },
+        }),
+      });
+      expect(
+        await runServerInvestigationCycle({ db, provider: bad.provider, now: () => NOW })
+      ).toMatchObject({ outcome: 'failed' });
+      const recovery = scriptedProvider({});
+      expect(
+        await runServerInvestigationCycle({
+          db,
+          provider: recovery.provider,
+          now: () => later(1000),
+        })
+      ).toMatchObject({ ran: false, reason: 'idle' });
+      await db`insert into case_notes (case_id,author_kind,author_id,body,created_at)
+          values (${caseId},'account',${author},'Fresh human observation',${later(2000)})`;
+      expect(
+        await runServerInvestigationCycle({
+          db,
+          provider: recovery.provider,
+          now: () => later(360000),
+        })
+      ).toMatchObject({ outcome: 'draft' });
+      expect(recovery.calls).toHaveLength(1);
+      expect(JSON.stringify(recovery.calls[0]?.request.messages)).not.toContain('For this retry');
+      expect(await db`select status from cases where id=${caseId}`).toEqual([{ status: 'open' }]);
     }));
 
   it('marks a run stale without burning retry budget if the case changes mid-flight', () =>
@@ -636,6 +696,8 @@ describe('server-side case investigator', () => {
     });
 
     const schema0 = serverBriefWireSchemaFor(0);
+    expect(schema0.shape.verdict.safeParse('true_positive').success).toBe(false);
+    expect(schema0.shape.verdict.safeParse('benign').success).toBe(false);
     expect(
       schema0.safeParse({
         summary: 'No signals retained.',

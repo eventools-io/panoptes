@@ -16,6 +16,12 @@ Members and administrators can connect a personal runner, set personal 24-hour a
 
 To configure shared team providers on the server, see [Server-side drafts](#server-side-drafts). To run drafts from your own computer with any of the 6 supported providers, [pair your own computer](#pair-your-own-computer). For an optional local ChatGPT Codex profile on the installation, [sign in on the installation](#sign-in-on-the-installation). To check an existing assessment, [review the case](#review-a-case).
 
+## Check server progress
+
+Read `investigator.status` for the current blocker in `unavailable_reason` and counts by outcome and failure in `recent_server_runs`. These counts cover up to 25 recent server attempts, including retries. A queued case may still be waiting for its retry delay. Inspect individual runs before requesting another attempt.
+
+Drafts should explain the strongest supported observation, a competing explanation and one check for a reviewer. A server retry after an invalid result on unchanged evidence requests shorter, strictly formatted prose. It receives no rejected text. A case without signals can only receive a draft that needs more data.
+
 ## What a draft includes
 
 The desk prepares a snapshot of one case. It uses activity linked through that case's alerts and retained event samples. It can include personal names, internal service names and the words of a reviewer. Check what your team puts in notes and titles before allowing drafts.

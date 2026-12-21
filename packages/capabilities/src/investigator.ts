@@ -367,7 +367,7 @@ const status = defineCapability({
   description:
     'Returns whether server-side case investigations are ready to run through the installation ' +
     'model provider, the effective investigation profile routing and model list, and counts of ' +
-    'queued cases, cases needing manual retry, active server runs and drafts awaiting human review.',
+    'queued cases, cases needing manual retry, active server runs and drafts awaiting human review. Includes the readiness blocker and outcome counts for the latest 25 server attempts. Review repeated failures before retrying.',
   scope: 'read',
   write: false,
   repeatableRead: true,
@@ -379,6 +379,16 @@ const status = defineCapability({
     profile_held: z.boolean(),
     provider_over_cap: z.boolean(),
     ready: z.boolean(),
+    unavailable_reason: z
+      .enum(['switched_off', 'key_missing', 'profile_held', 'budget_exceeded'])
+      .nullable(),
+    recent_server_runs: z.array(
+      z.object({
+        outcome: z.enum(RUN_OUTCOMES),
+        failure: z.enum(RUN_FAILURES).nullable(),
+        count: z.int().positive(),
+      })
+    ),
     router: z.enum(MODEL_ROUTERS),
     models: z.array(z.string()),
     queued: z.int().nonnegative(),
@@ -419,8 +429,26 @@ const status = defineCapability({
             and i.state='claimed' and i.claimed_by='investigator:'||r.id::text
             and i.lease_expires_at>=${now}) as running_server_runs,
         (select count(*)::int from investigator_runs where outcome='draft') as drafts_awaiting_review`;
+    // Same lease semantics as investigator.list, without retrieving any case evidence.
+    const recent = await db`
+      with recent as (
+        select case when r.outcome='running' and (i.lease_expires_at<${now}
+          or i.claimed_by is distinct from 'investigator:'||r.id::text)
+          then 'stale' else r.outcome end as outcome, r.failure
+        from investigator_runs r join analysis_items i on i.id=r.item_id
+        where r.runner_kind='model_provider'
+        order by r.started_at desc,r.id desc limit 25
+      )
+      select outcome,failure,count(*)::int as count from recent
+      group by outcome,failure order by outcome,failure`;
     return {
       as_of: now,
+      unavailable_reason: availability.reason,
+      recent_server_runs: recent.map(({ outcome, failure, count }) => ({
+        outcome: z.enum(RUN_OUTCOMES).parse(outcome),
+        failure: z.enum(RUN_FAILURES).nullable().parse(failure),
+        count: z.int().positive().parse(count),
+      })),
       enabled: availability.enabled,
       key_present: availability.keyPresent,
       profile_held: availability.profileHeld,

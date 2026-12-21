@@ -4,6 +4,10 @@
 
 Panoptes is **deterministic-first**. Every scanner engine, rulepack, attack-path graph query, CIEM/DSPM check, compliance rollup, release policy check, and keyword search functions 100% without any language model enabled. Optional LLM features start **off** by default, require explicit signed-in administrator configuration, run strictly through a transactional micro-dollar spend ledger, and produce labeled **Draft** outputs that never replace human decisions.
 
+## Invalid draft recovery
+
+On the next permitted server attempt, check the most recent run on the same item against the current evidence hash. Only an invalid server result on that snapshot adds concise retry instructions. Never include the rejected output. Keep the existing lease, delay, attempt ceiling, spend reservation and review checks. The server schema permits only `needs_more_data` when no signals exist.
+
 ## Multi-LLM provider architecture
 
 Model adapters live in `packages/models/src/` behind a unified structured-output and usage-accounting interface. Supported providers:
