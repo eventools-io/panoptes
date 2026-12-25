@@ -5748,7 +5748,7 @@
     {
       "name": "ci_gate.policy_get",
       "title": "Get effective CI gate policy for a repository",
-      "description": "Returns the effective remote CI gate policy for a repository (inheriting from the desk-wide default `*` when no repository override exists), monthly CI audit usage, active unexpired approved Risk Exceptions for that repository, active VEX not_affected advisory identifiers, and model readiness. Callable with a run-scoped CI token or signed-in session.",
+      "description": "Returns the effective remote CI gate policy for a repository (inheriting from the desk-wide default `*` when no repository override exists), monthly CI audit usage, active unexpired approved Risk Exceptions for that repository, active VEX not_affected advisory identifiers, the open-source license policy and license ignore rules in force for the repository, and model readiness. Callable with a run-scoped CI token or signed-in session.",
       "scope": "run",
       "write": false,
       "account_only": false,
@@ -5789,6 +5789,7 @@
               "fail_on_reachable_only": { "type": "boolean" },
               "honor_risk_exceptions": { "type": "boolean" },
               "honor_vex_not_affected": { "type": "boolean" },
+              "fail_on_license_violation": { "type": "boolean" },
               "post_pr_comment": { "type": "boolean" },
               "include_fix_hints": { "type": "boolean" },
               "llm_audit_mode": {
@@ -5849,6 +5850,7 @@
               "fail_on_reachable_only",
               "honor_risk_exceptions",
               "honor_vex_not_affected",
+              "fail_on_license_violation",
               "post_pr_comment",
               "include_fix_hints",
               "llm_audit_mode",
@@ -5888,6 +5890,95 @@
             }
           },
           "vex_not_affected_ids": { "type": "array", "items": { "type": "string" } },
+          "license_policy": {
+            "type": "object",
+            "properties": {
+              "source": { "type": "string", "enum": ["service", "repo", "org", "built_in"] },
+              "policy_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "distribution_context": {
+                "type": "string",
+                "enum": [
+                  "saas_internal",
+                  "distributed_customer",
+                  "open_source_library",
+                  "internal_only"
+                ]
+              },
+              "tier_actions": {
+                "type": "object",
+                "properties": {
+                  "permissive": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                  "weak_copyleft": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                  "strong_copyleft": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                  "network_copyleft": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                  "prohibited": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                  "unknown": { "type": "string", "enum": ["allow", "warn", "deny"] }
+                },
+                "required": [
+                  "permissive",
+                  "weak_copyleft",
+                  "strong_copyleft",
+                  "network_copyleft",
+                  "prohibited",
+                  "unknown"
+                ],
+                "additionalProperties": false
+              },
+              "allow_licenses": { "type": "array", "items": { "type": "string" } },
+              "deny_licenses": { "type": "array", "items": { "type": "string" } },
+              "first_party_packages": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": [
+              "source",
+              "policy_id",
+              "distribution_context",
+              "tier_actions",
+              "allow_licenses",
+              "deny_licenses",
+              "first_party_packages"
+            ],
+            "additionalProperties": false
+          },
+          "license_ignore_rules": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                },
+                "repo_pattern": { "type": ["string", "null"] },
+                "package_pattern": { "type": ["string", "null"] },
+                "ecosystem": { "type": ["string", "null"] },
+                "license_pattern": { "type": ["string", "null"] },
+                "path_pattern": { "type": ["string", "null"] },
+                "target_stage": { "type": "string", "enum": ["all", "code", "runtime"] },
+                "expires_at": { "type": "string", "format": "date-time" }
+              },
+              "required": [
+                "id",
+                "repo_pattern",
+                "package_pattern",
+                "ecosystem",
+                "license_pattern",
+                "path_pattern",
+                "target_stage",
+                "expires_at"
+              ],
+              "additionalProperties": false
+            }
+          },
           "model_ready": { "type": "boolean" },
           "active_provider": { "type": ["string", "null"] },
           "skill_version": { "type": "string" },
@@ -5899,6 +5990,8 @@
           "policy",
           "active_exceptions",
           "vex_not_affected_ids",
+          "license_policy",
+          "license_ignore_rules",
           "model_ready",
           "active_provider",
           "skill_version",
@@ -5948,6 +6041,7 @@
               "fail_on_reachable_only": { "type": "boolean" },
               "honor_risk_exceptions": { "type": "boolean" },
               "honor_vex_not_affected": { "type": "boolean" },
+              "fail_on_license_violation": { "type": "boolean" },
               "post_pr_comment": { "type": "boolean" },
               "include_fix_hints": { "type": "boolean" },
               "llm_audit_mode": {
@@ -6008,6 +6102,7 @@
               "fail_on_reachable_only",
               "honor_risk_exceptions",
               "honor_vex_not_affected",
+              "fail_on_license_violation",
               "post_pr_comment",
               "include_fix_hints",
               "llm_audit_mode",
@@ -6050,6 +6145,7 @@
                 "fail_on_reachable_only": { "type": "boolean" },
                 "honor_risk_exceptions": { "type": "boolean" },
                 "honor_vex_not_affected": { "type": "boolean" },
+                "fail_on_license_violation": { "type": "boolean" },
                 "post_pr_comment": { "type": "boolean" },
                 "include_fix_hints": { "type": "boolean" },
                 "llm_audit_mode": {
@@ -6120,6 +6216,7 @@
                 "fail_on_reachable_only",
                 "honor_risk_exceptions",
                 "honor_vex_not_affected",
+                "fail_on_license_violation",
                 "post_pr_comment",
                 "include_fix_hints",
                 "llm_audit_mode",
@@ -6207,6 +6304,7 @@
           "fail_on_reachable_only": { "type": "boolean" },
           "honor_risk_exceptions": { "type": "boolean" },
           "honor_vex_not_affected": { "type": "boolean" },
+          "fail_on_license_violation": { "type": "boolean" },
           "post_pr_comment": { "type": "boolean" },
           "include_fix_hints": { "type": "boolean" },
           "llm_audit_mode": {
@@ -6262,6 +6360,7 @@
           "fail_on_reachable_only": { "type": "boolean" },
           "honor_risk_exceptions": { "type": "boolean" },
           "honor_vex_not_affected": { "type": "boolean" },
+          "fail_on_license_violation": { "type": "boolean" },
           "post_pr_comment": { "type": "boolean" },
           "include_fix_hints": { "type": "boolean" },
           "llm_audit_mode": {
@@ -6318,6 +6417,7 @@
           "fail_on_reachable_only",
           "honor_risk_exceptions",
           "honor_vex_not_affected",
+          "fail_on_license_violation",
           "post_pr_comment",
           "include_fix_hints",
           "llm_audit_mode",
@@ -16256,6 +16356,7 @@
                 "type": "string",
                 "enum": [
                   "switched_off",
+                  "zdr_not_enforced",
                   "key_missing",
                   "profile_held",
                   "budget_exceeded",
@@ -22368,7 +22469,13 @@
             "anyOf": [
               {
                 "type": "string",
-                "enum": ["switched_off", "key_missing", "profile_held", "budget_exceeded"]
+                "enum": [
+                  "switched_off",
+                  "zdr_not_enforced",
+                  "key_missing",
+                  "profile_held",
+                  "budget_exceeded"
+                ]
               },
               { "type": "null" }
             ]
@@ -23591,7 +23698,13 @@
             "anyOf": [
               {
                 "type": "string",
-                "enum": ["switched_off", "key_missing", "profile_held", "budget_exceeded"]
+                "enum": [
+                  "switched_off",
+                  "zdr_not_enforced",
+                  "key_missing",
+                  "profile_held",
+                  "budget_exceeded"
+                ]
               },
               { "type": "null" }
             ]
@@ -23600,7 +23713,13 @@
             "anyOf": [
               {
                 "type": "string",
-                "enum": ["switched_off", "key_missing", "profile_held", "budget_exceeded"]
+                "enum": [
+                  "switched_off",
+                  "zdr_not_enforced",
+                  "key_missing",
+                  "profile_held",
+                  "budget_exceeded"
+                ]
               },
               { "type": "null" }
             ]
@@ -24714,6 +24833,1059 @@
       }
     },
     {
+      "name": "licenses.evaluate_sbom",
+      "title": "Evaluate SBOM or components against license policy",
+      "description": "Evaluates a stored SBOM snapshot (by sbom_snapshot_id) or an inline component list against the effective distribution-aware license policy (a named service, then the repository, then the organization, then the built-in one) and the active scoped ignore rules, returning violations, tier counts and matched ignore rules. passed is true only when status is evaluated and nothing is denied. An empty, unsupported or partial document is not_run or incomplete, with status_reason, and so are a repository the desk does not know, an ecosystem none of whose components has a license, and a list in which more components lack a license than have one. Read-only, so it does not move the rules' hit counters.",
+      "scope": "read",
+      "write": false,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "licenses_evaluate_sbom",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "sbom_snapshot_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "repo": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "service_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "distribution_context": {
+            "type": "string",
+            "enum": [
+              "saas_internal",
+              "distributed_customer",
+              "open_source_library",
+              "internal_only"
+            ]
+          },
+          "stage": { "default": "code", "type": "string", "enum": ["code", "runtime"] },
+          "components": {
+            "maxItems": 2000,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "version": { "type": "string", "minLength": 0, "maxLength": 120 },
+                "ecosystem": {
+                  "anyOf": [
+                    { "type": "string", "minLength": 1, "maxLength": 64 },
+                    { "type": "null" }
+                  ]
+                },
+                "license": {
+                  "anyOf": [
+                    { "type": "string", "minLength": 0, "maxLength": 4000 },
+                    { "type": "null" }
+                  ]
+                },
+                "path": {
+                  "anyOf": [
+                    { "type": "string", "minLength": 1, "maxLength": 400 },
+                    { "type": "null" }
+                  ]
+                }
+              },
+              "required": ["name", "version", "license"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "as_of": { "type": "string", "format": "date-time" },
+          "policy_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "policy_source": { "type": "string", "enum": ["service", "repo", "org", "built_in"] },
+          "distribution_context": {
+            "type": "string",
+            "enum": [
+              "saas_internal",
+              "distributed_customer",
+              "open_source_library",
+              "internal_only"
+            ]
+          },
+          "status": { "type": "string", "enum": ["evaluated", "incomplete", "not_run"] },
+          "status_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "no_input",
+                  "unknown_repo",
+                  "unsupported_document",
+                  "no_components",
+                  "no_license_data",
+                  "component_count_mismatch",
+                  "document_too_large",
+                  "ecosystem_without_licenses",
+                  "mostly_without_license"
+                ]
+              },
+              { "type": "null" }
+            ]
+          },
+          "passed": { "type": "boolean" },
+          "total_components": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "without_license": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "ecosystems_without_licenses": {
+            "type": "array",
+            "items": {
+              "readOnly": true,
+              "type": "object",
+              "properties": {
+                "untrusted": { "type": "boolean", "const": true },
+                "text": { "type": "string" }
+              },
+              "required": ["untrusted", "text"],
+              "additionalProperties": false
+            }
+          },
+          "document": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "recorded_components": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "entries": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "not_packages": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+                },
+                "required": ["recorded_components", "entries", "not_packages"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "allow": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "warn": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "deny": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "ignored": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+            },
+            "required": ["allow", "warn", "deny", "ignored"],
+            "additionalProperties": false
+          },
+          "by_tier": {
+            "type": "object",
+            "properties": {
+              "permissive": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "weak_copyleft": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "strong_copyleft": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "network_copyleft": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "prohibited": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "unknown": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+            },
+            "required": [
+              "permissive",
+              "weak_copyleft",
+              "strong_copyleft",
+              "network_copyleft",
+              "prohibited",
+              "unknown"
+            ],
+            "additionalProperties": false
+          },
+          "violations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "version": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "ecosystem": { "type": ["string", "null"] },
+                "license": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "deciding_license": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "tier": {
+                  "type": "string",
+                  "enum": [
+                    "permissive",
+                    "weak_copyleft",
+                    "strong_copyleft",
+                    "network_copyleft",
+                    "prohibited",
+                    "unknown"
+                  ]
+                },
+                "action": { "type": "string", "enum": ["allow", "warn", "deny", "ignored"] },
+                "matched_ignore_rule_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "reason": { "type": "string" }
+              },
+              "required": [
+                "name",
+                "version",
+                "ecosystem",
+                "license",
+                "deciding_license",
+                "tier",
+                "action",
+                "matched_ignore_rule_id",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "violations_truncated": { "type": "boolean" },
+          "matched_ignore_rule_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+            }
+          },
+          "unmatched_active_ignore_rule_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+            }
+          }
+        },
+        "required": [
+          "as_of",
+          "policy_id",
+          "policy_source",
+          "distribution_context",
+          "status",
+          "status_reason",
+          "passed",
+          "total_components",
+          "without_license",
+          "ecosystems_without_licenses",
+          "document",
+          "counts",
+          "by_tier",
+          "violations",
+          "violations_truncated",
+          "matched_ignore_rule_ids",
+          "unmatched_active_ignore_rule_ids"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "licenses.ignore_list",
+      "title": "List scoped license ignore rules",
+      "description": "Lists scoped open-source license ignore rules with the hit counters the scanner keeps. zero_match_warning marks an active rule that never matched although the registry check has read every package it could match in every enabled repository it covers. Only a rule for the npm, cargo or pypi ecosystem can carry it. SBOM evaluations and CI runs are not counted, so a rule that only matters to one of them can carry it too.",
+      "scope": "read",
+      "write": false,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "licenses_ignore_list",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "include_revoked": { "default": false, "type": "boolean" },
+          "policy_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "as_of": { "type": "string", "format": "date-time" },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                },
+                "policy_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "repo_pattern": { "type": ["string", "null"] },
+                "package_pattern": { "type": ["string", "null"] },
+                "ecosystem": { "type": ["string", "null"] },
+                "license_pattern": { "type": ["string", "null"] },
+                "path_pattern": { "type": ["string", "null"] },
+                "target_stage": { "type": "string", "enum": ["all", "code", "runtime"] },
+                "ticket_ref": {
+                  "anyOf": [
+                    {
+                      "readOnly": true,
+                      "type": "object",
+                      "properties": {
+                        "untrusted": { "type": "boolean", "const": true },
+                        "text": { "type": "string" }
+                      },
+                      "required": ["untrusted", "text"],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "rationale": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "approved_by": {
+                  "anyOf": [
+                    {
+                      "readOnly": true,
+                      "type": "object",
+                      "properties": {
+                        "untrusted": { "type": "boolean", "const": true },
+                        "text": { "type": "string" }
+                      },
+                      "required": ["untrusted", "text"],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "revoked_at": {
+                  "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+                },
+                "revoked_by": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "hit_count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "last_hit_at": {
+                  "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+                },
+                "last_evaluated_at": {
+                  "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+                },
+                "evaluated_on": {
+                  "type": "object",
+                  "propertyNames": { "type": "string" },
+                  "additionalProperties": { "type": "string" }
+                },
+                "created_by": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "created_at": { "type": "string", "format": "date-time" },
+                "zero_match_warning": { "type": "boolean" }
+              },
+              "required": [
+                "id",
+                "policy_id",
+                "repo_pattern",
+                "package_pattern",
+                "ecosystem",
+                "license_pattern",
+                "path_pattern",
+                "target_stage",
+                "ticket_ref",
+                "rationale",
+                "approved_by",
+                "expires_at",
+                "revoked_at",
+                "revoked_by",
+                "hit_count",
+                "last_hit_at",
+                "last_evaluated_at",
+                "evaluated_on",
+                "created_by",
+                "created_at",
+                "zero_match_warning"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["as_of", "items"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "licenses.ignore_revoke",
+      "title": "Revoke a scoped license ignore rule",
+      "description": "Soft-revokes a scoped open-source license ignore rule while preserving its audit history. Signed-in administrators only; never exposed over MCP.",
+      "scope": "admin",
+      "write": true,
+      "account_only": true,
+      "roles": ["admin"],
+      "mcp": false,
+      "mcp_name": null,
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "policy_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "repo_pattern": { "type": ["string", "null"] },
+          "package_pattern": { "type": ["string", "null"] },
+          "ecosystem": { "type": ["string", "null"] },
+          "license_pattern": { "type": ["string", "null"] },
+          "path_pattern": { "type": ["string", "null"] },
+          "target_stage": { "type": "string", "enum": ["all", "code", "runtime"] },
+          "ticket_ref": {
+            "anyOf": [
+              {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "rationale": {
+            "readOnly": true,
+            "type": "object",
+            "properties": {
+              "untrusted": { "type": "boolean", "const": true },
+              "text": { "type": "string" }
+            },
+            "required": ["untrusted", "text"],
+            "additionalProperties": false
+          },
+          "approved_by": {
+            "anyOf": [
+              {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "revoked_at": {
+            "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+          },
+          "revoked_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "hit_count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "last_hit_at": {
+            "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+          },
+          "last_evaluated_at": {
+            "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+          },
+          "evaluated_on": {
+            "type": "object",
+            "propertyNames": { "type": "string" },
+            "additionalProperties": { "type": "string" }
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "created_at": { "type": "string", "format": "date-time" }
+        },
+        "required": [
+          "id",
+          "policy_id",
+          "repo_pattern",
+          "package_pattern",
+          "ecosystem",
+          "license_pattern",
+          "path_pattern",
+          "target_stage",
+          "ticket_ref",
+          "rationale",
+          "approved_by",
+          "expires_at",
+          "revoked_at",
+          "revoked_by",
+          "hit_count",
+          "last_hit_at",
+          "last_evaluated_at",
+          "evaluated_on",
+          "created_by",
+          "created_at"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "licenses.ignore_upsert",
+      "title": "Create a scoped license ignore rule",
+      "description": "Adds an auditable scoped ignore rule for a specific repository, package, ecosystem, license, or path glob with a mandatory rationale. A license_pattern names one license and waives only that one. The rule expires in 90 days unless expires_at says otherwise, at most 365 days ahead. Signed-in administrators only; never exposed over MCP.",
+      "scope": "admin",
+      "write": true,
+      "account_only": true,
+      "roles": ["admin"],
+      "mcp": false,
+      "mcp_name": null,
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "policy_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "repo_pattern": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 200 }, { "type": "null" }]
+          },
+          "package_pattern": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 200 }, { "type": "null" }]
+          },
+          "ecosystem": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 64 }, { "type": "null" }]
+          },
+          "license_pattern": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 200 }, { "type": "null" }]
+          },
+          "path_pattern": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 300 }, { "type": "null" }]
+          },
+          "target_stage": {
+            "default": "all",
+            "type": "string",
+            "enum": ["all", "code", "runtime"]
+          },
+          "ticket_ref": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 120 }, { "type": "null" }]
+          },
+          "rationale": { "type": "string", "minLength": 3, "maxLength": 2000 },
+          "approved_by": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 200 }, { "type": "null" }]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+          }
+        },
+        "required": ["rationale"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "policy_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "repo_pattern": { "type": ["string", "null"] },
+          "package_pattern": { "type": ["string", "null"] },
+          "ecosystem": { "type": ["string", "null"] },
+          "license_pattern": { "type": ["string", "null"] },
+          "path_pattern": { "type": ["string", "null"] },
+          "target_stage": { "type": "string", "enum": ["all", "code", "runtime"] },
+          "ticket_ref": {
+            "anyOf": [
+              {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "rationale": {
+            "readOnly": true,
+            "type": "object",
+            "properties": {
+              "untrusted": { "type": "boolean", "const": true },
+              "text": { "type": "string" }
+            },
+            "required": ["untrusted", "text"],
+            "additionalProperties": false
+          },
+          "approved_by": {
+            "anyOf": [
+              {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "revoked_at": {
+            "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+          },
+          "revoked_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "hit_count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "last_hit_at": {
+            "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+          },
+          "last_evaluated_at": {
+            "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+          },
+          "evaluated_on": {
+            "type": "object",
+            "propertyNames": { "type": "string" },
+            "additionalProperties": { "type": "string" }
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "created_at": { "type": "string", "format": "date-time" }
+        },
+        "required": [
+          "id",
+          "policy_id",
+          "repo_pattern",
+          "package_pattern",
+          "ecosystem",
+          "license_pattern",
+          "path_pattern",
+          "target_stage",
+          "ticket_ref",
+          "rationale",
+          "approved_by",
+          "expires_at",
+          "revoked_at",
+          "revoked_by",
+          "hit_count",
+          "last_hit_at",
+          "last_evaluated_at",
+          "evaluated_on",
+          "created_by",
+          "created_at"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "licenses.policy_list",
+      "title": "List open-source license policies",
+      "description": "Lists configured distribution-aware open-source license policies (org default, per-repo, and per-service) and their 6-tier action mappings.",
+      "scope": "read",
+      "write": false,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "licenses_policy_list",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "scope_kind": { "type": "string", "enum": ["org", "repo", "service"] },
+          "include_inactive": { "default": false, "type": "boolean" }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "as_of": { "type": "string", "format": "date-time" },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                },
+                "scope_kind": { "type": "string", "enum": ["org", "repo", "service"] },
+                "scope_target": { "type": "string" },
+                "distribution_context": {
+                  "type": "string",
+                  "enum": [
+                    "saas_internal",
+                    "distributed_customer",
+                    "open_source_library",
+                    "internal_only"
+                  ]
+                },
+                "permissive_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                "weak_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                "strong_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                "network_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                "prohibited_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                "unknown_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+                "allow_licenses": { "type": "array", "items": { "type": "string" } },
+                "deny_licenses": { "type": "array", "items": { "type": "string" } },
+                "first_party_packages": { "type": "array", "items": { "type": "string" } },
+                "active": { "type": "boolean" },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "readOnly": true,
+                      "type": "object",
+                      "properties": {
+                        "untrusted": { "type": "boolean", "const": true },
+                        "text": { "type": "string" }
+                      },
+                      "required": ["untrusted", "text"],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "created_by": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+              },
+              "required": [
+                "id",
+                "scope_kind",
+                "scope_target",
+                "distribution_context",
+                "permissive_action",
+                "weak_copyleft_action",
+                "strong_copyleft_action",
+                "network_copyleft_action",
+                "prohibited_action",
+                "unknown_action",
+                "allow_licenses",
+                "deny_licenses",
+                "first_party_packages",
+                "active",
+                "notes",
+                "created_by",
+                "created_at",
+                "updated_at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["as_of", "items"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "licenses.policy_upsert",
+      "title": "Create or update an open-source license policy",
+      "description": "Creates or updates a distribution-aware open-source license policy for the organization (*), a repository (owner/repo), or a service id. On an update every field left out keeps its stored value; a new distribution_context moves the tier actions that were at the old context's defaults to the new one's. A new policy starts from the one that judged its target until then (for a repository or a service the organization policy, else the built-in one), and a list you send replaces the inherited one. A service policy replaces the repository policy for that service, so it can be looser than the repository one where you leave a field out. first_party_packages names the organization's own packages, which may be unlicensed. Signed-in administrators only; never exposed over MCP.",
+      "scope": "admin",
+      "write": true,
+      "account_only": true,
+      "roles": ["admin"],
+      "mcp": false,
+      "mcp_name": null,
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "scope_kind": { "type": "string", "enum": ["org", "repo", "service"] },
+          "scope_target": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "distribution_context": {
+            "type": "string",
+            "enum": [
+              "saas_internal",
+              "distributed_customer",
+              "open_source_library",
+              "internal_only"
+            ]
+          },
+          "permissive_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "weak_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "strong_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "network_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "prohibited_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "unknown_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "allow_licenses": {
+            "maxItems": 100,
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 100 }
+          },
+          "deny_licenses": {
+            "maxItems": 100,
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 100 }
+          },
+          "first_party_packages": {
+            "maxItems": 100,
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "active": { "type": "boolean" },
+          "notes": {
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 1000 }, { "type": "null" }]
+          }
+        },
+        "required": ["scope_kind", "scope_target"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "scope_kind": { "type": "string", "enum": ["org", "repo", "service"] },
+          "scope_target": { "type": "string" },
+          "distribution_context": {
+            "type": "string",
+            "enum": [
+              "saas_internal",
+              "distributed_customer",
+              "open_source_library",
+              "internal_only"
+            ]
+          },
+          "permissive_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "weak_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "strong_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "network_copyleft_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "prohibited_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "unknown_action": { "type": "string", "enum": ["allow", "warn", "deny"] },
+          "allow_licenses": { "type": "array", "items": { "type": "string" } },
+          "deny_licenses": { "type": "array", "items": { "type": "string" } },
+          "first_party_packages": { "type": "array", "items": { "type": "string" } },
+          "active": { "type": "boolean" },
+          "notes": {
+            "anyOf": [
+              {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        },
+        "required": [
+          "id",
+          "scope_kind",
+          "scope_target",
+          "distribution_context",
+          "permissive_action",
+          "weak_copyleft_action",
+          "strong_copyleft_action",
+          "network_copyleft_action",
+          "prohibited_action",
+          "unknown_action",
+          "allow_licenses",
+          "deny_licenses",
+          "first_party_packages",
+          "active",
+          "notes",
+          "created_by",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "lists.add_entries",
       "title": "Update reference entries",
       "description": "Adds or renews up to 100 values. Each reason and optional future expiration applies only to its entry.",
@@ -25536,10 +26708,13 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
           "cleared": { "type": "boolean" },
-          "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+          "key_source": {
+            "type": "string",
+            "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+          },
           "key_present": { "type": "boolean" }
         },
         "required": ["provider", "cleared", "key_source", "key_present"],
@@ -25576,9 +26751,12 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
-          "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+          "key_source": {
+            "type": "string",
+            "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+          },
           "key_present": { "type": "boolean" },
           "key_masked": { "type": "string" },
           "key_fingerprint": { "type": "string" },
@@ -25598,7 +26776,7 @@
     {
       "name": "models.provider_key_clear",
       "title": "Remove encrypted LLM provider credential",
-      "description": "Deletes the encrypted UI-managed credential for the named LLM provider from model_provider_secrets without modifying mounted host secret files. Signed-in administrators only; never exposed over MCP.",
+      "description": "Deletes the encrypted UI-managed credential for the named LLM provider from model_provider_secrets without modifying mounted host secret files. A gateway keeps its address, attestation, default model and metadata. Signed-in administrators only; never exposed over MCP.",
       "scope": "admin",
       "write": true,
       "account_only": true,
@@ -25611,7 +26789,7 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           }
         },
         "required": ["provider"],
@@ -25623,10 +26801,13 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
           "cleared": { "type": "boolean" },
-          "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+          "key_source": {
+            "type": "string",
+            "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+          },
           "key_present": { "type": "boolean" }
         },
         "required": ["provider", "cleared", "key_source", "key_present"],
@@ -25636,7 +26817,7 @@
     {
       "name": "models.provider_key_set",
       "title": "Save encrypted LLM provider credential",
-      "description": "Validates and encrypts an API key for any supported LLM provider with AES-256-GCM under the server-side host master key file and stores optional ZDR, default model, and local loopback endpoint configuration. Signed-in administrators only; never exposed over MCP.",
+      "description": "Validates and encrypts an API key for any supported LLM provider with AES-256-GCM under the server-side host master key file and stores optional ZDR attestation, default model, gateway metadata, and local/gateway endpoint configuration. A field left out keeps its stored value, and null removes it. A gateway needs no key here when one is mounted or brokered for the worker. A gateway key or attestation names its address in endpoint_url or expected_endpoint_url, and the request fails with a conflict when calls go elsewhere. Changing the gateway address needs the attestation, and any stored key, in the same request. Signed-in administrators only; never exposed over MCP.",
       "scope": "admin",
       "write": true,
       "account_only": true,
@@ -25649,21 +26830,42 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
-          "api_key": { "type": "string", "minLength": 8, "maxLength": 256 },
+          "api_key": { "type": "string", "minLength": 8, "maxLength": 512 },
           "endpoint_url": {
             "anyOf": [{ "type": "string", "minLength": 8, "maxLength": 500 }, { "type": "null" }]
           },
-          "zdr_enforced": { "default": true, "type": "boolean" },
+          "expected_endpoint_url": { "type": "string", "minLength": 8, "maxLength": 500 },
+          "zdr_enforced": { "type": "boolean" },
           "default_model": {
-            "anyOf": [
-              {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+            "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 190 }, { "type": "null" }]
+          },
+          "metadata": {
+            "type": "object",
+            "properties": {
+              "wire_protocol": {
+                "anyOf": [{ "type": "string", "enum": ["openai", "anthropic"] }, { "type": "null" }]
               },
-              { "type": "null" }
-            ]
+              "reasoning_effort": {
+                "anyOf": [
+                  { "type": "string", "enum": ["none", "default", "low", "medium", "high"] },
+                  { "type": "null" }
+                ]
+              },
+              "tags": {
+                "anyOf": [
+                  {
+                    "maxItems": 8,
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9:._-]{0,63}$" }
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "send_session_id": { "type": ["boolean", "null"] }
+            },
+            "additionalProperties": false
           }
         },
         "required": ["provider"],
@@ -25675,9 +26877,12 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
-          "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+          "key_source": {
+            "type": "string",
+            "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+          },
           "key_present": { "type": "boolean" },
           "key_masked": { "type": "string" },
           "key_fingerprint": { "type": "string" },
@@ -25698,6 +26903,28 @@
           },
           "zdr_enforced": { "type": "boolean" },
           "default_model": { "type": ["string", "null"] },
+          "metadata": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "wire_protocol": { "type": "string", "enum": ["openai", "anthropic"] },
+                  "reasoning_effort": {
+                    "type": "string",
+                    "enum": ["none", "default", "low", "medium", "high"]
+                  },
+                  "tags": {
+                    "maxItems": 8,
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9:._-]{0,63}$" }
+                  },
+                  "send_session_id": { "type": "boolean" }
+                },
+                "additionalProperties": false
+              },
+              { "type": "null" }
+            ]
+          },
           "updated_at": { "type": "string", "format": "date-time" }
         },
         "required": [
@@ -25709,7 +26936,182 @@
           "endpoint_url",
           "zdr_enforced",
           "default_model",
+          "metadata",
           "updated_at"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "models.provider_models_list",
+      "title": "Discover models from LiteLLM gateway",
+      "description": "Queries the configured LiteLLM AI gateway over DNS-pinned SSRF-validated transport (/model/info with fallback to /v1/models) outside any database transaction and returns discovered model identifiers, context limits, and pricing metadata. When only the worker has the gateway key, or the gateway is out of reach from here, it returns the list the worker last read; models.provider_test asks for a new one. ask_worker is true when there is no such list yet and the worker may be able to read one. Signed-in administrators only; never exposed over MCP.",
+      "scope": "admin",
+      "write": false,
+      "account_only": true,
+      "roles": ["admin"],
+      "mcp": false,
+      "mcp_name": null,
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "provider": { "default": "litellm", "type": "string", "const": "litellm" }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string", "const": "litellm" },
+          "ok": { "type": "boolean" },
+          "source": {
+            "anyOf": [{ "type": "string", "enum": ["model_info", "v1_models"] }, { "type": "null" }]
+          },
+          "error": { "type": ["string", "null"] },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "key_file_unreadable",
+                  "address_not_allowed",
+                  "address_private",
+                  "address_unresolved",
+                  "saved_key_elsewhere",
+                  "broker_settings_invalid",
+                  "broker_identity_unavailable",
+                  "broker_refused",
+                  "broker_unreachable",
+                  "broker_bad_answer",
+                  "broker_expiry_unusable",
+                  "broker_waiting"
+                ]
+              },
+              { "type": "null" }
+            ]
+          },
+          "ask_worker": { "type": "boolean" },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "canonical_id": { "type": "string" },
+                "mode": {
+                  "anyOf": [
+                    {
+                      "readOnly": true,
+                      "type": "object",
+                      "properties": {
+                        "untrusted": { "type": "boolean", "const": true },
+                        "text": { "type": "string" }
+                      },
+                      "required": ["untrusted", "text"],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "provider": {
+                  "anyOf": [
+                    {
+                      "readOnly": true,
+                      "type": "object",
+                      "properties": {
+                        "untrusted": { "type": "boolean", "const": true },
+                        "text": { "type": "string" }
+                      },
+                      "required": ["untrusted", "text"],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "max_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "max_output_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "input_cost_micros_per_million": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "output_cost_micros_per_million": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "supports_reasoning": { "type": ["boolean", "null"] }
+              },
+              "required": [
+                "id",
+                "canonical_id",
+                "mode",
+                "provider",
+                "max_input_tokens",
+                "max_output_tokens",
+                "input_cost_micros_per_million",
+                "output_cost_micros_per_million",
+                "supports_reasoning"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "truncated": { "type": "boolean" },
+          "skipped": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "checked_by": { "type": "string", "enum": ["api", "worker"] },
+          "checked_at": { "type": "string", "format": "date-time" }
+        },
+        "required": [
+          "provider",
+          "ok",
+          "source",
+          "error",
+          "detail",
+          "ask_worker",
+          "models",
+          "truncated",
+          "skipped",
+          "checked_by",
+          "checked_at"
         ],
         "additionalProperties": false
       }
@@ -25717,7 +27119,7 @@
     {
       "name": "models.provider_select",
       "title": "Select active LLM provider",
-      "description": "Switches the installation active LLM provider among OpenRouter, Anthropic, OpenAI, Google Gemini, local Ollama, and local llama.cpp using optimistic revision checking. Signed-in administrators only; never exposed over MCP.",
+      "description": "Switches the installation active LLM provider among OpenRouter, Anthropic, OpenAI, Google Gemini, local Ollama, local llama.cpp, and LiteLLM AI gateway using optimistic revision checking. Signed-in administrators only; never exposed over MCP.",
       "scope": "admin",
       "write": true,
       "account_only": true,
@@ -25731,7 +27133,7 @@
           "revision": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           }
         },
         "required": ["revision", "provider"],
@@ -25748,7 +27150,7 @@
           },
           "active_provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
           "key_present": { "type": "boolean" },
           "changed_at": { "type": "string", "format": "date-time" }
@@ -25760,7 +27162,7 @@
     {
       "name": "models.provider_test",
       "title": "Verify LLM provider credential readiness",
-      "description": "Verifies that the selected LLM provider credential decrypts cleanly (or is mounted as a valid host file), validates local endpoint SSRF rules, records status metadata, and schedules an immediate worker health probe when active. Signed-in administrators only; never exposed over MCP.",
+      "description": "Verifies that the selected LLM provider credential decrypts cleanly (or is mounted as a valid host file), validates local endpoint SSRF rules, records status metadata, and schedules an immediate worker health probe when active. For a gateway it always asks the worker for a check, which also lists the models. It answers not_tested when the gateway key is mounted or brokered for the worker, because this process can not read it, and names in detail a key that may not go to the gateway address. Signed-in administrators only; never exposed over MCP.",
       "scope": "admin",
       "write": true,
       "account_only": true,
@@ -25773,7 +27175,7 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           }
         },
         "required": ["provider"],
@@ -25785,25 +27187,58 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
           "ready": { "type": "boolean" },
-          "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+          "key_source": {
+            "type": "string",
+            "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+          },
           "zdr_enforced": { "type": "boolean" },
           "check": {
             "type": "string",
-            "enum": ["ok", "key_missing", "invalid_setting", "decrypt_failed"]
+            "enum": ["ok", "key_missing", "invalid_setting", "decrypt_failed", "not_tested"]
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "key_file_unreadable",
+                  "address_not_allowed",
+                  "address_private",
+                  "address_unresolved",
+                  "saved_key_elsewhere",
+                  "broker_settings_invalid",
+                  "broker_identity_unavailable",
+                  "broker_refused",
+                  "broker_unreachable",
+                  "broker_bad_answer",
+                  "broker_expiry_unusable",
+                  "broker_waiting"
+                ]
+              },
+              { "type": "null" }
+            ]
           },
           "checked_at": { "type": "string", "format": "date-time" }
         },
-        "required": ["provider", "ready", "key_source", "zdr_enforced", "check", "checked_at"],
+        "required": [
+          "provider",
+          "ready",
+          "key_source",
+          "zdr_enforced",
+          "check",
+          "detail",
+          "checked_at"
+        ],
         "additionalProperties": false
       }
     },
     {
       "name": "models.providers_list",
       "title": "List configured LLM providers",
-      "description": "Returns the active LLM provider and safe masked credential metadata, ZDR posture, endpoint configuration, and last health check for all six supported providers. Plaintext API keys are never returned.",
+      "description": "Returns the active LLM provider and safe masked credential metadata, ZDR posture, endpoint configuration, and last health check for all seven supported providers. Plaintext API keys are never returned.",
       "scope": "read",
       "write": false,
       "account_only": false,
@@ -25829,7 +27264,7 @@
           "enabled": { "type": "boolean" },
           "active_provider": {
             "type": "string",
-            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+            "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp", "litellm"]
           },
           "ui_key_available": { "type": "boolean" },
           "providers": {
@@ -25839,13 +27274,24 @@
               "properties": {
                 "provider": {
                   "type": "string",
-                  "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+                  "enum": [
+                    "openrouter",
+                    "anthropic",
+                    "openai",
+                    "gemini",
+                    "ollama",
+                    "llamacpp",
+                    "litellm"
+                  ]
                 },
                 "display_name": { "type": "string" },
                 "active": { "type": "boolean" },
                 "requires_api_key": { "type": "boolean" },
                 "key_present": { "type": "boolean" },
-                "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+                "key_source": {
+                  "type": "string",
+                  "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+                },
                 "key_masked": { "type": ["string", "null"] },
                 "key_updated_at": {
                   "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
@@ -25866,9 +27312,147 @@
                   ]
                 },
                 "zdr_enforced": { "type": "boolean" },
+                "bound_endpoint_url": {
+                  "anyOf": [
+                    {
+                      "readOnly": true,
+                      "type": "object",
+                      "properties": {
+                        "untrusted": { "type": "boolean", "const": true },
+                        "text": { "type": "string" }
+                      },
+                      "required": ["untrusted", "text"],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
                 "default_model": { "type": ["string", "null"] },
+                "metadata": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "wire_protocol": { "type": "string", "enum": ["openai", "anthropic"] },
+                        "reasoning_effort": {
+                          "type": "string",
+                          "enum": ["none", "default", "low", "medium", "high"]
+                        },
+                        "tags": {
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9:._-]{0,63}$" }
+                        },
+                        "send_session_id": { "type": "boolean" }
+                      },
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "environment": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "endpoint_url": {
+                          "anyOf": [
+                            {
+                              "readOnly": true,
+                              "type": "object",
+                              "properties": {
+                                "untrusted": { "type": "boolean", "const": true },
+                                "text": { "type": "string" }
+                              },
+                              "required": ["untrusted", "text"],
+                              "additionalProperties": false
+                            },
+                            { "type": "null" }
+                          ]
+                        },
+                        "endpoint_problem": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "enum": [
+                                "not_an_address",
+                                "blocked_address",
+                                "host_not_listed",
+                                "private_network",
+                                "plain_http",
+                                "plain_http_private"
+                              ]
+                            },
+                            { "type": "null" }
+                          ]
+                        },
+                        "default_model": { "type": ["string", "null"] },
+                        "default_model_invalid": { "type": "boolean" },
+                        "wire_protocol": {
+                          "anyOf": [
+                            { "type": "string", "enum": ["openai", "anthropic"] },
+                            { "type": "null" }
+                          ]
+                        },
+                        "reasoning_effort": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "enum": ["none", "default", "low", "medium", "high"]
+                            },
+                            { "type": "null" }
+                          ]
+                        },
+                        "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+                        "allow_private_network": { "type": "boolean" },
+                        "allow_insecure_private_http": { "type": "boolean" },
+                        "allow_remote_https": { "type": "boolean" },
+                        "broker": { "type": "string", "enum": ["off", "ready", "invalid"] }
+                      },
+                      "required": [
+                        "endpoint_url",
+                        "endpoint_problem",
+                        "default_model",
+                        "default_model_invalid",
+                        "wire_protocol",
+                        "reasoning_effort",
+                        "allowed_hosts",
+                        "allow_private_network",
+                        "allow_insecure_private_http",
+                        "allow_remote_https",
+                        "broker"
+                      ],
+                      "additionalProperties": false
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "external_key": { "type": "boolean" },
                 "last_check": { "type": ["string", "null"] },
-                "last_checked_at": { "type": ["string", "null"] }
+                "last_checked_at": { "type": ["string", "null"] },
+                "last_check_detail": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "key_file_unreadable",
+                        "address_not_allowed",
+                        "address_private",
+                        "address_unresolved",
+                        "saved_key_elsewhere",
+                        "broker_settings_invalid",
+                        "broker_identity_unavailable",
+                        "broker_refused",
+                        "broker_unreachable",
+                        "broker_bad_answer",
+                        "broker_expiry_unusable",
+                        "broker_waiting"
+                      ]
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "check_requested_at": { "type": ["string", "null"] }
               },
               "required": [
                 "provider",
@@ -25881,9 +27465,15 @@
                 "key_updated_at",
                 "endpoint_url",
                 "zdr_enforced",
+                "bound_endpoint_url",
                 "default_model",
+                "metadata",
+                "environment",
+                "external_key",
                 "last_check",
-                "last_checked_at"
+                "last_checked_at",
+                "last_check_detail",
+                "check_requested_at"
               ],
               "additionalProperties": false
             }
@@ -25932,7 +27522,15 @@
               "properties": {
                 "provider": {
                   "type": "string",
-                  "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+                  "enum": [
+                    "openrouter",
+                    "anthropic",
+                    "openai",
+                    "gemini",
+                    "ollama",
+                    "llamacpp",
+                    "litellm"
+                  ]
                 },
                 "model": { "type": "string", "minLength": 1, "maxLength": 200 },
                 "total_calls": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
@@ -26072,7 +27670,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26100,7 +27698,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26128,7 +27726,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26156,7 +27754,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26184,7 +27782,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26271,7 +27869,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26299,7 +27897,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26327,7 +27925,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26355,7 +27953,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26383,7 +27981,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26449,7 +28047,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26477,7 +28075,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26505,7 +28103,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26533,7 +28131,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26561,7 +28159,7 @@
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}[/][a-z0-9][a-z0-9._-]{0,126}$"
                     }
                   },
                   "cost_tier": { "type": "string", "enum": ["low", "medium", "high"] },
@@ -26640,7 +28238,10 @@
           "as_of": { "type": "string", "format": "date-time" },
           "enabled": { "type": "boolean" },
           "key_present": { "type": "boolean" },
-          "key_source": { "type": "string", "enum": ["secret_file", "ui_encrypted", "none"] },
+          "key_source": {
+            "type": "string",
+            "enum": ["secret_file", "ui_encrypted", "oidc_broker", "none"]
+          },
           "key_masked": { "type": ["string", "null"] },
           "key_updated_at": {
             "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
@@ -26769,7 +28370,15 @@
                 },
                 "provider": {
                   "type": "string",
-                  "enum": ["openrouter", "anthropic", "openai", "gemini", "ollama", "llamacpp"]
+                  "enum": [
+                    "openrouter",
+                    "anthropic",
+                    "openai",
+                    "gemini",
+                    "ollama",
+                    "llamacpp",
+                    "litellm"
+                  ]
                 },
                 "profile": {
                   "type": "string",
@@ -38374,6 +39983,7 @@
                 "type": "string",
                 "enum": [
                   "switched_off",
+                  "zdr_not_enforced",
                   "key_missing",
                   "profile_held",
                   "budget_exceeded",
@@ -39313,6 +40923,7 @@
                 "type": "string",
                 "enum": [
                   "switched_off",
+                  "zdr_not_enforced",
                   "key_missing",
                   "profile_held",
                   "budget_exceeded",
@@ -40253,6 +41864,7 @@
                       "type": "string",
                       "enum": [
                         "switched_off",
+                        "zdr_not_enforced",
                         "key_missing",
                         "profile_held",
                         "budget_exceeded",
@@ -46543,7 +48155,7 @@
     {
       "name": "workflow.due_get",
       "title": "Read deadlines",
-      "description": "Returns current days to resolution, the independent review policy, and clock_policy explaining how work queue deadlines (including the 7-day due=week window) relate to compliance framework remediation SLAs (including the escalate_at_pct / critical_at_risk_after_hours threshold). Informational work has no default deadline.",
+      "description": "Returns current days to resolution, the independent review policy, and clock_policy explaining how work queue deadlines (including the 7-day due=week window) relate to compliance framework remediation SLAs (including the escalate_at_pct / critical_at_risk_after_hours threshold). Informational work has no default deadline. Independent review needs active_administrators to be at least 2.",
       "scope": "read",
       "write": false,
       "account_only": false,
@@ -46703,7 +48315,8 @@
               "explanation"
             ],
             "additionalProperties": false
-          }
+          },
+          "active_administrators": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
         },
         "required": [
           "revision",
@@ -46712,7 +48325,8 @@
           "medium",
           "high",
           "critical",
-          "clock_policy"
+          "clock_policy",
+          "active_administrators"
         ],
         "additionalProperties": false
       }
