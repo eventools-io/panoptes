@@ -51,7 +51,7 @@ import { remediationBriefCapabilities } from './remediation-brief.js';
 import { scannersV2Capabilities } from './scanners-v2.js';
 import { alertSinksCapabilities } from './alert-sinks.js';
 import { oidcConfigCapabilities } from './oidc-config.js';
-import { modelsMultiCapabilities } from './models-multi.js';
+import { modelsGatewayCapabilities, modelsMultiCapabilities } from './models-multi.js';
 import { modelScorecardCapabilities } from './model-scorecard.js';
 import { complianceV2Capabilities } from './compliance-v2.js';
 import { ctemThreatCapabilities } from './ctem-threat.js';
@@ -60,6 +60,11 @@ import { vexCapabilities } from './vex-import.js';
 import { triageMemoryCapabilities } from './triage-memory.js';
 import { ciGateCapabilities } from './ci-gate.js';
 import { architectureCapabilities } from './arch-diff.js';
+import { licensePolicyCapabilities } from './license-policies.js';
+import { inventoryClassificationRulePreview } from './classification-preview.js';
+import { fleetInventoryCapabilities } from './fleet-inventory.js';
+import { exploitabilityCapabilities } from './exploitability.js';
+import { advisoryCapabilities } from './advisories.js';
 import * as accounts from './accounts.js';
 import * as audit from './audit.js';
 import * as cases from './cases.js';
@@ -132,6 +137,7 @@ export * from './posture.js';
 export * from './chokepoints.js';
 export * from './pulls.js';
 export * from './sbom.js';
+export * from './license-policies.js';
 export * from './repos.js';
 export * from './repo-scope.js';
 export * from './repos-retirement.js';
@@ -162,6 +168,27 @@ export * from './vex-import.js';
 export * from './triage-memory.js';
 export * from './ci-gate.js';
 export * from './arch-diff.js';
+export * from './license-policies.js';
+export * from './fleet-inventory.js';
+export * from './fleet-admin.js';
+export * from './classification-preview.js';
+export * from './fleet-ingest.js';
+export {
+  RETIRED,
+  RETIRED_AT,
+  type Classifier,
+  cloudAccountLock,
+  inventorySettings,
+  loadClassifier,
+} from './fleet-shared.js';
+export * from './exploitability.js';
+export {
+  claimDueReview,
+  failReview,
+  noteEvidenceChanges,
+  noteInventoryChanges,
+} from './exploitability-state.js';
+export * from './advisories.js';
 export { INVOKE_TIMEOUT_MS, UNKNOWN_CAPABILITY, isAbandonedCall } from './invoke.js';
 export const registry: readonly Capability<unknown, unknown>[] = Object.freeze([
   health.healthGet,
@@ -242,6 +269,7 @@ export const registry: readonly Capability<unknown, unknown>[] = Object.freeze([
   ...alertSinksCapabilities,
   ...oidcConfigCapabilities,
   ...modelsMultiCapabilities,
+  ...modelsGatewayCapabilities,
   ...modelScorecardCapabilities,
   ...complianceV2Capabilities,
   ...ctemThreatCapabilities,
@@ -250,6 +278,11 @@ export const registry: readonly Capability<unknown, unknown>[] = Object.freeze([
   ...triageMemoryCapabilities,
   ...ciGateCapabilities,
   ...architectureCapabilities,
+  ...licensePolicyCapabilities,
+  ...fleetInventoryCapabilities,
+  inventoryClassificationRulePreview,
+  ...exploitabilityCapabilities,
+  ...advisoryCapabilities,
   inventorySearch,
   sbomExport,
   ...searchCapabilities,
