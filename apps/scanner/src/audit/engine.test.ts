@@ -1531,6 +1531,12 @@ describe('deep audit scanner engine', () => {
         });
         expect(double.calls).toHaveLength(0);
 
+        // One that turned out not to fit the cap holds nothing while it finishes.
+        await owner`
+          update deep_audit_units set status = 'skipped_budget' where run_id = ${other}::uuid`;
+        answer(0.02);
+        expect(await review(await addRun())).toMatchObject({ state: 'done', model_calls: 1 });
+
         // One still checking its commit does not, and neither do other months or manual audits.
         await owner`update deep_audit_units set status = 'planned' where run_id = ${other}::uuid`;
         await addRun({ state: 'done', spent: CAP, created: new Date('2026-11-30T23:59:00Z') });
@@ -1576,6 +1582,18 @@ describe('deep audit scanner engine', () => {
         const [row] = await owner`
           select budget_micros, spent_micros from deep_audit_runs where id = ${run}::uuid`;
         expect(row).toEqual({ budget_micros: 700_000, spent_micros: 690_000 });
+      }));
+
+    it('records the budget of the attempt that spends, not of an earlier one', () =>
+      withScannerTestDb(async (scanner, owner) => {
+        const { addRun, review, answer } = await setup(owner, scanner);
+        const run = await addRun();
+        await owner`update deep_audit_runs set budget_micros = 1000 where id = ${run}::uuid`;
+        answer(0.02);
+        expect(await review(run)).toMatchObject({ state: 'done' });
+        const [row] = await owner`
+          select budget_micros from deep_audit_runs where id = ${run}::uuid`;
+        expect(row).toEqual({ budget_micros: CAP });
       }));
 
     it('waits for a run that is claiming its share before it counts what is left', () =>

@@ -722,6 +722,20 @@ describe('ci_gate capabilities', () => {
         expect(await request({ diff_hash: HASH_1 })).toMatchObject({ action: 'queued' });
       }));
 
+    it('audits a commit again when the branch is moved back to it', () =>
+      withRuntimeTestDb(async (db) => {
+        const request = await openGate(db);
+        const first = await request({ head_sha: HEAD_1, diff_hash: HASH_1 });
+        await request({ head_sha: HEAD_2, diff_hash: HASH_2 });
+        // The scanner found the second commit when it came to review the first, and stopped.
+        await finish(db, first.run_id, HEAD_2);
+        await db`update deep_audit_runs set state = 'failed' where id = ${first.run_id}::uuid`;
+
+        const again = await request({ head_sha: HEAD_1, diff_hash: HASH_1 });
+        expect(again).toMatchObject({ action: 'queued', verdict: 'pending' });
+        expect(again.run_id).not.toBe(first.run_id);
+      }));
+
     it('does not serve a cached verdict of a review against another base branch', () =>
       withRuntimeTestDb(async (db) => {
         const request = await openGate(db);

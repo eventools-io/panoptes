@@ -1456,7 +1456,7 @@ export function auditDiffReview(config: DeepAuditConfig): JobHandler {
         await tx`
           update deep_audit_units set status = ${fits ? 'reviewing' : 'skipped_budget'}
           where run_id = ${claimant} and unit_id = 'diff'`;
-        if (fits && budget < payload.budget_micros) {
+        if (fits) {
           await tx`update deep_audit_runs set budget_micros = ${budget} where id = ${claimant}`;
         }
         return fits ? budget : null;

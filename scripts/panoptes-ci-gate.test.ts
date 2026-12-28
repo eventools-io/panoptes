@@ -921,7 +921,11 @@ describe('verdicts of another commit', () => {
 });
 
 describe('action-finalize with a gate summary it cannot read', () => {
-  async function finalize(summary: string | null, extra: string[] = []) {
+  async function finalize(
+    summary: string | null,
+    extra: string[] = [],
+    env: Record<string, string> = {}
+  ) {
     const dir = makeTempDir('panoptes-summary-');
     const summaryPath = join(dir, 'summary.json');
     const sarifPath = join(dir, 'results.sarif');
@@ -942,7 +946,7 @@ describe('action-finalize with a gate summary it cannot read', () => {
         commentPath,
         ...extra,
       ],
-      { env: {}, stdout: captureStream(), stderr: captureStream() }
+      { env, stdout: captureStream(), stderr: captureStream() }
     );
     expect(exit).toBe(0);
     return {
@@ -982,6 +986,25 @@ describe('action-finalize with a gate summary it cannot read', () => {
     );
     const { result } = await finalize(null, ['--remote-policy-json', policyPath]);
     expect(result).toMatchObject({ gateResult: 'fail', acceptedExceptionCount: 0 });
+  });
+
+  it('does not report the missing summary to the desk as a risk in the code', async () => {
+    const risks: unknown[] = [];
+    const server = await startMockPanoptesServer((req) => {
+      risks.push(req.body.has_risk_signal);
+      return { status: 200, body: { result: { action: 'skipped', reason: 'no_risk_signal' } } };
+    });
+    const { result } = await finalize(
+      null,
+      [
+        ...['--panoptes-url', server.url, '--repo', 'northwind/api', '--branch', 'feat/report'],
+        ...['--base-branch', 'main', '--event-name', 'pull_request', '--is-same-repo-pr', 'true'],
+      ],
+      { PANOPTES_TOKEN: SYNTHETIC_TOKEN }
+    );
+    // A risk_triggered policy would otherwise pay for a model audit on this alone.
+    expect(risks).toEqual([false]);
+    expect(result).toMatchObject({ gateResult: 'fail', blockingCount: 1 });
   });
 
   it('passes a clean run whose summary it can read', async () => {

@@ -8507,7 +8507,7 @@
     },
     "/api/v1/capabilities/ci_gate.audit_status": {
       "post": {
-        "description": "Polls the status, reviewed commit, spend, findings, and confirmed-only blocking verdict of a budgeted deep security audit run. Callable with a run-scoped CI token or signed-in session.\n\nScope: run. Read-only operation. Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"ci_gate_audit_status\".",
+        "description": "Polls the status, recorded commit, spend, findings, and confirmed-only blocking verdict of a budgeted deep security audit run. Callable with a run-scoped CI token or signed-in session.\n\nScope: run. Read-only operation. Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"ci_gate_audit_status\".",
         "operationId": "ci_gate.audit_status",
         "requestBody": {
           "content": {
@@ -8549,7 +8549,7 @@
                           "type": "integer"
                         },
                         "commit": {
-                          "description": "The commit under review: the requested one until the scanner records its checkout.",
+                          "description": "The commit recorded for this run: the requested one until the scanner records its checkout. A failed run may not have reviewed it.",
                           "type": ["string", "null"]
                         },
                         "confirmed_count": {

@@ -2367,8 +2367,10 @@ async function runActionFinalize(opts, deps = {}) {
     }
 
     const deterministicSummary = extractDeterministicSummary(adjusted.findings, 40);
+    // An unreadable summary already fails the gate, but it says nothing about the code, so it must not
+    // make a risk_triggered policy send the diff to a model.
     const hasRiskSignal = detectRiskSignal({
-      findings: adjusted.findings,
+      findings: adjusted.findings.filter((finding) => finding !== UNREADABLE_SUMMARY_FINDING),
       attackDelta: summary.attackDelta ?? null,
     });
 

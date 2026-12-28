@@ -6271,7 +6271,7 @@
     {
       "name": "ci_gate.audit_status",
       "title": "Get CI PR security audit status",
-      "description": "Polls the status, reviewed commit, spend, findings, and confirmed-only blocking verdict of a budgeted deep security audit run. Callable with a run-scoped CI token or signed-in session.",
+      "description": "Polls the status, recorded commit, spend, findings, and confirmed-only blocking verdict of a budgeted deep security audit run. Callable with a run-scoped CI token or signed-in session.",
       "scope": "run",
       "write": false,
       "account_only": false,
@@ -6303,7 +6303,7 @@
           "repo": { "type": "string" },
           "branch": { "type": "string" },
           "commit": {
-            "description": "The commit under review: the requested one until the scanner records its checkout.",
+            "description": "The commit recorded for this run: the requested one until the scanner records its checkout. A failed run may not have reviewed it.",
             "type": ["string", "null"]
           },
           "pr_number": {

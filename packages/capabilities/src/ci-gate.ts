@@ -113,7 +113,9 @@ const auditStatusOutputSchema = z.object({
   commit: z
     .string()
     .nullable()
-    .describe('The commit under review: the requested one until the scanner records its checkout.'),
+    .describe(
+      'The commit recorded for this run: the requested one until the scanner records its checkout. A failed run may not have reviewed it.'
+    ),
   pr_number: z.int().min(1).nullable(),
   state: z.enum(DEEP_AUDIT_RUN_STATES),
   trigger_source: z.enum(DEEP_AUDIT_TRIGGER_SOURCES),
@@ -322,7 +324,7 @@ export async function ciAuditBudgetLeft(
         case
           when other.state = 'running' and exists (
             select from deep_audit_units unit
-            where unit.run_id = other.id and unit.status <> 'planned'
+            where unit.run_id = other.id and unit.status not in ('planned', 'skipped_budget')
           ) then greatest(other.spent_micros, other.budget_micros)
           else other.spent_micros
         end
@@ -1181,7 +1183,7 @@ export const ciGateAuditStatus = defineCapability({
   name: 'ci_gate.audit_status',
   title: 'Get CI PR security audit status',
   description:
-    'Polls the status, reviewed commit, spend, findings, and confirmed-only blocking verdict of a budgeted deep security audit run. Callable with a run-scoped CI token or signed-in session.',
+    'Polls the status, recorded commit, spend, findings, and confirmed-only blocking verdict of a budgeted deep security audit run. Callable with a run-scoped CI token or signed-in session.',
   scope: 'run',
   write: false,
   repeatableRead: true,
