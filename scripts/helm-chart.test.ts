@@ -20,6 +20,7 @@ const EXPECTED_TEMPLATES = [
   'deployment-api.yaml',
   'deployment-scanner.yaml',
   'deployment-worker.yaml',
+  'edr-daemonset.yaml',
   'hpa.yaml',
   'httproute.yaml',
   'ingress.yaml',
@@ -40,6 +41,8 @@ const EXPECTED_K8S_EXAMPLES = [
   'cnpg-authentik-traefik-values.yaml',
   'flux-helmrelease.yaml',
 ];
+
+const EXPECTED_CHART_EXAMPLES = ['falco-panoptes-webhook.yaml', 'tetragon-tracingpolicy.yaml'];
 
 const WORKLOAD_TEMPLATES = [
   'deployment-api.yaml',
@@ -106,6 +109,7 @@ describe('Panoptes Kubernetes Helm chart', () => {
     expect(existsSync(join(chartDir, 'values.schema.json'))).toBe(true);
     expect(readdirSync(join(chartDir, 'templates')).sort()).toEqual(EXPECTED_TEMPLATES);
     expect(readdirSync(join(chartDir, 'templates/tests')).sort()).toEqual(EXPECTED_TEST_TEMPLATES);
+    expect(readdirSync(join(chartDir, 'examples')).sort()).toEqual(EXPECTED_CHART_EXAMPLES);
     expect(readdirSync(examplesK8sDir).sort()).toEqual(EXPECTED_K8S_EXAMPLES);
   });
 
@@ -134,6 +138,37 @@ describe('Panoptes Kubernetes Helm chart', () => {
                 properties: z.object({
                   preset: z.object({
                     enum: z.array(z.string()),
+                  }),
+                }),
+              }),
+            }),
+          }),
+          edr: z.object({
+            properties: z.object({
+              dedupWindowMs: z.object({
+                type: z.literal('integer'),
+                minimum: z.literal(0),
+                maximum: z.literal(60000),
+              }),
+              maxBatchEvents: z.object({
+                type: z.literal('integer'),
+                minimum: z.literal(1),
+                maximum: z.literal(5000),
+              }),
+              prometheusAnnotations: z.object({
+                type: z.literal('boolean'),
+              }),
+              securityContext: z.object({
+                additionalProperties: z.literal(false),
+                properties: z.object({
+                  allowPrivilegeEscalation: z.object({ const: z.literal(false) }),
+                  readOnlyRootFilesystem: z.object({ const: z.literal(true) }),
+                  privileged: z.object({ const: z.literal(false) }),
+                  seccompProfile: z.object({
+                    additionalProperties: z.literal(false),
+                    properties: z.object({
+                      type: z.object({ const: z.literal('RuntimeDefault') }),
+                    }),
                   }),
                 }),
               }),
@@ -264,6 +299,24 @@ describe('Panoptes Kubernetes Helm chart', () => {
         resources: z.object({
           requests: z.object({ cpu: z.string().min(1), memory: z.string().min(1) }),
           limits: z.object({ cpu: z.string().min(1), memory: z.string().min(1) }),
+        }),
+      }),
+      edr: z.object({
+        enabled: z.literal(false),
+        mode: z.literal('ebpf'),
+        image: z.object({
+          repository: z.literal('ghcr.io/eventools-io/panoptes/edr-sensor'),
+          tag: z.literal(''),
+        }),
+        tokenExistingSecret: z.literal(''),
+        dedupWindowMs: z.literal(2000),
+        maxBatchEvents: z.literal(2000),
+        prometheusAnnotations: z.literal(false),
+        securityContext: z.object({
+          allowPrivilegeEscalation: z.literal(false),
+          readOnlyRootFilesystem: z.literal(true),
+          privileged: z.literal(false),
+          seccompProfile: z.object({ type: z.literal('RuntimeDefault') }),
         }),
       }),
       migrate: z.object({
@@ -509,7 +562,16 @@ describe('Panoptes Kubernetes Helm chart', () => {
         label: `examples/kubernetes/${rel}`,
         content: readRepo(`examples/kubernetes/${rel}`),
       })),
+      {
+        label: 'compose.edr.yaml',
+        content: readRepo('compose.edr.yaml'),
+      },
     ];
+    for (const exampleName of EXPECTED_CHART_EXAMPLES) {
+      expect(filesToAudit.some((f) => f.label === `charts/panoptes/examples/${exampleName}`)).toBe(
+        true
+      );
+    }
     for (const { label, content } of filesToAudit) {
       const lower = content.toLowerCase();
       // Pure ASCII check (all code points <= 0x7f).
@@ -526,6 +588,181 @@ describe('Panoptes Kubernetes Helm chart', () => {
         expect(content, `${label} matched forbidden pattern ${pattern}`).not.toMatch(pattern);
       }
     }
+  });
+
+  it('hardens compose.edr.yaml and ships strictly read-only Tetragon and secret-backed Falco companion examples', () => {
+    // 1. Hardened Docker Compose EDR overlay
+    const composeEdrRaw = readRepo('compose.edr.yaml');
+    expect(composeEdrRaw).not.toContain('SYS_ADMIN');
+    expect(composeEdrRaw).not.toMatch(/privileged:\s*true/);
+    const composeEdr = z
+      .object({
+        services: z.object({
+          'edr-sensor': z.object({
+            read_only: z.literal(true),
+            privileged: z.literal(false),
+            cap_drop: z.tuple([z.literal('ALL')]),
+            cap_add: z.tuple([z.literal('BPF'), z.literal('PERFMON')]),
+            security_opt: z.array(z.string()),
+            environment: z.record(z.string(), z.string()),
+            volumes: z.array(z.string()).min(2),
+          }),
+        }),
+      })
+      .parse(parse(composeEdrRaw));
+
+    const sensor = composeEdr.services['edr-sensor'];
+    expect(sensor.security_opt).toContain('no-new-privileges:true');
+    expect(sensor.environment.PANOPTES_EDR_DEDUP_WINDOW_MS).toBe(
+      '${PANOPTES_EDR_DEDUP_WINDOW_MS:-2000}'
+    );
+    expect(sensor.environment.PANOPTES_EDR_MAX_BATCH_EVENTS).toBe(
+      '${PANOPTES_EDR_MAX_BATCH_EVENTS:-2000}'
+    );
+    expect(sensor.environment.PANOPTES_EDR_TOKEN_FILE).toBe('/run/secrets/edr_token');
+    expect(sensor.environment.PANOPTES_EDR_TOKEN).toBeUndefined();
+    for (const vol of sensor.volumes) {
+      expect(vol, `compose.edr.yaml host volume must be read-only: ${vol}`).toMatch(/:ro$/);
+    }
+
+    // 2. MIT-licensed, strictly read-only Cilium Tetragon TracingPolicy example
+    const tetragonRaw = readChart('examples/tetragon-tracingpolicy.yaml');
+    expect(tetragonRaw).toContain('SPDX-License-Identifier: MIT');
+    expect(tetragonRaw).not.toMatch(/\b(Sigkill|Override|NotifyEnforcer)\b/i);
+
+    const tetragonPolicy = z
+      .object({
+        apiVersion: z.literal('cilium.io/v1alpha1'),
+        kind: z.literal('TracingPolicy'),
+        metadata: z.object({
+          name: z.string().min(1),
+        }),
+        spec: z.object({
+          kprobes: z
+            .array(
+              z.object({
+                call: z.string().min(1),
+                syscall: z.boolean(),
+                args: z.array(z.object({ index: z.number().int().min(0), type: z.string() })),
+                selectors: z
+                  .array(
+                    z.object({
+                      matchArgs: z
+                        .array(
+                          z.object({
+                            index: z.number().int().min(0),
+                            operator: z.string(),
+                            values: z.array(z.string()).min(1),
+                          })
+                        )
+                        .optional(),
+                      matchActions: z
+                        .array(
+                          z.object({
+                            action: z.literal('Post'),
+                          })
+                        )
+                        .min(1),
+                    })
+                  )
+                  .min(1),
+              })
+            )
+            .min(6),
+        }),
+      })
+      .parse(parse(tetragonRaw));
+
+    const calls = new Set(tetragonPolicy.spec.kprobes.map((kp) => kp.call));
+    for (const requiredCall of [
+      'sys_execve',
+      'security_file_open',
+      'sys_bpf',
+      'sys_io_uring_setup',
+      'sys_userfaultfd',
+      'sys_ptrace',
+    ]) {
+      expect(calls.has(requiredCall), `missing kprobe ${requiredCall}`).toBe(true);
+    }
+
+    const fileProbe = tetragonPolicy.spec.kprobes.find((kp) => kp.call === 'security_file_open')!;
+    const watchedPaths = fileProbe.selectors.flatMap((s) =>
+      (s.matchArgs ?? []).flatMap((a) => a.values)
+    );
+    expect(watchedPaths).toContain('/etc/shadow');
+    expect(watchedPaths).toContain('/var/run/secrets/kubernetes.io/serviceaccount');
+
+    const bpfProbe = tetragonPolicy.spec.kprobes.find((kp) => kp.call === 'sys_bpf')!;
+    const bpfCmds = bpfProbe.selectors.flatMap((s) => (s.matchArgs ?? []).flatMap((a) => a.values));
+    expect(bpfCmds).toContain('5');
+    expect(stringify(tetragonPolicy)).not.toMatch(/\b(Sigkill|Override|Signal|NotifyEnforcer)\b/i);
+
+    // 3. Falco + Falcosidekick webhook values example with K8s Secret Bearer token
+    const falcoRaw = readChart('examples/falco-panoptes-webhook.yaml');
+    expect(falcoRaw).toContain('SPDX-License-Identifier: MIT');
+    expect(falcoRaw).toContain('/v1/edr/ingest');
+    expect(falcoRaw).toContain('.svc.cluster.local');
+    expect(falcoRaw).not.toMatch(/Bearer\s+[A-Za-z0-9._-]{16,}/);
+
+    const falcoValues = z
+      .object({
+        driver: z.object({ kind: z.literal('modern_ebpf') }),
+        falco: z.object({
+          json_output: z.literal(true),
+          json_include_output_property: z.literal(true),
+        }),
+        falcosidekick: z.object({
+          enabled: z.literal(true),
+          podSecurityContext: z.object({
+            runAsNonRoot: z.literal(true),
+            seccompProfile: z.object({ type: z.literal('RuntimeDefault') }),
+          }),
+          securityContext: z.object({
+            allowPrivilegeEscalation: z.literal(false),
+            readOnlyRootFilesystem: z.literal(true),
+            privileged: z.literal(false),
+            capabilities: z.object({ drop: z.tuple([z.literal('ALL')]) }),
+          }),
+          config: z.object({
+            webhook: z.object({
+              address: z.string().regex(/^https:\/\/.*\/v1\/edr\/ingest/),
+              method: z.literal('POST'),
+              checkcert: z.literal(true),
+              customheaders: z.never().optional(),
+            }),
+          }),
+          extraEnv: z
+            .array(
+              z.object({
+                name: z.string().min(1),
+                value: z.string().optional(),
+                valueFrom: z
+                  .object({
+                    secretKeyRef: z.object({
+                      name: z.string().min(1),
+                      key: z.string().min(1),
+                    }),
+                  })
+                  .optional(),
+              })
+            )
+            .min(2),
+        }),
+      })
+      .parse(parse(falcoRaw));
+
+    const tokenEnv = falcoValues.falcosidekick.extraEnv.find(
+      (e) => e.name === 'PANOPTES_EDR_TOKEN'
+    );
+    expect(tokenEnv?.value).toBeUndefined();
+    expect(tokenEnv?.valueFrom?.secretKeyRef).toEqual({
+      name: 'panoptes-edr-token',
+      key: 'token',
+    });
+    const headerEnv = falcoValues.falcosidekick.extraEnv.find(
+      (e) => e.name === 'WEBHOOK_CUSTOMHEADERS'
+    );
+    expect(headerEnv?.value).toBe('Authorization:Bearer $(PANOPTES_EDR_TOKEN)');
   });
 
   it('passes helm lint and helm template security inspection across external DB, built-in PG, NetworkPolicy, and validation guards', () => {
@@ -630,12 +867,14 @@ describe('Panoptes Kubernetes Helm chart', () => {
     expect(migrateJob.spec.template.spec.serviceAccountName).toBe('panoptes-migrate');
     expect(migrateJob.spec.template.spec.containers[0]?.image).toBe(expectedDeskImage);
 
-    // Verify CoreDNS port 5353 (UDP + TCP) alongside 53 in dns-and-db policy.
+    // Verify CoreDNS port 5353 (UDP + TCP) alongside 53 in dns-egress policy,
+    // and verify DB egress is split into db-egress restricted to api/worker/scanner/migrate (never edr).
     const dnsPolicy = docs.find(
       (doc) =>
         doc.kind === 'NetworkPolicy' &&
-        String((doc.metadata as { name?: string })?.name).endsWith('-dns-and-db')
+        String((doc.metadata as { name?: string })?.name).endsWith('-dns-egress')
     ) as { spec: { egress: Array<{ ports: Array<{ protocol: string; port: number }> }> } };
+    expect(dnsPolicy).toBeDefined();
     expect(dnsPolicy.spec.egress[0]?.ports).toEqual(
       expect.arrayContaining([
         { protocol: 'UDP', port: 53 },
@@ -644,6 +883,33 @@ describe('Panoptes Kubernetes Helm chart', () => {
         { protocol: 'TCP', port: 5353 },
       ])
     );
+    expect(dnsPolicy.spec.egress.some((rule) => rule.ports?.some((p) => p.port === 5432))).toBe(
+      false
+    );
+
+    const dbEgressPolicy = docs.find(
+      (doc) =>
+        doc.kind === 'NetworkPolicy' &&
+        String((doc.metadata as { name?: string })?.name).endsWith('-db-egress')
+    ) as {
+      spec: {
+        podSelector: {
+          matchExpressions?: Array<{ key: string; operator: string; values: string[] }>;
+        };
+        egress: Array<{ ports: Array<{ protocol: string; port: number }> }>;
+      };
+    };
+    expect(dbEgressPolicy).toBeDefined();
+    expect(dbEgressPolicy.spec.podSelector.matchExpressions).toEqual([
+      {
+        key: 'app.kubernetes.io/component',
+        operator: 'In',
+        values: ['api', 'worker', 'scanner', 'migrate'],
+      },
+    ]);
+    expect(
+      dbEgressPolicy.spec.egress.some((rule) => rule.ports?.some((p) => p.port === 5432))
+    ).toBe(true);
 
     // Verify ingressControllerNamespaceSelector keeps same-namespace pods allowed alongside ingress controller.
     const apiIngressPolicy = docs.find(
@@ -1424,7 +1690,7 @@ describe('Panoptes Kubernetes Helm chart', () => {
     const existingCnpgNetpol = existingCnpgDocs.find(
       (d) =>
         d.kind === 'NetworkPolicy' &&
-        String((d.metadata as { name?: string })?.name).endsWith('-dns-and-db')
+        String((d.metadata as { name?: string })?.name).endsWith('-db-egress')
     ) as {
       spec: {
         egress: Array<{
@@ -1479,7 +1745,7 @@ describe('Panoptes Kubernetes Helm chart', () => {
     const managedCnpgNetpol = managedCnpgDocs.find(
       (d) =>
         d.kind === 'NetworkPolicy' &&
-        String((d.metadata as { name?: string })?.name).endsWith('-dns-and-db')
+        String((d.metadata as { name?: string })?.name).endsWith('-db-egress')
     ) as typeof existingCnpgNetpol;
     expect(
       managedCnpgNetpol.spec.egress.find((e) => e.ports.some((p) => p.port === 5432))?.to
@@ -1851,5 +2117,341 @@ describe('Panoptes Kubernetes Helm chart', () => {
         backendRefs: [{ name: 'panoptes', port: 80 }],
       },
     ]);
+
+    // 14. Strictly opt-in eBPF Kernel EDR DaemonSet (edr.enabled: false by default).
+    expect(defaultDocs.find((d) => d.kind === 'DaemonSet')).toBeUndefined();
+    expect(
+      defaultDocs.find(
+        (d) =>
+          d.kind === 'NetworkPolicy' &&
+          String((d.metadata as { name?: string })?.name).endsWith('-edr-egress')
+      )
+    ).toBeUndefined();
+
+    // Fail-fast guard requires edr.tokenExistingSecret when edr.enabled=true.
+    const edrMissingSecret = spawnSync(
+      'helm',
+      ['template', 'panoptes', chartDir, '--set', 'edr.enabled=true'],
+      { encoding: 'utf8', timeout: 20_000 }
+    );
+    expect(edrMissingSecret.status).not.toBe(0);
+    expect(edrMissingSecret.stderr).toContain('edr.tokenExistingSecret');
+
+    // Schema rejects unsupported edr.mode values.
+    const edrBadMode = spawnSync(
+      'helm',
+      [
+        'template',
+        'panoptes',
+        chartDir,
+        '--set',
+        'edr.enabled=true',
+        '--set',
+        'edr.tokenExistingSecret=panoptes-edr-token',
+        '--set',
+        'edr.mode=invalid-mode',
+      ],
+      { encoding: 'utf8', timeout: 20_000 }
+    );
+    expect(edrBadMode.status).not.toBe(0);
+
+    // Native eBPF DaemonSet renders with minimal CAP_BPF + CAP_PERFMON, drop ALL, readOnlyRootFilesystem,
+    // privileged: false, mode 0440 secret, read-only BTF/tracing mounts, and scoped -edr-egress NetworkPolicy.
+    const edrEbpfArgs = [
+      '--set',
+      'edr.enabled=true',
+      '--set',
+      'edr.tokenExistingSecret=panoptes-edr-token',
+    ];
+    const edrEbpfLint = execFileSync('helm', ['lint', chartDir, ...edrEbpfArgs], {
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    expect(edrEbpfLint).toContain('0 chart(s) failed');
+    const edrEbpfDocs = renderHelm(edrEbpfArgs);
+    const edrDs = edrEbpfDocs.find((d) => d.kind === 'DaemonSet') as {
+      metadata: { name: string };
+      spec: {
+        template: {
+          metadata: {
+            annotations?: Record<string, string>;
+          };
+          spec: {
+            automountServiceAccountToken: boolean;
+            hostNetwork: boolean;
+            hostIPC: boolean;
+            hostPID: boolean;
+            securityContext: {
+              seccompProfile: { type: string };
+            };
+            volumes: Array<{
+              name: string;
+              secret?: { secretName: string; defaultMode: number };
+              hostPath?: { path: string };
+            }>;
+            containers: Array<{
+              image: string;
+              env: Array<{ name: string; value?: string }>;
+              securityContext: {
+                allowPrivilegeEscalation: boolean;
+                readOnlyRootFilesystem: boolean;
+                privileged: boolean;
+                capabilities: { drop: string[]; add?: string[] };
+                seccompProfile: { type: string };
+              };
+              volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }>;
+            }>;
+          };
+        };
+      };
+    };
+    expect(edrDs).toBeDefined();
+    expect(edrDs.metadata.name).toBe('panoptes-edr');
+    expect(edrDs.spec.template.metadata.annotations).toBeUndefined();
+    expect(edrDs.spec.template.spec.automountServiceAccountToken).toBe(false);
+    expect(edrDs.spec.template.spec.hostNetwork).toBe(false);
+    expect(edrDs.spec.template.spec.hostIPC).toBe(false);
+    expect(edrDs.spec.template.spec.hostPID).toBe(true);
+    expect(edrDs.spec.template.spec.securityContext.seccompProfile.type).toBe('RuntimeDefault');
+    const edrContainer = edrDs.spec.template.spec.containers[0]!;
+    expect(edrContainer.image).toBe(
+      `ghcr.io/eventools-io/panoptes/edr-sensor:v${chartMeta.appVersion}`
+    );
+    expect(edrContainer.securityContext.allowPrivilegeEscalation).toBe(false);
+    expect(edrContainer.securityContext.readOnlyRootFilesystem).toBe(true);
+    expect(edrContainer.securityContext.privileged).toBe(false);
+    expect(edrContainer.securityContext.capabilities.drop).toEqual(['ALL']);
+    expect(edrContainer.securityContext.capabilities.add).toEqual(['BPF', 'PERFMON']);
+    expect(edrContainer.securityContext.seccompProfile.type).toBe('RuntimeDefault');
+    const edrDsSerialized = stringify(edrDs);
+    expect(edrDsSerialized).not.toContain('SYS_ADMIN');
+    expect(edrDsSerialized).not.toMatch(/privileged:\s*true/);
+    expect(edrContainer.env.find((e) => e.name === 'PANOPTES_EDR_DEDUP_WINDOW_MS')?.value).toBe(
+      '2000'
+    );
+    expect(edrContainer.env.find((e) => e.name === 'PANOPTES_EDR_MAX_BATCH_EVENTS')?.value).toBe(
+      '2000'
+    );
+    expect(edrDs.spec.template.spec.volumes.find((v) => v.name === 'edr-token')?.secret).toEqual({
+      secretName: 'panoptes-edr-token',
+      defaultMode: 288,
+    });
+    const hostPathVolNames = new Set(
+      edrDs.spec.template.spec.volumes.filter((v) => v.hostPath !== undefined).map((v) => v.name)
+    );
+    expect(hostPathVolNames.size).toBeGreaterThan(0);
+    for (const mount of edrContainer.volumeMounts) {
+      if (hostPathVolNames.has(mount.name)) {
+        expect(mount.readOnly, `hostPath mount ${mount.mountPath} must be readOnly`).toBe(true);
+      }
+    }
+    expect(edrContainer.volumeMounts.find((m) => m.mountPath === '/sys/kernel/btf')?.readOnly).toBe(
+      true
+    );
+    expect(
+      edrContainer.volumeMounts.find((m) => m.mountPath === '/sys/kernel/tracing')?.readOnly
+    ).toBe(true);
+
+    // Custom dedupWindowMs, maxBatchEvents, and opt-in prometheusAnnotations (boolean + podAnnotations merge).
+    const edrPromBoolArgs = [
+      '--set',
+      'edr.enabled=true',
+      '--set',
+      'edr.tokenExistingSecret=panoptes-edr-token',
+      '--set',
+      'edr.dedupWindowMs=5000',
+      '--set',
+      'edr.maxBatchEvents=1500',
+      '--set',
+      'edr.prometheusAnnotations=true',
+      '--set',
+      'edr.podAnnotations.example\\.com/owner=secops',
+    ];
+    expect(
+      execFileSync('helm', ['lint', chartDir, ...edrPromBoolArgs], {
+        encoding: 'utf8',
+        timeout: 20_000,
+      })
+    ).toContain('0 chart(s) failed');
+    const edrPromBoolDs = renderHelm(edrPromBoolArgs).find(
+      (d) => d.kind === 'DaemonSet'
+    ) as typeof edrDs;
+    expect(edrPromBoolDs.spec.template.metadata.annotations).toEqual({
+      'prometheus.io/scrape': 'true',
+      'prometheus.io/path': '/metrics',
+      'prometheus.io/port': '9402',
+      'example.com/owner': 'secops',
+    });
+    const edrPromContainer = edrPromBoolDs.spec.template.spec.containers[0]!;
+    expect(edrPromContainer.env.find((e) => e.name === 'PANOPTES_EDR_DEDUP_WINDOW_MS')?.value).toBe(
+      '5000'
+    );
+    expect(
+      edrPromContainer.env.find((e) => e.name === 'PANOPTES_EDR_MAX_BATCH_EVENTS')?.value
+    ).toBe('1500');
+
+    // Verify edr.podAnnotations cleanly overrides default prometheus.io keys when both are set.
+    const edrPromOverrideArgs = [
+      '--set',
+      'edr.enabled=true',
+      '--set',
+      'edr.tokenExistingSecret=panoptes-edr-token',
+      '--set',
+      'edr.prometheusAnnotations=true',
+      '--set-string',
+      'edr.podAnnotations.prometheus\\.io/port=9405',
+      '--set-string',
+      'edr.podAnnotations.prometheus\\.io/path=/edr-metrics',
+    ];
+    expect(
+      execFileSync('helm', ['lint', chartDir, ...edrPromOverrideArgs], {
+        encoding: 'utf8',
+        timeout: 20_000,
+      })
+    ).toContain('0 chart(s) failed');
+    const edrPromOverrideDs = renderHelm(edrPromOverrideArgs).find(
+      (d) => d.kind === 'DaemonSet'
+    ) as typeof edrDs;
+    expect(edrPromOverrideDs.spec.template.metadata.annotations).toEqual({
+      'prometheus.io/scrape': 'true',
+      'prometheus.io/path': '/edr-metrics',
+      'prometheus.io/port': '9405',
+    });
+
+    // Schema and template security guards reject unsafe EDR securityContext overrides and invalid bounds.
+    const edrInvalidCases: Array<{ label: string; args: string[] }> = [
+      {
+        label: 'edr.securityContext.privileged=true',
+        args: ['--set', 'edr.securityContext.privileged=true'],
+      },
+      {
+        label: 'edr.securityContext.privileged=true with --skip-schema-validation',
+        args: ['--skip-schema-validation', '--set', 'edr.securityContext.privileged=true'],
+      },
+      {
+        label: 'edr.securityContext.allowPrivilegeEscalation=true',
+        args: ['--set', 'edr.securityContext.allowPrivilegeEscalation=true'],
+      },
+      {
+        label: 'edr.securityContext.readOnlyRootFilesystem=false',
+        args: ['--set', 'edr.securityContext.readOnlyRootFilesystem=false'],
+      },
+      {
+        label: 'edr.securityContext.seccompProfile.type=Unconfined',
+        args: ['--set', 'edr.securityContext.seccompProfile.type=Unconfined'],
+      },
+      {
+        label: 'edr.dedupWindowMs < 0',
+        args: ['--set', 'edr.dedupWindowMs=-1'],
+      },
+      {
+        label: 'edr.dedupWindowMs > 60000',
+        args: ['--set', 'edr.dedupWindowMs=999999'],
+      },
+      {
+        label: 'edr.maxBatchEvents = 0',
+        args: ['--set', 'edr.maxBatchEvents=0'],
+      },
+      {
+        label: 'edr.maxBatchEvents > 5000',
+        args: ['--set', 'edr.maxBatchEvents=10000'],
+      },
+      {
+        label: 'edr.prometheusAnnotations invalid string',
+        args: ['--set', 'edr.prometheusAnnotations=yes'],
+      },
+    ];
+    for (const tc of edrInvalidCases) {
+      const res = spawnSync(
+        'helm',
+        [
+          'template',
+          'panoptes',
+          chartDir,
+          '--set',
+          'edr.enabled=true',
+          '--set',
+          'edr.tokenExistingSecret=panoptes-edr-token',
+          ...tc.args,
+        ],
+        { encoding: 'utf8', timeout: 20_000 }
+      );
+      expect(res.status, tc.label).not.toBe(0);
+    }
+    expect(
+      edrEbpfDocs.find(
+        (d) =>
+          d.kind === 'NetworkPolicy' &&
+          String((d.metadata as { name?: string })?.name).endsWith('-edr-egress')
+      )
+    ).toBeDefined();
+
+    // Verify EDR pods NEVER receive TCP 5432 DB egress (even against external DBs).
+    const edrMatchingNetpols = edrEbpfDocs.filter((d) => {
+      if (d.kind !== 'NetworkPolicy') return false;
+      const selector = (
+        d.spec as {
+          podSelector?: {
+            matchLabels?: Record<string, string>;
+            matchExpressions?: Array<{ key: string; operator: string; values?: string[] }>;
+          };
+        }
+      ).podSelector;
+      const compLabel = selector?.matchLabels?.['app.kubernetes.io/component'];
+      if (compLabel !== undefined && compLabel !== 'edr') return false;
+      const compExpr = selector?.matchExpressions?.find(
+        (expr) => expr.key === 'app.kubernetes.io/component'
+      );
+      if (compExpr && compExpr.operator === 'In' && !(compExpr.values ?? []).includes('edr')) {
+        return false;
+      }
+      return true;
+    });
+    for (const np of edrMatchingNetpols) {
+      const egress =
+        (
+          np.spec as {
+            egress?: Array<{ ports?: Array<{ protocol?: string; port?: number }> }>;
+          }
+        ).egress ?? [];
+      expect(
+        egress.some((rule) => rule.ports?.some((p) => p.port === 5432)),
+        String((np.metadata as { name?: string })?.name)
+      ).toBe(false);
+    }
+
+    // Tetragon adapter mode runs strictly non-root UID 1000 with zero added capabilities and zero hostPath mounts.
+    const edrTetragonDocs = renderHelm([
+      '--set',
+      'edr.enabled=true',
+      '--set',
+      'edr.mode=tetragon',
+      '--set',
+      'edr.tokenExistingSecret=panoptes-edr-token',
+    ]);
+    const edrTetragonDs = edrTetragonDocs.find((d) => d.kind === 'DaemonSet') as {
+      spec: {
+        template: {
+          spec: {
+            volumes: Array<{ name: string; hostPath?: { path: string } }>;
+            containers: Array<{
+              securityContext: {
+                runAsNonRoot: boolean;
+                runAsUser: number;
+                capabilities: { drop: string[]; add?: string[] };
+              };
+            }>;
+          };
+        };
+      };
+    };
+    const tetragonContainer = edrTetragonDs.spec.template.spec.containers[0]!;
+    expect(tetragonContainer.securityContext.runAsNonRoot).toBe(true);
+    expect(tetragonContainer.securityContext.runAsUser).toBe(1000);
+    expect(tetragonContainer.securityContext.capabilities.drop).toEqual(['ALL']);
+    expect(tetragonContainer.securityContext.capabilities.add).toBeUndefined();
+    expect(edrTetragonDs.spec.template.spec.volumes.some((v) => v.hostPath !== undefined)).toBe(
+      false
+    );
   });
 });

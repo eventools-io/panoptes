@@ -1,0 +1,87 @@
+key: 'edr_container_escape_with_siem_exfil'
+title: 'Container runtime escape followed by data exfiltration'
+description: 'One identity executed a Kubernetes RBAC, container runtime configuration, or scheduled-job mutation followed by bulk read, export, or external share creation within 30 minutes.'
+severity: 'critical'
+events:
+  {
+    'actions':
+      [
+        'k8s_rbac_changed',
+        'cloud_config_changed',
+        'cron_job_changed',
+        'bulk_read',
+        'export',
+        'share_created',
+      ],
+    'where': [{ 'field': 'outcome', 'equals': 'success' }],
+  }
+match:
+  {
+    'sequence':
+      {
+        'by': 'identity',
+        'window': '30m',
+        'steps':
+          [
+            {
+              'name': 'runtime_escape_mutation',
+              'actions': ['k8s_rbac_changed', 'cloud_config_changed', 'cron_job_changed'],
+            },
+            {
+              'name': 'siem_exfiltration_stage',
+              'actions': ['bulk_read', 'export', 'share_created'],
+            },
+          ],
+      },
+  }
+alert:
+  {
+    'title': 'Container runtime escape followed by data exfiltration ({count} records)',
+    'subject': ['identity'],
+    'severity_for_team_admins': 'critical',
+  }
+tests:
+  [
+    {
+      'name': 'Review needed',
+      'expect': 'fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'k8s_rbac_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-runtime-sa' },
+            'target': { 'kind': 'k8s_workload', 'id': 'payments/Pod/worker-01' },
+          },
+          {
+            'at': '4m',
+            'action': 'export',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-runtime-sa' },
+            'target': { 'kind': 'storage_bucket', 'id': 'northwind-backups' },
+          },
+        ],
+    },
+    {
+      'name': 'Ordinary activity',
+      'expect': 'no_fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'k8s_rbac_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-runtime-sa' },
+            'target': { 'kind': 'k8s_workload', 'id': 'payments/Pod/worker-01' },
+          },
+          {
+            'at': '2h',
+            'action': 'export',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-runtime-sa' },
+            'target': { 'kind': 'storage_bucket', 'id': 'northwind-backups' },
+          },
+        ],
+    },
+  ]

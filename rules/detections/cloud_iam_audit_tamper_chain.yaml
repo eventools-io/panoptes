@@ -1,0 +1,93 @@
+key: 'cloud_iam_audit_tamper_chain'
+title: 'Cloud IAM escalation followed by audit or defense tamper'
+description: 'One identity executed a successful IAM policy or role change followed by cloud security configuration, MFA bypass, or database catalog defense tampering within 30 minutes.'
+severity: 'critical'
+events:
+  {
+    'actions':
+      [
+        'iam_policy_changed',
+        'role_change',
+        'cloud_config_changed',
+        'idp_mfa_bypassed',
+        'catalog_rls_disabled',
+        'catalog_definer_unpinned',
+      ],
+    'where': [{ 'field': 'outcome', 'equals': 'success' }],
+  }
+match:
+  {
+    'sequence':
+      {
+        'by': 'identity',
+        'window': '30m',
+        'steps':
+          [
+            {
+              'name': 'iam_control_plane_change',
+              'actions': ['iam_policy_changed', 'role_change'],
+            },
+            {
+              'name': 'audit_or_defense_tamper',
+              'actions':
+                [
+                  'cloud_config_changed',
+                  'idp_mfa_bypassed',
+                  'catalog_rls_disabled',
+                  'catalog_definer_unpinned',
+                ],
+            },
+          ],
+      },
+  }
+alert:
+  {
+    'title': 'Cloud IAM escalation followed by audit or defense tamper ({count} records)',
+    'subject': ['identity'],
+    'severity_for_team_admins': 'critical',
+  }
+tests:
+  [
+    {
+      'name': 'Review needed',
+      'expect': 'fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'iam_policy_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
+            'target': { 'kind': 'iam_role', 'id': 'northwind-org-admin' },
+          },
+          {
+            'at': '5m',
+            'action': 'cloud_config_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
+            'target': { 'kind': 'cloud_account', 'id': 'acme-cloud-audit-trail' },
+          },
+        ],
+    },
+    {
+      'name': 'Ordinary activity',
+      'expect': 'no_fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'iam_policy_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
+            'target': { 'kind': 'iam_role', 'id': 'northwind-org-admin' },
+          },
+          {
+            'at': '2h',
+            'action': 'cloud_config_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
+            'target': { 'kind': 'cloud_account', 'id': 'acme-cloud-audit-trail' },
+          },
+        ],
+    },
+  ]

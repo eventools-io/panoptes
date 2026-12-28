@@ -9,6 +9,12 @@ import {
   parseIdentityKey,
 } from './engine.js';
 import { listNames, loadLists } from './lists.js';
+import {
+  BASELINE_METRIC,
+  BASELINE_WINDOW,
+  enrichedBaselineSchema,
+  type EnrichedBaseline,
+} from './baselines.js';
 import { allDetections, platformRules } from './registry.js';
 import { evaluateRule } from './language.js';
 import { recomputeRisk } from './risk.js';
@@ -136,20 +142,30 @@ export async function evaluatePage(
   const targetIds = [
     ...new Set(fresh.map((row) => row.target_id).filter((id): id is string => id !== null)),
   ];
+  const isTargetAnomaly =
+    rule.document.match.anomaly !== undefined && rule.document.match.anomaly.by === 'target';
   const scoped = rule.document.match.single
     ? tx`and e.id=any(${fresh.map((row) => row.id)}::bigint[])`
     : !rule.document.alert.subject.includes('identity')
-      ? rule.document.alert.subject.includes('target') &&
-        rule.document.match.threshold?.group_by.includes('target_id') &&
-        rule.document.match.threshold?.group_by.includes('target_kind')
-        ? tx`and e.target_kind=any(${targetKinds}::text[]) and e.target_id=any(${targetIds}::text[])`
+      ? isTargetAnomaly
+        ? targetKinds.length > 0 && targetIds.length > 0
+          ? tx`and (e.target_kind=any(${targetKinds}::text[]) or e.target_id=any(${targetIds}::text[]))`
+          : targetIds.length > 0
+            ? tx`and e.target_id=any(${targetIds}::text[])`
+            : targetKinds.length > 0
+              ? tx`and e.target_kind=any(${targetKinds}::text[])`
+              : tx``
         : rule.document.alert.subject.includes('target') &&
-            rule.document.match.threshold?.group_by.includes('target_id')
-          ? tx`and e.target_id=any(${targetIds}::text[])`
+            rule.document.match.threshold?.group_by.includes('target_id') &&
+            rule.document.match.threshold?.group_by.includes('target_kind')
+          ? tx`and e.target_kind=any(${targetKinds}::text[]) and e.target_id=any(${targetIds}::text[])`
           : rule.document.alert.subject.includes('target') &&
-              rule.document.match.threshold?.group_by.includes('target_kind')
-            ? tx`and e.target_kind=any(${targetKinds}::text[])`
-            : tx``
+              rule.document.match.threshold?.group_by.includes('target_id')
+            ? tx`and e.target_id=any(${targetIds}::text[])`
+            : rule.document.alert.subject.includes('target') &&
+                rule.document.match.threshold?.group_by.includes('target_kind')
+              ? tx`and e.target_kind=any(${targetKinds}::text[])`
+              : tx``
       : usesTarget
         ? tx`and (e.actor_id=any(${identities}::text[]) or e.target_id=any(${identities}::text[]))`
         : tx`and e.actor_id=any(${identities}::text[])`;
@@ -170,10 +186,29 @@ export async function evaluatePage(
    select kind||':'||external_id as key from identities where team_admin and external_id=any(
    ${identities}::text[])`
     : [];
+  const baselines = new Map<string, EnrichedBaseline>();
+  if (
+    rule.document.match.anomaly !== undefined &&
+    rule.needsBaseline &&
+    rule.document.match.anomaly.by === 'identity' &&
+    identities.length > 0
+  ) {
+    const baselineRows = await tx<{ subject_kind: string; subject_id: string; stats: unknown }[]>`
+      select subject_kind, subject_id, stats from baselines
+      where metric = ${BASELINE_METRIC} and window_name = ${BASELINE_WINDOW}
+        and subject_id = any(${identities}::text[])`;
+    for (const row of baselineRows) {
+      const parsed = enrichedBaselineSchema.safeParse(row.stats);
+      if (parsed.success) {
+        baselines.set(`${row.subject_kind}:${row.subject_id}`, parsed.data);
+      }
+    }
+  }
   const judged = evaluateRule(rule, input, {
     accepted: new Set(fresh.map((r) => r.id)),
     lists: await loadLists(tx, ruleListNames(rule.document), now),
     admins: new Set(admins.map((a) => a.key)),
+    ...(baselines.size > 0 ? { baselines } : {}),
   });
   return { cursor, done, read: fresh.length, ...judged };
 }
