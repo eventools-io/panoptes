@@ -281,6 +281,7 @@ const ALLOWED_WEBHOOK_STATUSES = new Set([
   'migration_failed',
   'insufficient_disk',
   'database_upgrade_required',
+  'database_check_failed',
   'pull_failed',
   'attestation_failed',
   'backup_failed',
@@ -1618,40 +1619,52 @@ export async function runAutoupdate(options, deps = {}) {
 
     // A new Compose file selects PostgreSQL 19, which refuses to start beside PostgreSQL 17 files.
     // Swapping services now would recreate the database and take the desk down.
-    let databaseState = '';
+    let databaseProblem = null;
     try {
-      const probe = await exec(
-        'docker',
-        [
-          ...composeBaseArgs(composeFiles, hasExistingOverride ? overridePath : ''),
-          'run',
-          '--rm',
-          '--no-deps',
-          '-T',
-          '--entrypoint',
-          'sh',
-          'db',
-          '-c',
-          UPGRADE_CHECK,
-        ],
-        { cwd: options.composeDir, timeoutMs: 300_000 }
-      );
-      databaseState = probe.stdout;
-    } catch {
-      // Installations with an external database have no db service to inspect.
-    }
-    if (databaseState.includes(UPGRADE_NEEDED)) {
-      const reason =
-        'The Compose file uses PostgreSQL 19 but the data is still in PostgreSQL 17. Run scripts/db-upgrade.mjs first.';
-      log('database_upgrade_required', { reason }, 'error');
-      const { summary, webhook } = await emitSummaryAndNotify({
-        status: 'database_upgrade_required',
-        reason,
+      const baseArgs = composeBaseArgs(composeFiles, hasExistingOverride ? overridePath : '');
+      const config = await exec('docker', [...baseArgs, 'config', '--format', 'json'], {
+        cwd: options.composeDir,
       });
+      // The resolved configuration holds passwords, so only the database image is read from it.
+      const image = JSON.parse(config.stdout).services?.db?.image ?? '';
+      if (/(^|\/)postgres:19(?![0-9])/.test(image)) {
+        const probe = await exec(
+          'docker',
+          [
+            ...baseArgs,
+            'run',
+            '--rm',
+            '--no-deps',
+            '-T',
+            '--entrypoint',
+            'sh',
+            'db',
+            '-c',
+            UPGRADE_CHECK,
+          ],
+          { cwd: options.composeDir, timeoutMs: 300_000 }
+        );
+        if (probe.stdout.includes(UPGRADE_NEEDED)) {
+          databaseProblem = {
+            status: 'database_upgrade_required',
+            reason:
+              'The Compose file uses PostgreSQL 19 but the data is still in PostgreSQL 17. Run scripts/db-upgrade.mjs first.',
+          };
+        }
+      }
+    } catch {
+      databaseProblem = {
+        status: 'database_check_failed',
+        reason:
+          'The PostgreSQL version of the stored data could not be checked. Nothing was changed.',
+      };
+    }
+    if (databaseProblem) {
+      log(databaseProblem.status, { reason: databaseProblem.reason }, 'error');
+      const { summary, webhook } = await emitSummaryAndNotify(databaseProblem);
       return {
         exitCode: 1,
-        status: 'database_upgrade_required',
-        reason,
+        ...databaseProblem,
         summary,
         ...(webhook ? { webhook } : {}),
         ...plan,

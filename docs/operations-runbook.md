@@ -122,7 +122,7 @@ pnpm start
 
 The Compose files in this release use PostgreSQL 19. An installation created with PostgreSQL 17 needs its data moved once, after the backup in step 2 and before you start the new release in step 3. Until then PostgreSQL 19 refuses to start on that volume, and the installer and [automatic updates](./auto-updates.md) stop before they restart anything. An installation that keeps its existing Compose file stays on PostgreSQL 17, which remains supported. The Helm chart, external databases and native installations are not affected.
 
-Keep a copy of the old Compose file for a rollback. `install.sh` saves it as `docker-compose.postgres17.yml`. With the new release's files in place, run:
+Keep a copy of the old Compose file for a rollback. `install.sh` saves it as `docker-compose.postgres17.yml`. To stay on PostgreSQL 17 for now, copy that file back over `docker-compose.yml` before you start anything. With the new release's files in place, run:
 
 ```sh
 pnpm db:upgrade --check
@@ -130,7 +130,7 @@ pnpm db:upgrade
 docker compose up -d --wait
 ```
 
-Without pnpm, use `node scripts/db-upgrade.mjs` in the installation folder. The [upgrade tool](../scripts/db-upgrade.mjs) needs Node.js 24 or newer on the host and has been tested with Docker Compose only. It stops every service in the project, copies the roles and all databases on the volume, including restored ones, and compares every table before PostgreSQL 19 can use the copy. The volume needs at least as much free space as the database already uses. If the command stops early, PostgreSQL 17 is still in place and you can run it again.
+Without pnpm, use `node scripts/db-upgrade.mjs` in the installation folder. The [upgrade tool](../scripts/db-upgrade.mjs) needs Node.js 24 or newer on the host and has been tested with Docker Compose only. It stops every service in the project, copies the roles and all databases on the volume, including restored ones, and compares every table before PostgreSQL 19 can use the copy. The volume needs as much free space as the database already uses, plus 1 GiB. If the command stops early, it removes the unfinished copy. PostgreSQL 17 is still in place and you can run the command again.
 
 Edits to `postgresql.conf` or `pg_hba.conf` and settings made with `ALTER SYSTEM` are not copied. The tool lists any `ALTER SYSTEM` settings it finds.
 

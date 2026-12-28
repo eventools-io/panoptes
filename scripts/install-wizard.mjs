@@ -6682,7 +6682,10 @@ export async function runWizard(rawOptions, deps = {}) {
             'database_upgrade_required',
             'This installation still holds PostgreSQL 17 data. Nothing was restarted. In ' +
               plan.hostDir +
-              ', run node scripts/db-upgrade.mjs, then docker compose up -d --wait.'
+              ', run node scripts/db-upgrade.mjs, then docker compose up -d --wait.' +
+              (existsSync(join(installDir, 'docker-compose.postgres17.yml'))
+                ? ' To stay on PostgreSQL 17 instead, first copy docker-compose.postgres17.yml over docker-compose.yml.'
+                : '')
           );
         }
 

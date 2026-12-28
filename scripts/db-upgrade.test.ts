@@ -202,6 +202,18 @@ it.runIf(process.env.PANOPTES_TEST_RECOVERY === '1')(
       expect(output).toContain('Copying database');
       expect(output).not.toContain('PostgreSQL 19 is ready');
       expect(status).toBe(1);
+      const left = compose(
+        'run',
+        '--rm',
+        '--no-deps',
+        '-T',
+        '--entrypoint',
+        'ls',
+        'db',
+        '/var/lib/postgresql/19'
+      );
+      // Only the empty folder that the refused start made may remain.
+      expect(left).toMatchObject({ status: 0, stdout: 'docker\n' });
       refuses();
 
       const moved = upgrade();

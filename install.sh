@@ -1414,7 +1414,11 @@ host_compose_finish() {
     if run_compose_cmd "$@" run --rm --no-deps -T --entrypoint sh db -c \
       '[ -s /var/lib/postgresql/PG_VERSION ] && [ ! -s /var/lib/postgresql/19/docker/PG_VERSION ]' \
       >/dev/null 2>&1; then
-      log_err "This installation still holds PostgreSQL 17 data. Nothing was restarted. In ${OPT_DIR}, run node scripts/db-upgrade.mjs, then docker compose up -d --wait."
+      log_err "This installation still holds PostgreSQL 17 data. Nothing was restarted. Before you start any service in ${OPT_DIR}, do one of these:"
+      log_err "  Upgrade: install Node.js 24 or later, run node scripts/db-upgrade.mjs, then docker compose up -d --wait."
+      if [ -f docker-compose.postgres17.yml ]; then
+        log_err "  Stay on PostgreSQL 17: cp docker-compose.postgres17.yml docker-compose.yml, then docker compose up -d --wait."
+      fi
       exit 1
     fi
     if [ "$DETECTED_COMPOSE_KIND" = "docker-compose-plugin" ] ||

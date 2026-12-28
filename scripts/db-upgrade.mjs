@@ -129,7 +129,8 @@ say() { printf '%s\\n' "$*"; }
 stop() { say "error: $*"; exit 1; }
 [ "$(cat "$root/PG_VERSION")" = 17 ] || stop 'Expected PostgreSQL 17 files on this volume.'
 [ ! -e "$root/19/docker/PG_VERSION" ] || stop 'PostgreSQL 19 files already exist on this volume.'
-need=$(du -sk --exclude="$root/19" "$root" | cut -f1)
+# The copy also writes up to 1 GiB of transaction log. A full volume would stop PostgreSQL 17 too.
+need=$(($(du -sk --exclude="$root/19" "$root" | cut -f1) + 1048576))
 rm -rf "$stage"
 free=$(df -Pk "$root" | awk 'NR==2{print $4}')
 [ "$free" -gt "$need" ] || stop "Not enough free space: \${need} KiB needed, \${free} KiB free."
@@ -152,7 +153,7 @@ pg_setup_hba_conf postgres
 set -u
 unset POSTGRES_PASSWORD PGPASSWORD
 # Nothing reads the staging folder until it is complete, so it is flushed once at the end.
-fast='-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_wal_size=4GB'
+fast='-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_wal_size=512MB'
 trap 'pg_ctl -D "$stage" -m immediate stop >/dev/null 2>&1 || true' EXIT
 pg_ctl -D "$stage" -s -w -t 300 -l /tmp/server.log \\
   -o "-c listen_addresses='' -c port=5419 -c unix_socket_directories=/tmp $fast" start || stop 'PostgreSQL 19 did not start.'
@@ -347,8 +348,8 @@ export async function upgrade({
 
   const stopSource = () => engine.call(['stop', '--time', '120', names.source]);
   const interrupt = () => engine.call(['kill', names.target]);
-  process.once('SIGINT', interrupt);
-  process.once('SIGTERM', interrupt);
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of signals) process.once(signal, interrupt);
   try {
     engine.ok(
       [
@@ -398,9 +399,14 @@ export async function upgrade({
         'The upgrade did not finish. The PostgreSQL 17 data is unchanged and still selected.'
       );
     }
+  } catch (error) {
+    // An unfinished copy must not keep the space PostgreSQL 17 needs to start again.
+    const remove = 'rm -rf ' + DATA_ROOT + '/19/upgrade';
+    const cleanup = base(names.target + '-cleanup', DATA_ROOT);
+    engine.call([...cleanup, '--network', 'none', image, '-euc', remove]);
+    throw error;
   } finally {
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', interrupt);
+    for (const signal of signals) process.off(signal, interrupt);
     stopSource();
   }
   log('PostgreSQL 19 is ready. Start the services with docker compose up -d --wait.');

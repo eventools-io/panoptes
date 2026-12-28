@@ -149,7 +149,8 @@ interface SimulatorConfig {
   containerHealthAfterSwap?: 'healthy' | 'unhealthy';
   rollbackRecoversHealth?: boolean;
   diskFreeBytes?: number;
-  needsDatabaseUpgrade?: boolean;
+  databaseImage?: string;
+  databaseCheck?: 'needed' | 'fails';
   diskTotalBytes?: number;
   webhookResponses?: Array<{ status?: number; throwError?: string }>;
   lookupResults?: Array<{ address: string; family: number }>;
@@ -297,7 +298,14 @@ function createSimulator(config: SimulatorConfig = {}) {
 
     // docker compose ... run --rm --no-deps ... db -c <check>
     if (args[0] === 'compose' && args.includes('run') && args.includes('db')) {
-      return { stdout: config.needsDatabaseUpgrade ? 'database-upgrade-needed\n' : '', stderr: '' };
+      if (config.databaseCheck === 'fails') throw new Error('Simulated container failure');
+      return { stdout: config.databaseCheck ? 'database-upgrade-needed\n' : '', stderr: '' };
+    }
+
+    // docker compose ... config --format json
+    if (args[0] === 'compose' && args.includes('config')) {
+      const image = config.databaseImage;
+      return { stdout: JSON.stringify({ services: image ? { db: { image } } : {} }), stderr: '' };
     }
 
     // docker compose ... stop ...
@@ -840,17 +848,38 @@ describe('CLI entrypoint behavior', () => {
 });
 
 describe('pre-flight disk check, structured JSON summary, and SSRF-guarded webhook notifications', () => {
-  it('leaves everything running while the database still needs its own upgrade', async () => {
-    const fixture = await createHostFixture();
-    const { deps, calls } = createSimulator({ needsDatabaseUpgrade: true });
-    const result = await runAutoupdate(baseOptions(fixture), deps);
-    expect(result.exitCode).toBe(1);
-    expect(result.status).toBe('database_upgrade_required');
-    expect(result.summary?.status).toBe('database_upgrade_required');
-    for (const step of [' pull ', 'backup.mjs', ' migrate', ' stop ', ' up ']) {
-      expect(calls.some((c) => c.includes(step))).toBe(false);
+  it.each([
+    ['needed', 'database_upgrade_required'],
+    ['fails', 'database_check_failed'],
+  ] as const)(
+    'leaves everything running when the PostgreSQL 19 data check reports "%s"',
+    async (databaseCheck, status) => {
+      const fixture = await createHostFixture();
+      const { deps, calls } = createSimulator({
+        databaseImage: 'postgres:19@sha256:' + 'a'.repeat(64),
+        databaseCheck,
+      });
+      const result = await runAutoupdate(baseOptions(fixture), deps);
+      expect(result.exitCode).toBe(1);
+      expect(result.status).toBe(status);
+      expect(result.summary?.status).toBe(status);
+      for (const step of [' pull ', 'backup.mjs', ' migrate', ' stop ', ' up ']) {
+        expect(calls.some((c) => c.includes(step))).toBe(false);
+      }
     }
-  });
+  );
+
+  it.each(['postgres:17@sha256:' + 'a'.repeat(64), 'postgres:19@sha256:' + 'a'.repeat(64), ''])(
+    'updates normally with moved, older or external data (%s)',
+    async (databaseImage) => {
+      const fixture = await createHostFixture();
+      const { deps, calls } = createSimulator({ databaseImage });
+      const result = await runAutoupdate(baseOptions(fixture), deps);
+      expect(result.status).toBe('updated');
+      const probed = calls.some((c) => c.includes('--entrypoint sh db'));
+      expect(probed).toBe(databaseImage.startsWith('postgres:19'));
+    }
+  );
 
   it('refuses unsafe upgrade before pull or backup when free disk space is critically low', async () => {
     const fixture = await createHostFixture();
