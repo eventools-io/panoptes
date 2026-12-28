@@ -1379,4 +1379,63 @@ describe('deep audit scanner engine', () => {
       expect(userMsg).toContain('src/auth/session.ts:3');
       expect(userMsg).not.toContain(leakedToken);
     }));
+
+  it('fails a PR review without a model call when the branch has moved past the requested commit', () =>
+    withRuntimeTestDb(async (db) => {
+      const { dir, scratchDir, double, provider } = await makeEnv();
+      const repoDir = await makeTempRepo(
+        dir,
+        { 'src/auth/session.ts': 'export const check = (uid: string) => Boolean(uid);\n' },
+        'main'
+      );
+      git(repoDir, 'checkout', '--quiet', '-b', 'feat/moved');
+      const push = async (text: string): Promise<string> => {
+        await writeFile(path.join(repoDir, 'src/auth/session.ts'), text, 'utf8');
+        git(repoDir, 'commit', '--quiet', '-a', '-m', 'update session check');
+        return git(repoDir, 'rev-parse', 'HEAD');
+      };
+      const requested = await push('export const check = () => false;\n');
+      const tip = await push('export const check = () => true;\n');
+      await db`
+        insert into repos (name, url, branches, enabled)
+        values ('demo/moved', ${repoDir}, ${['main']}, true)`;
+      await enableModelSettings(db);
+
+      const review = async (headSha: string) =>
+        (await auditDiffReview({
+          scratchDir,
+          token: () => Promise.resolve(undefined),
+          checkoutMaxBytes: 64 * 1024 * 1024,
+          provider,
+          now: () => NOW,
+        })(
+          makeJob(AUDIT_DIFF_REVIEW, {
+            repo: 'demo/moved',
+            branch: 'feat/moved',
+            base_branch: 'main',
+            head_sha: headSha,
+            budget_micros: 1_500_000,
+          }),
+          { db, heartbeat: () => Promise.resolve(), signal: new AbortController().signal }
+        )) as Record<string, unknown>;
+
+      double.enqueue({
+        kind: 'success',
+        model: 'anthropic/claude-opus-5.5',
+        content: JSON.stringify({ findings: [] }),
+        usage: { prompt_tokens: 3000, completion_tokens: 40, total_tokens: 3040, cost: 0.02 },
+      });
+
+      const stale = await review(requested);
+      expect(stale).toMatchObject({ state: 'failed', head_moved: true, model_calls: 0 });
+      expect(double.calls).toHaveLength(0);
+      const [row] = await db`
+        select state, commit, spent_micros, finished_at is not null as finished
+        from deep_audit_runs where id = ${String(stale.run_id)}::uuid`;
+      expect(row).toEqual({ state: 'failed', commit: tip, spent_micros: 0, finished: true });
+
+      // The tip itself is reviewed as before.
+      expect(await review(tip)).toMatchObject({ state: 'done', model_calls: 1 });
+      expect(double.calls).toHaveLength(1);
+    }));
 });

@@ -111,6 +111,10 @@ const diffPayloadSchema = z.object({
   repo: repoNameSchema,
   branch: branchSchema,
   base_branch: branchSchema,
+  head_sha: z
+    .string()
+    .regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/)
+    .optional(),
   pr_number: z.int().min(1).max(2_147_483_647).optional(),
   budget_micros: z.int().min(0).max(MODEL_CAP_MAX_MICROS).default(DEEP_AUDIT_DEFAULT_BUDGET_MICROS),
   diff_hash: z
@@ -1250,6 +1254,27 @@ export function auditDiffReview(config: DeepAuditConfig): JobHandler {
       }
 
       await ctx.db`update deep_audit_runs set commit = ${diff.headCommit} where id = ${runId}`;
+
+      // The branch moved between the request and this checkout. Reviewing the new tip would hand its
+      // verdict to the commit that asked, and that tip gets a run of its own.
+      if (payload.head_sha !== undefined && diff.headCommit !== payload.head_sha) {
+        await finishRun(
+          ctx.db,
+          runId,
+          'failed',
+          { spentMicros: 0, unitsPlanned: 0, unitsReviewed: 0 },
+          now()
+        );
+        return {
+          run_id: runId,
+          state: 'failed',
+          head_moved: true,
+          units_planned: 0,
+          units_reviewed: 0,
+          model_calls: 0,
+          findings_filed: 0,
+        };
+      }
 
       const reviewable = diff.changedFiles.filter(
         (file) =>
