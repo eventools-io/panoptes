@@ -18,7 +18,7 @@ import {
   type Job,
   untrusted,
 } from '@panoptes/core';
-import { type Sql, withRuntimeTestDb } from '@panoptes/db';
+import { type Sql, withRuntimeTestDb, withScannerTestDb } from '@panoptes/db';
 import { openRouterProvider } from '@panoptes/models';
 import { type OpenRouterDouble, startOpenRouterDouble } from '@panoptes/models/testing';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -1438,4 +1438,174 @@ describe('deep audit scanner engine', () => {
       expect(await review(tip)).toMatchObject({ state: 'done', model_calls: 1 });
       expect(double.calls).toHaveLength(1);
     }));
+
+  describe("a CI review and the repository's monthly cap", () => {
+    const REPO = 'demo/capped';
+    const CAP = 1_500_000;
+    type RunFields = { state?: string; spent?: number; source?: string; created?: Date };
+
+    async function setup(owner: Sql, scanner: Sql) {
+      const { dir, scratchDir, double, provider } = await makeEnv();
+      const file = 'src/auth/session.ts';
+      const repoDir = await makeTempRepo(
+        dir,
+        { [file]: 'export const check = (uid: string) => Boolean(uid);\n' },
+        'main'
+      );
+      git(repoDir, 'checkout', '--quiet', '-b', 'feat/capped');
+      await writeFile(path.join(repoDir, file), 'export const check = () => true;\n', 'utf8');
+      git(repoDir, 'commit', '--quiet', '-a', '-m', 'update session check');
+      const tip = git(repoDir, 'rev-parse', 'HEAD');
+      await owner`
+        insert into repos (name, url, branches, enabled)
+        values (${REPO}, ${repoDir}, ${['main']}, true)`;
+      await owner`
+        insert into ci_gate_policies (repo, llm_audit_mode, llm_audit_monthly_budget_micros)
+        values (${REPO}, 'every_pr', ${CAP})`;
+      await enableModelSettings(owner);
+
+      const addRun = async (fields: RunFields = {}): Promise<string> => {
+        const [row] = await owner<{ id: string }[]>`
+          insert into deep_audit_runs (
+            repo, branch, mode, budget_micros, spent_micros, state, trigger_source, created_at,
+            skill_commit, skill_version
+          )
+          values (
+            ${REPO}, 'feat/capped', 'diff', ${CAP}, ${fields.spent ?? 0},
+            ${fields.state ?? 'queued'}, ${fields.source ?? 'ci_gate'}, ${fields.created ?? NOW},
+            ${DEEP_AUDIT_SKILL_COMMIT}, ${DEEP_AUDIT_SKILL_VERSION}
+          )
+          returning id`;
+        return row!.id;
+      };
+      const addUnit = (runId: string, status: string) => owner`
+        insert into deep_audit_units (run_id, unit_id, blob_hash, status)
+        values (${runId}::uuid, 'diff', ${'a'.repeat(64)}, ${status})`;
+      const review = async (runId: string) =>
+        (await auditDiffReview({
+          scratchDir,
+          token: () => Promise.resolve(undefined),
+          checkoutMaxBytes: 64 * 1024 * 1024,
+          provider,
+          now: () => NOW,
+        })(
+          makeJob(AUDIT_DIFF_REVIEW, {
+            run_id: runId,
+            repo: REPO,
+            branch: 'feat/capped',
+            base_branch: 'main',
+            head_sha: tip,
+            budget_micros: CAP,
+          }),
+          {
+            db: scanner,
+            heartbeat: () => Promise.resolve(),
+            signal: new AbortController().signal,
+          }
+        )) as Record<string, unknown>;
+      const answer = (cost: number, findings: unknown[] = []) => {
+        double.enqueue({
+          kind: 'success',
+          model: 'anthropic/claude-opus-5.5',
+          content: JSON.stringify({ findings, notes: '' }),
+          usage: { prompt_tokens: 3000, completion_tokens: 40, total_tokens: 3040, cost },
+        });
+      };
+      return { addRun, addUnit, review, answer, double, file };
+    }
+
+    it('spends nothing once other runs have used or claimed the cap', () =>
+      withScannerTestDb(async (scanner, owner) => {
+        const { addRun, addUnit, review, answer, double } = await setup(owner, scanner);
+        const other = await addRun({ state: 'done', spent: CAP });
+        const capped = await addRun();
+        expect(await review(capped)).toMatchObject({ state: 'budget_capped', model_calls: 0 });
+
+        // A run that has started to spend holds its whole budget.
+        await owner`
+          update deep_audit_runs set state = 'running', spent_micros = 0 where id = ${other}::uuid`;
+        await addUnit(other, 'reviewing');
+        expect(await review(await addRun())).toMatchObject({
+          state: 'budget_capped',
+          model_calls: 0,
+        });
+        expect(double.calls).toHaveLength(0);
+
+        // One still checking its commit does not, and neither do other months or manual audits.
+        await owner`update deep_audit_units set status = 'planned' where run_id = ${other}::uuid`;
+        await addRun({ state: 'done', spent: CAP, created: new Date('2026-11-30T23:59:00Z') });
+        await addRun({ state: 'done', spent: CAP, source: 'manual' });
+        answer(0.02);
+        expect(await review(await addRun())).toMatchObject({ state: 'done', model_calls: 1 });
+
+        // The cap is for CI audits: a manual one keeps the budget it was given.
+        await addRun({ state: 'done', spent: CAP });
+        answer(0.02);
+        expect(await review(await addRun({ source: 'manual' }))).toMatchObject({ state: 'done' });
+      }));
+
+    it('lowers the budget of the whole review to what the cap has left', () =>
+      withScannerTestDb(async (scanner, owner) => {
+        const { addRun, review, answer, double, file } = await setup(owner, scanner);
+        await addRun({ state: 'done', spent: CAP - 700_000 });
+        const run = await addRun();
+        answer(0.69, [
+          {
+            title: 'Session check returns true for every caller',
+            severity: 'critical',
+            confidence: 'high',
+            change: 'introduced',
+            category: 'auth-bypass',
+            cwe: 'CWE-287',
+            file,
+            line: 1,
+            attacker: 'Anonymous internet user',
+            path: 'check() (session.ts:1) returns true',
+            missing_control: 'Session check removed by diff',
+            impact: 'Unauthenticated access',
+            fix: 'Restore the session check',
+          },
+        ]);
+        // Verifying the finding would pass the cap, so the review stops after its first call.
+        expect(await review(run)).toMatchObject({
+          state: 'budget_capped',
+          spent_micros: 690_000,
+          verify_calls: 0,
+        });
+        expect(double.calls).toHaveLength(1);
+        const [row] = await owner`
+          select budget_micros, spent_micros from deep_audit_runs where id = ${run}::uuid`;
+        expect(row).toEqual({ budget_micros: 700_000, spent_micros: 690_000 });
+      }));
+
+    it('waits for a run that is claiming its share before it counts what is left', () =>
+      withScannerTestDb(async (scanner, owner) => {
+        const { addRun, review, answer, double } = await setup(owner, scanner);
+        const other = await addRun({ state: 'running' });
+        const run = await addRun();
+        answer(0.02);
+        const { result, waited } = await owner.begin(async (tx) => {
+          await tx`
+            select pg_advisory_xact_lock(hashtextextended(${'ci_gate:audit:' + REPO}::text, 0))`;
+          const result = review(run);
+          let finished = false;
+          void result.finally(() => (finished = true)).catch(() => undefined);
+          let waited = false;
+          while (!waited && !finished) {
+            const [lock] = await tx<{ waiting: boolean }[]>`
+              select exists (
+                select from pg_locks l join pg_database d on d.oid = l.database
+                where l.locktype = 'advisory' and not l.granted
+                  and d.datname = current_database()
+              ) as waiting`;
+            waited = lock!.waiting;
+          }
+          await tx`update deep_audit_runs set spent_micros = ${CAP} where id = ${other}::uuid`;
+          return { result: { promise: result }, waited };
+        });
+        expect(waited).toBe(true);
+        expect(await result.promise).toMatchObject({ state: 'budget_capped', model_calls: 0 });
+        expect(double.calls).toHaveLength(0);
+      }));
+  });
 });

@@ -295,6 +295,50 @@ async function readRepoMonthlyUsage(
   };
 }
 
+/** Held while a CI audit of `repo` reserves or claims part of its monthly cap. */
+async function lockCiAuditBudget(tx: Db, repo: string): Promise<void> {
+  await tx`select pg_advisory_xact_lock(hashtextextended(${'ci_gate:audit:' + repo}::text, 0))`;
+}
+
+/**
+ * What is left of the monthly cap for a CI audit about to make its first model call, or null for a
+ * run the CI gate did not ask for. Queued runs share a reservation, so this is where the cap is
+ * enforced: call it in the transaction that moves the run's units out of `planned`. Of the other
+ * runs, those that have started to spend hold their whole budget and the rest hold nothing.
+ */
+export async function ciAuditBudgetLeft(
+  tx: TransactionSql,
+  runId: string,
+  now: Date
+): Promise<number | null> {
+  const [run] = await tx<{ repo: string }[]>`
+    select repo from deep_audit_runs where id = ${runId}::uuid and trigger_source = 'ci_gate'`;
+  if (run === undefined) return null;
+  await lockCiAuditBudget(tx, run.repo);
+  const { row: policy } = await resolvePolicyForRepo(tx, run.repo, now);
+  const [usage] = await tx<{ claimed_micros: string }[]>`
+    select coalesce(
+      sum(
+        case
+          when other.state = 'running' and exists (
+            select from deep_audit_units unit
+            where unit.run_id = other.id and unit.status <> 'planned'
+          ) then greatest(other.spent_micros, other.budget_micros)
+          else other.spent_micros
+        end
+      ),
+      0
+    )::bigint as claimed_micros
+    from deep_audit_runs this
+    join deep_audit_runs other
+      on other.repo = this.repo
+      and other.trigger_source = 'ci_gate'
+      and other.id <> this.id
+      and date_trunc('month', other.created_at, 'UTC') = date_trunc('month', this.created_at, 'UTC')
+    where this.id = ${runId}::uuid`;
+  return Math.max(0, policy.llm_audit_monthly_budget_micros - Number(usage?.claimed_micros ?? 0));
+}
+
 async function readAllMonthlyUsage(
   db: Db,
   now: Date
@@ -819,7 +863,7 @@ export const ciGateAuditRequest = defineCapability({
         : `${AUDIT_DIFF_REVIEW}:${input.repo}:pr-${String(input.pr_number)}`;
 
     // Serialize per-repo budget and dedupe checks atomically inside this transaction.
-    await ctx.db`select pg_advisory_xact_lock(hashtextextended(${'ci_gate:audit:' + input.repo}::text, 0))`;
+    await lockCiAuditBudget(ctx.db, input.repo);
     await ctx.db`select pg_advisory_xact_lock(hashtextextended(${'deep_audit:' + dedupeKey}::text, 0))`;
 
     // 1. Resolve policy for repo (or '*' default) and current repo monthly usage.
