@@ -168,6 +168,7 @@ PANOPTES_TOKEN="<run-token>" pnpm panoptes ci-gate audit \
   --branch feat/auth-refresh \
   --base-branch main \
   --diff-base origin/main \
+  --head-sha "$(git rev-parse HEAD)" \
   --pr 42 \
   --wait \
   --url https://panoptes.example.com
