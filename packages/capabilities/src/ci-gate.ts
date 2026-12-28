@@ -237,29 +237,57 @@ async function readDeskModelSummary(
   };
 }
 
+/**
+ * What the CI audits of `repo` have spent this month, and what live runs may still spend. The
+ * scanner ends a queued run without a model call once its branch has moved on, so of the queued runs
+ * of a branch only those for one commit can spend: a burst of pushes reserves one run, not all.
+ * `next` is the commit about to be queued, which makes every other queued commit of its branch stale.
+ */
 async function readRepoMonthlyUsage(
   db: Db,
   repo: string,
-  now: Date
+  now: Date,
+  next?: { branch: string; headSha: string }
 ): Promise<{ spentMicros: number; committedMicros: number; runCount: number }> {
   const monthStart = utcMonthStart(now);
   const [row] = await db<{ spent_micros: string; committed_micros: string; run_count: number }[]>`
+    with runs as (
+      select state, branch, spent_micros, budget_micros,
+        case when state = 'queued' then ci_context ->> 'head_sha' end as queued_for
+      from deep_audit_runs
+      where repo = ${repo}
+        and trigger_source = 'ci_gate'
+        and created_at >= ${monthStart}::timestamptz
+    ),
+    queued_commits as (
+      select branch, sum(budget_micros) as reserved_micros
+      from runs
+      where queued_for is not null
+        and (
+          branch is distinct from ${next?.branch ?? null}::text
+          or queued_for = ${next?.headSha ?? null}::text
+        )
+      group by branch, queued_for
+    ),
+    queued_branches as (
+      select max(reserved_micros) as reserved_micros from queued_commits group by branch
+    )
     select
       coalesce(sum(spent_micros), 0)::bigint as spent_micros,
-      coalesce(
-        sum(
-          case
-            when state in ('queued', 'running') then greatest(spent_micros, budget_micros)
-            else spent_micros
-          end
-        ),
-        0
+      (
+        coalesce(
+          sum(
+            case
+              when queued_for is not null then 0
+              when state in ('queued', 'running') then greatest(spent_micros, budget_micros)
+              else spent_micros
+            end
+          ),
+          0
+        ) + (select coalesce(sum(reserved_micros), 0) from queued_branches)
       )::bigint as committed_micros,
       count(*)::int as run_count
-    from deep_audit_runs
-    where repo = ${repo}
-      and trigger_source = 'ci_gate'
-      and created_at >= ${monthStart}::timestamptz`;
+    from runs`;
   return {
     spentMicros: Number(row?.spent_micros ?? 0),
     committedMicros: Number(row?.committed_micros ?? 0),
@@ -797,7 +825,12 @@ export const ciGateAuditRequest = defineCapability({
     // 1. Resolve policy for repo (or '*' default) and current repo monthly usage.
     const [{ row: policy }, repoUsage] = await Promise.all([
       resolvePolicyForRepo(ctx.db, input.repo, now),
-      readRepoMonthlyUsage(ctx.db, input.repo, now),
+      readRepoMonthlyUsage(
+        ctx.db,
+        input.repo,
+        now,
+        input.head_sha === undefined ? undefined : { branch: input.branch, headSha: input.head_sha }
+      ),
     ]);
 
     const skipped = (reason: string, matchedPaths: string[]) => ({

@@ -736,6 +736,39 @@ describe('ci_gate capabilities', () => {
         });
       }));
 
+    it('lets a burst of pushes reserve the budget of one run, not of every queued one', () =>
+      withRuntimeTestDb(async (db) => {
+        const request = await openGate(db);
+        // Room for two and a half runs of 100,000.
+        await db`update ci_gate_policies set llm_audit_monthly_budget_micros = 250000`;
+        const head = (n: number) => String(n).repeat(40);
+        const runs = [];
+        for (const n of [1, 2, 3, 4, 5]) runs.push(await request({ head_sha: head(n) }));
+        expect(runs.map((run) => [run.action, run.budget_micros])).toEqual(
+          runs.map(() => ['queued', 100_000])
+        );
+
+        // Another pull request sees one reservation for that branch, not five.
+        const other = { branch: 'feat/other', pr_number: 43, head_sha: head(6) };
+        expect(await request(other)).toMatchObject({ action: 'queued', budget_micros: 100_000 });
+
+        // A run the scanner has started can spend, so it counts beside the queued ones.
+        await db`update deep_audit_runs set state = 'running' where id = ${runs[0]!.run_id}::uuid`;
+        expect(await request({ head_sha: head(7) })).toMatchObject({
+          action: 'queued',
+          budget_micros: 50_000,
+        });
+      }));
+
+    it('counts every queued run that reviews the same commit', () =>
+      withRuntimeTestDb(async (db) => {
+        const request = await openGate(db);
+        await db`update ci_gate_policies set llm_audit_monthly_budget_micros = 150000`;
+        await request({ head_sha: HEAD_1, base_branch: 'feat/stacked' });
+        // Both reviews of the tip will run, so the second gets what the first leaves.
+        expect(await request({ head_sha: HEAD_1 })).toMatchObject({ budget_micros: 50_000 });
+      }));
+
     it('reports the reviewed commit in ci_gate.audit_status', () =>
       withRuntimeTestDb(async (db) => {
         const { runToken } = await setupActors(db);
