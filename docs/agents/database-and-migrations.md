@@ -2,7 +2,7 @@
 
 [Agent handbook](README.md) / [Architecture](architecture.md) / [Backup and recovery guide](../recovery.md)
 
-Panoptes stores all operational, inventory, graph, audit, and spend-ledger state in **PostgreSQL 17**. Database integrity depends on an immutable forward-only migration ledger, strict role separation, hardened function search paths, and tested transactional recovery.
+Panoptes stores all operational, inventory, graph, audit, and spend-ledger state in **PostgreSQL 19**. PostgreSQL 17 stays supported for existing Compose volumes, external and native databases, and the Helm chart, so migrations and queries must work on both. Database integrity depends on an immutable forward-only migration ledger, strict role separation, hardened function search paths, and tested transactional recovery.
 
 ## Forward-only migration ledger (`public.schema_migrations`)
 
@@ -60,10 +60,11 @@ Panoptes ships transactional logical archive tools in `scripts/backup.mjs` and `
 - **Snapshot consistency (`pnpm backup`):** Exports data inside one `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction, compresses via gzip to a `0600` file (directories `0700`), publishes atomically, and refuses to overwrite existing archives.
 - **Deliberate exclusions:** Backups preserve `account_passwords` (scrypt hashes) and `account_passkeys` (SPKI public keys) so restored local desks retain sign-in credentials, and NEVER include `webauthn_challenges`, `oidc_settings`, `oidc_client_secrets`, `model_provider_secrets`, `alert_sink_secrets`, `model_settings` enablement/caps/hold releases, active browser `sessions`, `signin_links`, API token hashes, ephemeral plain-language search queries, or host `.env`/secret files.
 - **Side-by-side atomic restore (`pnpm restore <archive> <new_db_name>`):** Rejects existing target database names and reserved prefixes (`postgres`, `template0`, `template1`, `pg_*`, `desk_stage_*`), builds from `template0`, verifies every migration name and SHA-256 digest, pauses duplicating application triggers during row import, re-enables triggers before commit, and renames atomically only on full success.
-- **Automated recovery verification:** Run the full disposable recovery drill whenever modifying migrations, triggers, roles, or backup/restore scripts:
+- **Major upgrade (`pnpm db:upgrade`):** `scripts/db-upgrade.mjs` moves a Compose volume from PostgreSQL 17 to 19. It copies roles and every database into `19/upgrade` on the same volume, compares a content hash of each table plus sequences, objects, grants and role settings, and only then renames the folder to `19/docker`. The PostgreSQL 17 files stay at the volume root. Keep the image's default `PGDATA` in both Compose files: the official image refuses to start beside older files only at that path. `scripts/autoupdate.mjs` and the installer run the same check before they restart anything. Errors print SQLSTATE codes only because server messages can quote stored values.
+- **Automated recovery verification:** Run both disposable drills on PostgreSQL 17 and 19 whenever modifying migrations, triggers, roles, or backup, restore and upgrade scripts:
 
 ```sh
-PANOPTES_TEST_RECOVERY=1 pnpm exec vitest run scripts/recovery.test.ts
+PANOPTES_TEST_RECOVERY=1 pnpm exec vitest run scripts/recovery.test.ts scripts/db-upgrade.test.ts
 ```
 
 ## When to update this guide

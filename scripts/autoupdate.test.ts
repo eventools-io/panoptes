@@ -149,6 +149,7 @@ interface SimulatorConfig {
   containerHealthAfterSwap?: 'healthy' | 'unhealthy';
   rollbackRecoversHealth?: boolean;
   diskFreeBytes?: number;
+  needsDatabaseUpgrade?: boolean;
   diskTotalBytes?: number;
   webhookResponses?: Array<{ status?: number; throwError?: string }>;
   lookupResults?: Array<{ address: string; family: number }>;
@@ -292,6 +293,11 @@ function createSimulator(config: SimulatorConfig = {}) {
       if (config.failMigrate) throw new Error('migration 0068 failed inside transaction');
       migrated = true;
       return { stdout: 'Migrations complete\n', stderr: '' };
+    }
+
+    // docker compose ... run --rm --no-deps ... db -c <check>
+    if (args[0] === 'compose' && args.includes('run') && args.includes('db')) {
+      return { stdout: config.needsDatabaseUpgrade ? 'database-upgrade-needed\n' : '', stderr: '' };
     }
 
     // docker compose ... stop ...
@@ -834,6 +840,18 @@ describe('CLI entrypoint behavior', () => {
 });
 
 describe('pre-flight disk check, structured JSON summary, and SSRF-guarded webhook notifications', () => {
+  it('leaves everything running while the database still needs its own upgrade', async () => {
+    const fixture = await createHostFixture();
+    const { deps, calls } = createSimulator({ needsDatabaseUpgrade: true });
+    const result = await runAutoupdate(baseOptions(fixture), deps);
+    expect(result.exitCode).toBe(1);
+    expect(result.status).toBe('database_upgrade_required');
+    expect(result.summary?.status).toBe('database_upgrade_required');
+    for (const step of [' pull ', 'backup.mjs', ' migrate', ' stop ', ' up ']) {
+      expect(calls.some((c) => c.includes(step))).toBe(false);
+    }
+  });
+
   it('refuses unsafe upgrade before pull or backup when free disk space is critically low', async () => {
     const fixture = await createHostFixture();
     const { deps, calls, webhookRequests } = createSimulator({

@@ -60,7 +60,9 @@ services:
       POSTGRES_DB: ${PANOPTES_DB_NAME:-panoptes}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run pnpm run setup}
     volumes:
-      - database:/var/lib/postgresql/data
+      # PostgreSQL 19 keeps its files in 19/docker on this volume. It refuses to start beside
+      # PostgreSQL 17 files until pnpm db:upgrade has moved them. See docs/operations-runbook.md.
+      - database:/var/lib/postgresql
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 3s
