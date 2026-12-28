@@ -39,6 +39,18 @@ Send JSON with `Content-Type: application/json` and bearer authentication. Gzip 
 - HTTP 400 means the envelope or all submitted records failed validation. A mismatched service rejects the entire batch with 403. Check the token for 401 and service mapping or purpose for 403.
 - Reduce the batch for 413. Check encoding and content type for 415. For 429 or temporary service errors, use bounded retries with the original UIDs.
 
+## High-volume SIEM and eBPF kernel EDR intake
+
+Alongside OTLP activity logs (`/v1/logs`), Panoptes exposes three dedicated streaming telemetry intake endpoints on standalone desks and the separated private client listener (`PANOPTES_ACCESS_CLIENT_PORT`; blocked on gateway public browser listeners). All three require a collector or `run`-scoped non-CI Bearer token (browser cookies and CI tokens are rejected with `401`/`403`), validate `Content-Type` and `Content-Encoding`, enforce strict pre- and post-decompression size ceilings (blocking gzip bombs with HTTP `413`), and record every batch in `audit_log`:
+
+| Endpoint                 | Accepted `Content-Type` and `Content-Encoding`                                                  | Size and batch ceiling                            | Purpose                                                                                                                                        |
+| ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/siem/ingest`   | `application/json`, `application/x-ndjson`, `application/ndjson`, `text/plain`; optional `gzip` | `10 MiB` (compressed and expanded), `10,000` rows | Parses OCSF, CEF, Syslog, Cloud Audit, WAF/HTTP, and K8s Audit logs into daily UTC partitions, updates hourly rollups, matches IOCs and rules. |
+| `POST /v1/edr/ingest`    | `application/json`, `application/x-ndjson`, `application/ndjson`; optional `gzip`               | `5 MiB` (compressed and expanded), `5,000` events | Normalizes Panoptes eBPF, Tetragon, Falco, `auditd`, and `osquery` events into daily UTC partitions, runs 16 kernel rules, links findings.     |
+| `POST /v1/edr/heartbeat` | `application/json` (uncompressed `identity` only)                                               | `64 KiB`                                          | Registers or updates an EDR sensor in `edr_sensors` with producer, host metadata, active eBPF programs, event counters, and health status.     |
+
+See [Behavioral ML, smart WAF mitigations, eBPF EDR, and partitioned SIEM](behavioral-edr-siem.md) and [OpenAPI 3.1.0](openapi.json) for full request/response schemas, daily UTC partition lifecycle, and opt-in `compose.edr.yaml` / Helm deployment guides.
+
 ## Outbound SIEM and security event export
 
 In addition to inbound OpenTelemetry activity intake, the worker notification layer (`apps/worker/src/notifications/siem.ts`) provides strictly sanitized outbound SIEM formatters and an SSRF-hardened HTTPS transport (`ssrf.ts`) for forwarding findings, alerts, and cases to external security lakes and SIEM platforms:

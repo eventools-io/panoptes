@@ -36,4 +36,12 @@ export async function minimizeCycle(db: Sql, now: Date, signal?: AbortSignal): P
         then public.prune_security_searches_batch(${searchCutoff},${SEARCH_BATCH}) else 0 end as n`;
     if ((row?.n ?? 0) < SEARCH_BATCH) break;
   }
+  if (signal?.aborted) return;
+  await db`
+    select case when pg_try_advisory_xact_lock(hashtextextended('telemetry_partitions',1))
+      then public.ensure_telemetry_partitions((timezone('UTC', now()))::date, 14) else 0 end as n`;
+  if (signal?.aborted) return;
+  await db`
+    select case when pg_try_advisory_xact_lock(hashtextextended('telemetry_partitions',1))
+      then public.drop_expired_telemetry_partitions(((timezone('UTC', now()))::date - 30)) else 0 end as n`;
 }

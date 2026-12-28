@@ -1,4 +1,8 @@
 import {
+  computeCircadianDistance,
+  computeNormalizedEntropy,
+  computeRobustMadZScore,
+  detectBeaconingCadence,
   parseDuration,
   ruleListNames,
   type RuleCondition,
@@ -7,6 +11,7 @@ import {
   type RuleDocument,
   type FixtureEvent,
 } from '@panoptes/core';
+import type { EnrichedBaseline } from './baselines.js';
 import {
   type DetectionRule,
   type Alerting,
@@ -32,8 +37,14 @@ export function compileRule(
       issues.push('Check the address in ' + test.name + '.');
   }
   if (issues.length) return { ok: false, issues };
-  const { threshold, sequence, first_seen: first } = document.match;
-  const span = threshold?.window ?? sequence?.window ?? (first ? '90d' : '1h');
+  const { threshold, sequence, first_seen: first, anomaly } = document.match;
+  const span = threshold?.window ?? sequence?.window ?? anomaly?.window ?? (first ? '90d' : '1h');
+  const anomalyNeedsBaseline =
+    anomaly !== undefined &&
+    (anomaly.baseline_multiplier !== undefined ||
+      anomaly.mad_zscore_min !== undefined ||
+      anomaly.off_hours_circadian_min !== undefined ||
+      anomaly.needs_history === true);
   return {
     ok: true,
     rule: {
@@ -44,7 +55,7 @@ export function compileRule(
       description: document.description,
       actions: document.events.actions,
       windowMs: parseDuration(span),
-      needsBaseline: first !== undefined,
+      needsBaseline: first !== undefined || anomalyNeedsBaseline,
       readsContext: document.alert.severity_for_team_admins !== undefined,
     },
   };
@@ -117,6 +128,12 @@ class ActivityWindow {
       this.counted++;
     }
   }
+  currentWindowRows() {
+    return this.rows.slice(this.oldest);
+  }
+  expiredRows() {
+    return this.rows.slice(0, this.oldest);
+  }
   thresholdEvidence() {
     const rows = this.rows.slice(Math.max(this.oldest, this.included));
     this.included = this.rows.length;
@@ -153,14 +170,97 @@ class ActivityWindow {
   }
 }
 
+const DAY_MS = 86_400_000;
+const FALLBACK_USUAL_HOURS_UTC = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+
+function medianOf(sorted: readonly number[]): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  const mid = Math.floor(n / 2);
+  if (n % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
+interface ResolvedAnomalyBaseline {
+  enoughHistory: boolean;
+  expectedCountPerWindow: number;
+  madPerWindow: number;
+  usualHoursUtc: number[];
+}
+
+function resolveAnomalyBaseline(
+  stored: EnrichedBaseline | undefined,
+  priorRows: readonly JudgedEvent[],
+  actions: readonly string[],
+  windowMs: number
+): ResolvedAnomalyBaseline | null {
+  const windowDays = Math.max(windowMs / DAY_MS, 1 / 24);
+  if (stored) {
+    let expectedDaily = 0;
+    let madDaily = 0;
+    if (stored.action_daily_median) {
+      let madSqSum = 0;
+      for (const action of actions) {
+        const med = stored.action_daily_median[action];
+        if (typeof med === 'number' && Number.isFinite(med) && med > 0) {
+          expectedDaily += med;
+          const mad = stored.action_daily_mad?.[action] ?? 0;
+          if (typeof mad === 'number' && Number.isFinite(mad) && mad > 0) madSqSum += mad * mad;
+        }
+      }
+      madDaily = Math.sqrt(madSqSum);
+    }
+    if (expectedDaily <= 0 && stored.events > 0 && stored.active_days > 0) {
+      expectedDaily = stored.events / Math.max(1, stored.active_days);
+    }
+    const usualHours =
+      stored.usual_hours_utc.length > 0
+        ? [...stored.usual_hours_utc]
+        : stored.hourly_counts
+          ? Object.entries(stored.hourly_counts)
+              .filter(([, count]) => count > 0)
+              .map(([hour]) => Number(hour))
+              .filter((hour) => Number.isInteger(hour) && hour >= 0 && hour <= 23)
+          : [];
+    return {
+      enoughHistory: stored.enough_history,
+      expectedCountPerWindow: expectedDaily * windowDays,
+      madPerWindow: madDaily * windowDays,
+      usualHoursUtc: usualHours,
+    };
+  }
+  if (priorRows.length === 0) return null;
+  const bucketMs = Math.max(windowMs, 60_000);
+  const bucketCounts = new Map<number, number>();
+  const dayKeys = new Set<string>();
+  const hours = new Set<number>();
+  for (const row of priorRows) {
+    const bucket = Math.floor(row.at / bucketMs);
+    bucketCounts.set(bucket, (bucketCounts.get(bucket) ?? 0) + 1);
+    dayKeys.add(new Date(row.at).toISOString().slice(0, 10));
+    hours.add(row.hour_utc);
+  }
+  const counts = [...bucketCounts.values()].sort((a, b) => a - b);
+  const med = medianOf(counts);
+  const absDevs = counts.map((c) => Math.abs(c - med)).sort((a, b) => a - b);
+  const mad = medianOf(absDevs);
+  return {
+    enoughHistory: dayKeys.size >= 3 || counts.length >= 3,
+    expectedCountPerWindow: med,
+    madPerWindow: mad,
+    usualHoursUtc: [...hours].sort((a, b) => a - b),
+  };
+}
+
 interface MatchOptions {
   accepted: ReadonlySet<string>;
   lists: ListLookup;
   admins: ReadonlySet<string>;
+  baselines?: ReadonlyMap<string, EnrichedBaseline>;
 }
 export function evaluateRule(rule: LanguageRule, records: JudgedEvent[], options: MatchOptions) {
   const { match, events, alert } = rule.document;
-  const { threshold, sequence, first_seen: first } = match;
+  const { threshold, sequence, first_seen: first, anomaly } = match;
   const rows = records
     .filter(
       (e) =>
@@ -247,6 +347,117 @@ export function evaluateRule(rule: LanguageRule, records: JudgedEvent[], options
         continue;
       }
       if (first.combine === 'all' ? !fresh.every(Boolean) : !fresh.some(Boolean)) continue;
+    } else if (anomaly && window) {
+      const current = window.currentWindowRows();
+      if (current.length < (anomaly.min_events ?? 1)) continue;
+
+      const needsVelocity =
+        anomaly.baseline_multiplier !== undefined || anomaly.mad_zscore_min !== undefined;
+      const needsCircadian = anomaly.off_hours_circadian_min !== undefined;
+      const requiresHistory = anomaly.needs_history !== false && (needsVelocity || needsCircadian);
+      const storedBaseline =
+        anomaly.by === 'identity' && actor !== null ? options.baselines?.get(actor) : undefined;
+      const resolvedBaseline =
+        needsVelocity || needsCircadian || anomaly.needs_history === true
+          ? resolveAnomalyBaseline(
+              storedBaseline,
+              window.expiredRows(),
+              rule.actions,
+              rule.windowMs
+            )
+          : null;
+
+      if (requiresHistory && (!resolvedBaseline || !resolvedBaseline.enoughHistory)) {
+        skippedNoHistory++;
+        continue;
+      }
+      if (
+        anomaly.needs_history === true &&
+        (!resolvedBaseline || !resolvedBaseline.enoughHistory)
+      ) {
+        skippedNoHistory++;
+        continue;
+      }
+
+      let matched = true;
+      if (needsVelocity) {
+        const expected = resolvedBaseline?.expectedCountPerWindow ?? 0;
+        const mad = resolvedBaseline?.madPerWindow ?? 0;
+        if (anomaly.baseline_multiplier !== undefined) {
+          if (expected <= 0) {
+            if (anomaly.needs_history !== false) {
+              skippedNoHistory++;
+              continue;
+            }
+            matched = false;
+          } else if (current.length / expected < anomaly.baseline_multiplier) {
+            matched = false;
+          }
+        }
+        if (matched && anomaly.mad_zscore_min !== undefined) {
+          if (expected <= 0 && mad <= 0 && anomaly.needs_history !== false) {
+            skippedNoHistory++;
+            continue;
+          }
+          const zScore = computeRobustMadZScore(
+            current.length,
+            expected,
+            mad,
+            Math.max(1, expected * 0.25)
+          );
+          if (zScore < anomaly.mad_zscore_min) matched = false;
+        }
+      }
+
+      if (matched && needsCircadian && anomaly.off_hours_circadian_min !== undefined) {
+        const usualHours =
+          resolvedBaseline && resolvedBaseline.usualHoursUtc.length > 0
+            ? resolvedBaseline.usualHoursUtc
+            : anomaly.needs_history === false
+              ? FALLBACK_USUAL_HOURS_UTC
+              : [];
+        if (usualHours.length === 0) {
+          skippedNoHistory++;
+          continue;
+        }
+        const circadian = computeCircadianDistance(
+          current.map((row) => row.hour_utc),
+          usualHours
+        );
+        if (circadian < anomaly.off_hours_circadian_min) matched = false;
+      }
+
+      if (matched && anomaly.spray_entropy !== undefined) {
+        const counts = new Map<string, number>();
+        for (const row of current) {
+          const val = row[anomaly.spray_entropy.field];
+          if (val === null || Array.isArray(val)) continue;
+          const str = String(val);
+          counts.set(str, (counts.get(str) ?? 0) + 1);
+        }
+        if (counts.size < anomaly.spray_entropy.min_distinct) {
+          matched = false;
+        } else if (anomaly.spray_entropy.min_entropy !== undefined) {
+          const entropy = computeNormalizedEntropy(counts);
+          if (entropy < anomaly.spray_entropy.min_entropy) matched = false;
+        }
+      }
+
+      if (matched && anomaly.beaconing !== undefined) {
+        const cadence = detectBeaconingCadence(current.map((row) => row.at));
+        const minIntervals = anomaly.beaconing.min_intervals ?? 3;
+        if (
+          cadence.intervalCount < minIntervals ||
+          cadence.beaconingRegularity < anomaly.beaconing.min_regularity ||
+          (anomaly.beaconing.max_cv !== undefined &&
+            cadence.interArrivalCv > anomaly.beaconing.max_cv)
+        ) {
+          matched = false;
+        }
+      }
+
+      if (!matched) continue;
+      evidence = window.thresholdEvidence();
     }
     // Merge only overlapping windows for a subject. Distinct source labels never mix.
     const subject = tuple(event.source, actor, network, subjectKey);

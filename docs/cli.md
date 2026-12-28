@@ -26,6 +26,7 @@ When installed via the package `bin` entry (`"panoptes": "./scripts/panoptes-cli
 | `panoptes mcp config [--topology local\|tailscale\|kubernetes\|ssh] [--port <port>] [--public-url <url>] [--format claude\|codex\|cursor\|json]`                                                            | Prints redacted MCP client snippets (default private client port `8090` for dual-listener setups), public-vs-private port guidance, and OS secret-store recipes. Alias: `panoptes mcp-config`.                                   |
 | `panoptes scan [--dir <path>] [--engines <list>] [--base-ref <ref>] [--diff <ref> \| --staged] [--format sarif\|json\|markdown\|pr-markdown\|table] [--summary-markdown <file>] [--fail-on-partial-engine]` | Runs any subset or all 5 flagship native deterministic analyzers (`agent-guard`, `auth-parity`, `intent-drift`, `attack-delta`, `hndl-pqc`) locally or in CI with diff scoping and SARIF/JSON/Markdown/PR-Markdown/table output. |
 | `panoptes fix-preview (--sarif <file> \| --json <findings.json>) [--format markdown\|json]`                                                                                                                 | Builds a strictly read-only, zero-LLM deterministic remediation playbook and patch preview offline with shared-fix grouping and sanitized commands ([remediation recipes](./remediation-recipes.md)).                            |
+| `panoptes waf-suggest (--sarif <file> \| --json <findings.json>) [--provider all\|cloudflare\|aws_waf\|modsecurity\|nginx\|cloud_armor] [--format markdown\|json]`                                          | Generates strictly offline, zero-LLM **Temporary WAF Mitigation** rule previews across 5 providers with honest Not Applicable explanations and mandatory paired root-cause remediation follow-up blueprints.                     |
 | `panoptes vex import <file.json> [--dry-run] [--url <url>] [--token-file <path>] [--json]`                                                                                                                  | Validates OpenVEX v0.2.0 or CycloneDX 1.4-1.6 VEX JSON strictly offline first, then uploads to `vex.import` when `--url` or `PANOPTES_URL` is set (advisory provenance only; never auto-closes findings).                        |
 | `panoptes vex list [--url <url>] [--token-file <path>] [--vuln-id <id>] [--status <status>] [--include-revoked] [--limit <n>] [--json]`                                                                     | Lists imported OpenVEX and CycloneDX VEX statements and correlated active finding counts from a Panoptes server via `vex.list`.                                                                                                  |
 | `panoptes install [args...]`                                                                                                                                                                                | Forwards arguments verbatim to `scripts/install-wizard.mjs` ([setup](./setup.md)).                                                                                                                                               |
@@ -144,6 +145,31 @@ pnpm panoptes fix-preview --json findings.json --format markdown
 
 - **Exit code `0`:** Input parsed and advisory remediation playbook printed to stdout.
 - **Exit code `2`:** Invalid CLI flag, missing or unreadable input file, malformed JSON, or invalid SARIF structure.
+
+## Temporary WAF mitigation preview (`panoptes waf-suggest`)
+
+Generate strictly offline, zero-LLM temporary WAF and edge rule suggestions from any SARIF 2.1.0 report or Panoptes findings JSON file. `panoptes waf-suggest` performs zero network calls, zero mutations, and rejects `--token` arguments (exit `2`). Every output prominently displays the **Temporary Mitigation Only (Not a Remediation)** disclaimer, reports honest **Not Applicable** counts and explanations for non-HTTP findings, emits both Audit/Log and Enforce/Block rule expressions with false-positive risk, coverage gaps, and severity-bounded TTLs across selected providers, and pairs every finding with a **Mandatory Root-Cause Remediation Follow-Up** blueprint. See [Behavioral ML, WAF mitigations, eBPF EDR, and SIEM](./behavioral-edr-siem.md#smart-multi-vendor-waf-mitigations-and-remediation-follow-ups).
+
+```sh
+# Preview temporary WAF rules across all 5 providers in Markdown:
+pnpm panoptes waf-suggest --sarif panoptes-native.sarif
+
+# Target a single WAF provider (cloudflare, aws_waf, modsecurity, nginx, or cloud_armor):
+pnpm panoptes waf-suggest --sarif panoptes-native.sarif --provider cloudflare --format markdown
+
+# Emit machine-readable JSON suggestions and root-cause follow-up blueprints:
+pnpm panoptes waf-suggest --json findings.json --provider aws_waf --format json
+```
+
+| Flag                                                                             | Purpose                                                                              |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `--sarif <file>`                                                                 | Input SARIF 2.1.0 document (for example output from `panoptes scan --sarif <file>`). |
+| `--json <findings.json>`                                                         | Input findings JSON array or object with `findings`, `results`, or `items`.          |
+| `--provider all \| cloudflare \| aws_waf \| modsecurity \| nginx \| cloud_armor` | Filters generated provider rule snippets (`all` default).                            |
+| `--format markdown \| json`                                                      | Selects pure-ASCII Markdown report output (default) or structured JSON output.       |
+
+- **Exit code `0`:** Input parsed and temporary WAF mitigation previews plus root-cause follow-up blueprints printed to stdout.
+- **Exit code `2`:** Invalid CLI flag, forbidden `--token` flag, missing or unreadable input file, malformed JSON, or invalid SARIF structure.
 
 ## Remote CI policy and budgeted PR audit (`panoptes ci-gate`)
 

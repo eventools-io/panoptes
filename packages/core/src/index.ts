@@ -1,5 +1,20 @@
 export * from './activity.js';
 export * from './arch-diff.js';
+export * from './behavioral-patterns.js';
+export {
+  BEHAVIORAL_MODEL_VERSION,
+  getBehavioralModelMetadata,
+  scoreBehavioralFeatures,
+  type BehavioralFeatureAttribution,
+  type BehavioralFeatureMap,
+  type BehavioralFeatureVector,
+  type BehavioralMlPrediction,
+  type BehavioralModelMetadata,
+} from './behavioral-ml.js';
+export * from './edr.js';
+export * from './siem.js';
+export * from './waf-mitigations.js';
+export * from './remediation-followups.js';
 export * from './corpus.js';
 export * from './enums.js';
 export * from './errors.js';

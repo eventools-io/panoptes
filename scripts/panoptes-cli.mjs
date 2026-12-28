@@ -21,6 +21,15 @@ export const DEFAULT_PUBLIC_URL = 'https://panoptes.example.com';
 export const SUPPORTED_MCP_FORMATS = Object.freeze(['claude', 'codex', 'cursor', 'json']);
 export const SUPPORTED_MCP_TOPOLOGIES = Object.freeze(['local', 'tailscale', 'kubernetes', 'ssh']);
 export const SUPPORTED_FIX_PREVIEW_FORMATS = Object.freeze(['markdown', 'json']);
+export const SUPPORTED_WAF_SUGGEST_FORMATS = Object.freeze(['markdown', 'json']);
+export const SUPPORTED_WAF_SUGGEST_PROVIDERS = Object.freeze([
+  'all',
+  'cloudflare',
+  'aws_waf',
+  'modsecurity',
+  'nginx',
+  'cloud_armor',
+]);
 export const SUPPORTED_VEX_STATUSES = Object.freeze([
   'not_affected',
   'affected',
@@ -180,6 +189,8 @@ export function usageText() {
     '      Alias for "panoptes mcp config".',
     '  fix-preview (--sarif <file> | --json <findings.json>) [--format markdown|json]',
     '      Build a strictly read-only, deterministic remediation playbook and patch preview offline.',
+    '  waf-suggest (--sarif <file> | --json <findings.json>) [--provider all|cloudflare|aws_waf|modsecurity|nginx|cloud_armor] [--format markdown|json]',
+    '      Generate strictly offline, audit-first temporary WAF mitigation rules paired with mandatory root-cause remediation follow-ups.',
     '  vex import <file.json> [--dry-run] [--url <url>] [--token-file <path>] [--origin <origin>] [--json]',
     '      Validate an OpenVEX v0.2.0 or CycloneDX 1.4-1.6 VEX file offline, then upload to vex.import when --url or PANOPTES_URL is set.',
     '  vex list [--url <url>] [--token-file <path>] [--vuln-id <id>] [--status <status>] [--include-revoked] [--limit <n>] [--json]',
@@ -205,6 +216,8 @@ export function usageText() {
     '  panoptes mcp-config --port 8080 --format claude',
     '  panoptes fix-preview --sarif panoptes-native.sarif',
     '  panoptes fix-preview --json findings.json --format json',
+    '  panoptes waf-suggest --sarif panoptes-native.sarif --provider cloudflare',
+    '  panoptes waf-suggest --json findings.json --format json',
     '  panoptes vex import advisory.openvex.json --dry-run',
     '  panoptes vex list --url http://127.0.0.1:58080 --vuln-id CVE-2025-12345',
     '  panoptes ci-gate policy --repo owner/repo --url https://panoptes.example.com',
@@ -2685,6 +2698,619 @@ function parseFixPreviewArgs(argv) {
   return options;
 }
 
+const DEFAULT_WAF_MITIGATION_DISCLAIMER =
+  'Temporary edge mitigation only. A WAF or edge rule reduces immediate external exposure while engineering implements a root-cause fix; it does not remediate underlying code or configuration defects, does not close this finding, and does not pause remediation SLA clocks. Start in audit/log mode, enforce a bounded expiry, and retire the rule after the underlying fix is verified.';
+
+let wafMitigationEnginePromise = null;
+let tsxLoaderRegistered = false;
+
+async function loadWafMitigationEngine() {
+  if (wafMitigationEnginePromise !== null) return wafMitigationEnginePromise;
+  wafMitigationEnginePromise = (async () => {
+    try {
+      const [wafMod, followupMod] = await Promise.all([
+        import('@panoptes/core/waf-mitigations'),
+        import('@panoptes/core/remediation-followups'),
+      ]);
+      return {
+        suggestWafMitigations: wafMod.suggestWafMitigations,
+        MITIGATION_CLASSIFICATION: followupMod.MITIGATION_CLASSIFICATION,
+        MITIGATION_DISCLAIMER: followupMod.MITIGATION_DISCLAIMER,
+      };
+    } catch {
+      // Standalone Node.js invocation without Vitest/tsx loader falls back to tsx/esm/api.
+    }
+
+    if (!tsxLoaderRegistered) {
+      const tsxApi = await import('tsx/esm/api');
+      tsxApi.register();
+      tsxLoaderRegistered = true;
+    }
+
+    const wafPath = resolve(REPO_ROOT, 'packages', 'core', 'src', 'waf-mitigations.ts');
+    const followupPath = resolve(REPO_ROOT, 'packages', 'core', 'src', 'remediation-followups.ts');
+    const [wafMod, followupMod] = await Promise.all([
+      import(pathToFileURL(wafPath).href),
+      import(pathToFileURL(followupPath).href),
+    ]);
+    return {
+      suggestWafMitigations: wafMod.suggestWafMitigations,
+      MITIGATION_CLASSIFICATION: followupMod.MITIGATION_CLASSIFICATION,
+      MITIGATION_DISCLAIMER: followupMod.MITIGATION_DISCLAIMER,
+    };
+  })().catch((error) => {
+    wafMitigationEnginePromise = null;
+    throw error;
+  });
+  return wafMitigationEnginePromise;
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function unwrapCliText(value) {
+  if (typeof value === 'string') return value.trim();
+  if (isPlainRecord(value) && typeof value.text === 'string') return value.text.trim();
+  return '';
+}
+
+function readFirstCliString(record, keys) {
+  if (!isPlainRecord(record)) return null;
+  for (const key of keys) {
+    const text = unwrapCliText(record[key]);
+    if (text.length > 0) return text;
+  }
+  return null;
+}
+
+const WAF_LOCATION_KEYS = Object.freeze([
+  'path',
+  'file',
+  'file_path',
+  'route',
+  'endpoint',
+  'url_path',
+  'uri',
+  'url',
+  'method',
+  'http_method',
+  'parameter',
+  'param',
+  'query_param',
+  'field',
+  'header',
+  'header_name',
+  'hostname',
+  'host',
+  'domain',
+  'content_type',
+]);
+
+function extractWafFindingsFromSarif(parsed, remediationEngine) {
+  const sarifItems = remediationEngine.extractFindingsFromSarif(parsed);
+  return sarifItems.map((item) => {
+    const props = isPlainRecord(item.properties) ? item.properties : {};
+    const location = {};
+    if (typeof item.path === 'string' && item.path.trim()) {
+      location.path = item.path.trim();
+    }
+    if (typeof item.start_line === 'number' && Number.isInteger(item.start_line)) {
+      location.line = item.start_line;
+    }
+    for (const key of WAF_LOCATION_KEYS) {
+      const val = unwrapCliText(props[key]);
+      if (val && !Object.hasOwn(location, key)) {
+        location[key] = val;
+      }
+    }
+    const evidence = {
+      ...props,
+      ...(item.package ? { package: item.package } : {}),
+      ...(item.cve ? { cve: item.cve } : {}),
+      ...(item.engine ? { engine: item.engine } : {}),
+    };
+    const title = item.title || item.message || item.rule_id;
+    return {
+      finding: {
+        id: readFirstCliString(props, ['id']),
+        rule_id: item.rule_id,
+        source: item.engine ?? readFirstCliString(props, ['source']),
+        title,
+        description: item.message ?? item.description ?? null,
+        remediation: item.remediation ?? null,
+        location,
+        evidence,
+        asset_key: item.asset_key ?? null,
+        asset_kind: readFirstCliString(props, ['asset_kind', 'assetKind']),
+        severity: item.severity ?? null,
+      },
+      summary: {
+        id: readFirstCliString(props, ['id']),
+        rule_id: item.rule_id,
+        title,
+        severity: item.severity ?? 'medium',
+        source: item.engine ?? readFirstCliString(props, ['source']),
+        path: item.path ?? null,
+      },
+    };
+  });
+}
+
+function extractWafFindingsFromJson(parsed) {
+  let rawList = null;
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (isPlainRecord(parsed)) {
+    if (Array.isArray(parsed.findings)) rawList = parsed.findings;
+    else if (Array.isArray(parsed.results)) rawList = parsed.results;
+    else if (Array.isArray(parsed.items)) rawList = parsed.items;
+  }
+  if (rawList === null) {
+    throw new Error(
+      'Input JSON must be an array of findings or an object containing a "findings", "results", or "items" array.'
+    );
+  }
+
+  const out = [];
+  for (const item of rawList) {
+    if (!isPlainRecord(item)) continue;
+    const ruleId = readFirstCliString(item, ['rule_id', 'ruleId', 'check_id', 'cve', 'id']);
+    if (!ruleId) continue;
+
+    const rawLocation = isPlainRecord(item.location) ? { ...item.location } : {};
+    const rawEvidence = isPlainRecord(item.evidence)
+      ? { ...item.evidence }
+      : isPlainRecord(item.properties)
+        ? { ...item.properties }
+        : {};
+
+    for (const key of WAF_LOCATION_KEYS) {
+      if (!Object.hasOwn(rawLocation, key)) {
+        const val = unwrapCliText(item[key]);
+        if (val) rawLocation[key] = val;
+      }
+    }
+    const rawLine = item.start_line ?? item.startLine ?? item.line;
+    if (
+      !Object.hasOwn(rawLocation, 'line') &&
+      typeof rawLine === 'number' &&
+      Number.isInteger(rawLine) &&
+      rawLine > 0
+    ) {
+      rawLocation.line = rawLine;
+    }
+
+    const pkg = readFirstCliString(item, ['package', 'pkgName', 'packageName']);
+    if (pkg && !Object.hasOwn(rawEvidence, 'package')) rawEvidence.package = pkg;
+    const cve = readFirstCliString(item, ['cve']);
+    if (cve && !Object.hasOwn(rawEvidence, 'cve')) rawEvidence.cve = cve;
+
+    const id = readFirstCliString(item, ['id']);
+    const source = readFirstCliString(item, ['source', 'engine']);
+    const title =
+      readFirstCliString(item, ['title', 'rule_name', 'ruleName', 'summary']) ??
+      readFirstCliString(item, ['message', 'description']) ??
+      ruleId;
+    const description = readFirstCliString(item, ['description', 'message', 'detail']);
+    const remediation = readFirstCliString(item, ['remediation', 'resolution']);
+    const severity = readFirstCliString(item, ['severity', 'level']);
+    const assetKey = readFirstCliString(item, ['asset_key', 'assetKey']);
+    const assetKind = readFirstCliString(item, ['asset_kind', 'assetKind']);
+    const path =
+      readFirstCliString(rawLocation, ['path', 'file', 'file_path', 'route', 'endpoint']) ??
+      readFirstCliString(item, ['path', 'file', 'filePath', 'target']);
+
+    out.push({
+      finding: {
+        id,
+        rule_id: ruleId,
+        source,
+        title,
+        description,
+        remediation,
+        location: rawLocation,
+        evidence: rawEvidence,
+        asset_key: assetKey,
+        asset_kind: assetKind,
+        severity,
+      },
+      summary: {
+        id,
+        rule_id: ruleId,
+        title,
+        severity: severity ?? 'medium',
+        source,
+        path,
+      },
+    });
+  }
+  return out;
+}
+
+function toAsciiSingleLine(raw, maxLen = 400) {
+  let out = '';
+  const text = String(raw ?? '');
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      out += text[i];
+    } else if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += ' ';
+    }
+  }
+  const normalized = out.replace(/\s+/g, ' ').trim();
+  return normalized.length <= maxLen ? normalized : `${normalized.slice(0, maxLen - 3)}...`;
+}
+
+function toAsciiMultiline(raw) {
+  let out = '';
+  const text = String(raw ?? '');
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x20 && code <= 0x7e) || code === 0x0a) {
+      out += text[i];
+    } else if (code === 0x09) {
+      out += '  ';
+    }
+  }
+  return out.trimEnd();
+}
+
+function escapeWafMarkdownSpan(raw, maxLen = 240) {
+  return toAsciiSingleLine(raw, maxLen).replaceAll('`', "'").replaceAll('|', '\\|');
+}
+
+function codeFenceLangForWafProvider(provider) {
+  switch (provider) {
+    case 'aws_waf':
+      return 'json';
+    case 'nginx':
+      return 'nginx';
+    case 'modsecurity':
+      return 'apache';
+    default:
+      return 'text';
+  }
+}
+
+export async function runWafSuggest(options = {}, deps = {}) {
+  const version = deps.version ?? CLI_VERSION;
+  const sarifPath = typeof options.sarif === 'string' ? options.sarif.trim() : '';
+  const jsonPath = typeof options.jsonInput === 'string' ? options.jsonInput.trim() : '';
+  const rawProvider =
+    typeof options.provider === 'string' && options.provider.trim()
+      ? options.provider.trim().toLowerCase()
+      : 'all';
+
+  if (!SUPPORTED_WAF_SUGGEST_PROVIDERS.includes(rawProvider)) {
+    throw new CliUsageError(
+      `Unsupported --provider "${rawProvider}" for "panoptes waf-suggest". Choose one of: ${SUPPORTED_WAF_SUGGEST_PROVIDERS.join(', ')}.`
+    );
+  }
+  if (sarifPath && jsonPath) {
+    throw new CliUsageError(
+      'Specify either --sarif <file> or --json <findings.json> for "panoptes waf-suggest", not both.'
+    );
+  }
+  if (!sarifPath && !jsonPath) {
+    throw new CliUsageError(
+      'Provide --sarif <file> or --json <findings.json> for "panoptes waf-suggest".'
+    );
+  }
+
+  const inputFormat = sarifPath ? 'sarif' : 'json';
+  const flagLabel = sarifPath ? '--sarif' : '--json';
+  const rawInputPath = sarifPath || jsonPath;
+  const sourceFile = resolve(deps.cwd ?? process.cwd(), rawInputPath);
+  const parsed = readJsonInputFile(sourceFile, flagLabel);
+
+  const [wafEngine, remediationEngine] = await Promise.all([
+    loadWafMitigationEngine(),
+    inputFormat === 'sarif' ? loadRemediationEngine() : Promise.resolve(null),
+  ]);
+
+  let extracted;
+  try {
+    extracted =
+      inputFormat === 'sarif'
+        ? extractWafFindingsFromSarif(parsed, remediationEngine)
+        : extractWafFindingsFromJson(parsed);
+  } catch (error) {
+    const detail = error instanceof Error ? scrubBriefDetail(error.message) : 'invalid input';
+    throw new CliUsageError(
+      `Invalid ${inputFormat.toUpperCase()} input in "${rawInputPath}": ${detail}`
+    );
+  }
+
+  const items = [];
+  const notApplicableReasons = [];
+  let wafApplicableCount = 0;
+  let totalRules = 0;
+
+  for (const entry of extracted) {
+    const rawSuggestion = wafEngine.suggestWafMitigations(entry.finding);
+    const filteredRules =
+      rawProvider === 'all'
+        ? rawSuggestion.rules
+        : rawSuggestion.rules.filter((rule) => rule.provider === rawProvider);
+    const suggestion = {
+      ...rawSuggestion,
+      rules: filteredRules,
+    };
+
+    if (suggestion.waf_applicable) {
+      wafApplicableCount += 1;
+      totalRules += filteredRules.length;
+    } else {
+      notApplicableReasons.push({
+        rule_id: toAsciiSingleLine(entry.summary.rule_id, 200),
+        title: toAsciiSingleLine(entry.summary.title, 300),
+        severity: suggestion.severity,
+        reason: toAsciiSingleLine(suggestion.applicability_reason, 500),
+      });
+    }
+
+    items.push({
+      finding: {
+        id: entry.summary.id,
+        rule_id: toAsciiSingleLine(entry.summary.rule_id, 200),
+        title: toAsciiSingleLine(entry.summary.title, 300),
+        severity: suggestion.severity,
+        source: entry.summary.source ? toAsciiSingleLine(entry.summary.source, 120) : null,
+        path: entry.summary.path ? toAsciiSingleLine(entry.summary.path, 300) : null,
+      },
+      suggestion,
+    });
+  }
+
+  return {
+    command: 'waf-suggest',
+    version,
+    classification: wafEngine.MITIGATION_CLASSIFICATION ?? 'temporary_mitigation',
+    is_remediation: false,
+    remediation_required: true,
+    advisoryOnly: true,
+    mitigation_disclaimer: wafEngine.MITIGATION_DISCLAIMER ?? DEFAULT_WAF_MITIGATION_DISCLAIMER,
+    inputFormat,
+    sourceFile,
+    provider: rawProvider,
+    summary: {
+      total_findings: items.length,
+      waf_applicable_count: wafApplicableCount,
+      not_applicable_count: notApplicableReasons.length,
+      total_rules: totalRules,
+      followup_count: items.length,
+    },
+    not_applicable_reasons: notApplicableReasons,
+    items,
+  };
+}
+
+export function formatWafSuggestReport(report) {
+  const lines = [
+    '# Panoptes Temporary WAF Mitigation Suggestions',
+    '',
+    `> **Temporary Mitigation Only (Not a Remediation):** ${toAsciiSingleLine(report.mitigation_disclaimer, 800)}`,
+    '',
+    `- **Source:** \`${escapeWafMarkdownSpan(report.sourceFile)}\``,
+    `- **Provider filter:** \`${escapeWafMarkdownSpan(report.provider)}\``,
+    `- **Total findings:** ${report.summary.total_findings}`,
+    `- **WAF-applicable findings:** ${report.summary.waf_applicable_count} (${report.summary.total_rules} temporary provider rule(s) generated)`,
+    `- **Not Applicable (non-HTTP / unsuitable for WAF):** ${report.summary.not_applicable_count}`,
+    `- **Mandatory Root-Cause Remediation Follow-Ups:** ${report.summary.followup_count} (100% of findings)`,
+    '',
+    '## Not Applicable Findings',
+    '',
+  ];
+
+  if (report.not_applicable_reasons.length === 0) {
+    lines.push('0 findings were classified as Not Applicable for HTTP WAF mitigation.');
+  } else {
+    lines.push(
+      `${report.not_applicable_reasons.length} finding(s) cannot be safely mitigated with an HTTP WAF rule (zero fabricated rules emitted):`,
+      ''
+    );
+    for (const item of report.not_applicable_reasons) {
+      lines.push(
+        `- \`${escapeWafMarkdownSpan(item.rule_id)}\` (\`${item.severity.toUpperCase()}\`) - ${toAsciiSingleLine(item.title, 200)}: ${toAsciiSingleLine(item.reason, 400)}`
+      );
+    }
+  }
+
+  if (report.items.length === 0) {
+    lines.push(
+      '',
+      'No findings were present in the input. Zero temporary WAF rules or follow-ups were generated.'
+    );
+    return `${lines.join('\n')}\n`;
+  }
+
+  lines.push('', '## Finding Mitigations and Mandatory Root-Cause Remediation Follow-Ups');
+
+  for (let i = 0; i < report.items.length; i += 1) {
+    const entry = report.items[i];
+    const { finding, suggestion } = entry;
+    const statusLabel = suggestion.waf_applicable
+      ? '[WAF APPLICABLE - TEMPORARY MITIGATION ONLY]'
+      : '[NOT APPLICABLE FOR HTTP WAF]';
+
+    lines.push(
+      '',
+      `### ${i + 1}. ${toAsciiSingleLine(finding.title, 240)}`,
+      '',
+      `- **Status:** \`${statusLabel}\``,
+      `- **Rule ID:** \`${escapeWafMarkdownSpan(finding.rule_id)}\``,
+      `- **Severity:** \`${suggestion.severity.toUpperCase()}\``,
+      `- **Attack Class:** \`${suggestion.attack_class ?? 'not_applicable'}\``,
+      `- **Bounded TTL:** ${suggestion.recommended_ttl_days} day(s) recommended (hard max ${suggestion.max_ttl_days} day(s))`,
+      `- **Applicability:** ${toAsciiSingleLine(suggestion.applicability_reason, 400)}`
+    );
+
+    const ctx = suggestion.extracted_context;
+    const ctxBits = [];
+    if (ctx.hostname) ctxBits.push(`host=${ctx.hostname}`);
+    if (ctx.http_method) ctxBits.push(`method=${ctx.http_method}`);
+    if (ctx.route_path) ctxBits.push(`route=${ctx.route_path}`);
+    if (ctx.parameter_name) ctxBits.push(`param=${ctx.parameter_name}`);
+    if (ctx.header_name) ctxBits.push(`header=${ctx.header_name}`);
+    if (ctx.cve_id) ctxBits.push(`cve=${ctx.cve_id}`);
+    if (ctx.package_name) ctxBits.push(`package=${ctx.package_name}`);
+    if (ctx.source_file) ctxBits.push(`source=${ctx.source_file}`);
+    if (ctxBits.length > 0) {
+      lines.push(`- **Extracted Context:** \`${escapeWafMarkdownSpan(ctxBits.join(', '), 320)}\``);
+    }
+
+    if (suggestion.waf_applicable && suggestion.rules.length > 0) {
+      for (const rule of suggestion.rules) {
+        const lang = codeFenceLangForWafProvider(rule.provider);
+        lines.push(
+          '',
+          `#### ${toAsciiSingleLine(rule.provider_label, 120)} (\`${escapeWafMarkdownSpan(rule.provider)}\`)`,
+          '',
+          `- **Rule Name:** \`${escapeWafMarkdownSpan(rule.rule_name)}\``,
+          `- **Mitigation Kind:** \`${escapeWafMarkdownSpan(rule.mitigation_kind)}\``,
+          `- **Target Scope:** \`${escapeWafMarkdownSpan(rule.target_scope)}\``,
+          `- **False-Positive Risk:** \`${rule.false_positive_risk.toUpperCase()}\``,
+          `- **Bounded TTL:** ${rule.recommended_ttl_days} day(s)`,
+          '',
+          `**Audit-First Rule (\`${escapeWafMarkdownSpan(rule.audit_action)}\`):**`,
+          '',
+          `\`\`\`${lang}`,
+          toAsciiMultiline(rule.audit_expression),
+          '```',
+          '',
+          `**Enforce Rule (\`${escapeWafMarkdownSpan(rule.enforce_action)}\`):**`,
+          '',
+          `\`\`\`${lang}`,
+          toAsciiMultiline(rule.enforce_expression),
+          '```',
+          '',
+          '**False-Positive Notes:**',
+          ...rule.false_positive_notes.map((n) => `- ${toAsciiSingleLine(n, 400)}`),
+          '',
+          '**Coverage Gaps:**',
+          ...rule.coverage_gaps.map((g) => `- ${toAsciiSingleLine(g, 400)}`),
+          '',
+          '**Rollout Steps:**',
+          ...rule.rollout_steps.map((s, idx) => `${idx + 1}. ${toAsciiSingleLine(s, 400)}`),
+          '',
+          `**Rollback Guidance:** ${toAsciiSingleLine(rule.rollback_guidance, 400)}`
+        );
+      }
+    }
+
+    const fu = suggestion.recommended_followup;
+    lines.push(
+      '',
+      '#### Mandatory Root-Cause Remediation Follow-Up',
+      '',
+      `- **Title:** ${toAsciiSingleLine(fu.title, 300)}`,
+      `- **Remediation Kind:** \`${escapeWafMarkdownSpan(fu.remediation_kind)}\``,
+      `- **Priority:** \`${escapeWafMarkdownSpan(fu.priority)}\``,
+      `- **Recommended Due Window:** ${fu.recommended_due_days} day(s)`,
+      `- **WAF Cleanup Required After Fix:** ${fu.waf_cleanup_required ? 'yes' : 'no'}`,
+      `- **Root Cause:** ${toAsciiSingleLine(fu.root_cause_summary, 600)}`,
+      `- **Fix Plan:** ${toAsciiSingleLine(fu.fix_plan, 1000)}`,
+      `- **Verification Criteria:** ${toAsciiSingleLine(fu.verification_criteria, 600)}`
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+function parseWafSuggestArgs(argv) {
+  const options = {
+    help: false,
+    sarif: '',
+    jsonInput: '',
+    format: 'markdown',
+    formatExplicit: false,
+    provider: 'all',
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token) continue;
+    const eqIndex = token.indexOf('=');
+    const flag = eqIndex >= 0 ? token.slice(0, eqIndex) : token;
+    const inlineValue = eqIndex >= 0 ? token.slice(eqIndex + 1) : null;
+    const nextValue = () => {
+      if (inlineValue !== null) return inlineValue;
+      i += 1;
+      const val = argv[i];
+      if (val === undefined || val.startsWith('-')) {
+        throw new CliUsageError(`Missing value for ${flag} in "panoptes waf-suggest".`);
+      }
+      return val;
+    };
+
+    switch (flag) {
+      case '--help':
+      case '-h':
+        options.help = true;
+        break;
+      case '--sarif':
+        options.sarif = nextValue();
+        break;
+      case '--json': {
+        if (inlineValue !== null) {
+          options.jsonInput = inlineValue;
+          break;
+        }
+        const peek = argv[i + 1];
+        if (peek !== undefined && !peek.startsWith('-')) {
+          i += 1;
+          options.jsonInput = peek;
+          break;
+        }
+        if (options.sarif) {
+          if (options.formatExplicit && options.format !== 'json') {
+            throw new CliUsageError(
+              'Cannot combine --format markdown with shorthand --json output in "panoptes waf-suggest".'
+            );
+          }
+          options.format = 'json';
+          options.formatExplicit = true;
+          break;
+        }
+        throw new CliUsageError('Missing value for --json in "panoptes waf-suggest".');
+      }
+      case '--format': {
+        const rawFmt = nextValue().trim().toLowerCase();
+        if (!SUPPORTED_WAF_SUGGEST_FORMATS.includes(rawFmt)) {
+          throw new CliUsageError(
+            `Unsupported --format "${rawFmt}" for "panoptes waf-suggest". Choose one of: ${SUPPORTED_WAF_SUGGEST_FORMATS.join(', ')}.`
+          );
+        }
+        options.format = rawFmt;
+        options.formatExplicit = true;
+        break;
+      }
+      case '--provider': {
+        const rawProvider = nextValue().trim().toLowerCase();
+        if (!SUPPORTED_WAF_SUGGEST_PROVIDERS.includes(rawProvider)) {
+          throw new CliUsageError(
+            `Unsupported --provider "${rawProvider}" for "panoptes waf-suggest". Choose one of: ${SUPPORTED_WAF_SUGGEST_PROVIDERS.join(', ')}.`
+          );
+        }
+        options.provider = rawProvider;
+        break;
+      }
+      case '--token':
+        throw new CliUsageError(
+          'Raw bearer tokens are not accepted on --token. "panoptes waf-suggest" runs strictly offline with zero network calls and never uses authentication tokens.'
+        );
+      default:
+        throw new CliUsageError(
+          `Unknown option "${flag}" for "panoptes waf-suggest". Run "panoptes --help" for usage.`
+        );
+    }
+  }
+
+  return options;
+}
+
 const MAX_VEX_FILE_BYTES = 2 * 1024 * 1024;
 let vexParserPromise = null;
 
@@ -3337,6 +3963,21 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         stdout.write(JSON.stringify(report, null, 2) + '\n');
       } else {
         stdout.write(await formatFixPreviewReport(report));
+      }
+      return 0;
+    }
+
+    if (command === 'waf-suggest') {
+      const options = parseWafSuggestArgs(rest);
+      if (options.help) {
+        stdout.write(usageText() + '\n');
+        return 0;
+      }
+      const report = await runWafSuggest(options, deps);
+      if (options.format === 'json') {
+        stdout.write(JSON.stringify(report, null, 2) + '\n');
+      } else {
+        stdout.write(formatWafSuggestReport(report));
       }
       return 0;
     }

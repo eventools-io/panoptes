@@ -14,6 +14,8 @@ import {
   SUPPORTED_FIX_PREVIEW_FORMATS,
   SUPPORTED_MCP_FORMATS,
   SUPPORTED_MCP_TOPOLOGIES,
+  SUPPORTED_WAF_SUGGEST_FORMATS,
+  SUPPORTED_WAF_SUGGEST_PROVIDERS,
   checkNodeRuntime,
   detectContainerRuntime,
   dispatchSubcommand,
@@ -24,18 +26,21 @@ import {
   formatFixPreviewReport,
   formatMcpTestReport,
   formatStatusReport,
+  formatWafSuggestReport,
   renderMcpConfig,
   runCli,
   runDoctor,
   runFixPreview,
   runMcpTest,
   runStatus,
+  runWafSuggest,
   type DoctorReport,
   type ExecFn,
   type ExecResult,
   type FixPreviewReport,
   type McpTestReport,
   type StatusReport,
+  type WafSuggestReport,
 } from './panoptes-cli.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
@@ -242,6 +247,7 @@ describe('panoptes CLI help, version, and entrypoint safety', () => {
         'status',
         'mcp-config',
         'fix-preview',
+        'waf-suggest',
         'install',
         'autoupdate',
         'backup',
@@ -1868,5 +1874,290 @@ describe('panoptes vex import and vex list', () => {
       })
     ).toBe(2);
     expect(tokenErr.text()).toContain('not accepted on --token');
+  });
+});
+
+describe('panoptes waf-suggest (offline deterministic temporary WAF mitigations)', () => {
+  it('renders pure-ASCII Markdown and JSON temporary WAF rules from SARIF with honest Not Applicable reasons and mandatory follow-ups', async () => {
+    expect(SUPPORTED_WAF_SUGGEST_FORMATS).toEqual(['markdown', 'json']);
+    expect(SUPPORTED_WAF_SUGGEST_PROVIDERS).toEqual([
+      'all',
+      'cloudflare',
+      'aws_waf',
+      'modsecurity',
+      'nginx',
+      'cloud_armor',
+    ]);
+
+    const dir = makeTempDir('panoptes-waf-suggest-sarif-');
+    const sarifPath = join(dir, 'northwind-web.sarif');
+    const sarifDoc = {
+      $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+      version: '2.1.0',
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: 'OpenGrep',
+              version: '1.0.0',
+              rules: [
+                {
+                  id: 'opengrep:sql-injection',
+                  shortDescription: {
+                    text: 'SQL injection via order_id parameter on POST /api/v1/orders',
+                  },
+                },
+                {
+                  id: 'gitleaks:generic-api-key',
+                  shortDescription: { text: 'Committed API token in deploy script' },
+                },
+                {
+                  id: 'pqc:rsa-2048-signing',
+                  shortDescription: { text: 'RSA-2048 long-lived receipt signing key' },
+                },
+              ],
+            },
+          },
+          results: [
+            {
+              ruleId: 'opengrep:sql-injection',
+              level: 'error',
+              message: {
+                text: 'User-controlled query parameter order_id concatenated into SQL on POST /api/v1/orders at api.acme.example.',
+              },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'apps/ledger-api/src/routes/orders.ts' },
+                    region: { startLine: 44 },
+                  },
+                },
+              ],
+              properties: {
+                severity: 'critical',
+                hostname: 'api.acme.example',
+                route: '/api/v1/orders',
+                method: 'POST',
+                parameter: 'order_id',
+              },
+            },
+            {
+              ruleId: 'gitleaks:generic-api-key',
+              level: 'error',
+              message: { text: 'Hardcoded secret committed in scripts/local-settlement.sh' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'scripts/local-settlement.sh' },
+                    region: { startLine: 19 },
+                  },
+                },
+              ],
+              properties: { severity: 'critical' },
+            },
+            {
+              ruleId: 'pqc:rsa-2048-signing',
+              level: 'warning',
+              message: {
+                text: 'Classical RSA-2048 signing key used for archival ledger receipts.',
+              },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/crypto/receipt-signer.ts' },
+                    region: { startLine: 42 },
+                  },
+                },
+              ],
+              properties: { severity: 'high' },
+            },
+          ],
+        },
+      ],
+    };
+    writeFileSync(sarifPath, JSON.stringify(sarifDoc, null, 2), 'utf8');
+
+    const neverFetch: typeof fetch = () => {
+      throw new Error('panoptes waf-suggest must never perform network calls');
+    };
+
+    // 1. Default Markdown mode across all 5 native providers
+    const mdOut = captureStream();
+    const mdErr = captureStream();
+    const mdCode = await runCli(['waf-suggest', '--sarif', sarifPath], {
+      stdout: mdOut,
+      stderr: mdErr,
+      fetch: neverFetch,
+    });
+    expect(mdCode).toBe(0);
+    expect(mdErr.text()).toBe('');
+    const markdown = mdOut.text();
+    expect(markdown).toContain('# Panoptes Temporary WAF Mitigation Suggestions');
+    expect(markdown).toContain('Temporary Mitigation Only (Not a Remediation):');
+    expect(markdown).toContain('Not Applicable (non-HTTP / unsuitable for WAF):** 2');
+    expect(markdown).toContain('Mandatory Root-Cause Remediation Follow-Ups:** 3');
+    expect(markdown).toContain('Audit-First Rule');
+    expect(markdown).toContain('Enforce Rule');
+    expect(markdown).toContain('False-Positive Risk:');
+    expect(markdown).toContain('Coverage Gaps:');
+    expect(markdown).toContain('Bounded TTL:');
+    expect(markdown).toContain('Mandatory Root-Cause Remediation Follow-Up');
+    expect(markdown).toContain('gitleaks:generic-api-key');
+    expect(markdown).toContain('pqc:rsa-2048-signing');
+    for (const provider of ['cloudflare', 'aws_waf', 'modsecurity', 'nginx', 'cloud_armor']) {
+      expect(markdown).toContain(`(\`${provider}\`)`);
+    }
+    for (let i = 0; i < markdown.length; i += 1) {
+      const code = markdown.charCodeAt(i);
+      expect(code === 0x0a || (code >= 0x20 && code <= 0x7e)).toBe(true);
+    }
+
+    // 2. JSON mode with --provider cloudflare filter
+    const jsonOut = captureStream();
+    const jsonErr = captureStream();
+    const jsonCode = await runCli(
+      ['waf-suggest', '--sarif', sarifPath, '--provider', 'cloudflare', '--format', 'json'],
+      { stdout: jsonOut, stderr: jsonErr, fetch: neverFetch }
+    );
+    expect(jsonCode).toBe(0);
+    expect(jsonErr.text()).toBe('');
+    const report = JSON.parse(jsonOut.text()) as WafSuggestReport;
+    expect(report.command).toBe('waf-suggest');
+    expect(report.classification).toBe('temporary_mitigation');
+    expect(report.is_remediation).toBe(false);
+    expect(report.remediation_required).toBe(true);
+    expect(report.advisoryOnly).toBe(true);
+    expect(report.inputFormat).toBe('sarif');
+    expect(report.provider).toBe('cloudflare');
+    expect(report.summary).toEqual({
+      total_findings: 3,
+      waf_applicable_count: 1,
+      not_applicable_count: 2,
+      total_rules: 1,
+      followup_count: 3,
+    });
+    expect(report.not_applicable_reasons).toHaveLength(2);
+    const sqliItem = report.items.find((i) => i.finding.rule_id === 'opengrep:sql-injection');
+    expect(sqliItem?.suggestion.waf_applicable).toBe(true);
+    expect(sqliItem?.suggestion.rules).toHaveLength(1);
+    expect(sqliItem?.suggestion.rules[0]?.provider).toBe('cloudflare');
+    expect(sqliItem?.suggestion.recommended_followup.waf_cleanup_required).toBe(true);
+    for (const item of report.items) {
+      expect(item.suggestion.recommended_followup.title.length).toBeGreaterThan(0);
+      expect(item.suggestion.recommended_followup.fix_plan.length).toBeGreaterThan(0);
+    }
+
+    // 3. Standalone Node.js invocation without Vitest/tsx CLI wrapper
+    const directRes = spawnSync(
+      process.execPath,
+      [CLI_PATH, 'waf-suggest', '--sarif', sarifPath, '--provider', 'nginx', '--format', 'json'],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: 20_000 }
+    );
+    expect(directRes.status, directRes.stderr).toBe(0);
+    expect(directRes.stderr).toBe('');
+    const directParsed = JSON.parse(directRes.stdout) as WafSuggestReport;
+    expect(directParsed.provider).toBe('nginx');
+    expect(directParsed.summary.total_rules).toBe(1);
+    expect(directParsed.items[0]?.suggestion.rules[0]?.provider).toBe('nginx');
+  });
+
+  it('supports --json <findings.json>, --help, provider filters, and rejects --token and invalid options with exit 2', async () => {
+    const dir = makeTempDir('panoptes-waf-suggest-json-');
+    const jsonPath = join(dir, 'findings.json');
+    writeFileSync(
+      jsonPath,
+      JSON.stringify({
+        findings: [
+          {
+            id: '11111111-1111-4111-8111-111111111111',
+            rule_id: 'opengrep:panoptes-ts-ssrf',
+            source: 'scanner',
+            severity: 'critical',
+            title: 'Unvalidated settlement callback URL reaches outbound fetch',
+            description:
+              'POST /v1/webhooks/dispatch accepts arbitrary callback URL on api.acme.example',
+            location: {
+              hostname: 'api.acme.example',
+              route: '/v1/webhooks/dispatch',
+              method: 'POST',
+              parameter: 'callback',
+              path: 'src/webhooks/dispatch.ts',
+            },
+          },
+          {
+            rule_id: 'zizmor:unpinned-uses',
+            source: 'scanner',
+            severity: 'high',
+            title: 'GitHub Actions workflow uses mutable tag',
+            location: { path: '.github/workflows/deploy.yml' },
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const report = await runWafSuggest({ jsonInput: jsonPath, provider: 'aws_waf' });
+    expect(report.inputFormat).toBe('json');
+    expect(report.provider).toBe('aws_waf');
+    expect(report.summary.waf_applicable_count).toBe(1);
+    expect(report.summary.not_applicable_count).toBe(1);
+    expect(report.summary.total_rules).toBe(1);
+    expect(report.items[0]?.suggestion.rules[0]?.provider).toBe('aws_waf');
+
+    const rendered = formatWafSuggestReport(report);
+    expect(rendered).toContain('AWS WAFv2');
+    expect(rendered).toContain('Temporary Mitigation Only (Not a Remediation):');
+    expect(rendered).toContain('zizmor:unpinned-uses');
+    expect(rendered).toContain('Mandatory Root-Cause Remediation Follow-Up');
+
+    // --help exits 0 and prints usage mentioning waf-suggest
+    const helpOut = captureStream();
+    expect(
+      await runCli(['waf-suggest', '--help'], { stdout: helpOut, stderr: captureStream() })
+    ).toBe(0);
+    expect(helpOut.text()).toContain('waf-suggest');
+
+    // --token and --token=... are rejected with CliUsageError (exit 2)
+    for (const badTokenArgv of [
+      ['waf-suggest', '--json', jsonPath, '--token', 'panoptes_secret_value'],
+      ['waf-suggest', '--json', jsonPath, '--token=panoptes_secret_value'],
+    ]) {
+      const tokErr = captureStream();
+      expect(await runCli(badTokenArgv, { stdout: captureStream(), stderr: tokErr })).toBe(2);
+      expect(tokErr.text()).toContain('not accepted on --token');
+      expect(tokErr.text()).not.toContain('panoptes_secret_value');
+    }
+
+    // Invalid usage errors exit 2 cleanly
+    const missingErr = captureStream();
+    expect(await runCli(['waf-suggest'], { stdout: captureStream(), stderr: missingErr })).toBe(2);
+    expect(missingErr.text()).toContain('--sarif <file> or --json <findings.json>');
+
+    const bothErr = captureStream();
+    expect(
+      await runCli(['waf-suggest', '--sarif', jsonPath, '--json', jsonPath], {
+        stdout: captureStream(),
+        stderr: bothErr,
+      })
+    ).toBe(2);
+    expect(bothErr.text()).toContain('not both');
+
+    const badProviderErr = captureStream();
+    expect(
+      await runCli(['waf-suggest', '--json', jsonPath, '--provider', 'fastly'], {
+        stdout: captureStream(),
+        stderr: badProviderErr,
+      })
+    ).toBe(2);
+    expect(badProviderErr.text()).toContain('Unsupported --provider');
+
+    const badFormatErr = captureStream();
+    expect(
+      await runCli(['waf-suggest', '--json', jsonPath, '--format', 'yaml'], {
+        stdout: captureStream(),
+        stderr: badFormatErr,
+      })
+    ).toBe(2);
+    expect(badFormatErr.text()).toContain('Unsupported --format');
   });
 });

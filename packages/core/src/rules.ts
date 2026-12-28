@@ -31,7 +31,17 @@ export type RuleField = keyof typeof RULE_FIELD_TYPES;
 export const RULE_FIELDS = Object.keys(RULE_FIELD_TYPES) as RuleField[];
 export const IDENTITY_FIELDS = ['identity', 'target_identity'] as const;
 export const BASELINE_FIELDS = ['country', 'asn', 'network'] as const;
-export const MATCH_KINDS = ['single', 'threshold', 'sequence', 'first_seen'] as const;
+export const SPRAY_ENTROPY_FIELDS = [
+  'target_id',
+  'identity',
+  'target_identity',
+  'network',
+  'country',
+  'asn',
+  'user_agent',
+] as const;
+export const MATCH_KINDS = ['single', 'threshold', 'sequence', 'first_seen', 'anomaly'] as const;
+export type MatchKind = (typeof MATCH_KINDS)[number];
 export const RULE_WINDOW_MAX_DAYS = 90;
 export const MAX_FIXTURE_EVENTS = 1000;
 
@@ -150,6 +160,31 @@ const match = z
         needs_history: z.boolean().optional(),
       })
       .optional(),
+    anomaly: z
+      .strictObject({
+        window: duration,
+        by: alertSubject,
+        min_events: total.optional(),
+        baseline_multiplier: z.number().finite().min(1.5).max(100).optional(),
+        mad_zscore_min: z.number().finite().min(1).max(25).optional(),
+        off_hours_circadian_min: z.number().finite().min(0.1).max(1).optional(),
+        spray_entropy: z
+          .strictObject({
+            field: z.enum(SPRAY_ENTROPY_FIELDS),
+            min_distinct: z.int().min(2).max(10000),
+            min_entropy: z.number().finite().min(0).max(1).optional(),
+          })
+          .optional(),
+        beaconing: z
+          .strictObject({
+            max_cv: z.number().finite().gt(0).max(1).optional(),
+            min_regularity: z.number().finite().min(0.2).max(1),
+            min_intervals: z.int().min(3).max(500).optional(),
+          })
+          .optional(),
+        needs_history: z.boolean().optional(),
+      })
+      .optional(),
   })
   .refine(
     (value) => MATCH_KINDS.filter((name) => value[name] !== undefined).length === 1,
@@ -226,7 +261,7 @@ export function validateRuleDocument(value: unknown): RuleValidation {
     };
   const d = result.data;
   const issues: string[] = [];
-  const { threshold, sequence, first_seen: first } = d.match;
+  const { threshold, sequence, first_seen: first, anomaly } = d.match;
   if (new Set(d.events.actions).size !== d.events.actions.length)
     issues.push('Select each action once.');
   if (new Set(d.alert.subject).size !== d.alert.subject.length)
@@ -283,6 +318,17 @@ export function validateRuleDocument(value: unknown): RuleValidation {
   }
   if (first && (d.alert.subject.length !== 1 || d.alert.subject[0] !== 'identity'))
     issues.push('A history comparison requires one identity.');
+  if (anomaly) {
+    if (d.alert.subject.length !== 1 || d.alert.subject[0] !== anomaly.by)
+      issues.push('Use one subject matching the anomaly key.');
+    const hasCriterion =
+      anomaly.baseline_multiplier !== undefined ||
+      anomaly.mad_zscore_min !== undefined ||
+      anomaly.off_hours_circadian_min !== undefined ||
+      anomaly.spray_entropy !== undefined ||
+      anomaly.beaconing !== undefined;
+    if (!hasCriterion) issues.push('Specify at least one anomaly criterion.');
+  }
   let size = 0;
   const titles = new Set<string>();
   for (const t of d.tests ?? []) {

@@ -66,6 +66,11 @@ import { fleetInventoryCapabilities } from './fleet-inventory.js';
 import { exploitabilityCapabilities } from './exploitability.js';
 import { advisoryCapabilities } from './advisories.js';
 import { ticketingSyncCapabilities } from './ticketing-sync.js';
+import { behaviorCapabilities } from './behavior.js';
+import { mitigationsCapabilities } from './mitigations.js';
+import { remediationFollowupsCapabilities } from './remediation-followups.js';
+import { edrCapabilities } from './edr.js';
+import { siemCapabilities } from './siem.js';
 import * as accounts from './accounts.js';
 import * as audit from './audit.js';
 import * as cases from './cases.js';
@@ -192,6 +197,11 @@ export {
 export * from './advisories.js';
 export * from './ticketing-plan.js';
 export * from './ticketing-sync.js';
+export * from './behavior.js';
+export * from './mitigations.js';
+export * from './remediation-followups.js';
+export * from './edr.js';
+export * from './siem.js';
 export { INVOKE_TIMEOUT_MS, UNKNOWN_CAPABILITY, isAbandonedCall } from './invoke.js';
 export const registry: readonly Capability<unknown, unknown>[] = Object.freeze([
   health.healthGet,
@@ -287,6 +297,11 @@ export const registry: readonly Capability<unknown, unknown>[] = Object.freeze([
   ...exploitabilityCapabilities,
   ...advisoryCapabilities,
   ...ticketingSyncCapabilities,
+  ...behaviorCapabilities,
+  ...mitigationsCapabilities,
+  ...remediationFollowupsCapabilities,
+  ...edrCapabilities,
+  ...siemCapabilities,
   inventorySearch,
   sbomExport,
   ...searchCapabilities,

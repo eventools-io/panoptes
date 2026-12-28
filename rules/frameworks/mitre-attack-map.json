@@ -20,9 +20,9 @@
       "id": "T1078",
       "name": "Valid Accounts",
       "tactics": ["TA0001", "TA0004"],
-      "detection_rules": ["unfamiliar_region"],
+      "detection_rules": ["impossible_travel_session_jump", "unfamiliar_region"],
       "posture_prefixes": ["hosted_drift:supabase_auth", "hosted_drift:cloudflare_access"],
-      "recommendation": "Enable unfamiliar_region and collect identity provider sign-in telemetry (Okta, Auth0, Google Workspace, Azure Entra ID)."
+      "recommendation": "Enable unfamiliar_region and impossible_travel_session_jump and collect identity provider sign-in telemetry (Okta, Auth0, Google Workspace, Azure Entra ID)."
     },
     {
       "id": "T1078.004",
@@ -30,6 +30,7 @@
       "tactics": ["TA0001", "TA0003"],
       "detection_rules": [
         "agent_key_anomaly_burst",
+        "api_key_multi_network_abuse",
         "cloud_iam_privilege_escalation",
         "unfamiliar_region"
       ],
@@ -79,9 +80,9 @@
       "id": "T1053.003",
       "name": "Scheduled Task/Job: Cron",
       "tactics": ["TA0003", "TA0002"],
-      "detection_rules": ["cron_job_modified"],
+      "detection_rules": ["cron_job_modified", "persistence_key_after_role_change"],
       "posture_prefixes": ["host_cis:"],
-      "recommendation": "Enable cron_job_modified detection rule and collect database pg_cron and host systemd timer posture checks."
+      "recommendation": "Enable cron_job_modified and persistence_key_after_role_change detection rules and collect database pg_cron and host systemd timer posture checks."
     },
     {
       "id": "T1098",
@@ -95,9 +96,9 @@
       "id": "T1098.001",
       "name": "Account Manipulation: Additional Cloud Credentials",
       "tactics": ["TA0003"],
-      "detection_rules": ["integration_change"],
+      "detection_rules": ["integration_change", "persistence_key_after_role_change"],
       "posture_prefixes": ["cspm:aws:iam", "hosted_drift:"],
-      "recommendation": "Enable integration_change and connect AWS CloudTrail / GCP Audit / GitHub provider feeds for API key and integration updates."
+      "recommendation": "Enable integration_change and persistence_key_after_role_change and connect AWS CloudTrail / GCP Audit / GitHub provider feeds for API key and integration updates."
     },
     {
       "id": "T1136.003",
@@ -137,9 +138,9 @@
       "id": "T1562.001",
       "name": "Impair Defenses: Disable or Modify Tools",
       "tactics": ["TA0005"],
-      "detection_rules": ["live_catalog_posture_drift"],
+      "detection_rules": ["defense_evasion_rls_and_mfa", "live_catalog_posture_drift"],
       "posture_prefixes": ["drift:", "hosted_drift:github_branch_protection"],
-      "recommendation": "Enable live_catalog_posture_drift and hosted baseline checks to catch RLS disabling or branch-protection removal."
+      "recommendation": "Enable defense_evasion_rls_and_mfa, live_catalog_posture_drift, and hosted baseline checks to catch RLS disabling, MFA bypasses, or branch-protection removal."
     },
     {
       "id": "T1562.008",
@@ -166,9 +167,9 @@
       "id": "T1110",
       "name": "Brute Force",
       "tactics": ["TA0006"],
-      "detection_rules": ["agent_key_anomaly_burst"],
+      "detection_rules": ["agent_key_anomaly_burst", "credential_stuffing_spray"],
       "posture_prefixes": ["host_cis:sshd"],
-      "recommendation": "Enable agent_key_anomaly_burst and add failed sign-in threshold rules fed by Okta/Auth0/application auth logs."
+      "recommendation": "Enable agent_key_anomaly_burst and credential_stuffing_spray fed by Okta/Auth0/application auth logs."
     },
     {
       "id": "T1528",
@@ -176,6 +177,7 @@
       "tactics": ["TA0006"],
       "detection_rules": [
         "agent_key_anomaly_burst",
+        "api_key_multi_network_abuse",
         "secret_leak_to_deploy_chain",
         "share_token_probing"
       ],
@@ -223,17 +225,17 @@
       "id": "T1087",
       "name": "Account Discovery",
       "tactics": ["TA0007"],
-      "detection_rules": ["share_token_probing"],
+      "detection_rules": ["automated_target_enumeration", "share_token_probing"],
       "posture_prefixes": ["ciem:"],
-      "recommendation": "Enable share_token_probing and restrict anonymous directory/table enumeration via row-level security."
+      "recommendation": "Enable automated_target_enumeration and share_token_probing and restrict anonymous directory/table enumeration via row-level security."
     },
     {
       "id": "T1580",
       "name": "Cloud Infrastructure Discovery",
       "tactics": ["TA0007"],
-      "detection_rules": ["share_token_probing"],
+      "detection_rules": ["automated_target_enumeration", "share_token_probing"],
       "posture_prefixes": ["cspm:", "nuclei_passive:"],
-      "recommendation": "Enable cloud API enumeration telemetry (CloudTrail Describe/List anomaly rules) alongside share_token_probing."
+      "recommendation": "Enable automated_target_enumeration and cloud API enumeration telemetry alongside share_token_probing."
     },
     {
       "id": "T1021",
@@ -255,7 +257,12 @@
       "id": "T1530",
       "name": "Data from Cloud Storage",
       "tactics": ["TA0009"],
-      "detection_rules": ["large_reads", "public_storage_exposure", "review_priority"],
+      "detection_rules": [
+        "large_reads",
+        "off_hours_bulk_exfiltration",
+        "public_storage_exposure",
+        "review_priority"
+      ],
       "posture_prefixes": [
         "dspm:",
         "cspm:aws:s3_public",
@@ -279,7 +286,12 @@
       "id": "T1567",
       "name": "Exfiltration Over Web Service",
       "tactics": ["TA0010"],
-      "detection_rules": ["repeated_exports", "role_then_export", "review_priority"],
+      "detection_rules": [
+        "off_hours_bulk_exfiltration",
+        "repeated_exports",
+        "role_then_export",
+        "review_priority"
+      ],
       "posture_prefixes": ["dspm:"],
       "recommendation": "Enable repeated_exports, role_then_export, and review_priority to detect unauthorized bulk exports."
     },
@@ -295,9 +307,9 @@
       "id": "T1485",
       "name": "Data Destruction",
       "tactics": ["TA0040"],
-      "detection_rules": ["rapid_deletions"],
+      "detection_rules": ["privilege_to_delete_destructive_chain", "rapid_deletions"],
       "posture_prefixes": ["cspm:aws:backup", "cspm:azure:key_vault"],
-      "recommendation": "Enable rapid_deletions and verify backup immutability, Key Vault soft-delete/purge protection, and restoration drills."
+      "recommendation": "Enable rapid_deletions and privilege_to_delete_destructive_chain and verify backup immutability, Key Vault soft-delete/purge protection, and restoration drills."
     },
     {
       "id": "T1495",

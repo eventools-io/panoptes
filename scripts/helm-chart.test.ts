@@ -20,6 +20,7 @@ const EXPECTED_TEMPLATES = [
   'deployment-api.yaml',
   'deployment-scanner.yaml',
   'deployment-worker.yaml',
+  'edr-daemonset.yaml',
   'hpa.yaml',
   'httproute.yaml',
   'ingress.yaml',
@@ -264,6 +265,21 @@ describe('Panoptes Kubernetes Helm chart', () => {
         resources: z.object({
           requests: z.object({ cpu: z.string().min(1), memory: z.string().min(1) }),
           limits: z.object({ cpu: z.string().min(1), memory: z.string().min(1) }),
+        }),
+      }),
+      edr: z.object({
+        enabled: z.literal(false),
+        mode: z.literal('ebpf'),
+        image: z.object({
+          repository: z.literal('ghcr.io/eventools-io/panoptes/edr-sensor'),
+          tag: z.literal(''),
+        }),
+        tokenExistingSecret: z.literal(''),
+        securityContext: z.object({
+          allowPrivilegeEscalation: z.literal(false),
+          readOnlyRootFilesystem: z.literal(true),
+          privileged: z.literal(false),
+          seccompProfile: z.object({ type: z.literal('RuntimeDefault') }),
         }),
       }),
       migrate: z.object({
@@ -630,12 +646,14 @@ describe('Panoptes Kubernetes Helm chart', () => {
     expect(migrateJob.spec.template.spec.serviceAccountName).toBe('panoptes-migrate');
     expect(migrateJob.spec.template.spec.containers[0]?.image).toBe(expectedDeskImage);
 
-    // Verify CoreDNS port 5353 (UDP + TCP) alongside 53 in dns-and-db policy.
+    // Verify CoreDNS port 5353 (UDP + TCP) alongside 53 in dns-egress policy,
+    // and verify DB egress is split into db-egress restricted to api/worker/scanner/migrate (never edr).
     const dnsPolicy = docs.find(
       (doc) =>
         doc.kind === 'NetworkPolicy' &&
-        String((doc.metadata as { name?: string })?.name).endsWith('-dns-and-db')
+        String((doc.metadata as { name?: string })?.name).endsWith('-dns-egress')
     ) as { spec: { egress: Array<{ ports: Array<{ protocol: string; port: number }> }> } };
+    expect(dnsPolicy).toBeDefined();
     expect(dnsPolicy.spec.egress[0]?.ports).toEqual(
       expect.arrayContaining([
         { protocol: 'UDP', port: 53 },
@@ -644,6 +662,33 @@ describe('Panoptes Kubernetes Helm chart', () => {
         { protocol: 'TCP', port: 5353 },
       ])
     );
+    expect(dnsPolicy.spec.egress.some((rule) => rule.ports?.some((p) => p.port === 5432))).toBe(
+      false
+    );
+
+    const dbEgressPolicy = docs.find(
+      (doc) =>
+        doc.kind === 'NetworkPolicy' &&
+        String((doc.metadata as { name?: string })?.name).endsWith('-db-egress')
+    ) as {
+      spec: {
+        podSelector: {
+          matchExpressions?: Array<{ key: string; operator: string; values: string[] }>;
+        };
+        egress: Array<{ ports: Array<{ protocol: string; port: number }> }>;
+      };
+    };
+    expect(dbEgressPolicy).toBeDefined();
+    expect(dbEgressPolicy.spec.podSelector.matchExpressions).toEqual([
+      {
+        key: 'app.kubernetes.io/component',
+        operator: 'In',
+        values: ['api', 'worker', 'scanner', 'migrate'],
+      },
+    ]);
+    expect(
+      dbEgressPolicy.spec.egress.some((rule) => rule.ports?.some((p) => p.port === 5432))
+    ).toBe(true);
 
     // Verify ingressControllerNamespaceSelector keeps same-namespace pods allowed alongside ingress controller.
     const apiIngressPolicy = docs.find(
@@ -1424,7 +1469,7 @@ describe('Panoptes Kubernetes Helm chart', () => {
     const existingCnpgNetpol = existingCnpgDocs.find(
       (d) =>
         d.kind === 'NetworkPolicy' &&
-        String((d.metadata as { name?: string })?.name).endsWith('-dns-and-db')
+        String((d.metadata as { name?: string })?.name).endsWith('-db-egress')
     ) as {
       spec: {
         egress: Array<{
@@ -1479,7 +1524,7 @@ describe('Panoptes Kubernetes Helm chart', () => {
     const managedCnpgNetpol = managedCnpgDocs.find(
       (d) =>
         d.kind === 'NetworkPolicy' &&
-        String((d.metadata as { name?: string })?.name).endsWith('-dns-and-db')
+        String((d.metadata as { name?: string })?.name).endsWith('-db-egress')
     ) as typeof existingCnpgNetpol;
     expect(
       managedCnpgNetpol.spec.egress.find((e) => e.ports.some((p) => p.port === 5432))?.to
@@ -1851,5 +1896,187 @@ describe('Panoptes Kubernetes Helm chart', () => {
         backendRefs: [{ name: 'panoptes', port: 80 }],
       },
     ]);
+
+    // 14. Strictly opt-in eBPF Kernel EDR DaemonSet (edr.enabled: false by default).
+    expect(defaultDocs.find((d) => d.kind === 'DaemonSet')).toBeUndefined();
+    expect(
+      defaultDocs.find(
+        (d) =>
+          d.kind === 'NetworkPolicy' &&
+          String((d.metadata as { name?: string })?.name).endsWith('-edr-egress')
+      )
+    ).toBeUndefined();
+
+    // Fail-fast guard requires edr.tokenExistingSecret when edr.enabled=true.
+    const edrMissingSecret = spawnSync(
+      'helm',
+      ['template', 'panoptes', chartDir, '--set', 'edr.enabled=true'],
+      { encoding: 'utf8', timeout: 20_000 }
+    );
+    expect(edrMissingSecret.status).not.toBe(0);
+    expect(edrMissingSecret.stderr).toContain('edr.tokenExistingSecret');
+
+    // Schema rejects unsupported edr.mode values.
+    const edrBadMode = spawnSync(
+      'helm',
+      [
+        'template',
+        'panoptes',
+        chartDir,
+        '--set',
+        'edr.enabled=true',
+        '--set',
+        'edr.tokenExistingSecret=panoptes-edr-token',
+        '--set',
+        'edr.mode=invalid-mode',
+      ],
+      { encoding: 'utf8', timeout: 20_000 }
+    );
+    expect(edrBadMode.status).not.toBe(0);
+
+    // Native eBPF DaemonSet renders with minimal CAP_BPF + CAP_PERFMON, drop ALL, readOnlyRootFilesystem,
+    // privileged: false, mode 0440 secret, read-only BTF/tracing mounts, and scoped -edr-egress NetworkPolicy.
+    const edrEbpfArgs = [
+      '--set',
+      'edr.enabled=true',
+      '--set',
+      'edr.tokenExistingSecret=panoptes-edr-token',
+    ];
+    const edrEbpfLint = execFileSync('helm', ['lint', chartDir, ...edrEbpfArgs], {
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    expect(edrEbpfLint).toContain('0 chart(s) failed');
+    const edrEbpfDocs = renderHelm(edrEbpfArgs);
+    const edrDs = edrEbpfDocs.find((d) => d.kind === 'DaemonSet') as {
+      metadata: { name: string };
+      spec: {
+        template: {
+          spec: {
+            automountServiceAccountToken: boolean;
+            hostNetwork: boolean;
+            hostIPC: boolean;
+            hostPID: boolean;
+            volumes: Array<{
+              name: string;
+              secret?: { secretName: string; defaultMode: number };
+              hostPath?: { path: string };
+            }>;
+            containers: Array<{
+              image: string;
+              securityContext: {
+                allowPrivilegeEscalation: boolean;
+                readOnlyRootFilesystem: boolean;
+                privileged: boolean;
+                capabilities: { drop: string[]; add?: string[] };
+                seccompProfile: { type: string };
+              };
+              volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }>;
+            }>;
+          };
+        };
+      };
+    };
+    expect(edrDs).toBeDefined();
+    expect(edrDs.metadata.name).toBe('panoptes-edr');
+    expect(edrDs.spec.template.spec.automountServiceAccountToken).toBe(false);
+    expect(edrDs.spec.template.spec.hostNetwork).toBe(false);
+    expect(edrDs.spec.template.spec.hostIPC).toBe(false);
+    expect(edrDs.spec.template.spec.hostPID).toBe(true);
+    const edrContainer = edrDs.spec.template.spec.containers[0]!;
+    expect(edrContainer.image).toBe(
+      `ghcr.io/eventools-io/panoptes/edr-sensor:v${chartMeta.appVersion}`
+    );
+    expect(edrContainer.securityContext.allowPrivilegeEscalation).toBe(false);
+    expect(edrContainer.securityContext.readOnlyRootFilesystem).toBe(true);
+    expect(edrContainer.securityContext.privileged).toBe(false);
+    expect(edrContainer.securityContext.capabilities.drop).toEqual(['ALL']);
+    expect(edrContainer.securityContext.capabilities.add).toEqual(['BPF', 'PERFMON']);
+    expect(edrContainer.securityContext.seccompProfile.type).toBe('RuntimeDefault');
+    expect(edrDs.spec.template.spec.volumes.find((v) => v.name === 'edr-token')?.secret).toEqual({
+      secretName: 'panoptes-edr-token',
+      defaultMode: 288,
+    });
+    expect(edrContainer.volumeMounts.find((m) => m.mountPath === '/sys/kernel/btf')?.readOnly).toBe(
+      true
+    );
+    expect(
+      edrContainer.volumeMounts.find((m) => m.mountPath === '/sys/kernel/tracing')?.readOnly
+    ).toBe(true);
+    expect(
+      edrEbpfDocs.find(
+        (d) =>
+          d.kind === 'NetworkPolicy' &&
+          String((d.metadata as { name?: string })?.name).endsWith('-edr-egress')
+      )
+    ).toBeDefined();
+
+    // Verify EDR pods NEVER receive TCP 5432 DB egress (even against external DBs).
+    const edrMatchingNetpols = edrEbpfDocs.filter((d) => {
+      if (d.kind !== 'NetworkPolicy') return false;
+      const selector = (
+        d.spec as {
+          podSelector?: {
+            matchLabels?: Record<string, string>;
+            matchExpressions?: Array<{ key: string; operator: string; values?: string[] }>;
+          };
+        }
+      ).podSelector;
+      const compLabel = selector?.matchLabels?.['app.kubernetes.io/component'];
+      if (compLabel !== undefined && compLabel !== 'edr') return false;
+      const compExpr = selector?.matchExpressions?.find(
+        (expr) => expr.key === 'app.kubernetes.io/component'
+      );
+      if (compExpr && compExpr.operator === 'In' && !(compExpr.values ?? []).includes('edr')) {
+        return false;
+      }
+      return true;
+    });
+    for (const np of edrMatchingNetpols) {
+      const egress =
+        (
+          np.spec as {
+            egress?: Array<{ ports?: Array<{ protocol?: string; port?: number }> }>;
+          }
+        ).egress ?? [];
+      expect(
+        egress.some((rule) => rule.ports?.some((p) => p.port === 5432)),
+        String((np.metadata as { name?: string })?.name)
+      ).toBe(false);
+    }
+
+    // Tetragon adapter mode runs strictly non-root UID 1000 with zero added capabilities and zero hostPath mounts.
+    const edrTetragonDocs = renderHelm([
+      '--set',
+      'edr.enabled=true',
+      '--set',
+      'edr.mode=tetragon',
+      '--set',
+      'edr.tokenExistingSecret=panoptes-edr-token',
+    ]);
+    const edrTetragonDs = edrTetragonDocs.find((d) => d.kind === 'DaemonSet') as {
+      spec: {
+        template: {
+          spec: {
+            volumes: Array<{ name: string; hostPath?: { path: string } }>;
+            containers: Array<{
+              securityContext: {
+                runAsNonRoot: boolean;
+                runAsUser: number;
+                capabilities: { drop: string[]; add?: string[] };
+              };
+            }>;
+          };
+        };
+      };
+    };
+    const tetragonContainer = edrTetragonDs.spec.template.spec.containers[0]!;
+    expect(tetragonContainer.securityContext.runAsNonRoot).toBe(true);
+    expect(tetragonContainer.securityContext.runAsUser).toBe(1000);
+    expect(tetragonContainer.securityContext.capabilities.drop).toEqual(['ALL']);
+    expect(tetragonContainer.securityContext.capabilities.add).toBeUndefined();
+    expect(edrTetragonDs.spec.template.spec.volumes.some((v) => v.hostPath !== undefined)).toBe(
+      false
+    );
   });
 });

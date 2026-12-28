@@ -41,6 +41,10 @@ import { fleetInventoryRecords } from './fleet-inventory.js';
 import { advisoryRecords } from './advisories.js';
 import { exploitabilityRecords } from './exploitability.js';
 import { ticketingSyncRecords } from './ticketing-records.js';
+import { behavioralRecords } from './behavioral-patterns.js';
+import { findingMitigationRecords, remediationFollowupRecords } from './remediation-followups.js';
+import { edrRecords } from './edr.js';
+import { siemRecords } from './siem.js';
 
 export { IDENTIFIER_PATTERN } from './enums.js';
 export const COUNTRY_CODE_PATTERN = /^[A-Z]{2}$/;
@@ -825,6 +829,11 @@ export const TABLE_RECORDS = {
   ...exploitabilityRecords,
   ...advisoryRecords,
   ...ticketingSyncRecords,
+  ...behavioralRecords,
+  ...findingMitigationRecords,
+  ...remediationFollowupRecords,
+  ...edrRecords,
+  ...siemRecords,
 } as const;
 
 export type TableName = keyof typeof TABLE_RECORDS;
