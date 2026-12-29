@@ -221,6 +221,9 @@ describe('Panoptes OpenAPI 3.1.0 specification generator', () => {
       ['/api/v1/chatgpt', 'post'],
       ['/mcp', 'post'],
       ['/v1/logs', 'post'],
+      ['/v1/siem/ingest', 'post'],
+      ['/v1/edr/ingest', 'post'],
+      ['/v1/edr/heartbeat', 'post'],
     ];
 
     for (const [pathKey, method] of requiredCoreRoutes) {
@@ -228,6 +231,12 @@ describe('Panoptes OpenAPI 3.1.0 specification generator', () => {
         publishedDoc.paths[pathKey]?.[method],
         `${method.toUpperCase()} ${pathKey}`
       ).toBeDefined();
+    }
+
+    for (const telemetryPath of ['/v1/siem/ingest', '/v1/edr/ingest', '/v1/edr/heartbeat']) {
+      const op = publishedDoc.paths[telemetryPath]?.post;
+      expect(op?.tags, telemetryPath).toEqual(['telemetry']);
+      expect(op?.security, telemetryPath).toEqual([{ BearerAuth: [] }]);
     }
 
     expect(publishedDoc.paths['/mcp']?.post?.['x-panoptes-mcp']).toMatchObject({

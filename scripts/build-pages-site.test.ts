@@ -307,7 +307,14 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
       expect(mcpGuideHtml).toContain('Panoptes MCP server and AI client setup');
       expect(mcpGuideHtml).toContain('PANOPTES_PUBLIC_MCP_ENABLED');
       expect(mcpGuideHtml).toContain('MCP-Protocol-Version: 2025-11-25');
-      expect(mcpGuideHtml).toContain('149 read-only tools');
+      expect(mcpGuideHtml).toContain('169 read-only tools');
+      expect(mcpGuideHtml).toContain('findings_waf_suggest');
+      expect(mcpGuideHtml).toContain('findings_waf_simulate');
+      expect(mcpGuideHtml).toContain('mitigations_consolidate_preview');
+      expect(mcpGuideHtml).toContain('behavior_model_info');
+      expect(mcpGuideHtml).toContain('edr_detections_list');
+      expect(mcpGuideHtml).toContain('siem_attack_stories');
+      expect(mcpGuideHtml).toContain('siem_story_promote');
       expect(mcpGuideHtml).toContain('licenses_evaluate_sbom');
       expect(mcpGuideHtml).toContain('inventory_cve_blast_radius');
       expect(mcpGuideHtml).toContain('exploitability_analyses_list');
@@ -357,6 +364,7 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
         'docs/auth-parity-scanner.html',
         'docs/attack-path-delta-scanner.html',
         'docs/hndl-pqc-scanner.html',
+        'docs/behavioral-edr-siem.html',
       ];
       for (const guidePath of expectedFlagshipGuides) {
         expect(indexHtml, `index.html links ${guidePath}`).toContain(`href="${guidePath}"`);

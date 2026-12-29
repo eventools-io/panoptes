@@ -341,6 +341,21 @@ metrics:
       kubernetes.io/metadata.name: monitoring
 ```
 
+### Opt-in Linux eBPF CO-RE Kernel EDR DaemonSet (`edr.enabled`)
+
+The chart includes an optional, strictly defensive, read-only Linux eBPF CO-RE Kernel EDR `DaemonSet` (`templates/edr-daemonset.yaml`, disabled by default with `edr.enabled: false`). In native `edr.mode: ebpf` mode, pods run `privileged: false` with `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, and only `CAP_BPF` + `CAP_PERFMON` (no `CAP_SYS_ADMIN`) alongside read-only `/sys/kernel/btf` and `/sys/kernel/tracing` mounts. In adapter modes (`tetragon`, `falco`, `auditd`, `proc`), pods run as non-root UID `1000` with zero added Linux capabilities:
+
+```yaml
+edr:
+  enabled: true
+  mode: ebpf # or tetragon, falco, auditd, proc, auto
+  endpoint: https://panoptes.example.com # or set allowInsecureHttp: true inside an mTLS mesh
+  tokenExistingSecret: panoptes-edr-token
+  tokenKey: token
+```
+
+See [Behavioral ML, WAF mitigations, eBPF EDR, and SIEM](behavioral-edr-siem.md#opt-in-linux-ebpf-co-re-kernel-edr) and [sensor/ebpf/README.md](../sensor/ebpf/README.md) for collector token provisioning and NetworkPolicy routing.
+
 ### GitOps production examples (k3s/CNPG/Authentik, ArgoCD, Flux)
 
 Ready-to-adapt, redacted production manifests live under `examples/kubernetes/`:
@@ -488,4 +503,5 @@ Both `job-migrate` and `deployment-api` emit secret-safe diagnostic codes and re
 - [Setup and upgrades](setup.md)
 - [Configuration reference](configuration.md)
 - [GitHub Action and SARIF PR gate](github-action.md)
+- [Behavioral ML, WAF mitigations, eBPF EDR, and SIEM](behavioral-edr-siem.md)
 - [Backup and recovery](recovery.md)
