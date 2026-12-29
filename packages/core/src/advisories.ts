@@ -161,7 +161,8 @@ function hasEmail(line: string): boolean {
 }
 
 const CLOUD_PATHS = [
-  /\/\/[a-z0-9-]+\.googleapis\.com\/projects\//i,
+  // Found anywhere in the line, which can hold U+2028: this looks for a leak, it admits no host.
+  /^.*\/\/[a-z0-9-]+\.googleapis\.com\/projects\//is,
   /(?<![A-Za-z0-9])projects\/[a-z][a-z0-9-]{4,29}\/(?:zones|regions|locations|instances|global|serviceaccounts|secrets|topics|subscriptions|clusters|databases|datasets)\b/i,
   /(?<![A-Za-z0-9])arn:aws[a-z-]*:[a-z0-9-]+:/i,
   /\/subscriptions\/[0-9a-f]{8}-[0-9a-f]{4}-/i,
