@@ -154,6 +154,30 @@ describe('Deterministic Cross-Layer Purple-Team Detection Replay & Regression Ha
     );
   });
 
+  it('reports null rates and renders N/A when attack_scenarios or benign_scenarios is zero', () => {
+    const attackOnly = runDetectionReplay({
+      scenarioIds: ['sqli_waf_bypass_to_edr_shell'],
+    });
+    expect(attackOnly.attack_scenarios).toBe(1);
+    expect(attackOnly.benign_scenarios).toBe(0);
+    expect(attackOnly.true_positive_rate).toBe(1);
+    expect(attackOnly.false_positive_rate).toBeNull();
+    const attackOnlyMd = formatDetectionReplayMarkdown(attackOnly);
+    expect(attackOnlyMd).toContain('| True Positive Rate (TPR) | 100.0% (1/1) |');
+    expect(attackOnlyMd).toContain('| False Positive Rate (FPR) | N/A (0/0) |');
+
+    const benignOnly = runDetectionReplay({
+      scenarioIds: ['ci_bot_benign_hard_negative'],
+    });
+    expect(benignOnly.attack_scenarios).toBe(0);
+    expect(benignOnly.benign_scenarios).toBe(1);
+    expect(benignOnly.true_positive_rate).toBeNull();
+    expect(benignOnly.false_positive_rate).toBe(0);
+    const benignOnlyMd = formatDetectionReplayMarkdown(benignOnly);
+    expect(benignOnlyMd).toContain('| True Positive Rate (TPR) | N/A (0/0) |');
+    expect(benignOnlyMd).toContain('| False Positive Rate (FPR) | 0.0% (0/1) |');
+  });
+
   it('formats a pure-ASCII Markdown Purple-Team Validation Scorecard with zero secret literals', () => {
     const report = runDetectionReplay();
     const markdown = formatDetectionReplayMarkdown(report);

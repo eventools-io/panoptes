@@ -457,8 +457,11 @@ edr:
     digest: ''
     pullPolicy: IfNotPresent
   # Optional API endpoint override (defaults to the in-cluster release API Service).
+  # Plaintext http:// endpoints require explicit edr.allowInsecureHttp=true (use https:// whenever possible).
   endpoint: ''
   allowPrivateEndpoint: false
+  # Explicit opt-in for plaintext http:// over non-loopback (for example inside an mTLS service mesh).
+  allowInsecureHttp: false
   allowedHosts: ''
   # Required existing Secret when edr.enabled is true (least-privilege EDR collector token).
   tokenExistingSecret: ''
@@ -472,12 +475,9 @@ edr:
   queueCapacity: 4096
   # In-agent burst deduplication window in milliseconds (0 disables deduplication).
   dedupWindowMs: 2000
-  # Maximum normalized events sent per outbound ingest batch (1..5000).
-  maxBatchEvents: 2000
+  # Maximum normalized events sent per outbound ingest batch (1..500).
+  maxBatchEvents: 200
   gzip: true
-  # Opt-in safe Prometheus pod observability annotations (prometheus.io/scrape, path, port).
-  # Disabled by default; override individual keys via edr.podAnnotations if needed.
-  prometheusAnnotations: false
   terminationGracePeriodSeconds: 20
   tmpSizeLimit: 16Mi
   # Hardened non-privileged container settings: drop ALL; add only CAP_BPF + CAP_PERFMON in ebpf mode.

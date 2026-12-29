@@ -151,6 +151,95 @@ function cleanText(value: unknown, maxLen: number): string | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+const SIEM_MAX_JSON_INSPECT_DEPTH = 32;
+const SIEM_MAX_JSON_INSPECT_NODES = 1024;
+
+interface BoundedJsonInspectionOk {
+  readonly ok: true;
+  readonly hasPrincipalWildcard: boolean;
+  readonly matchedSubstrings: Set<string>;
+}
+
+interface BoundedJsonInspectionErr {
+  readonly ok: false;
+  readonly reason: string;
+}
+
+/**
+ * Bounded iterative stack-based JSON inspector (zero recursion, hard depth & node caps).
+ * Prevents stack overflow / DoS on deeply nested untrusted audit payloads.
+ */
+function inspectBoundedJsonValue(
+  root: unknown,
+  label: string,
+  substrings: readonly string[],
+  checkPrincipalWildcard: boolean,
+  maxDepth: number = SIEM_MAX_JSON_INSPECT_DEPTH,
+  maxNodes: number = SIEM_MAX_JSON_INSPECT_NODES
+): BoundedJsonInspectionOk | BoundedJsonInspectionErr {
+  const matchedSubstrings = new Set<string>();
+  let hasPrincipalWildcard = false;
+  let visitedNodes = 0;
+
+  const stack: [unknown, number, string][] = [[root, 0, '']];
+  while (stack.length > 0) {
+    const entry = stack.pop();
+    if (!entry) break;
+    const [val, depth, parentKeyLower] = entry;
+    if (depth > maxDepth) {
+      return {
+        ok: false,
+        reason: `${label} exceeds maximum JSON nesting depth of ${maxDepth}.`,
+      };
+    }
+    visitedNodes += 1;
+    if (visitedNodes > maxNodes) {
+      return {
+        ok: false,
+        reason: `${label} exceeds maximum JSON node limit of ${maxNodes}.`,
+      };
+    }
+
+    if (typeof val === 'string') {
+      const lower = val.toLowerCase();
+      if (checkPrincipalWildcard) {
+        if (
+          (parentKeyLower === 'principal' && lower.trim() === '*') ||
+          lower.includes('"principal":"*"') ||
+          lower.includes('"principal": "*"')
+        ) {
+          hasPrincipalWildcard = true;
+        }
+      }
+      for (const needle of substrings) {
+        if (lower.includes(needle)) matchedSubstrings.add(needle);
+      }
+      continue;
+    }
+
+    if (val === null || typeof val !== 'object') continue;
+
+    if (Array.isArray(val)) {
+      for (let i = val.length - 1; i >= 0; i -= 1) {
+        stack.push([val[i], depth + 1, '']);
+      }
+      continue;
+    }
+
+    const keys = Object.keys(val);
+    for (let i = keys.length - 1; i >= 0; i -= 1) {
+      const k = keys[i] ?? '';
+      const kLower = k.toLowerCase();
+      for (const needle of substrings) {
+        if (kLower.includes(needle)) matchedSubstrings.add(needle);
+      }
+      stack.push([(val as Record<string, unknown>)[k], depth + 1, kLower]);
+    }
+  }
+
+  return { ok: true, hasPrincipalWildcard, matchedSubstrings };
+}
+
 function cleanSecretScrubbed(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== 'string') return undefined;
   const scrubbed = scrubTelemetrySecrets(stripControlChars(value, maxLen * 2))
@@ -704,8 +793,8 @@ function parseOcsfObject(
     cleanText(actorUser?.email_addr, 300) ??
     cleanText(actorUser?.name, 300) ??
     cleanText(actorUser?.uid, 300);
-  const target = cleanText(httpUrl?.path, 500) ?? cleanText(dstEnd?.hostname, 500);
   const httpPath = cleanSecretScrubbed(httpUrl?.path, 1024);
+  const target = httpPath?.slice(0, 500) ?? cleanSecretScrubbed(dstEnd?.hostname, 500);
   const userAgent = cleanText(httpReq?.user_agent, 512);
 
   const mitre: string[] = [];
@@ -935,7 +1024,10 @@ function parseCefLine(rawLine: string, options: SiemParseOptions): SiemParseLine
       severity: mapSeverityString(sevRaw, 'info'),
       host,
       actor,
-      target: cleanText(ext.fname ?? ext.request ?? ext.dhost, 500),
+      target:
+        cleanSecretScrubbed(ext.fname, 500) ??
+        httpPath?.slice(0, 500) ??
+        cleanSecretScrubbed(ext.dhost, 500),
       src_ip: srcIp,
       dest_ip: destIp,
       http_method: cleanHttpMethod(ext.requestMethod),
@@ -1278,22 +1370,35 @@ function parseCloudAuditObject(
       if (SEVERITY_RANK[severity] < SEVERITY_RANK.high) severity = 'high';
       mitre.push('T1098');
     }
-    if (
-      eventName === 'DeletePublicAccessBlock' ||
-      eventName === 'PutBucketPolicy' ||
-      eventName === 'PutBucketAcl'
-    ) {
-      const reqStr = JSON.stringify(reqParams ?? {}).toLowerCase();
-      if (
+    if (obj.requestParameters !== undefined && obj.requestParameters !== null) {
+      const isPublicExposureOp =
         eventName === 'DeletePublicAccessBlock' ||
-        reqStr.includes('"principal":"*"') ||
-        reqStr.includes('public-read') ||
-        reqStr.includes('allusers')
+        eventName === 'PutBucketPolicy' ||
+        eventName === 'PutBucketAcl';
+      const inspected = inspectBoundedJsonValue(
+        obj.requestParameters,
+        'AWS CloudTrail requestParameters',
+        isPublicExposureOp ? ['public-read', 'allusers'] : [],
+        isPublicExposureOp
+      );
+      if (!inspected.ok) {
+        return { ok: false, reason: inspected.reason };
+      }
+      if (
+        isPublicExposureOp &&
+        (eventName === 'DeletePublicAccessBlock' ||
+          inspected.hasPrincipalWildcard ||
+          inspected.matchedSubstrings.has('public-read') ||
+          inspected.matchedSubstrings.has('allusers'))
       ) {
         tags.push('public_exposure');
         if (SEVERITY_RANK[severity] < SEVERITY_RANK.high) severity = 'high';
         mitre.push('T1537');
       }
+    } else if (eventName === 'DeletePublicAccessBlock') {
+      tags.push('public_exposure');
+      if (SEVERITY_RANK[severity] < SEVERITY_RANK.high) severity = 'high';
+      mitre.push('T1537');
     }
     if (eventName === 'GetObject') {
       tags.push('storage_read');
@@ -1353,10 +1458,25 @@ function parseCloudAuditObject(
     const mitre: string[] = [];
     let severity = mapSeverityString(obj.severity, 'info');
     const methodLower = methodName.toLowerCase();
-    if (methodLower.includes('setiampolicy')) {
+    const isSetIamPolicy = methodLower.includes('setiampolicy');
+    if (isSetIamPolicy) {
       tags.push('iam_escalation', 'privilege_change');
-      const reqStr = JSON.stringify(pp.request ?? {}).toLowerCase();
-      if (reqStr.includes('allusers') || reqStr.includes('allauthenticatedusers')) {
+    }
+    if (pp.request !== undefined && pp.request !== null) {
+      const inspected = inspectBoundedJsonValue(
+        pp.request,
+        'GCP Cloud Audit request',
+        isSetIamPolicy ? ['allusers', 'allauthenticatedusers'] : [],
+        false
+      );
+      if (!inspected.ok) {
+        return { ok: false, reason: inspected.reason };
+      }
+      if (
+        isSetIamPolicy &&
+        (inspected.matchedSubstrings.has('allusers') ||
+          inspected.matchedSubstrings.has('allauthenticatedusers'))
+      ) {
         tags.push('public_exposure');
         severity = 'high';
         mitre.push('T1537');
@@ -1862,13 +1982,23 @@ function parseK8sAuditObject(
     if (SEVERITY_RANK[severity] < SEVERITY_RANK.medium) severity = 'medium';
     mitre.push('T1552.007');
   }
-  const reqObjStr = isRecord(obj.requestObject)
-    ? JSON.stringify(obj.requestObject).toLowerCase()
-    : '';
+  let reqObjHasClusterAdmin = false;
+  if (obj.requestObject !== undefined && obj.requestObject !== null) {
+    const inspected = inspectBoundedJsonValue(
+      obj.requestObject,
+      'Kubernetes audit requestObject',
+      ['cluster-admin'],
+      false
+    );
+    if (!inspected.ok) {
+      return { ok: false, reason: inspected.reason };
+    }
+    reqObjHasClusterAdmin = inspected.matchedSubstrings.has('cluster-admin');
+  }
   if (
     resource === 'clusterrolebindings' &&
     (verb === 'create' || verb === 'update' || verb === 'patch') &&
-    (reqObjStr.includes('cluster-admin') || (objName ?? '').toLowerCase().includes('cluster-admin'))
+    (reqObjHasClusterAdmin || (objName ?? '').toLowerCase().includes('cluster-admin'))
   ) {
     tags.push('k8s_cluster_admin_binding', 'privilege_change');
     severity = 'critical';
@@ -2471,8 +2601,8 @@ export function parseDnsQueryLine(
   if (queryMarker > 0) {
     const headTokens = trimmed.slice(0, queryMarker).split(/\s+/);
     let observedAt =
-      parseTimestampIso(headTokens[0]) ??
       parseBindTimestamp(headTokens[0] ?? '', headTokens[1] ?? '') ??
+      parseTimestampIso(headTokens[0]) ??
       options.defaultTimestamp ??
       new Date().toISOString();
     if (!observedAt) observedAt = new Date().toISOString();
@@ -2855,6 +2985,15 @@ export interface SiemBatchParseResult {
   };
 }
 
+function safeSerializeBatchItem(item: unknown): string | null {
+  try {
+    const serialized = JSON.stringify(item);
+    return typeof serialized === 'string' ? serialized : '';
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Parses a high-volume NDJSON string, JSON array/CloudTrail Records envelope, or string array
  * with strict size/line bounds and deterministic SHA-256 deduplication.
@@ -2863,8 +3002,13 @@ export function parseSiemBatch(
   input: string | readonly string[],
   options: SiemParseOptions & { maxLines?: number } = {}
 ): SiemBatchParseResult {
-  const maxLines = Math.min(options.maxLines ?? SIEM_MAX_BATCH_LINES, SIEM_MAX_BATCH_LINES);
-  let rawLines: string[] = [];
+  const maxLines = Math.max(
+    0,
+    Math.min(options.maxLines ?? SIEM_MAX_BATCH_LINES, SIEM_MAX_BATCH_LINES)
+  );
+  const nonEmptyLines: (string | null)[] = [];
+  let truncated = false;
+  let totalLines = 0;
 
   if (typeof input === 'string') {
     if (Buffer.byteLength(input, 'utf8') > SIEM_MAX_BATCH_BYTES) {
@@ -2880,44 +3024,109 @@ export function parseSiemBatch(
         },
       };
     }
+    let rawLines: (string | null)[];
     const trimmed = input.trim();
     if (trimmed.startsWith('[')) {
       try {
         const arr: unknown = JSON.parse(trimmed);
         if (Array.isArray(arr)) {
-          rawLines = arr.slice(0, maxLines + 1).map((item) => JSON.stringify(item));
+          rawLines = arr.slice(0, maxLines + 1).map((item) => safeSerializeBatchItem(item));
+        } else {
+          rawLines = input.split(/\r?\n/);
         }
       } catch {
         rawLines = input.split(/\r?\n/);
       }
-    } else if (trimmed.startsWith('{') && !trimmed.includes('\n')) {
+    } else if (trimmed.startsWith('{')) {
       try {
         const envelope: unknown = JSON.parse(trimmed);
         if (isRecord(envelope) && Array.isArray(envelope.Records)) {
-          rawLines = envelope.Records.slice(0, maxLines + 1).map((item) => JSON.stringify(item));
+          rawLines = envelope.Records.slice(0, maxLines + 1).map((item) =>
+            safeSerializeBatchItem(item)
+          );
         } else {
           rawLines = [trimmed];
         }
       } catch {
-        rawLines = [trimmed];
+        rawLines = input.split(/\r?\n/);
       }
     } else {
       rawLines = input.split(/\r?\n/);
     }
+
+    for (const line of rawLines) {
+      if (line !== null && line.trim().length === 0) continue;
+      totalLines += 1;
+      if (nonEmptyLines.length < maxLines) {
+        nonEmptyLines.push(line);
+      } else {
+        truncated = true;
+      }
+    }
   } else {
-    rawLines = [...input];
+    let totalBytes = 0;
+    let emptySeen = 0;
+    const maxEmptyEntries = Math.max(maxLines * 4, SIEM_MAX_BATCH_LINES);
+    for (let i = 0; i < input.length; i += 1) {
+      const line = input[i];
+      if (typeof line !== 'string') {
+        totalLines += 1;
+        if (nonEmptyLines.length >= maxLines) {
+          truncated = true;
+          break;
+        }
+        nonEmptyLines.push(null);
+        continue;
+      }
+      totalBytes += Buffer.byteLength(line, 'utf8');
+      if (totalBytes > SIEM_MAX_BATCH_BYTES) {
+        return {
+          events: [],
+          rejected: [
+            { index: 0, reason: `SIEM batch exceeds ${SIEM_MAX_BATCH_BYTES} byte limit.` },
+          ],
+          stats: {
+            total_lines: 0,
+            parsed_count: 0,
+            rejected_count: 1,
+            duplicate_count: 0,
+            by_source_type: {},
+          },
+        };
+      }
+      if (line.trim().length === 0) {
+        emptySeen += 1;
+        if (emptySeen > maxEmptyEntries) {
+          truncated = true;
+          break;
+        }
+        continue;
+      }
+      totalLines += 1;
+      if (nonEmptyLines.length >= maxLines) {
+        truncated = true;
+        break;
+      }
+      nonEmptyLines.push(line);
+    }
   }
 
-  const nonEmptyLines = rawLines.filter((line) => line.trim().length > 0);
   const events: NormalizedSiemEvent[] = [];
   const rejected: { index: number; reason: string }[] = [];
   const bySourceType: Record<string, number> = {};
   const seen = new Set<string>();
   let duplicateCount = 0;
 
-  const limit = Math.min(nonEmptyLines.length, maxLines);
+  const limit = nonEmptyLines.length;
   for (let i = 0; i < limit; i += 1) {
-    const line = nonEmptyLines[i] ?? '';
+    const line = nonEmptyLines[i];
+    if (line === null || line === undefined) {
+      rejected.push({
+        index: i,
+        reason: 'SIEM batch entry could not be serialized or is not a valid string.',
+      });
+      continue;
+    }
     const res = parseSiemLine(line, options);
     if (!res.ok) {
       rejected.push({ index: i, reason: res.reason });
@@ -2933,7 +3142,7 @@ export function parseSiemBatch(
     bySourceType[res.event.source_type] = (bySourceType[res.event.source_type] ?? 0) + 1;
   }
 
-  if (nonEmptyLines.length > limit) {
+  if (truncated) {
     rejected.push({
       index: limit,
       reason: `Batch exceeded maximum of ${maxLines} events; trailing lines truncated.`,
@@ -2944,7 +3153,7 @@ export function parseSiemBatch(
     events,
     rejected,
     stats: {
-      total_lines: nonEmptyLines.length,
+      total_lines: totalLines,
       parsed_count: events.length,
       rejected_count: rejected.length,
       duplicate_count: duplicateCount,
@@ -4278,12 +4487,22 @@ function escapeQueryValue(val: string, forceQuote: boolean): string {
   return `"${escaped}"`;
 }
 
+const SIEM_QUERY_RESERVED_WORDS = new Set(['AND', 'OR', 'NOT']);
+
 function formatNormalizedSiemQuery(clauses: readonly SiemQueryClause[]): string {
   return clauses
     .map((c) => {
       const prefix = c.negated ? 'NOT ' : '';
       if (c.field === 'text') {
-        return `${prefix}${escapeQueryValue(c.value, c.quoted)}`;
+        if (c.operator === 'prefix') {
+          const prefixOp = c.negated && c.value.startsWith('-') ? '-' : prefix;
+          return `${prefixOp}${c.value}*`;
+        }
+        const mustQuote =
+          c.quoted ||
+          SIEM_QUERY_RESERVED_WORDS.has(c.value.toUpperCase()) ||
+          c.value.startsWith('-');
+        return `${prefix}${escapeQueryValue(c.value, mustQuote)}`;
       }
       const suffix = c.operator === 'prefix' ? '*' : '';
       const formattedVal = c.quoted
@@ -5134,14 +5353,83 @@ const ATTACK_TAG_SET = new Set([
   'ioc_hit',
 ]);
 
+function normalizeScopeHost(raw: string): string | null {
+  let s = raw.trim().toLowerCase();
+  if (s.endsWith('.')) s = s.slice(0, -1);
+  const colonIdx = s.lastIndexOf(':');
+  if (colonIdx > 0 && s.indexOf(':') === colonIdx && /^[0-9]{1,5}$/.test(s.slice(colonIdx + 1))) {
+    s = s.slice(0, colonIdx);
+  }
+  if (s.length === 0 || s.length > 253) return null;
+  if (s === 'localhost') return s;
+  if (s.includes('.') && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(s)) {
+    return s;
+  }
+  return null;
+}
+
+function cleanScopePathPrefix(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/')) return null;
+  const end = trimmed.search(/[\s,*?]/);
+  const prefix = (end > 0 ? trimmed.slice(0, end) : trimmed).toLowerCase();
+  return prefix.length > 0 ? prefix : null;
+}
+
 function extractScopePathPrefix(scope: string): string | null {
   const trimmed = scope.trim();
   const slashIdx = trimmed.indexOf('/');
   if (slashIdx < 0) return null;
-  const sub = trimmed.slice(slashIdx);
-  const end = sub.search(/[\s,*?]/);
-  const prefix = (end > 0 ? sub.slice(0, end) : sub).toLowerCase();
-  return prefix.length > 0 ? prefix : null;
+  return cleanScopePathPrefix(trimmed.slice(slashIdx));
+}
+
+function parseWafTargetScope(scope: string): {
+  readonly host: string | null;
+  readonly pathPrefix: string | null;
+} {
+  const trimmed = scope.trim();
+  if (trimmed.length === 0) return { host: null, pathPrefix: null };
+
+  const tokens = trimmed.split(/\s+/);
+  let kvHost: string | null = null;
+  let kvPath: string | null = null;
+  let sawKv = false;
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    if (lower.startsWith('host=') || lower.startsWith('host:')) {
+      sawKv = true;
+      kvHost = normalizeScopeHost(tok.slice(5));
+    } else if (lower.startsWith('path=') || lower.startsWith('path:')) {
+      sawKv = true;
+      kvPath = cleanScopePathPrefix(tok.slice(5));
+    }
+  }
+  if (sawKv) {
+    return {
+      host: kvHost,
+      pathPrefix: kvPath ?? extractScopePathPrefix(trimmed),
+    };
+  }
+
+  const lowerTrimmed = trimmed.toLowerCase();
+  let remainder = trimmed;
+  if (lowerTrimmed.startsWith('https://')) remainder = trimmed.slice(8);
+  else if (lowerTrimmed.startsWith('http://')) remainder = trimmed.slice(7);
+
+  const slashIdx = remainder.indexOf('/');
+  if (slashIdx === 0) {
+    return { host: null, pathPrefix: cleanScopePathPrefix(remainder) };
+  }
+  if (slashIdx > 0) {
+    const beforeSlash = remainder.slice(0, slashIdx).trim();
+    const afterSlash = remainder.slice(slashIdx);
+    const host = beforeSlash.includes(' ') ? null : normalizeScopeHost(beforeSlash);
+    return { host, pathPrefix: cleanScopePathPrefix(afterSlash) };
+  }
+  return {
+    host: remainder.includes(' ') ? null : normalizeScopeHost(remainder),
+    pathPrefix: null,
+  };
 }
 
 /**
@@ -5172,7 +5460,7 @@ export function analyzeWafMitigationTelemetry(
     ? 0
     : Math.max(0, Math.round(((now.getTime() - deployedMs) / 3_600_000) * 100) / 100);
 
-  const scopePrefix = extractScopePathPrefix(mitigation.target_scope);
+  const { host: scopeHost, pathPrefix: scopePrefix } = parseWafTargetScope(mitigation.target_scope);
   const ruleIds = new Set(
     [mitigation.rule_id, mitigation.rule_name]
       .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
@@ -5191,6 +5479,11 @@ export function analyzeWafMitigationTelemetry(
     if (ev.source_type !== 'waf_http') continue;
     const evMs = Date.parse(ev.observed_at);
     if (!Number.isNaN(deployedMs) && !Number.isNaN(evMs) && evMs < deployedMs) continue;
+
+    if (scopeHost !== null) {
+      const evHost = ev.host ? (normalizeScopeHost(ev.host) ?? ev.host.trim().toLowerCase()) : null;
+      if (evHost !== scopeHost) continue;
+    }
 
     const evRuleLower = ev.waf_rule_id?.trim().toLowerCase();
     const ruleMatched = evRuleLower !== undefined && ruleIds.has(evRuleLower);
@@ -5609,8 +5902,7 @@ export function correlateCrossLayerAttackStory(input: {
     });
   }
 
-  const allNodes = [...nodes, ...findingNodes];
-  const uf = new UnionFind(allNodes.length);
+  const uf = new UnionFind(runtimeNodesCount);
 
   // Index runtime nodes by pivot key
   const byPivot = new Map<string, StoryNode[]>();
@@ -5632,21 +5924,27 @@ export function correlateCrossLayerAttackStory(input: {
     }
   }
 
-  // Attach open static findings to matching runtime nodes
-  for (const fNode of findingNodes) {
-    for (const p of fNode.pivots) {
-      const runtimeMatches = byPivot.get(p);
-      if (runtimeMatches && runtimeMatches.length > 0 && runtimeMatches[0]) {
-        uf.union(runtimeMatches[0].id, fNode.id);
-      }
-    }
-  }
-
-  // Group components
+  // Group runtime components BEFORE attaching static findings so shared findings never
+  // bridge temporally separated runtime clusters.
   const components = new Map<number, StoryNode[]>();
-  for (const node of allNodes) {
+  for (const node of nodes) {
     const root = uf.find(node.id);
     pushMultiMap(components, root, node);
+  }
+
+  // Attach open static findings to every matching runtime component independently
+  for (const fNode of findingNodes) {
+    const matchedRoots = new Set<number>();
+    for (const p of fNode.pivots) {
+      const runtimeMatches = byPivot.get(p);
+      if (!runtimeMatches) continue;
+      for (const rNode of runtimeMatches) {
+        matchedRoots.add(uf.find(rNode.id));
+      }
+    }
+    for (const root of matchedRoots) {
+      pushMultiMap(components, root, fNode);
+    }
   }
 
   const stories: CrossLayerAttackStory[] = [];
@@ -5906,14 +6204,15 @@ function normalizedShannonEntropy(counts: Map<string, number>, total: number): n
 
 function ipToNetworkBucket(ip: string | null): string | null {
   if (!ip) return null;
-  const v4 = parseIpv4ToUint32(ip);
+  const norm = normalizeIpAddress(ip);
+  if (!norm) return null;
+  const v4 = parseIpv4ToUint32(norm);
   if (v4 !== null) {
-    const net = (v4 & 0xffffff00) >>> 0;
-    return `${(net >>> 24) & 0xff}.${(net >>> 16) & 0xff}.${(net >>> 8) & 0xff}.0/24`;
+    return parseCidr(`${norm}/24`)?.canonical ?? null;
   }
-  const v6 = parseIpv6ToBigInt(ip);
+  const v6 = parseIpv6ToBigInt(norm);
   if (v6 !== null) {
-    return `${(v6 >> 80n).toString(16)}::/48`;
+    return parseCidr(`${norm}/48`)?.canonical ?? null;
   }
   return null;
 }
@@ -6077,7 +6376,9 @@ export function siemAndEdrToBehavioralWindow(input: {
   const asns = new Set<number>();
   const userAgents = new Set<string>();
   const knownCountries = new Set((base?.known_countries ?? []).map((c) => c.toUpperCase()));
-  const knownNetworks = new Set(base?.known_networks ?? []);
+  const knownNetworks = new Set(
+    (base?.known_networks ?? []).map((n) => parseCidr(n)?.canonical ?? n.trim().toLowerCase())
+  );
   const knownAsns = new Set(base?.known_asns ?? []);
   let novelCountries = 0;
   let novelNetworks = 0;

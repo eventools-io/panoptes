@@ -187,6 +187,8 @@ export function scrubTelemetrySecrets(input: string): string {
   let out = '';
   let i = 0;
   const n = cleaned.length;
+  let tokenRunEnd = 0;
+  let tokenRunLastDot = -1;
 
   while (i < n) {
     let matched = false;
@@ -302,11 +304,21 @@ export function scrubTelemetrySecrets(input: string): string {
           prefix === 'AKIA' || prefix === 'ASIA' || prefix === 'AIza' || prefix === 'eyJ';
         const hit = matchCase ? cleaned.startsWith(prefix, i) : lower.startsWith(prefix, i);
         if (hit) {
-          let j = i + prefix.length;
-          while (j < n && isTokenChar(cleaned.charCodeAt(j))) j += 1;
+          if (i >= tokenRunEnd) {
+            let k = i;
+            let lastDot = -1;
+            while (k < n) {
+              const code = cleaned.charCodeAt(k);
+              if (!isTokenChar(code)) break;
+              if (code === 0x2e) lastDot = k;
+              k += 1;
+            }
+            tokenRunEnd = k;
+            tokenRunLastDot = lastDot;
+          }
+          const j = tokenRunEnd;
           const totalLen = j - i;
-          const isJwt =
-            prefix === 'eyJ' && totalLen >= 24 && cleaned.slice(i, j).split('.').length >= 2;
+          const isJwt = prefix === 'eyJ' && totalLen >= 24 && tokenRunLastDot >= i;
           const isAws = (prefix === 'AKIA' || prefix === 'ASIA') && totalLen >= 16;
           const isOther =
             prefix !== 'eyJ' &&
@@ -540,6 +552,20 @@ export function parseCidr(raw: string): ParsedCidr | null {
   const v6 = parseIpv6ToBigInt(addrPart);
   if (v6 !== null) {
     if (prefix < 0 || prefix > 128) return null;
+    // Normalize IPv4-mapped IPv6 CIDRs (::ffff:0:0/96 with prefix >= 96) to IPv4
+    if (prefix >= 96 && v6 >> 32n === 0xffffn) {
+      const v4Prefix = prefix - 96;
+      const v4Addr = Number(v6 & 0xffffffffn);
+      const maskV4 = v4Prefix === 0 ? 0 : (0xffffffff << (32 - v4Prefix)) >>> 0;
+      const networkV4 = (v4Addr & maskV4) >>> 0;
+      return {
+        version: 4,
+        prefix: v4Prefix,
+        networkV4,
+        maskV4,
+        canonical: `${formatIpv4FromUint32(networkV4)}/${v4Prefix}`,
+      };
+    }
     const maskV6 = prefix === 0 ? 0n : IPV6_ALL_ONES ^ ((1n << BigInt(128 - prefix)) - 1n);
     const networkV6 = v6 & maskV6;
     return {
@@ -755,22 +781,134 @@ function normalizeProtocol(raw: unknown): EdrProtocol | undefined {
   return 'unknown';
 }
 
-function normalizeFlags(raw: unknown): string[] | undefined {
-  if (Array.isArray(raw)) {
-    const out = raw
-      .filter((x): x is string => typeof x === 'string')
-      .map((x) => stripControlChars(x, 64))
-      .filter((x) => x.length > 0)
-      .slice(0, 32);
-    return out.length > 0 ? out : undefined;
+const LINUX_O_ACCMODE = 0x3;
+const LINUX_O_WRONLY = 0x1;
+const LINUX_O_RDWR = 0x2;
+const LINUX_O_CREAT = 0x40;
+const LINUX_O_TRUNC = 0x200;
+const LINUX_O_APPEND = 0x400;
+
+const FILE_OPEN_SYSCALLS = new Set([
+  'open',
+  'openat',
+  'openat2',
+  'creat',
+  'security_file_open',
+  'file_open',
+  'file_write',
+]);
+
+function normalizeSyscallName(syscall?: string): string {
+  if (!syscall) return '';
+  return syscall
+    .toLowerCase()
+    .replace(/^__x64_sys_/, '')
+    .replace(/^__arm64_sys_/, '')
+    .replace(/^sys_enter_/, '')
+    .replace(/^sys_/, '');
+}
+
+function isFileOpenContext(eventKind: EdrEventKind, syscall?: string): boolean {
+  if (eventKind === 'file_access') return true;
+  if (
+    eventKind === 'bpf_load' ||
+    eventKind === 'io_uring_setup' ||
+    eventKind === 'userfaultfd' ||
+    eventKind === 'mount_op' ||
+    eventKind === 'namespace_escape' ||
+    eventKind === 'ptrace' ||
+    eventKind === 'network_connect' ||
+    eventKind === 'kernel_module'
+  ) {
+    return false;
+  }
+  return FILE_OPEN_SYSCALLS.has(normalizeSyscallName(syscall));
+}
+
+function parseNumericFlagMask(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff) return null;
+    return raw;
   }
   if (typeof raw === 'string') {
-    const out = raw
-      .split(/[|,\s]+/)
-      .map((x) => stripControlChars(x, 64))
-      .filter((x) => x.length > 0)
-      .slice(0, 32);
-    return out.length > 0 ? out : undefined;
+    const trimmed = raw.trim();
+    if (/^0x[0-9a-fA-F]{1,8}$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed.slice(2), 16);
+      return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 0xffffffff ? parsed : null;
+    }
+    if (/^[0-9]{1,10}$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 0xffffffff ? parsed : null;
+    }
+  }
+  return null;
+}
+
+function decodeLinuxOpenFlags(mask: number): string[] {
+  const flags: string[] = [];
+  const accMode = mask & LINUX_O_ACCMODE;
+  if (accMode === LINUX_O_WRONLY) flags.push('O_WRONLY');
+  else if (accMode === LINUX_O_RDWR) flags.push('O_RDWR');
+  else if (accMode === 0) flags.push('O_RDONLY');
+  if ((mask & LINUX_O_CREAT) !== 0) flags.push('O_CREAT');
+  if ((mask & LINUX_O_TRUNC) !== 0) flags.push('O_TRUNC');
+  if ((mask & LINUX_O_APPEND) !== 0) flags.push('O_APPEND');
+  return flags;
+}
+
+function normalizeFlags(
+  raw: unknown,
+  options?: { readonly decodeNumericOpenFlags?: boolean }
+): string[] | undefined {
+  const decodeNumeric = options?.decodeNumericOpenFlags === true;
+  if (typeof raw === 'number') {
+    if (!decodeNumeric) return undefined;
+    const mask = parseNumericFlagMask(raw);
+    return mask !== null ? decodeLinuxOpenFlags(mask) : undefined;
+  }
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const pushFlag = (flag: string): void => {
+    const cleaned = stripControlChars(flag, 64);
+    if (cleaned.length === 0 || seen.has(cleaned) || tokens.length >= 32) return;
+    seen.add(cleaned);
+    tokens.push(cleaned);
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'number') {
+        if (!decodeNumeric) continue;
+        const mask = parseNumericFlagMask(item);
+        if (mask !== null) {
+          for (const decoded of decodeLinuxOpenFlags(mask)) pushFlag(decoded);
+        }
+        continue;
+      }
+      if (typeof item !== 'string') continue;
+      if (decodeNumeric) {
+        const mask = parseNumericFlagMask(item);
+        if (mask !== null) {
+          for (const decoded of decodeLinuxOpenFlags(mask)) pushFlag(decoded);
+          continue;
+        }
+      }
+      pushFlag(item);
+    }
+    return tokens.length > 0 ? tokens : undefined;
+  }
+  if (typeof raw === 'string') {
+    for (const part of raw.split(/[|,\s]+/)) {
+      if (part.length === 0) continue;
+      if (decodeNumeric) {
+        const mask = parseNumericFlagMask(part);
+        if (mask !== null) {
+          for (const decoded of decodeLinuxOpenFlags(mask)) pushFlag(decoded);
+          continue;
+        }
+      }
+      pushFlag(part);
+    }
+    return tokens.length > 0 ? tokens : undefined;
   }
   return undefined;
 }
@@ -788,6 +926,8 @@ const SYSCALL_TO_EVENT_KIND: Record<string, EdrEventKind> = {
   truncate: 'file_access',
   ftruncate: 'file_access',
   security_file_open: 'file_access',
+  file_open: 'file_access',
+  file_write: 'file_access',
   connect: 'network_connect',
   tcp_connect: 'network_connect',
   tcp_v4_connect: 'network_connect',
@@ -888,6 +1028,8 @@ export function normalizePanoptesEbpfEvent(raw: unknown): EdrEventInput | null {
   const rawKind = raw.event_kind ?? raw.kind;
   if (typeof rawKind === 'string' && (EDR_EVENT_KINDS as readonly string[]).includes(rawKind)) {
     eventKind = rawKind as EdrEventKind;
+  } else if (rawKind === 'file_open' || rawKind === 'file_write') {
+    eventKind = 'file_access';
   } else if (typeof rawKind === 'number' && EBPF_NUMERIC_EVENT_KIND[rawKind]) {
     eventKind = EBPF_NUMERIC_EVENT_KIND[rawKind];
   } else {
@@ -914,6 +1056,20 @@ export function normalizePanoptesEbpfEvent(raw: unknown): EdrEventInput | null {
   if (asNonNegInt(raw.bpf_cmd) !== undefined) attrs.bpf_cmd = asNonNegInt(raw.bpf_cmd);
   if (asNonNegInt(raw.entries) !== undefined) attrs.entries = asNonNegInt(raw.entries);
   if (asNonNegInt(raw.watch_mask) !== undefined) attrs.watch_mask = asNonNegInt(raw.watch_mask);
+  if (asString(raw.process_instance_id))
+    attrs.process_instance_id = asString(raw.process_instance_id);
+  if (asString(raw.instance_id)) attrs.instance_id = asString(raw.instance_id);
+  if (asString(raw.parent_instance_id)) attrs.parent_instance_id = asString(raw.parent_instance_id);
+  if (asString(raw.start_time) ?? asString(raw.process_start_time)) {
+    attrs.process_start_time = asString(raw.process_start_time) ?? asString(raw.start_time);
+  } else if (typeof raw.start_time === 'number' && Number.isFinite(raw.start_time)) {
+    attrs.process_start_time = raw.start_time;
+  } else if (
+    typeof raw.process_start_time === 'number' &&
+    Number.isFinite(raw.process_start_time)
+  ) {
+    attrs.process_start_time = raw.process_start_time;
+  }
   const numericFlags =
     typeof raw.flags === 'number' && Number.isFinite(raw.flags) ? raw.flags : undefined;
   if (numericFlags !== undefined) {
@@ -924,8 +1080,9 @@ export function normalizePanoptesEbpfEvent(raw: unknown): EdrEventInput | null {
       attrs.userfaultfd_flags = numericFlags;
     }
   }
+  const fileOpenCtx = isFileOpenContext(eventKind, syscall);
   const normalizedFlags =
-    normalizeFlags(raw.flags) ??
+    normalizeFlags(raw.flags, { decodeNumericOpenFlags: fileOpenCtx }) ??
     (eventKind === 'bpf_load' && attrs.bpf_cmd === 5 ? ['BPF_PROG_LOAD'] : undefined);
 
   return finalizeEdrEvent({
@@ -1043,6 +1200,9 @@ export function normalizeTetragonEvent(raw: unknown): EdrEventInput | null {
           eventKind = 'network_connect';
         }
         if (asString(arg.flags_arg)) flags.push(asString(arg.flags_arg) ?? '');
+        else if (typeof arg.flags_arg === 'number' && Number.isFinite(arg.flags_arg)) {
+          flags.push(String(arg.flags_arg));
+        }
         if (asNonNegInt(arg.int_arg) !== undefined && eventKind === 'ptrace') {
           attrs.target_pid = asNonNegInt(arg.int_arg);
         }
@@ -1053,6 +1213,8 @@ export function normalizeTetragonEvent(raw: unknown): EdrEventInput | null {
     syscall = 'execve';
   }
 
+  if (asString(proc.exec_id)) attrs.exec_id = asString(proc.exec_id);
+  if (asString(proc.start_time)) attrs.process_start_time = asString(proc.start_time);
   if (parent) {
     const parentBin = asString(parent.binary);
     if (parentBin) {
@@ -1060,6 +1222,8 @@ export function normalizeTetragonEvent(raw: unknown): EdrEventInput | null {
       attrs.parent_comm = basenameOf(parentBin);
     }
     if (asNonNegInt(parent.uid) !== undefined) attrs.parent_uid = asNonNegInt(parent.uid);
+    if (asString(parent.exec_id)) attrs.parent_exec_id = asString(parent.exec_id);
+    if (asString(parent.start_time)) attrs.parent_start_time = asString(parent.start_time);
   }
 
   return finalizeEdrEvent({
@@ -1086,7 +1250,7 @@ export function normalizeTetragonEvent(raw: unknown): EdrEventInput | null {
     dest_port: destPort,
     protocol,
     syscall,
-    flags: flags.filter((f) => f.length > 0),
+    flags: normalizeFlags(flags, { decodeNumericOpenFlags: isFileOpenContext(eventKind, syscall) }),
     attrs: Object.keys(attrs).length > 0 ? attrs : undefined,
   });
 }
@@ -1193,7 +1357,9 @@ export function normalizeFalcoEvent(raw: unknown): EdrEventInput | null {
     dest_port: destPort,
     protocol: normalizeProtocol(fields?.['fd.l4proto']),
     syscall,
-    flags: normalizeFlags(fields?.['evt.arg.flags']),
+    flags: normalizeFlags(fields?.['evt.arg.flags'], {
+      decodeNumericOpenFlags: isFileOpenContext(eventKind, syscall),
+    }),
     attrs: Object.keys(attrs).length > 0 ? attrs : undefined,
   });
 }
@@ -1283,7 +1449,9 @@ export function normalizeAuditdEvent(raw: unknown): EdrEventInput | null {
     dest_port: destPort,
     protocol: normalizeProtocol(raw.protocol),
     syscall,
-    flags: normalizeFlags(raw.flags),
+    flags: normalizeFlags(raw.flags, {
+      decodeNumericOpenFlags: isFileOpenContext(eventKind, syscall),
+    }),
     attrs: Object.keys(attrs).length > 0 ? attrs : undefined,
   });
 }
@@ -2205,8 +2373,25 @@ function isContainerContext(event: EdrEventInput): boolean {
 }
 
 function hasWriteFlag(event: EdrEventInput): boolean {
-  if (!event.flags || event.flags.length === 0) return false;
-  return event.flags.some((f) => WRITE_FLAGS.has(f.toUpperCase()));
+  const fileOpenCtx = isFileOpenContext(event.event_kind, event.syscall);
+  if (event.flags && event.flags.length > 0) {
+    for (const flag of event.flags) {
+      if (WRITE_FLAGS.has(flag.toUpperCase())) return true;
+      if (fileOpenCtx) {
+        const mask = parseNumericFlagMask(flag);
+        if (mask !== null && decodeLinuxOpenFlags(mask).some((f) => WRITE_FLAGS.has(f))) {
+          return true;
+        }
+      }
+    }
+  }
+  if (fileOpenCtx && isRecord(event.attrs) && event.attrs.raw_flags !== undefined) {
+    const mask = parseNumericFlagMask(event.attrs.raw_flags);
+    if (mask !== null && decodeLinuxOpenFlags(mask).some((f) => WRITE_FLAGS.has(f))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasWebAppDbAncestor(
@@ -2283,29 +2468,269 @@ const SEVERITY_RANK: Record<Severity, number> = {
   critical: 4,
 };
 
+interface ProcessInstanceNode {
+  readonly instanceId: string;
+  readonly pid: number;
+  ppid: number;
+  uid: number;
+  comm: string;
+  exe?: string | undefined;
+  cmdline?: string | undefined;
+  readonly observed_at: string;
+  inferred: boolean;
+  parentInstanceId: string | null;
+  explicitKey?: string | undefined;
+}
+
+interface IncrementalLineageScope {
+  readonly instances: Map<string, ProcessInstanceNode>;
+  readonly activeByPid: Map<number, ProcessInstanceNode>;
+  readonly byExplicitKey: Map<string, ProcessInstanceNode>;
+  seq: number;
+}
+
+function extractProcessInstanceKey(event: EdrEventInput): string | undefined {
+  if (!isRecord(event.attrs)) return undefined;
+  const direct =
+    asString(event.attrs.process_instance_id) ??
+    asString(event.attrs.instance_id) ??
+    asString(event.attrs.exec_id);
+  if (direct) return direct;
+  const startStr = asString(event.attrs.process_start_time) ?? asString(event.attrs.start_time);
+  if (startStr) return `start:${startStr}`;
+  if (
+    typeof event.attrs.process_start_time === 'number' &&
+    Number.isFinite(event.attrs.process_start_time)
+  ) {
+    return `start:${event.attrs.process_start_time}`;
+  }
+  if (typeof event.attrs.start_time === 'number' && Number.isFinite(event.attrs.start_time)) {
+    return `start:${event.attrs.start_time}`;
+  }
+  return undefined;
+}
+
+function extractParentInstanceKey(event: EdrEventInput): string | undefined {
+  if (!isRecord(event.attrs)) return undefined;
+  const direct = asString(event.attrs.parent_instance_id) ?? asString(event.attrs.parent_exec_id);
+  if (direct) return direct;
+  const startStr = asString(event.attrs.parent_start_time);
+  if (startStr) return `start:${startStr}`;
+  if (
+    typeof event.attrs.parent_start_time === 'number' &&
+    Number.isFinite(event.attrs.parent_start_time)
+  ) {
+    return `start:${event.attrs.parent_start_time}`;
+  }
+  return undefined;
+}
+
+function observeIncrementalLineageEvent(
+  scopes: Map<string, IncrementalLineageScope>,
+  event: EdrEventInput
+): { readonly instance: ProcessInstanceNode; readonly chain: ProcessLineageStep[] } {
+  const scopeKey = lineageScopeKey(event.host, event.container_id);
+  let scope = scopes.get(scopeKey);
+  if (!scope) {
+    scope = {
+      instances: new Map<string, ProcessInstanceNode>(),
+      activeByPid: new Map<number, ProcessInstanceNode>(),
+      byExplicitKey: new Map<string, ProcessInstanceNode>(),
+      seq: 0,
+    };
+    scopes.set(scopeKey, scope);
+  }
+
+  const resolveOrInferParent = (): ProcessInstanceNode | null => {
+    if (event.ppid <= 0 || event.ppid === event.pid) return null;
+    const parentExplicitKey = extractParentInstanceKey(event);
+    if (parentExplicitKey) {
+      const exactParent = scope.byExplicitKey.get(`${event.ppid}\u0000${parentExplicitKey}`);
+      if (exactParent) return exactParent;
+    }
+    const activeParent = scope.activeByPid.get(event.ppid);
+    if (activeParent) return activeParent;
+
+    const parentComm = isRecord(event.attrs) ? asString(event.attrs.parent_comm) : undefined;
+    const parentExe = isRecord(event.attrs) ? asString(event.attrs.parent_exe) : undefined;
+    const parentUid = isRecord(event.attrs) ? asNonNegInt(event.attrs.parent_uid) : undefined;
+    if (parentComm || parentExe) {
+      scope.seq += 1;
+      const inferred: ProcessInstanceNode = {
+        instanceId: `${scopeKey}#${scope.seq}`,
+        pid: event.ppid,
+        ppid: 0,
+        uid: parentUid ?? event.uid,
+        comm: parentComm ?? basenameOf(parentExe ?? 'unknown'),
+        exe: parentExe,
+        observed_at: event.observed_at,
+        inferred: true,
+        parentInstanceId: null,
+        explicitKey: parentExplicitKey,
+      };
+      scope.instances.set(inferred.instanceId, inferred);
+      scope.activeByPid.set(event.ppid, inferred);
+      if (parentExplicitKey) {
+        scope.byExplicitKey.set(`${event.ppid}\u0000${parentExplicitKey}`, inferred);
+      }
+      return inferred;
+    }
+    return null;
+  };
+
+  const explicitKey = extractProcessInstanceKey(event);
+  const explicitLookupKey = explicitKey ? `${event.pid}\u0000${explicitKey}` : undefined;
+  let instance: ProcessInstanceNode | undefined = explicitLookupKey
+    ? scope.byExplicitKey.get(explicitLookupKey)
+    : undefined;
+
+  if (instance) {
+    if (instance.inferred) {
+      instance.inferred = false;
+      instance.comm = event.comm;
+      instance.uid = event.uid;
+      if (event.ppid > 0 && event.ppid !== event.pid) {
+        instance.ppid = event.ppid;
+        if (!instance.parentInstanceId) {
+          instance.parentInstanceId = resolveOrInferParent()?.instanceId ?? null;
+        }
+      }
+    } else {
+      if (event.event_kind === 'process_exec') {
+        instance.comm = event.comm;
+        instance.uid = event.uid;
+        if (event.ppid > 0 && event.ppid !== event.pid) {
+          instance.ppid = event.ppid;
+          if (!instance.parentInstanceId) {
+            instance.parentInstanceId = resolveOrInferParent()?.instanceId ?? null;
+          }
+        }
+      } else {
+        if (event.ppid > 0 && event.ppid !== event.pid && instance.ppid === 0) {
+          instance.ppid = event.ppid;
+          if (!instance.parentInstanceId) {
+            instance.parentInstanceId = resolveOrInferParent()?.instanceId ?? null;
+          }
+        }
+        if (event.event_kind === 'privilege_change') {
+          instance.uid = event.uid;
+        }
+      }
+    }
+    if (event.exe && (!instance.exe || event.event_kind === 'process_exec')) {
+      instance.exe = event.exe;
+    }
+    if (event.cmdline && (!instance.cmdline || event.event_kind === 'process_exec')) {
+      instance.cmdline = event.cmdline;
+    }
+  } else {
+    const active = scope.activeByPid.get(event.pid);
+    let createNew = false;
+    if (!active) {
+      createNew = true;
+    } else if (explicitKey && active.explicitKey && explicitKey !== active.explicitKey) {
+      createNew = true;
+    } else if (active.inferred) {
+      createNew =
+        event.event_kind === 'process_exec' &&
+        event.comm.toLowerCase() !== active.comm.toLowerCase();
+    } else if (event.event_kind === 'process_exec') {
+      createNew = true;
+    } else if (event.ppid > 0 && active.ppid > 0 && event.ppid !== active.ppid) {
+      createNew = true;
+    }
+
+    if (createNew) {
+      const parent = resolveOrInferParent();
+      scope.seq += 1;
+      instance = {
+        instanceId: `${scopeKey}#${scope.seq}`,
+        pid: event.pid,
+        ppid: event.ppid,
+        uid: event.uid,
+        comm: event.comm,
+        exe: event.exe,
+        cmdline: event.cmdline,
+        observed_at: event.observed_at,
+        inferred: false,
+        parentInstanceId: parent?.instanceId ?? null,
+        explicitKey,
+      };
+      scope.instances.set(instance.instanceId, instance);
+      scope.activeByPid.set(event.pid, instance);
+      if (explicitLookupKey) {
+        scope.byExplicitKey.set(explicitLookupKey, instance);
+      }
+    } else {
+      instance = active!;
+      if (instance.inferred) {
+        instance.inferred = false;
+        instance.comm = event.comm;
+        instance.uid = event.uid;
+        if (event.ppid > 0 && event.ppid !== event.pid) {
+          instance.ppid = event.ppid;
+          if (!instance.parentInstanceId) {
+            instance.parentInstanceId = resolveOrInferParent()?.instanceId ?? null;
+          }
+        }
+      } else {
+        if (event.ppid > 0 && event.ppid !== event.pid && instance.ppid === 0) {
+          instance.ppid = event.ppid;
+          if (!instance.parentInstanceId) {
+            instance.parentInstanceId = resolveOrInferParent()?.instanceId ?? null;
+          }
+        }
+        if (event.event_kind === 'privilege_change') {
+          instance.uid = event.uid;
+        }
+      }
+      if (!instance.exe && event.exe) instance.exe = event.exe;
+      if (!instance.cmdline && event.cmdline) instance.cmdline = event.cmdline;
+      if (explicitLookupKey && !instance.explicitKey) {
+        instance.explicitKey = explicitKey;
+        scope.byExplicitKey.set(explicitLookupKey, instance);
+      }
+    }
+  }
+
+  const chain: ProcessLineageStep[] = [];
+  const visited = new Set<string>();
+  let cur: ProcessInstanceNode | undefined = instance;
+  while (cur && chain.length < EDR_MAX_LINEAGE_DEPTH) {
+    if (visited.has(cur.instanceId)) break;
+    visited.add(cur.instanceId);
+    chain.push({
+      pid: cur.pid,
+      ppid: cur.ppid,
+      uid: cur.uid,
+      comm: cur.comm,
+      exe: cur.exe,
+      cmdline: cur.cmdline,
+      observed_at: cur.observed_at,
+      inferred: cur.inferred ? true : undefined,
+    });
+    cur = cur.parentInstanceId ? scope.instances.get(cur.parentInstanceId) : undefined;
+  }
+
+  return { instance, chain: chain.reverse() };
+}
+
 /**
  * Evaluates a batch of normalized kernel/container EDR events through all 22 deterministic
- * behavioral rules using reconstructed process lineage trees.
+ * behavioral rules using incrementally updated, time-valid process-instance lineage.
  */
 export function evaluateEdrEvents(events: readonly EdrEventInput[]): EdrDetection[] {
   if (events.length === 0) return [];
-  const sorted = [...events].sort((a, b) => a.observed_at.localeCompare(b.observed_at));
-  const tree = buildProcessLineageTree(sorted);
+  const sorted = [...events].sort((a, b) => {
+    const ta = Date.parse(a.observed_at);
+    const tb = Date.parse(b.observed_at);
+    if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+    return a.observed_at.localeCompare(b.observed_at);
+  });
 
-  // Track distinct /proc/<pid>/environ accesses per (host, container, pid) for rule 16
-  const environTargetsByProc = new Map<string, Set<string>>();
-  for (const ev of sorted) {
-    const tp = ev.target_path ?? '';
-    if (parseProcPidPath(tp, '/environ') !== null) {
-      const key = `${lineageScopeKey(ev.host, ev.container_id)}:${ev.pid}`;
-      let set = environTargetsByProc.get(key);
-      if (!set) {
-        set = new Set<string>();
-        environTargetsByProc.set(key, set);
-      }
-      set.add(tp);
-    }
-  }
+  const lineageScopes = new Map<string, IncrementalLineageScope>();
+  // Track distinct /proc/<pid>/environ accesses per process instance for rule 16
+  const environTargetsByInstance = new Map<string, Set<string>>();
 
   const byFingerprint = new Map<
     string,
@@ -2317,7 +2742,16 @@ export function evaluateEdrEvents(events: readonly EdrEventInput[]): EdrDetectio
   >();
 
   for (const event of sorted) {
-    const chain = getAncestorChain(tree, event.host, event.pid, event.container_id);
+    const { instance, chain } = observeIncrementalLineageEvent(lineageScopes, event);
+    const tp = event.target_path ?? '';
+    if (parseProcPidPath(tp, '/environ') !== null) {
+      let set = environTargetsByInstance.get(instance.instanceId);
+      if (!set) {
+        set = new Set<string>();
+        environTargetsByInstance.set(instance.instanceId, set);
+      }
+      set.add(tp);
+    }
     const chainText = formatProcessChain(chain) || event.comm;
     const commLower = event.comm.toLowerCase();
     const exeLower = (event.exe ?? '').toLowerCase();
@@ -2855,8 +3289,7 @@ export function evaluateEdrEvents(events: readonly EdrEventInput[]): EdrDetectio
     {
       const envPid = parseProcPidPath(targetLower, '/environ');
       const crossPidEnv = envPid !== null && envPid > 0 && envPid !== event.pid;
-      const procEnvKey = `${lineageScopeKey(event.host, event.container_id)}:${event.pid}`;
-      const distinctEnvReads = environTargetsByProc.get(procEnvKey)?.size ?? 0;
+      const distinctEnvReads = environTargetsByInstance.get(instance.instanceId)?.size ?? 0;
       const cmdEnvHarvest =
         cmdLower.includes('/proc/') &&
         cmdLower.includes('/environ') &&

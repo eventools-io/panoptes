@@ -160,9 +160,9 @@ const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g
 const URL_CREDS_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/)([^/\s@:]+:[^/\s@]+)@/gi;
 const BEARER_RE = /\b(?:Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{12,}/gi;
 const PEM_RE =
-  /-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----/g;
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g;
 const KV_SECRET_RE =
-  /\b(password|passwd|passphrase|secret|client_secret|api_key|apikey|access_key|secret_key|private_key|auth_token|access_token|refresh_token|bearer_token|session_token|signing_key|database_url|connection_string|dsn)[ \t]*([:=])[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi;
+  /(["']?)\b(password|passwd|passphrase|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|token|auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|session[_-]?token|signing[_-]?key|database[_-]?url|connection[_-]?string|dsn)\1[ \t]*([:=])[ \t]*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;}\]]+)/gi;
 const LONG_HEX_SECRET_RE = /\b[0-9a-f]{40,}\b/gi;
 const QUERY_SECRET_PARAM_RE =
   /([?&](?:token|access_token|api_key|apikey|key|secret|sig|signature|auth|password|passwd)=)([^&#\s]{8,})/gi;
@@ -194,7 +194,7 @@ export function scrubSensitiveEvidence(raw: string): string {
     .replace(JWT_RE, REDACTED)
     .replace(URL_CREDS_RE, `$1${REDACTED}@`)
     .replace(BEARER_RE, `Bearer ${REDACTED}`)
-    .replace(KV_SECRET_RE, `$1$2${REDACTED}`)
+    .replace(KV_SECRET_RE, `$1$2$1$3${REDACTED}`)
     .replace(QUERY_SECRET_PARAM_RE, `$1${REDACTED}`)
     .replace(LONG_HEX_SECRET_RE, REDACTED);
   return toPrintableAscii(scrubbed, true);
@@ -591,19 +591,35 @@ function validateContentType(raw: string | null): string | null {
 
 function extractRouteFromProse(
   text: string,
-  caveats: string[]
+  caveats: string[],
+  preferredRoute?: string | null
 ): {
   method: WafHttpMethod | null;
   route: string | null;
 } {
   // Match explicit "POST /api/v1/orders" or "GET /admin/users" patterns.
-  const methodRouteMatch = text.match(
-    /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[A-Za-z0-9._:/{}-]{1,120})/
-  );
-  if (methodRouteMatch?.[1] && methodRouteMatch[2]) {
-    const method = validateHttpMethod(methodRouteMatch[1]);
-    const route = validateAndNormalizeRoute(methodRouteMatch[2], caveats, false);
-    if (route) return { method, route };
+  let firstMethodRoute: { method: WafHttpMethod | null; route: string } | null = null;
+  for (const methodRouteMatch of text.matchAll(
+    /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[A-Za-z0-9._:/{}-]{1,120})/g
+  )) {
+    if (methodRouteMatch[1] && methodRouteMatch[2]) {
+      const method = validateHttpMethod(methodRouteMatch[1]);
+      const localCaveats: string[] = [];
+      const route = validateAndNormalizeRoute(methodRouteMatch[2], localCaveats, false);
+      if (route) {
+        if (preferredRoute && route === preferredRoute) {
+          caveats.push(...localCaveats);
+          return { method, route };
+        }
+        if (!firstMethodRoute) {
+          caveats.push(...localCaveats);
+          firstMethodRoute = { method, route };
+        }
+      }
+    }
+  }
+  if (firstMethodRoute) {
+    return firstMethodRoute;
   }
 
   // Match explicit sensitive endpoints like /.env, /.git, /actuator, /swagger, /graphql, /api/...
@@ -664,12 +680,12 @@ export function extractWafContext(finding: WafFindingInput): WafExtractedContext
   // 1. Source file path (for root-cause remediation follow-up, never treated as HTTP route unless sensitive endpoint).
   let sourceFile: string | null = null;
   const rawLocationPath = readStringField(location, ['file', 'file_path', 'path']);
-  if (
-    rawLocationPath &&
-    !rawLocationPath.startsWith('/') &&
-    SAFE_SOURCE_FILE_RE.test(rawLocationPath)
-  ) {
-    sourceFile = rawLocationPath;
+  if (rawLocationPath && !rawLocationPath.startsWith('/')) {
+    if (looksSecretLike(rawLocationPath)) {
+      caveats.push('Rejected source file path containing credential-shaped data.');
+    } else if (SAFE_SOURCE_FILE_RE.test(rawLocationPath)) {
+      sourceFile = rawLocationPath;
+    }
   }
 
   // 2. Route path (prefer explicit structured route/endpoint/uri/url fields first).
@@ -690,9 +706,22 @@ export function extractWafContext(finding: WafFindingInput): WafExtractedContext
     validateHttpMethod(readStringField(evidence, ['method', 'http_method']));
 
   if (!routePath || !httpMethod) {
-    const proseExtracted = extractRouteFromProse(scrubbedText, caveats);
-    if (!routePath && proseExtracted.route) routePath = proseExtracted.route;
-    if (!httpMethod && proseExtracted.method) httpMethod = proseExtracted.method;
+    const proseCaveats: string[] = [];
+    const proseExtracted = extractRouteFromProse(scrubbedText, proseCaveats, routePath);
+    if (!routePath && proseExtracted.route) {
+      routePath = proseExtracted.route;
+      caveats.push(...proseCaveats);
+    }
+    // Reuse a prose-derived HTTP method ONLY when its associated route matches the selected routePath.
+    if (
+      !httpMethod &&
+      proseExtracted.method &&
+      proseExtracted.route !== null &&
+      routePath !== null &&
+      proseExtracted.route === routePath
+    ) {
+      httpMethod = proseExtracted.method;
+    }
   }
 
   // 4. Parameter name.
@@ -1109,6 +1138,78 @@ function classifyHttpAttackClass(
   return null;
 }
 
+function isAsciiWordCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f
+  );
+}
+
+/** Strictly O(n) check for word-bounded `http.../.env` on the same line (no `.*` regex). */
+function hasHttpDotenvReference(text: string): boolean {
+  for (const line of text.split('\n')) {
+    let searchPos = 0;
+    let firstHttpIdx = -1;
+    while (searchPos < line.length) {
+      const idx = line.indexOf('http', searchPos);
+      if (idx < 0) break;
+      if (idx === 0 || !isAsciiWordCharCode(line.charCodeAt(idx - 1))) {
+        firstHttpIdx = idx;
+        break;
+      }
+      searchPos = idx + 4;
+    }
+    if (firstHttpIdx < 0) continue;
+
+    let envPos = firstHttpIdx + 4;
+    while (envPos < line.length) {
+      const envIdx = line.indexOf('/.env', envPos);
+      if (envIdx < 0) break;
+      const afterIdx = envIdx + 5;
+      if (afterIdx >= line.length || !isAsciiWordCharCode(line.charCodeAt(afterIdx))) {
+        return true;
+      }
+      envPos = afterIdx;
+    }
+  }
+  return false;
+}
+
+/** Strictly O(n) check for `surface:...dotenv` on the same line (no `.*` regex). */
+function hasSurfaceDotenvReference(ruleLower: string, text: string): boolean {
+  if (ruleLower.startsWith('surface:') && ruleLower.includes('dotenv')) {
+    return true;
+  }
+  for (const line of text.split('\n')) {
+    let searchPos = 0;
+    let firstSurfaceIdx = -1;
+    while (searchPos < line.length) {
+      const idx = line.indexOf('surface:', searchPos);
+      if (idx < 0) break;
+      if (idx === 0 || !isAsciiWordCharCode(line.charCodeAt(idx - 1))) {
+        firstSurfaceIdx = idx;
+        break;
+      }
+      searchPos = idx + 8;
+    }
+    if (firstSurfaceIdx < 0) continue;
+
+    let dotenvPos = firstSurfaceIdx + 8;
+    while (dotenvPos < line.length) {
+      const dIdx = line.indexOf('dotenv', dotenvPos);
+      if (dIdx < 0) break;
+      const afterIdx = dIdx + 6;
+      if (afterIdx >= line.length || !isAsciiWordCharCode(line.charCodeAt(afterIdx))) {
+        return true;
+      }
+      dotenvPos = afterIdx;
+    }
+  }
+  return false;
+}
+
 /**
  * Honest applicability gate deciding whether an HTTP WAF can meaningfully provide
  * a temporary edge mitigation for this finding. Never fabricates WAF rules for
@@ -1132,9 +1233,9 @@ export function assessWafApplicability(
   // Gate 1: Leaked secrets in Git history, source code, or CI artifacts.
   const isExposedHttpDotenv =
     (context.route_path !== null && /^\/(?:\.env|\.git)/i.test(context.route_path)) ||
-    /\b(?:exposed[-_ ]?(?:dotenv|env|git)[-_ ]?(?:endpoint|file)|http.*\/\.env|surface:.*dotenv)\b/.test(
-      combinedLower
-    );
+    /\bexposed[-_ ]?(?:dotenv|env|git)[-_ ]?(?:endpoint|file)\b/.test(combinedLower) ||
+    hasHttpDotenvReference(combinedLower) ||
+    hasSurfaceDotenvReference(ruleLower, combinedLower);
   if (
     !isExposedHttpDotenv &&
     (/^(?:gitleaks|kingfisher|trufflehog|secrets?)[:_-]/.test(ruleLower) ||
@@ -1651,15 +1752,53 @@ function stableHash32(input: string): number {
   return hash >>> 0;
 }
 
-function computeModSecurityRuleId(
+const MODSEC_RULE_ID_MIN = 990100;
+const MODSEC_RULE_ID_MAX = 999999;
+const MODSEC_RULE_ID_SPAN = MODSEC_RULE_ID_MAX - MODSEC_RULE_ID_MIN + 1;
+const MODSEC_CLASS_BUCKET_SIZE = 600;
+
+/**
+ * Deterministically assigns a ModSecurity rule ID in the custom range 990100..999999.
+ * When `reservedIds` is provided, guarantees uniqueness via deterministic linear probing
+ * within the attack class bucket first and then across the full custom range, recording
+ * the allocated ID in `reservedIds`.
+ */
+export function allocateModSecurityRuleId(
   attackClass: WafAttackClass,
   ruleId: string,
-  targetScope: string
+  targetScope: string,
+  reservedIds?: Set<number>
 ): number {
-  const classIndex = WAF_ATTACK_CLASSES.indexOf(attackClass);
-  const base = 990100 + Math.max(0, classIndex) * 50;
-  const offset = stableHash32(`${attackClass}|${ruleId}|${targetScope}`) % 50;
-  return base + offset;
+  const classIndex = Math.max(0, WAF_ATTACK_CLASSES.indexOf(attackClass));
+  const bucketBase = MODSEC_RULE_ID_MIN + classIndex * MODSEC_CLASS_BUCKET_SIZE;
+  const initialOffset =
+    stableHash32(`${attackClass}|${ruleId}|${targetScope}`) % MODSEC_CLASS_BUCKET_SIZE;
+  const preferred = bucketBase + initialOffset;
+
+  if (!reservedIds) {
+    return preferred;
+  }
+
+  for (let probe = 0; probe < MODSEC_CLASS_BUCKET_SIZE; probe += 1) {
+    const candidate = bucketBase + ((initialOffset + probe) % MODSEC_CLASS_BUCKET_SIZE);
+    if (!reservedIds.has(candidate)) {
+      reservedIds.add(candidate);
+      return candidate;
+    }
+  }
+
+  const globalStart = preferred - MODSEC_RULE_ID_MIN;
+  for (let probe = 0; probe < MODSEC_RULE_ID_SPAN; probe += 1) {
+    const candidate = MODSEC_RULE_ID_MIN + ((globalStart + probe) % MODSEC_RULE_ID_SPAN);
+    if (!reservedIds.has(candidate)) {
+      reservedIds.add(candidate);
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    `Exhausted ModSecurity custom rule ID range (${MODSEC_RULE_ID_MIN}-${MODSEC_RULE_ID_MAX}).`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1694,7 +1833,6 @@ interface AttackSignatureSpec {
   readonly nginxTargetVar: '$request_uri' | '$args' | '$http_header' | '$request_method';
   readonly nginxHeaderVar: string | null;
   readonly awsStatement: Record<string, unknown>;
-  readonly awsTerraformCoreLines: readonly string[];
   readonly cloudflareEnforceAction: 'block' | 'managed_challenge';
   readonly awsEnforceAction: 'Block' | 'Challenge';
   readonly isRateLimit: boolean;
@@ -1736,7 +1874,8 @@ function buildRuleName(
 
 function wrapAwsWithScope(
   coreStatement: Record<string, unknown>,
-  context: WafExtractedContext
+  context: WafExtractedContext,
+  includeRoute = true
 ): Record<string, unknown> {
   const clauses: Record<string, unknown>[] = [];
   if (context.hostname) {
@@ -1759,12 +1898,15 @@ function wrapAwsWithScope(
       },
     });
   }
-  if (context.route_path) {
+  if (includeRoute && context.route_path) {
     clauses.push({
       ByteMatchStatement: {
-        SearchString: escapeAwsWafJsonString(context.route_path),
+        SearchString: escapeAwsWafJsonString(context.route_path.toLowerCase()),
         FieldToMatch: { UriPath: {} },
-        TextTransformations: [{ Priority: 0, Type: 'URL_DECODE' }],
+        TextTransformations: [
+          { Priority: 0, Type: 'URL_DECODE' },
+          { Priority: 1, Type: 'LOWERCASE' },
+        ],
         PositionalConstraint: 'STARTS_WITH',
       },
     });
@@ -1788,7 +1930,7 @@ function buildWirefilterScopePrefix(context: WafExtractedContext): string[] {
   }
   if (context.route_path) {
     parts.push(
-      `starts_with(http.request.uri.path, "${escapeWirefilterString(context.route_path)}")`
+      `starts_with(lower(http.request.uri.path), "${escapeWirefilterString(context.route_path.toLowerCase())}")`
     );
   }
   return parts;
@@ -1803,7 +1945,9 @@ function buildCelScopePrefix(context: WafExtractedContext): string[] {
     parts.push(`request.method == '${escapeCloudArmorCelString(context.http_method)}'`);
   }
   if (context.route_path) {
-    parts.push(`request.path.startsWith('${escapeCloudArmorCelString(context.route_path)}')`);
+    parts.push(
+      `request.path.lower().startsWith('${escapeCloudArmorCelString(context.route_path.toLowerCase())}')`
+    );
   }
   return parts;
 }
@@ -1838,16 +1982,18 @@ function buildAttackSignatureSpec(
     case 'sql_injection': {
       const sqliRegex =
         "(?:union\\s+all\\s+select|union\\s+select|select\\s+.{1,40}\\s+from|sleep\\s*\\(|benchmark\\s*\\(|pg_sleep\\s*\\(|waitfor\\s+delay|or\\s+1=1|'\\s*or\\s*'1'='1)";
+      const cfSqliRegex =
+        "(?:union(?:\\s|\\+|%20)+all(?:\\s|\\+|%20)+select|union(?:\\s|\\+|%20)+select|select(?:\\s|\\+|%20)+.{1,40}(?:\\s|\\+|%20)+from|sleep\\s*\\(|benchmark\\s*\\(|pg_sleep\\s*\\(|waitfor(?:\\s|\\+|%20)+delay|or(?:\\s|\\+|%20)+1=1|'\\s*or\\s*'1'='1)";
       const fastlySqliRx =
         "(?i)(union\\s+(all\\s+)?select|select\\s+.{1,40}\\s+from|sleep\\s*\\(|benchmark\\s*\\(|pg_sleep\\s*\\(|waitfor\\s+delay|or\\s+1=1|'\\s*or\\s*'1'='1)";
       return {
         wirefilterCondition: paramWire
-          ? `(lower(http.request.uri.query) contains "${paramWire.toLowerCase()}=" and (lower(http.request.uri.query) matches "${escapeWirefilterString(sqliRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(sqliRegex)}"))`
-          : `(lower(http.request.uri.query) matches "${escapeWirefilterString(sqliRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(sqliRegex)}")`,
+          ? `(lower(http.request.uri.query) contains "${paramWire.toLowerCase()}=" and (lower(http.request.uri.query) matches "${escapeWirefilterString(cfSqliRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(cfSqliRegex)}"))`
+          : `(lower(http.request.uri.query) matches "${escapeWirefilterString(cfSqliRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(cfSqliRegex)}")`,
         celCondition: `evaluatePreconfiguredWaf('sqli-v33-stable')`,
         fastlyVclCondition: paramVclRx
-          ? `(std.tolower(req.url.qs) ~ "(^|&)${paramVclRx}=" && urldecode(req.url.qs) ~ "${fastlySqliRx}")`
-          : `urldecode(req.url.qs) ~ "${fastlySqliRx}"`,
+          ? `(std.tolower(req.url.qs) ~ "(^|&)${paramVclRx}=" && urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "${fastlySqliRx}")`
+          : `urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "${fastlySqliRx}"`,
         fastlyBodyBlind: true,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: [
@@ -1903,21 +2049,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'sqli_match_statement {',
-          '  field_to_match {',
-          '    query_string {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "HTML_ENTITY_DECODE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -1927,16 +2058,18 @@ function buildAttackSignatureSpec(
     case 'cross_site_scripting': {
       const xssRegex =
         '(?:<\\s*script\\b|javascript\\s*:|on(?:error|load|mouseover|focus|click)\\s*=|<\\s*iframe\\b|<\\s*svg\\b[^>]*on\\w+\\s*=)';
+      const cfXssRegex =
+        '(?:<\\s*script\\b|%3c\\s*script\\b|javascript\\s*:|on(?:error|load|mouseover|focus|click)\\s*=|<\\s*iframe\\b|<\\s*svg\\b[^>]*on\\w+\\s*=)';
       const fastlyXssRx =
         '(?i)(<\\s*script\\b|javascript\\s*:|on(error|load|mouseover|focus|click)\\s*=|<\\s*iframe\\b|<\\s*svg\\b)';
       return {
         wirefilterCondition: paramWire
-          ? `(lower(http.request.uri.query) contains "${paramWire.toLowerCase()}=" and (lower(http.request.uri.query) matches "${escapeWirefilterString(xssRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(xssRegex)}"))`
-          : `(lower(http.request.uri.query) matches "${escapeWirefilterString(xssRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(xssRegex)}")`,
+          ? `(lower(http.request.uri.query) contains "${paramWire.toLowerCase()}=" and (lower(http.request.uri.query) matches "${escapeWirefilterString(cfXssRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(cfXssRegex)}"))`
+          : `(lower(http.request.uri.query) matches "${escapeWirefilterString(cfXssRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(cfXssRegex)}")`,
         celCondition: `evaluatePreconfiguredWaf('xss-v33-stable')`,
         fastlyVclCondition: paramVclRx
-          ? `(std.tolower(req.url.qs) ~ "(^|&)${paramVclRx}=" && urldecode(req.url.qs) ~ "${fastlyXssRx}")`
-          : `urldecode(req.url.qs) ~ "${fastlyXssRx}"`,
+          ? `(std.tolower(req.url.qs) ~ "(^|&)${paramVclRx}=" && urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "${fastlyXssRx}")`
+          : `urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "${fastlyXssRx}"`,
         fastlyBodyBlind: true,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: [
@@ -1989,21 +2122,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'xss_match_statement {',
-          '  field_to_match {',
-          '    query_string {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "HTML_ENTITY_DECODE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2023,8 +2141,8 @@ function buildAttackSignatureSpec(
           : `(lower(http.request.uri.query) matches "${escapeWirefilterString(ssrfRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(ssrfRegex)}")`,
         celCondition: `(request.query.lower().matches('.*(169\\\\.254\\\\.169\\\\.254|metadata\\\\.google\\\\.internal|127\\\\.0\\\\.0\\\\.1|localhost|file://|gopher://).*') || request.path.lower().contains('169.254.169.254'))`,
         fastlyVclCondition: paramVclRx
-          ? `(std.tolower(req.url.qs) ~ "(^|&)${paramVclRx}=" && urldecode(req.url.qs) ~ "${fastlySsrfRx}")`
-          : `urldecode(req.url.qs) ~ "${fastlySsrfRx}"`,
+          ? `(std.tolower(req.url.qs) ~ "(^|&)${paramVclRx}=" && urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "${fastlySsrfRx}")`
+          : `urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "${fastlySsrfRx}"`,
         fastlyBodyBlind: true,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: [
@@ -2085,22 +2203,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsSsrfRegex)}"`,
-          '  field_to_match {',
-          '    query_string {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2164,22 +2266,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsTravRegex)}"`,
-          '  field_to_match {',
-          '    uri_path {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2188,14 +2274,14 @@ function buildAttackSignatureSpec(
 
     case 'command_injection_rce': {
       const rceRegex =
-        '(?:\\$\\{jndi:(?:ldap|ldaps|rmi|dns|iiop|http):|class\\.module\\.classloader|\\$\\(|`[^`]{1,80}`|;\\s*(?:cat|id|whoami|uname|curl|wget|sh|bash|nc|python|perl)\\b|\\|\\s*(?:sh|bash|id|whoami|cat)\\b|\\{\\{.*\\}\\})';
+        '(?:\\$\\{jndi:(?:ldap|ldaps|rmi|dns|iiop|http):|class\\.module\\.classloader|\\$\\(|`[^`]{1,80}`|;\\s*(?:cat|id|whoami|uname|curl|wget|sh|bash|nc|python|perl)\\b|\\|\\s*(?:sh|bash|id|whoami|cat)\\b|\\{\\{[^}]{0,200}\\}\\})';
       const awsRceRegex =
         '(?:\\$\\{jndi:|class\\.module\\.classloader|;\\s*(?:cat|id|whoami|curl|wget|sh|bash)\\b)';
       return {
         wirefilterCondition: `(lower(http.request.uri) matches "${escapeWirefilterString(rceRegex)}" or lower(http.request.body.raw) matches "${escapeWirefilterString(rceRegex)}" or lower(http.user_agent) contains "${escapeWirefilterString('${jndi:')}")`,
         celCondition: `(evaluatePreconfiguredWaf('rce-v33-stable') || request.headers['user-agent'].lower().contains('\${jndi:'))`,
         fastlyVclCondition:
-          '(urldecode(req.url) ~ "(?i)(\\$\\{jndi:(ldap|ldaps|rmi|dns|iiop|http):|class\\.module\\.classloader|\\$\\(|`[^`]{1,80}`|;\\s*(cat|id|whoami|uname|curl|wget|sh|bash|nc|python|perl)\\b|\\|\\s*(sh|bash|id|whoami|cat)\\b)" || req.http.User-Agent ~ "(?i)\\$\\{jndi:")',
+          '(urldecode(regsuball(req.url, "\\+", " ")) ~ "(?i)(\\$\\{jndi:(ldap|ldaps|rmi|dns|iiop|http):|class\\.module\\.classloader|\\$\\(|`[^`]{1,80}`|;\\s*(cat|id|whoami|uname|curl|wget|sh|bash|nc|python|perl)\\b|\\|\\s*(sh|bash|id|whoami|cat)\\b)" || req.http.User-Agent ~ "(?i)\\$\\{jndi:")',
         fastlyBodyBlind: true,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: [
@@ -2203,9 +2289,13 @@ function buildAttackSignatureSpec(
           'class.module.classloader',
           '$(',
           '; cat ',
+          ';id',
           '; id',
+          ';whoami',
           '; whoami',
+          ';sh',
           '; sh',
+          ';bash',
           '; bash',
           '| sh',
           '| bash',
@@ -2258,22 +2348,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsRceRegex)}"`,
-          '  field_to_match {',
-          '    query_string {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2288,7 +2362,7 @@ function buildAttackSignatureSpec(
         wirefilterCondition: `(lower(http.request.body.raw) matches "${escapeWirefilterString(xxeRegex)}" or lower(http.request.body.raw) contains "<!entity")`,
         celCondition: `(evaluatePreconfiguredWaf('rce-v33-stable') || (has(request.headers['content-type']) && request.headers['content-type'].lower().contains('xml') && request.query.lower().matches('.*<!(doctype|entity).*')))`,
         fastlyVclCondition:
-          '(req.http.Content-Type ~ "(?i)(application/xml|text/xml)" || urldecode(req.url.qs) ~ "(?i)<!(doctype|entity)\\b")',
+          '(req.http.Content-Type ~ "(?i)(application/xml|text/xml)" || urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "(?i)<!(doctype|entity)\\b")',
         fastlyBodyBlind: true,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: ['<!doctype', '<!entity', 'system "file://', 'public "'],
@@ -2316,20 +2390,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsXxeRegex)}"`,
-          '  field_to_match {',
-          '    body {',
-          '      oversize_handling = "CONTINUE"',
-          '    }',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2391,21 +2451,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'size_constraint_statement {',
-          '  comparison_operator = "GT"',
-          '  size                = 0',
-          '  field_to_match {',
-          '    single_header {',
-          `      name = "${escapeHclString(spoofHeader)}"`,
-          '    }',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "NONE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2416,37 +2461,39 @@ function buildAttackSignatureSpec(
       const targetRoute = context.route_path ?? '/login';
       const wireRoute = escapeWirefilterString(targetRoute);
       const celRoute = escapeCloudArmorCelString(targetRoute);
-      const rateScopeStatement: Record<string, unknown> = context.hostname
-        ? {
-            AndStatement: {
-              Statements: [
-                {
-                  ByteMatchStatement: {
-                    SearchString: escapeAwsWafJsonString(context.hostname),
-                    FieldToMatch: { SingleHeader: { Name: 'host' } },
-                    TextTransformations: [{ Priority: 0, Type: 'LOWERCASE' }],
-                    PositionalConstraint: 'EXACTLY',
-                  },
-                },
-                {
-                  ByteMatchStatement: {
-                    SearchString: escapeAwsWafJsonString(targetRoute),
-                    FieldToMatch: { UriPath: {} },
-                    TextTransformations: [{ Priority: 0, Type: 'LOWERCASE' }],
-                    PositionalConstraint: 'STARTS_WITH',
-                  },
-                },
-              ],
-            },
-          }
-        : {
-            ByteMatchStatement: {
-              SearchString: escapeAwsWafJsonString(targetRoute),
-              FieldToMatch: { UriPath: {} },
-              TextTransformations: [{ Priority: 0, Type: 'LOWERCASE' }],
-              PositionalConstraint: 'STARTS_WITH',
-            },
-          };
+      const rateScopeClauses: Record<string, unknown>[] = [];
+      if (context.hostname) {
+        rateScopeClauses.push({
+          ByteMatchStatement: {
+            SearchString: escapeAwsWafJsonString(context.hostname),
+            FieldToMatch: { SingleHeader: { Name: 'host' } },
+            TextTransformations: [{ Priority: 0, Type: 'LOWERCASE' }],
+            PositionalConstraint: 'EXACTLY',
+          },
+        });
+      }
+      if (context.http_method) {
+        rateScopeClauses.push({
+          ByteMatchStatement: {
+            SearchString: escapeAwsWafJsonString(context.http_method),
+            FieldToMatch: { Method: {} },
+            TextTransformations: [{ Priority: 0, Type: 'NONE' }],
+            PositionalConstraint: 'EXACTLY',
+          },
+        });
+      }
+      rateScopeClauses.push({
+        ByteMatchStatement: {
+          SearchString: escapeAwsWafJsonString(targetRoute),
+          FieldToMatch: { UriPath: {} },
+          TextTransformations: [{ Priority: 0, Type: 'LOWERCASE' }],
+          PositionalConstraint: 'STARTS_WITH',
+        },
+      });
+      const rateScopeStatement: Record<string, unknown> =
+        rateScopeClauses.length > 1
+          ? { AndStatement: { Statements: rateScopeClauses } }
+          : (rateScopeClauses[0] ?? {});
       return {
         wirefilterCondition: context.route_path
           ? context.http_method
@@ -2464,8 +2511,8 @@ function buildAttackSignatureSpec(
         envoyRbacPathRegex: `^${escapeRegexLiteral(targetRoute.toLowerCase())}`,
         envoyIstioKind: 'EnvoyFilter',
         modsecVariable: 'REQUEST_URI',
-        modsecOperator: `@beginsWith ${escapeModSecurityLiteral(targetRoute)}`,
-        modsecTransforms: 't:none,t:lowercase',
+        modsecOperator: `@beginsWith ${escapeModSecurityLiteral(targetRoute.toLowerCase())}`,
+        modsecTransforms: 't:none,t:urlDecodeUni,t:lowercase',
         modsecPhase: 1,
         nginxConditionDescription:
           'Apply bounded edge rate limiting against credential stuffing and brute-force bursts',
@@ -2480,25 +2527,6 @@ function buildAttackSignatureSpec(
             ScopeDownStatement: rateScopeStatement,
           },
         },
-        awsTerraformCoreLines: [
-          'rate_based_statement {',
-          '  limit              = 100',
-          '  aggregate_key_type = "IP"',
-          '  scope_down_statement {',
-          '    byte_match_statement {',
-          `      search_string         = "${escapeHclString(targetRoute)}"`,
-          '      positional_constraint = "STARTS_WITH"',
-          '      field_to_match {',
-          '        uri_path {}',
-          '      }',
-          '      text_transformation {',
-          '        priority = 0',
-          '        type     = "LOWERCASE"',
-          '      }',
-          '    }',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'managed_challenge',
         awsEnforceAction: 'Challenge',
         isRateLimit: true,
@@ -2518,7 +2546,7 @@ function buildAttackSignatureSpec(
       return {
         wirefilterCondition: `(lower(http.request.uri.query) contains "${wireParam}=" and lower(http.request.uri.query) matches "${escapeWirefilterString(redirRegex)}")`,
         celCondition: `request.query.lower().matches('.*(${celParamRegex}|redirect|next|return_to|url)=(https?://|https?%3a%2f%2f|//|%2f%2f).*')`,
-        fastlyVclCondition: `urldecode(req.url.qs) ~ "(?i)(^|&)(${fastlyParamRx}|redirect|next|return_to|url|callback)=(https?://|//|\\\\\\\\)"`,
+        fastlyVclCondition: `urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "(?i)(^|&)(${fastlyParamRx}|redirect|next|return_to|url|callback)=(https?://|//|\\\\\\\\)"`,
         fastlyBodyBlind: false,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: [
@@ -2562,22 +2590,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsRedirRegex)}"`,
-          '  field_to_match {',
-          '    query_string {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2590,7 +2602,7 @@ function buildAttackSignatureSpec(
         wirefilterCondition: `(lower(http.request.body.raw) matches "${escapeWirefilterString(gqlRegex)}" or lower(http.request.uri.query) matches "${escapeWirefilterString(gqlRegex)}" or http.request.body.size > 32768)`,
         celCondition: `request.path.lower().contains('graphql') && (request.query.lower().contains('__schema') || request.query.lower().contains('introspectionquery'))`,
         fastlyVclCondition:
-          '(urldecode(req.url.qs) ~ "(?i)(__schema|__type\\b|introspectionquery)" || req.http.Content-Length ~ "^[0-9]{6,}$")',
+          '(urldecode(regsuball(req.url.qs, "\\+", " ")) ~ "(?i)(__schema|__type\\b|introspectionquery)" || req.http.Content-Length ~ "^[0-9]{6,}$")',
         fastlyBodyBlind: true,
         envoyStrategy: 'lua_body_and_query',
         envoyLuaMarkers: ['__schema', '__type', 'introspectionquery'],
@@ -2635,20 +2647,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(gqlRegex)}"`,
-          '  field_to_match {',
-          '    body {',
-          '      oversize_handling = "CONTINUE"',
-          '    }',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2727,42 +2725,9 @@ function buildAttackSignatureSpec(
                   ],
                 },
               },
-          context
+          context,
+          context.route_path === null
         ),
-        awsTerraformCoreLines: context.route_path
-          ? [
-              'byte_match_statement {',
-              `  search_string         = "${escapeHclString(context.route_path.toLowerCase())}"`,
-              '  positional_constraint = "STARTS_WITH"',
-              '  field_to_match {',
-              '    uri_path {}',
-              '  }',
-              '  text_transformation {',
-              '    priority = 0',
-              '    type     = "URL_DECODE"',
-              '  }',
-              '  text_transformation {',
-              '    priority = 1',
-              '    type     = "LOWERCASE"',
-              '  }',
-              '}',
-            ]
-          : [
-              'regex_match_statement {',
-              `  regex_string = "${escapeHclString(awsSensRegex)}"`,
-              '  field_to_match {',
-              '    uri_path {}',
-              '  }',
-              '  text_transformation {',
-              '    priority = 0',
-              '    type     = "URL_DECODE"',
-              '  }',
-              '  text_transformation {',
-              '    priority = 1',
-              '    type     = "LOWERCASE"',
-              '  }',
-              '}',
-            ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2833,24 +2798,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsDeserRegex)}"`,
-          '  field_to_match {',
-          '    body {',
-          '      oversize_handling = "CONTINUE"',
-          '    }',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -2862,7 +2809,7 @@ function buildAttackSignatureSpec(
       const awsCrlfRegex = '(?:%0d|%0a)';
       return {
         wirefilterCondition: `(lower(http.request.uri) matches "${escapeWirefilterString(crlfRegex)}" or (len(http.request.headers["transfer-encoding"]) > 0 and len(http.request.headers["content-length"]) > 0))`,
-        celCondition: `(request.path.lower().contains('%0d') || request.path.lower().contains('%0a') || (has(request.headers['transfer-encoding']) && has(request.headers['content-length'])))`,
+        celCondition: `(request.path.lower().matches('.*(%0d|%0a).*') || request.query.lower().matches('.*(%0d|%0a).*') || (has(request.headers['transfer-encoding']) && has(request.headers['content-length'])))`,
         fastlyVclCondition:
           '(req.url ~ "(?i)(%0d|%0a)" || (req.http.Transfer-Encoding && req.http.Content-Length))',
         fastlyBodyBlind: false,
@@ -2893,6 +2840,13 @@ function buildAttackSignatureSpec(
                   },
                 },
                 {
+                  RegexMatchStatement: {
+                    RegexString: awsCrlfRegex,
+                    FieldToMatch: { QueryString: {} },
+                    TextTransformations: [{ Priority: 0, Type: 'LOWERCASE' }],
+                  },
+                },
+                {
                   AndStatement: {
                     Statements: [
                       {
@@ -2919,18 +2873,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsCrlfRegex)}"`,
-          '  field_to_match {',
-          '    uri_path {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -3006,41 +2948,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'and_statement {',
-          '  statement {',
-          '    regex_match_statement {',
-          '      regex_string = "^(?:POST|PUT|PATCH|DELETE)$"',
-          '      field_to_match {',
-          '        method {}',
-          '      }',
-          '      text_transformation {',
-          '        priority = 0',
-          '        type     = "NONE"',
-          '      }',
-          '    }',
-          '  }',
-          '  statement {',
-          '    not_statement {',
-          '      statement {',
-          '        byte_match_statement {',
-          `          search_string         = "${escapeHclString(expectedOrigin)}"`,
-          '          positional_constraint = "EXACTLY"',
-          '          field_to_match {',
-          '            single_header {',
-          '              name = "origin"',
-          '            }',
-          '          }',
-          '          text_transformation {',
-          '            priority = 0',
-          '            type     = "LOWERCASE"',
-          '          }',
-          '        }',
-          '      }',
-          '    }',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -3088,21 +2995,6 @@ function buildAttackSignatureSpec(
             },
             context
           ),
-          awsTerraformCoreLines: [
-            'size_constraint_statement {',
-            '  comparison_operator = "GT"',
-            '  size                = 0',
-            '  field_to_match {',
-            '    single_header {',
-            `      name = "${escapeHclString(targetHeader)}"`,
-            '    }',
-            '  }',
-            '  text_transformation {',
-            '    priority = 0',
-            '    type     = "NONE"',
-            '  }',
-            '}',
-          ],
           cloudflareEnforceAction: 'block',
           awsEnforceAction: 'Block',
           isRateLimit: false,
@@ -3143,21 +3035,6 @@ function buildAttackSignatureSpec(
             },
             context
           ),
-          awsTerraformCoreLines: [
-            'byte_match_statement {',
-            `  search_string         = "${escapeHclString(targetContentType)}"`,
-            '  positional_constraint = "CONTAINS"',
-            '  field_to_match {',
-            '    single_header {',
-            '      name = "content-type"',
-            '    }',
-            '  }',
-            '  text_transformation {',
-            '    priority = 0',
-            '    type     = "LOWERCASE"',
-            '  }',
-            '}',
-          ],
           cloudflareEnforceAction: 'block',
           awsEnforceAction: 'Block',
           isRateLimit: false,
@@ -3202,22 +3079,6 @@ function buildAttackSignatureSpec(
           },
           context
         ),
-        awsTerraformCoreLines: [
-          'regex_match_statement {',
-          `  regex_string = "${escapeHclString(awsCveRegex)}"`,
-          '  field_to_match {',
-          '    uri_path {}',
-          '  }',
-          '  text_transformation {',
-          '    priority = 0',
-          '    type     = "URL_DECODE"',
-          '  }',
-          '  text_transformation {',
-          '    priority = 1',
-          '    type     = "LOWERCASE"',
-          '  }',
-          '}',
-        ],
         cloudflareEnforceAction: 'block',
         awsEnforceAction: 'Block',
         isRateLimit: false,
@@ -3313,6 +3174,250 @@ function buildCloudflareRule(
   };
 }
 
+function serializeAwsFieldToMatchToHcl(
+  fieldToMatch: Record<string, unknown>,
+  indentSpaces: number
+): string[] {
+  const pad = ' '.repeat(indentSpaces);
+  const inner = ' '.repeat(indentSpaces + 2);
+  const deep = ' '.repeat(indentSpaces + 4);
+  const lines: string[] = [`${pad}field_to_match {`];
+
+  if ('QueryString' in fieldToMatch) {
+    lines.push(`${inner}query_string {}`);
+  } else if ('UriPath' in fieldToMatch) {
+    lines.push(`${inner}uri_path {}`);
+  } else if ('Method' in fieldToMatch) {
+    lines.push(`${inner}method {}`);
+  } else if ('AllQueryArguments' in fieldToMatch) {
+    lines.push(`${inner}all_query_arguments {}`);
+  } else if (
+    'SingleQueryArgument' in fieldToMatch &&
+    fieldToMatch['SingleQueryArgument'] &&
+    typeof fieldToMatch['SingleQueryArgument'] === 'object'
+  ) {
+    const rawName = (fieldToMatch['SingleQueryArgument'] as Record<string, unknown>)['Name'];
+    const name = typeof rawName === 'string' ? rawName : '';
+    lines.push(
+      `${inner}single_query_argument {`,
+      `${deep}name = "${escapeHclString(name)}"`,
+      `${inner}}`
+    );
+  } else if (
+    'SingleHeader' in fieldToMatch &&
+    fieldToMatch['SingleHeader'] &&
+    typeof fieldToMatch['SingleHeader'] === 'object'
+  ) {
+    const rawName = (fieldToMatch['SingleHeader'] as Record<string, unknown>)['Name'];
+    const name = typeof rawName === 'string' ? rawName : '';
+    lines.push(`${inner}single_header {`, `${deep}name = "${escapeHclString(name)}"`, `${inner}}`);
+  } else if ('Body' in fieldToMatch) {
+    const bodyObj =
+      fieldToMatch['Body'] && typeof fieldToMatch['Body'] === 'object'
+        ? (fieldToMatch['Body'] as Record<string, unknown>)
+        : {};
+    const oversize = bodyObj['OversizeHandling'];
+    if (typeof oversize === 'string' && oversize.length > 0) {
+      lines.push(
+        `${inner}body {`,
+        `${deep}oversize_handling = "${escapeHclString(oversize)}"`,
+        `${inner}}`
+      );
+    } else {
+      lines.push(`${inner}body {}`);
+    }
+  }
+
+  lines.push(`${pad}}`);
+  return lines;
+}
+
+function serializeAwsTextTransformationsToHcl(transforms: unknown, indentSpaces: number): string[] {
+  if (!Array.isArray(transforms)) return [];
+  const pad = ' '.repeat(indentSpaces);
+  const inner = ' '.repeat(indentSpaces + 2);
+  const lines: string[] = [];
+  for (const item of transforms) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const priority = typeof obj['Priority'] === 'number' ? obj['Priority'] : 0;
+    const type = typeof obj['Type'] === 'string' ? obj['Type'] : 'NONE';
+    lines.push(
+      `${pad}text_transformation {`,
+      `${inner}priority = ${priority}`,
+      `${inner}type     = "${escapeHclString(type)}"`,
+      `${pad}}`
+    );
+  }
+  return lines;
+}
+
+function serializeAwsStatementToHcl(
+  statement: Record<string, unknown>,
+  indentSpaces: number
+): string[] {
+  const pad = ' '.repeat(indentSpaces);
+  const inner = ' '.repeat(indentSpaces + 2);
+
+  if (statement['AndStatement'] && typeof statement['AndStatement'] === 'object') {
+    const stmts = (statement['AndStatement'] as Record<string, unknown>)['Statements'];
+    const children = Array.isArray(stmts) ? stmts : [];
+    const lines: string[] = [`${pad}and_statement {`];
+    for (const child of children) {
+      if (!child || typeof child !== 'object' || Array.isArray(child)) continue;
+      lines.push(
+        `${inner}statement {`,
+        ...serializeAwsStatementToHcl(child as Record<string, unknown>, indentSpaces + 4),
+        `${inner}}`
+      );
+    }
+    lines.push(`${pad}}`);
+    return lines;
+  }
+
+  if (statement['OrStatement'] && typeof statement['OrStatement'] === 'object') {
+    const stmts = (statement['OrStatement'] as Record<string, unknown>)['Statements'];
+    const children = Array.isArray(stmts) ? stmts : [];
+    const lines: string[] = [`${pad}or_statement {`];
+    for (const child of children) {
+      if (!child || typeof child !== 'object' || Array.isArray(child)) continue;
+      lines.push(
+        `${inner}statement {`,
+        ...serializeAwsStatementToHcl(child as Record<string, unknown>, indentSpaces + 4),
+        `${inner}}`
+      );
+    }
+    lines.push(`${pad}}`);
+    return lines;
+  }
+
+  if (statement['NotStatement'] && typeof statement['NotStatement'] === 'object') {
+    const child = (statement['NotStatement'] as Record<string, unknown>)['Statement'];
+    const lines: string[] = [`${pad}not_statement {`];
+    if (child && typeof child === 'object' && !Array.isArray(child)) {
+      lines.push(
+        `${inner}statement {`,
+        ...serializeAwsStatementToHcl(child as Record<string, unknown>, indentSpaces + 4),
+        `${inner}}`
+      );
+    }
+    lines.push(`${pad}}`);
+    return lines;
+  }
+
+  if (statement['RateBasedStatement'] && typeof statement['RateBasedStatement'] === 'object') {
+    const node = statement['RateBasedStatement'] as Record<string, unknown>;
+    const limit = typeof node['Limit'] === 'number' ? node['Limit'] : 100;
+    const windowSec =
+      typeof node['EvaluationWindowSec'] === 'number' ? node['EvaluationWindowSec'] : undefined;
+    const aggKey = typeof node['AggregateKeyType'] === 'string' ? node['AggregateKeyType'] : 'IP';
+    const lines: string[] = [
+      `${pad}rate_based_statement {`,
+      `${inner}limit                 = ${limit}`,
+      ...(windowSec !== undefined ? [`${inner}evaluation_window_sec = ${windowSec}`] : []),
+      `${inner}aggregate_key_type    = "${escapeHclString(aggKey)}"`,
+    ];
+    const scopeDown = node['ScopeDownStatement'];
+    if (scopeDown && typeof scopeDown === 'object' && !Array.isArray(scopeDown)) {
+      lines.push(
+        `${inner}scope_down_statement {`,
+        ...serializeAwsStatementToHcl(scopeDown as Record<string, unknown>, indentSpaces + 4),
+        `${inner}}`
+      );
+    }
+    lines.push(`${pad}}`);
+    return lines;
+  }
+
+  if (statement['ByteMatchStatement'] && typeof statement['ByteMatchStatement'] === 'object') {
+    const node = statement['ByteMatchStatement'] as Record<string, unknown>;
+    const searchString = typeof node['SearchString'] === 'string' ? node['SearchString'] : '';
+    const constraint =
+      typeof node['PositionalConstraint'] === 'string' ? node['PositionalConstraint'] : 'EXACTLY';
+    const ftm =
+      node['FieldToMatch'] && typeof node['FieldToMatch'] === 'object'
+        ? (node['FieldToMatch'] as Record<string, unknown>)
+        : {};
+    return [
+      `${pad}byte_match_statement {`,
+      `${inner}search_string         = "${escapeHclString(searchString)}"`,
+      `${inner}positional_constraint = "${escapeHclString(constraint)}"`,
+      ...serializeAwsFieldToMatchToHcl(ftm, indentSpaces + 2),
+      ...serializeAwsTextTransformationsToHcl(node['TextTransformations'], indentSpaces + 2),
+      `${pad}}`,
+    ];
+  }
+
+  if (statement['RegexMatchStatement'] && typeof statement['RegexMatchStatement'] === 'object') {
+    const node = statement['RegexMatchStatement'] as Record<string, unknown>;
+    const regexString = typeof node['RegexString'] === 'string' ? node['RegexString'] : '';
+    const ftm =
+      node['FieldToMatch'] && typeof node['FieldToMatch'] === 'object'
+        ? (node['FieldToMatch'] as Record<string, unknown>)
+        : {};
+    return [
+      `${pad}regex_match_statement {`,
+      `${inner}regex_string = "${escapeHclString(regexString)}"`,
+      ...serializeAwsFieldToMatchToHcl(ftm, indentSpaces + 2),
+      ...serializeAwsTextTransformationsToHcl(node['TextTransformations'], indentSpaces + 2),
+      `${pad}}`,
+    ];
+  }
+
+  if (
+    statement['SizeConstraintStatement'] &&
+    typeof statement['SizeConstraintStatement'] === 'object'
+  ) {
+    const node = statement['SizeConstraintStatement'] as Record<string, unknown>;
+    const op = typeof node['ComparisonOperator'] === 'string' ? node['ComparisonOperator'] : 'GT';
+    const size = typeof node['Size'] === 'number' ? node['Size'] : 0;
+    const ftm =
+      node['FieldToMatch'] && typeof node['FieldToMatch'] === 'object'
+        ? (node['FieldToMatch'] as Record<string, unknown>)
+        : {};
+    return [
+      `${pad}size_constraint_statement {`,
+      `${inner}comparison_operator = "${escapeHclString(op)}"`,
+      `${inner}size                = ${size}`,
+      ...serializeAwsFieldToMatchToHcl(ftm, indentSpaces + 2),
+      ...serializeAwsTextTransformationsToHcl(node['TextTransformations'], indentSpaces + 2),
+      `${pad}}`,
+    ];
+  }
+
+  if (statement['SqliMatchStatement'] && typeof statement['SqliMatchStatement'] === 'object') {
+    const node = statement['SqliMatchStatement'] as Record<string, unknown>;
+    const ftm =
+      node['FieldToMatch'] && typeof node['FieldToMatch'] === 'object'
+        ? (node['FieldToMatch'] as Record<string, unknown>)
+        : {};
+    return [
+      `${pad}sqli_match_statement {`,
+      ...serializeAwsFieldToMatchToHcl(ftm, indentSpaces + 2),
+      ...serializeAwsTextTransformationsToHcl(node['TextTransformations'], indentSpaces + 2),
+      `${pad}}`,
+    ];
+  }
+
+  if (statement['XssMatchStatement'] && typeof statement['XssMatchStatement'] === 'object') {
+    const node = statement['XssMatchStatement'] as Record<string, unknown>;
+    const ftm =
+      node['FieldToMatch'] && typeof node['FieldToMatch'] === 'object'
+        ? (node['FieldToMatch'] as Record<string, unknown>)
+        : {};
+    return [
+      `${pad}xss_match_statement {`,
+      ...serializeAwsFieldToMatchToHcl(ftm, indentSpaces + 2),
+      ...serializeAwsTextTransformationsToHcl(node['TextTransformations'], indentSpaces + 2),
+      `${pad}}`,
+    ];
+  }
+
+  throw new Error(
+    `Unsupported AWS WAFv2 statement shape for Terraform HCL serialization: ${Object.keys(statement).join(', ')}`
+  );
+}
+
 function buildAwsWafRule(
   attackClass: WafAttackClass,
   mitigationKind: MitigationKind,
@@ -3354,34 +3459,7 @@ function buildAwsWafRule(
     `[TEMPORARY MITIGATION TTL ${ttlDays}d] ${ATTACK_CLASS_METADATA[attackClass].label}`
   );
   const hclEnforceBlock = spec.awsEnforceAction === 'Challenge' ? 'challenge {}' : 'block {}';
-  const indent = (lines: readonly string[], spaces: number): string[] =>
-    lines.map((line) => `${' '.repeat(spaces)}${line}`);
-
-  const statementLines: string[] =
-    !spec.isRateLimit &&
-    context.route_path !== null &&
-    attackClass !== 'sensitive_endpoint_exposure'
-      ? [
-          '      and_statement {',
-          '        statement {',
-          '          byte_match_statement {',
-          `            search_string         = "${escapeHclString(context.route_path)}"`,
-          '            positional_constraint = "STARTS_WITH"',
-          '            field_to_match {',
-          '              uri_path {}',
-          '            }',
-          '            text_transformation {',
-          '              priority = 0',
-          '              type     = "URL_DECODE"',
-          '            }',
-          '          }',
-          '        }',
-          '        statement {',
-          ...indent(spec.awsTerraformCoreLines, 10),
-          '        }',
-          '      }',
-        ]
-      : indent(spec.awsTerraformCoreLines, 6);
+  const statementLines = serializeAwsStatementToHcl(spec.awsStatement, 6);
 
   const terraformSnippet = [
     `resource "aws_wafv2_web_acl" "${hclName.replace(/[^A-Za-z0-9_]/g, '_')}" {`,
@@ -3446,6 +3524,12 @@ function buildAwsWafRule(
   };
 }
 
+interface ModSecChainLink {
+  readonly variable: string;
+  readonly operator: string;
+  readonly transforms: string;
+}
+
 function buildModSecurityRule(
   attackClass: WafAttackClass,
   mitigationKind: MitigationKind,
@@ -3456,10 +3540,16 @@ function buildModSecurityRule(
   fpRisk: FalsePositiveRisk,
   fpNotes: readonly string[],
   coverageGaps: readonly string[],
-  ttlDays: number
+  ttlDays: number,
+  reservedModSecIds: Set<number>
 ): WafProviderRule {
   const ruleName = buildRuleName('modsecurity', attackClass, context);
-  const secRuleId = computeModSecurityRuleId(attackClass, findingRuleId, targetScope);
+  const secRuleId = allocateModSecurityRuleId(
+    attackClass,
+    findingRuleId,
+    targetScope,
+    reservedModSecIds
+  );
   const msg = escapeModSecurityLiteral(
     `Panoptes temporary mitigation (${attackClass}, TTL ${ttlDays}d)`
   );
@@ -3468,25 +3558,141 @@ function buildModSecurityRule(
     : 'deny,status:403,log,auditlog';
   const auditActionSpec = 'log,auditlog,pass';
 
+  // Build scope-enforcing leading chain links (host, HTTP method, route path).
+  const scopeLinks: ModSecChainLink[] = [];
+  if (context.hostname) {
+    scopeLinks.push({
+      variable: 'REQUEST_HEADERS:Host',
+      operator: `@rx ^${escapeModSecurityRegex(context.hostname.toLowerCase())}(?::[0-9]+)?$`,
+      transforms: 't:none,t:lowercase',
+    });
+  }
+  if (context.http_method) {
+    scopeLinks.push({
+      variable: 'REQUEST_METHOD',
+      operator: `@streq ${escapeModSecurityLiteral(context.http_method)}`,
+      transforms: 't:none',
+    });
+  }
+
+  if (spec.isRateLimit) {
+    const trackRuleId = allocateModSecurityRuleId(
+      attackClass,
+      `${findingRuleId}:rate-track`,
+      targetScope,
+      reservedModSecIds
+    );
+    const rateCounterVar = `panoptes_rl_${secRuleId}`;
+    const rateThreshold = 20;
+    const rateWindowSec = 60;
+    const routeLink: ModSecChainLink = {
+      variable: spec.modsecVariable,
+      operator: spec.modsecOperator,
+      transforms: spec.modsecTransforms,
+    };
+    const matchLinks: ModSecChainLink[] = [...scopeLinks, routeLink];
+
+    const renderChain = (
+      id: number,
+      starterActions: string,
+      links: readonly ModSecChainLink[],
+      finalExtraActions?: string
+    ): string => {
+      if (links.length === 1) {
+        const only = links[0]!;
+        const extra = finalExtraActions ? `,${finalExtraActions}` : '';
+        return `SecRule ${only.variable} "${only.operator}" "id:${id},phase:1,${starterActions},${only.transforms}${extra},tag:'panoptes-temp-mitigation'"`;
+      }
+      const first = links[0]!;
+      const lines: string[] = [
+        `SecRule ${first.variable} "${first.operator}" "id:${id},phase:1,${starterActions},chain,${first.transforms},tag:'panoptes-temp-mitigation'"`,
+      ];
+      for (let i = 1; i < links.length - 1; i += 1) {
+        const mid = links[i]!;
+        lines.push(`  SecRule ${mid.variable} "${mid.operator}" "chain,${mid.transforms}"`);
+      }
+      const last = links[links.length - 1]!;
+      const extra = finalExtraActions ? `,${finalExtraActions}` : '';
+      lines.push(`  SecRule ${last.variable} "${last.operator}" "${last.transforms}${extra}"`);
+      return lines.join('\n');
+    };
+
+    // Rule 1: Initialize per-client IP state and increment bounded 60s counter without denying.
+    const trackRule = renderChain(
+      trackRuleId,
+      'nolog,pass,initcol:ip=%{REMOTE_ADDR}',
+      matchLinks,
+      `setvar:ip.${rateCounterVar}=+1,expirevar:ip.${rateCounterVar}=${rateWindowSec}`
+    );
+
+    const makeRateThresholdRule = (modeActions: string): string => {
+      const thresholdLinks: ModSecChainLink[] = [
+        ...matchLinks,
+        {
+          variable: `IP:${rateCounterVar}`,
+          operator: `@gt ${rateThreshold}`,
+          transforms: 't:none',
+        },
+      ];
+      const first = thresholdLinks[0]!;
+      const lines: string[] = [
+        `SecRule ${first.variable} "${first.operator}" "id:${secRuleId},phase:1,${modeActions},chain,${first.transforms},tag:'panoptes-temp-mitigation',msg:'${msg}'"`,
+      ];
+      for (let i = 1; i < thresholdLinks.length - 1; i += 1) {
+        const mid = thresholdLinks[i]!;
+        lines.push(`  SecRule ${mid.variable} "${mid.operator}" "chain,${mid.transforms}"`);
+      }
+      const last = thresholdLinks[thresholdLinks.length - 1]!;
+      lines.push(`  SecRule ${last.variable} "${last.operator}" "${last.transforms}"`);
+      return [trackRule, ...lines].join('\n');
+    };
+
+    const auditExpression = makeRateThresholdRule(auditActionSpec);
+    const enforceExpression = makeRateThresholdRule(enforceActionSpec);
+
+    return {
+      provider: 'modsecurity',
+      provider_label: 'ModSecurity / OWASP CRS',
+      mitigation_kind: mitigationKind,
+      rule_name: ruleName,
+      target_scope: targetScope,
+      core_expression: `IP:${rateCounterVar} "@gt ${rateThreshold}" (${rateWindowSec}s per-IP window on ${spec.modsecVariable} "${spec.modsecOperator}")`,
+      audit_action: auditActionSpec,
+      enforce_action: enforceActionSpec,
+      audit_expression: auditExpression,
+      enforce_expression: enforceExpression,
+      terraform_snippet: null,
+      modsecurity_rule_id: secRuleId,
+      false_positive_risk: fpRisk,
+      false_positive_notes: [...fpNotes],
+      coverage_gaps: [...coverageGaps],
+      rollout_steps: buildRolloutSteps(auditActionSpec, enforceActionSpec, ttlDays),
+      rollback_guidance: `Revert ModSecurity rate-limit rules id:${trackRuleId} and id:${secRuleId} from deny back to log,auditlog,pass (or comment out the include) and reload the proxy.`,
+      recommended_ttl_days: ttlDays,
+    };
+  }
+
   const makeRule = (modeActions: string): string => {
-    const chainRules: string[] = [];
-    if (context.route_path && attackClass !== 'sensitive_endpoint_exposure' && !spec.isRateLimit) {
-      const escapedRoute = escapeModSecurityLiteral(context.route_path);
-      chainRules.push(`SecRule REQUEST_URI "@beginsWith ${escapedRoute}"`);
+    const chainLinks: ModSecChainLink[] = [...scopeLinks];
+    if (context.route_path && attackClass !== 'sensitive_endpoint_exposure') {
+      const escapedRoute = escapeModSecurityLiteral(context.route_path.toLowerCase());
+      chainLinks.push({
+        variable: 'REQUEST_URI',
+        operator: `@beginsWith ${escapedRoute}`,
+        transforms: 't:none,t:urlDecodeUni,t:lowercase',
+      });
     }
     if (spec.modsecPreChain) {
-      chainRules.push(`SecRule ${spec.modsecPreChain.variable} "${spec.modsecPreChain.operator}"`);
+      chainLinks.push(spec.modsecPreChain);
     }
-    if (chainRules.length > 0) {
-      const firstTransforms =
-        context.route_path && attackClass !== 'sensitive_endpoint_exposure' && !spec.isRateLimit
-          ? 't:none,t:urlDecodeUni'
-          : (spec.modsecPreChain?.transforms ?? 't:none');
+    if (chainLinks.length > 0) {
+      const first = chainLinks[0]!;
       const lines = [
-        `${chainRules[0]} "id:${secRuleId},phase:${spec.modsecPhase},${modeActions},chain,${firstTransforms},tag:'panoptes-temp-mitigation',msg:'${msg}'"`,
+        `SecRule ${first.variable} "${first.operator}" "id:${secRuleId},phase:${spec.modsecPhase},${modeActions},chain,${first.transforms},tag:'panoptes-temp-mitigation',msg:'${msg}'"`,
       ];
-      for (let i = 1; i < chainRules.length; i += 1) {
-        lines.push(`  ${chainRules[i]} "chain,${spec.modsecPreChain?.transforms ?? 't:none'}"`);
+      for (let i = 1; i < chainLinks.length; i += 1) {
+        const mid = chainLinks[i]!;
+        lines.push(`  SecRule ${mid.variable} "${mid.operator}" "chain,${mid.transforms}"`);
       }
       lines.push(
         `  SecRule ${spec.modsecVariable} "${spec.modsecOperator}" "${spec.modsecTransforms}"`
@@ -3536,6 +3742,60 @@ function buildNginxRule(
   const slug = ATTACK_CLASS_METADATA[attackClass].shortSlug;
   const routePrefix = context.route_path ? escapeNginxLiteral(context.route_path) : '/';
   const zoneName = `panoptes_temp_${slug.replace(/[^a-z0-9]/g, '_')}`;
+  const nginxHost = context.hostname ? escapeNginxLiteral(context.hostname.toLowerCase()) : null;
+  const nginxMethod = context.http_method
+    ? escapeNginxLiteral(context.http_method.toUpperCase())
+    : null;
+
+  const buildScopedBlock = (
+    locationHeader: string,
+    conditions: ReadonlyArray<{ readonly flag: string; readonly expr: string }>,
+    actionLine: string,
+    modeComment: string
+  ): string => {
+    if (conditions.length === 0) {
+      return [
+        modeComment,
+        `${locationHeader} {`,
+        `  ${actionLine}`,
+        ...(actionLine === 'return 403;' ? [] : ['  proxy_pass http://app_upstream;']),
+        '}',
+      ].join('\n');
+    }
+    if (conditions.length === 1) {
+      return [
+        modeComment,
+        `${locationHeader} {`,
+        `  if (${conditions[0]!.expr}) {`,
+        `    ${actionLine}`,
+        '  }',
+        '  proxy_pass http://app_upstream;',
+        '}',
+      ].join('\n');
+    }
+    const expectedFlags = conditions.map((c) => c.flag).join('');
+    return [
+      modeComment,
+      `${locationHeader} {`,
+      '  set $panoptes_match "";',
+      ...conditions.map(
+        (c) => `  if (${c.expr}) { set $panoptes_match "\${panoptes_match}${c.flag}"; }`
+      ),
+      `  if ($panoptes_match = "${expectedFlags}") {`,
+      `    ${actionLine}`,
+      '  }',
+      '  proxy_pass http://app_upstream;',
+      '}',
+    ].join('\n');
+  };
+
+  const scopeConditions: Array<{ readonly flag: string; readonly expr: string }> = [];
+  if (nginxHost) {
+    scopeConditions.push({ flag: 'H', expr: `$host = "${nginxHost}"` });
+  }
+  if (nginxMethod) {
+    scopeConditions.push({ flag: 'M', expr: `$request_method = "${nginxMethod}"` });
+  }
 
   let auditExpr: string;
   let enforceExpr: string;
@@ -3545,10 +3805,23 @@ function buildNginxRule(
   if (spec.isRateLimit) {
     auditAction = 'limit_req_dry_run on';
     enforceAction = 'limit_req_status 429';
+    const usesScopedKey = scopeConditions.length > 0;
+    const zoneKeyVar = usesScopedKey ? '$panoptes_rl_key' : '$binary_remote_addr';
+    const scopeKeyLines = usesScopedKey
+      ? [
+          '  set $panoptes_rl_scope "";',
+          ...scopeConditions.map(
+            (c) => `  if (${c.expr}) { set $panoptes_rl_scope "\${panoptes_rl_scope}${c.flag}"; }`
+          ),
+          '  set $panoptes_rl_key "";',
+          `  if ($panoptes_rl_scope = "${scopeConditions.map((c) => c.flag).join('')}") { set $panoptes_rl_key $binary_remote_addr; }`,
+        ]
+      : [];
     auditExpr = [
       `# Temporary mitigation (TTL ${ttlDays}d) - audit/dry-run mode`,
-      `# Define in http {}: limit_req_zone $binary_remote_addr zone=${zoneName}:10m rate=20r/m;`,
+      `# Define in http {}: limit_req_zone ${zoneKeyVar} zone=${zoneName}:10m rate=20r/m;`,
       `location ^~ ${routePrefix} {`,
+      ...scopeKeyLines,
       `  limit_req zone=${zoneName} burst=10 nodelay;`,
       '  limit_req_dry_run on;',
       `  add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
@@ -3557,8 +3830,9 @@ function buildNginxRule(
     ].join('\n');
     enforceExpr = [
       `# Temporary mitigation (TTL ${ttlDays}d) - enforcing mode`,
-      `# Define in http {}: limit_req_zone $binary_remote_addr zone=${zoneName}:10m rate=20r/m;`,
+      `# Define in http {}: limit_req_zone ${zoneKeyVar} zone=${zoneName}:10m rate=20r/m;`,
       `location ^~ ${routePrefix} {`,
+      ...scopeKeyLines,
       `  limit_req zone=${zoneName} burst=10 nodelay;`,
       '  limit_req_status 429;',
       '  proxy_pass http://app_upstream;',
@@ -3570,91 +3844,79 @@ function buildNginxRule(
     const matcher = context.route_path
       ? `location ^~ ${routePrefix}`
       : `location ~* "${spec.nginxRegexPattern}"`;
-    auditExpr = [
-      `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`,
-      `${matcher} {`,
-      `  add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
-      '  proxy_pass http://app_upstream;',
-      '}',
-    ].join('\n');
-    enforceExpr = [
-      `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`,
-      `${matcher} {`,
-      '  return 403;',
-      '}',
-    ].join('\n');
+    auditExpr = buildScopedBlock(
+      matcher,
+      scopeConditions,
+      `add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
+      `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`
+    );
+    enforceExpr = buildScopedBlock(
+      matcher,
+      scopeConditions,
+      'return 403;',
+      `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`
+    );
   } else if (spec.nginxTargetVar === '$http_header' && spec.nginxHeaderVar) {
     auditAction = 'audit_header';
     enforceAction = 'return 403';
     const nginxVar = `$http_${escapeNginxLiteral(spec.nginxHeaderVar).toLowerCase()}`;
     if (attackClass === 'cors_csrf_guard') {
-      auditExpr = [
-        `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`,
-        `location ^~ ${routePrefix} {`,
-        '  set $panoptes_csrf_check "";',
-        '  if ($request_method ~* "^(POST|PUT|PATCH|DELETE)$") { set $panoptes_csrf_check "M"; }',
-        `  if (${nginxVar} !~* "${spec.nginxRegexPattern}") { set $panoptes_csrf_check "\${panoptes_csrf_check}O"; }`,
-        '  if ($panoptes_csrf_check = "MO") {',
-        `    add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
-        '  }',
-        '  proxy_pass http://app_upstream;',
-        '}',
-      ].join('\n');
-      enforceExpr = [
-        `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`,
-        `location ^~ ${routePrefix} {`,
-        '  set $panoptes_csrf_check "";',
-        '  if ($request_method ~* "^(POST|PUT|PATCH|DELETE)$") { set $panoptes_csrf_check "M"; }',
-        `  if (${nginxVar} !~* "${spec.nginxRegexPattern}") { set $panoptes_csrf_check "\${panoptes_csrf_check}O"; }`,
-        '  if ($panoptes_csrf_check = "MO") {',
-        '    return 403;',
-        '  }',
-        '  proxy_pass http://app_upstream;',
-        '}',
-      ].join('\n');
+      const csrfConditions: Array<{ readonly flag: string; readonly expr: string }> = [
+        ...scopeConditions,
+        { flag: 'W', expr: '$request_method ~* "^(POST|PUT|PATCH|DELETE)$"' },
+        { flag: 'P', expr: `${nginxVar} != ""` },
+        { flag: 'O', expr: `${nginxVar} !~* "${spec.nginxRegexPattern}"` },
+      ];
+      auditExpr = buildScopedBlock(
+        `location ^~ ${routePrefix}`,
+        csrfConditions,
+        `add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
+        `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`
+      );
+      enforceExpr = buildScopedBlock(
+        `location ^~ ${routePrefix}`,
+        csrfConditions,
+        'return 403;',
+        `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`
+      );
     } else {
-      const condition = `(${nginxVar} ~* "${spec.nginxRegexPattern}")`;
-      auditExpr = [
-        `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`,
-        `location ^~ ${routePrefix} {`,
-        `  if ${condition} {`,
-        `    add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
-        '  }',
-        '  proxy_pass http://app_upstream;',
-        '}',
-      ].join('\n');
-      enforceExpr = [
-        `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`,
-        `location ^~ ${routePrefix} {`,
-        `  if ${condition} {`,
-        '    return 403;',
-        '  }',
-        '  proxy_pass http://app_upstream;',
-        '}',
-      ].join('\n');
+      const headerConditions = [
+        ...scopeConditions,
+        { flag: 'S', expr: `${nginxVar} ~* "${spec.nginxRegexPattern}"` },
+      ];
+      auditExpr = buildScopedBlock(
+        `location ^~ ${routePrefix}`,
+        headerConditions,
+        `add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
+        `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`
+      );
+      enforceExpr = buildScopedBlock(
+        `location ^~ ${routePrefix}`,
+        headerConditions,
+        'return 403;',
+        `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`
+      );
     }
   } else {
     auditAction = 'audit_header';
     enforceAction = 'return 403';
     const targetVar = spec.nginxTargetVar === '$args' ? '$args' : '$request_uri';
-    auditExpr = [
-      `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`,
-      `location ^~ ${routePrefix} {`,
-      `  if (${targetVar} ~* "${spec.nginxRegexPattern}") {`,
-      `    add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
-      '  }',
-      '  proxy_pass http://app_upstream;',
-      '}',
-    ].join('\n');
-    enforceExpr = [
-      `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`,
-      `location ^~ ${routePrefix} {`,
-      `  if (${targetVar} ~* "${spec.nginxRegexPattern}") {`,
-      '    return 403;',
-      '  }',
-      '  proxy_pass http://app_upstream;',
-      '}',
-    ].join('\n');
+    const payloadConditions = [
+      ...scopeConditions,
+      { flag: 'S', expr: `${targetVar} ~* "${spec.nginxRegexPattern}"` },
+    ];
+    auditExpr = buildScopedBlock(
+      `location ^~ ${routePrefix}`,
+      payloadConditions,
+      `add_header X-Panoptes-Mitigation-Audit "${slug}" always;`,
+      `# Temporary mitigation (TTL ${ttlDays}d) - audit header mode`
+    );
+    enforceExpr = buildScopedBlock(
+      `location ^~ ${routePrefix}`,
+      payloadConditions,
+      'return 403;',
+      `# Temporary mitigation (TTL ${ttlDays}d) - enforcing 403 block`
+    );
   }
 
   return {
@@ -3702,6 +3964,17 @@ function buildCloudArmorRule(
   const yamlAction = spec.isRateLimit ? 'throttle' : 'deny(403)';
 
   const yamlCel = escapeYamlDoubleQuotedString(celExpr);
+  const yamlRateLimitLines: string[] = spec.isRateLimit
+    ? [
+        'rateLimitOptions:',
+        '  conformAction: allow',
+        '  exceedAction: "deny(429)"',
+        '  enforceOnKey: IP',
+        '  rateLimitThreshold:',
+        '    count: 20',
+        '    intervalSec: 60',
+      ]
+    : [];
   const auditExpr = [
     `# Temporary mitigation (TTL ${ttlDays}d) - preview/audit mode`,
     'priority: 1000',
@@ -3710,6 +3983,7 @@ function buildCloudArmorRule(
     'match:',
     '  expr:',
     `    expression: "${yamlCel}"`,
+    ...yamlRateLimitLines,
   ].join('\n');
 
   const enforceExpr = [
@@ -3720,6 +3994,7 @@ function buildCloudArmorRule(
     'match:',
     '  expr:',
     `    expression: "${yamlCel}"`,
+    ...yamlRateLimitLines,
   ].join('\n');
 
   const hclName = escapeHclString(ruleName);
@@ -3727,6 +4002,19 @@ function buildCloudArmorRule(
   const hclDesc = escapeHclString(
     `[TEMPORARY MITIGATION TTL ${ttlDays}d] ${ATTACK_CLASS_METADATA[attackClass].label}`
   );
+  const hclRateLimitLines: string[] = spec.isRateLimit
+    ? [
+        '    rate_limit_options {',
+        '      conform_action = "allow"',
+        '      exceed_action  = "deny(429)"',
+        '      enforce_on_key = "IP"',
+        '      rate_limit_threshold {',
+        '        count        = 20',
+        '        interval_sec = 60',
+        '      }',
+        '    }',
+      ]
+    : [];
   const terraformSnippet = [
     `resource "google_compute_security_policy" "${hclName.replace(/[^A-Za-z0-9_]/g, '_')}" {`,
     `  name        = "${hclName}"`,
@@ -3742,6 +4030,7 @@ function buildCloudArmorRule(
     `        expression = "${hclCel}"`,
     '      }',
     '    }',
+    ...hclRateLimitLines,
     '  }',
     '}',
   ].join('\n');
@@ -3920,11 +4209,21 @@ function buildEnvoyLuaLines(
     '  if not s then return "" end',
     '  return (string.gsub(s, "%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))',
     'end',
+    'local function query_decode(s)',
+    '  if not s then return "" end',
+    '  return url_decode((string.gsub(s, "%+", " ")))',
+    'end',
     'function envoy_on_request(request_handle)',
     '  local hdrs = request_handle:headers()',
     '  local raw_path = hdrs:get(":path") or ""',
-    '  local path_lower = string.lower(raw_path)',
-    '  local decoded_path = string.lower(url_decode(raw_path))',
+    '  local raw_path_lower = string.lower(raw_path)',
+    '  local q_idx = string.find(raw_path, "?", 1, true)',
+    '  local raw_uri_path = q_idx and string.sub(raw_path, 1, q_idx - 1) or raw_path',
+    '  local raw_query = q_idx and string.sub(raw_path, q_idx + 1) or ""',
+    '  local raw_query_lower = string.lower(raw_query)',
+    '  local decoded_uri_path = string.lower(url_decode(raw_uri_path))',
+    '  local decoded_query = string.lower(query_decode(raw_query))',
+    '  local decoded_path = raw_query ~= "" and (decoded_uri_path .. "?" .. decoded_query) or decoded_uri_path',
     '  local method = string.upper(hdrs:get(":method") or "")',
     '  local host = string.lower(hdrs:get(":authority") or "")',
   ];
@@ -3937,7 +4236,7 @@ function buildEnvoyLuaLines(
   }
   if (luaRoute) {
     lines.push(
-      `  if string.sub(path_lower, 1, ${luaRoute.length}) ~= "${luaRoute}" then return end`
+      `  if string.sub(decoded_uri_path, 1, ${luaRoute.length}) ~= "${luaRoute}" then return end`
     );
   }
 
@@ -3948,7 +4247,10 @@ function buildEnvoyLuaLines(
     lines.push(
       '  local body_raw = body_buf and body_buf:getBytes(0, math.min(body_buf:length(), 65536)) or ""'
     );
-    lines.push('  local body_lower = string.lower(url_decode(body_raw))');
+    lines.push('  local ct_lower = string.lower(hdrs:get("content-type") or "")');
+    lines.push(
+      '  local body_lower = string.find(ct_lower, "application/x-www-form-urlencoded", 1, true) ~= nil and string.lower(query_decode(body_raw)) or string.lower(url_decode(body_raw))'
+    );
   }
 
   if (spec.envoyLuaMaxBodyBytes !== undefined) {
@@ -3962,34 +4264,47 @@ function buildEnvoyLuaLines(
       .map((m) => `"${escapeLuaString(m.toLowerCase())}"`)
       .join(', ');
     lines.push(`  local markers = {${markerList}}`);
-    const haystackParts = ['decoded_path'];
-    if (spec.envoyLuaInspectBody) haystackParts.push('body_lower');
-    if (spec.envoyLuaInspectUserAgent) {
-      lines.push('  local ua_lower = string.lower(hdrs:get("user-agent") or "")');
-      haystackParts.push('ua_lower');
-    }
-    lines.push(`  local haystack = ${haystackParts.join(' .. " " .. ')}`);
-    if (
-      context.parameter_name &&
-      (attackClass === 'sql_injection' ||
-        attackClass === 'cross_site_scripting' ||
-        attackClass === 'ssrf')
-    ) {
-      const luaParam = escapeLuaString(`${context.parameter_name.toLowerCase()}=`);
+    if (attackClass === 'sensitive_endpoint_exposure') {
+      lines.push('  for _, m in ipairs(markers) do');
       lines.push(
-        `  local check_markers = string.find(path_lower, "${luaParam}", 1, true) ~= nil or ${spec.envoyLuaInspectBody ? 'string.len(body_lower) > 0' : 'false'}`
+        '    if string.sub(decoded_uri_path, 1, string.len(m)) == m then matched = true; break end'
       );
-      lines.push('  if check_markers then');
-      lines.push('    for _, m in ipairs(markers) do');
-      lines.push(
-        '      if string.find(haystack, m, 1, true) ~= nil then matched = true; break end'
-      );
-      lines.push('    end');
       lines.push('  end');
     } else {
-      lines.push('  for _, m in ipairs(markers) do');
-      lines.push('    if string.find(haystack, m, 1, true) ~= nil then matched = true; break end');
-      lines.push('  end');
+      const haystackParts = ['decoded_path'];
+      if (attackClass === 'crlf_header_smuggling' || attackClass === 'cve_http_virtual_patch') {
+        haystackParts.push('raw_path_lower');
+      }
+      if (spec.envoyLuaInspectBody) haystackParts.push('body_lower');
+      if (spec.envoyLuaInspectUserAgent) {
+        lines.push('  local ua_lower = string.lower(hdrs:get("user-agent") or "")');
+        haystackParts.push('ua_lower');
+      }
+      lines.push(`  local haystack = ${haystackParts.join(' .. " " .. ')}`);
+      if (
+        context.parameter_name &&
+        (attackClass === 'sql_injection' ||
+          attackClass === 'cross_site_scripting' ||
+          attackClass === 'ssrf')
+      ) {
+        const luaParam = escapeLuaString(`${context.parameter_name.toLowerCase()}=`);
+        lines.push(
+          `  local check_markers = string.find(raw_query_lower, "${luaParam}", 1, true) ~= nil or ${spec.envoyLuaInspectBody ? 'string.len(body_lower) > 0' : 'false'}`
+        );
+        lines.push('  if check_markers then');
+        lines.push('    for _, m in ipairs(markers) do');
+        lines.push(
+          '      if string.find(haystack, m, 1, true) ~= nil then matched = true; break end'
+        );
+        lines.push('    end');
+        lines.push('  end');
+      } else {
+        lines.push('  for _, m in ipairs(markers) do');
+        lines.push(
+          '    if string.find(haystack, m, 1, true) ~= nil then matched = true; break end'
+        );
+        lines.push('  end');
+      }
     }
   }
 
@@ -4163,42 +4478,77 @@ function buildEnvoyRule(
   if (spec.envoyStrategy === 'local_ratelimit') {
     const targetRoute = context.route_path ?? '/login';
     const yamlRoute = escapeEnvoyYamlString(targetRoute);
+    const statPrefix = escapeEnvoyYamlString(k8sName.replaceAll('-', '_'));
+    const vhostDomain = context.hostname ? escapeEnvoyYamlString(context.hostname) : '*';
+    const routeMatchHeaderLines: string[] = context.http_method
+      ? [
+          '            headers:',
+          '              - name: ":method"',
+          '                string_match:',
+          `                  exact: "${escapeEnvoyYamlString(context.http_method)}"`,
+        ]
+      : [];
     auditAction = 'local_ratelimit shadow (0% enforced)';
     enforceAction = 'envoy deny 429 (local_ratelimit)';
-    coreExpression = `envoy.filters.http.local_ratelimit path=${targetRoute} 20req/60s`;
+    coreExpression = `envoy.filters.http.local_ratelimit (${targetScope}) per-IP 20req/60s`;
 
     const buildRateYaml = (mode: 'audit' | 'enforce'): string =>
       [
         `# Temporary mitigation (TTL ${ttlDays}d) - Envoy local_ratelimit ${mode === 'audit' ? 'audit-first shadow' : 'enforcing 429'} mode`,
-        `# Scope route prefix: "${yamlRoute}"`,
+        `# Scoped to domain="${vhostDomain}", route prefix="${yamlRoute}"${context.http_method ? `, method="${escapeEnvoyYamlString(context.http_method)}"` : ''} with per-client-IP remote_address descriptor`,
         'http_filters:',
         '  - name: envoy.filters.http.local_ratelimit',
         '    typed_config:',
         '      "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit',
-        `      stat_prefix: "${escapeEnvoyYamlString(k8sName.replaceAll('-', '_'))}"`,
-        '      token_bucket:',
-        '        max_tokens: 20',
-        '        tokens_per_fill: 20',
-        '        fill_interval: 60s',
-        '      status:',
-        '        code: TooManyRequests',
-        '      filter_enabled:',
-        `        runtime_key: "${yamlRule}.enabled"`,
-        '        default_value:',
-        '          numerator: 100',
-        '          denominator: HUNDRED',
-        '      filter_enforced:',
-        `        runtime_key: "${yamlRule}.enforced"`,
-        '        default_value:',
-        `          numerator: ${mode === 'audit' ? 0 : 100}`,
-        '          denominator: HUNDRED',
+        '      stat_prefix: "http_local_rate_limiter"',
+        'route_config:',
+        '  virtual_hosts:',
+        '    - name: "panoptes_temp_vhost"',
+        `      domains: ["${vhostDomain}"]`,
+        '      routes:',
+        '        - match:',
+        `            prefix: "${yamlRoute}"`,
+        ...routeMatchHeaderLines,
+        '          route:',
+        '            cluster: app_upstream',
+        '            rate_limits:',
+        '              - actions:',
+        '                  - remote_address: {}',
+        '          typed_per_filter_config:',
+        '            envoy.filters.http.local_ratelimit:',
+        '              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit',
+        `              stat_prefix: "${statPrefix}"`,
+        '              always_consume_default_token_bucket: false',
+        '              token_bucket:',
+        '                max_tokens: 10000',
+        '                tokens_per_fill: 10000',
+        '                fill_interval: 60s',
+        '              descriptors:',
+        '                - entries:',
+        '                    - key: "remote_address"',
+        '                  token_bucket:',
+        '                    max_tokens: 20',
+        '                    tokens_per_fill: 20',
+        '                    fill_interval: 60s',
+        '              status:',
+        '                code: TooManyRequests',
+        '              filter_enabled:',
+        `                runtime_key: "${yamlRule}.enabled"`,
+        '                default_value:',
+        '                  numerator: 100',
+        '                  denominator: HUNDRED',
+        '              filter_enforced:',
+        `                runtime_key: "${yamlRule}.enforced"`,
+        '                default_value:',
+        `                  numerator: ${mode === 'audit' ? 0 : 100}`,
+        '                  denominator: HUNDRED',
         ...(mode === 'audit'
           ? [
-              '      response_headers_to_add:',
-              '        - append_action: OVERWRITE_IF_EXISTS_OR_ADD',
-              '          header:',
-              '            key: "x-panoptes-mitigation-audit"',
-              `            value: "${yamlRule}"`,
+              '              response_headers_to_add:',
+              '                - append_action: OVERWRITE_IF_EXISTS_OR_ADD',
+              '                  header:',
+              '                    key: "x-panoptes-mitigation-audit"',
+              `                    value: "${yamlRule}"`,
             ]
           : []),
       ].join('\n');
@@ -4223,26 +4573,62 @@ function buildEnvoyRule(
       '          filterChain:',
       '            filter:',
       '              name: "envoy.filters.network.http_connection_manager"',
+      '              subFilter:',
+      '                name: "envoy.filters.http.router"',
       '      patch:',
       '        operation: INSERT_BEFORE',
       '        value:',
       '          name: envoy.filters.http.local_ratelimit',
       '          typed_config:',
       '            "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit',
-      `            stat_prefix: "${escapeEnvoyYamlString(k8sName.replaceAll('-', '_'))}"`,
-      '            token_bucket:',
-      '              max_tokens: 20',
-      '              tokens_per_fill: 20',
-      '              fill_interval: 60s',
-      '            filter_enabled:',
-      '              default_value:',
-      '                numerator: 100',
-      '                denominator: HUNDRED',
-      '            filter_enforced:',
-      '              # Audit-first staging; set numerator: 100 after 24-72h review',
-      '              default_value:',
-      '                numerator: 0',
-      '                denominator: HUNDRED',
+      '            stat_prefix: "http_local_rate_limiter"',
+      '    - applyTo: HTTP_ROUTE',
+      '      match:',
+      '        context: GATEWAY',
+      '        routeConfiguration:',
+      '          vhost:',
+      ...(context.hostname ? [`            name: "${vhostDomain}:443"`] : []),
+      '            route:',
+      '              action: ANY',
+      '      patch:',
+      '        operation: MERGE',
+      '        value:',
+      '          match:',
+      `            prefix: "${yamlRoute}"`,
+      ...routeMatchHeaderLines,
+      '          route:',
+      '            rate_limits:',
+      '              - actions:',
+      '                  - remote_address: {}',
+      '          typed_per_filter_config:',
+      '            envoy.filters.http.local_ratelimit:',
+      '              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit',
+      `              stat_prefix: "${statPrefix}"`,
+      '              always_consume_default_token_bucket: false',
+      '              token_bucket:',
+      '                max_tokens: 10000',
+      '                tokens_per_fill: 10000',
+      '                fill_interval: 60s',
+      '              descriptors:',
+      '                - entries:',
+      '                    - key: "remote_address"',
+      '                  token_bucket:',
+      '                    max_tokens: 20',
+      '                    tokens_per_fill: 20',
+      '                    fill_interval: 60s',
+      '              status:',
+      '                code: TooManyRequests',
+      '              filter_enabled:',
+      `                runtime_key: "${yamlRule}.enabled"`,
+      '                default_value:',
+      '                  numerator: 100',
+      '                  denominator: HUNDRED',
+      '              filter_enforced:',
+      '                # Audit-first staging; set numerator: 100 after 24-72h review',
+      `                runtime_key: "${yamlRule}.enforced"`,
+      '                default_value:',
+      '                  numerator: 0',
+      '                  denominator: HUNDRED',
     ].join('\n');
   } else {
     const auditLuaLines = buildEnvoyLuaLines(
@@ -4303,18 +4689,18 @@ function buildEnvoyRule(
     if (spec.envoyIstioKind === 'AuthorizationPolicy') {
       const toOpLines: string[] = [];
       if (context.hostname) {
-        toOpLines.push(`          hosts: ["${escapeEnvoyYamlString(context.hostname)}"]`);
+        toOpLines.push(`            hosts: ["${escapeEnvoyYamlString(context.hostname)}"]`);
       }
       if (context.http_method) {
-        toOpLines.push(`          methods: ["${escapeEnvoyYamlString(context.http_method)}"]`);
+        toOpLines.push(`            methods: ["${escapeEnvoyYamlString(context.http_method)}"]`);
       } else if (attackClass === 'cors_csrf_guard') {
-        toOpLines.push('          methods: ["POST", "PUT", "PATCH", "DELETE"]');
+        toOpLines.push('            methods: ["POST", "PUT", "PATCH", "DELETE"]');
       }
       if (context.route_path) {
-        toOpLines.push(`          paths: ["${escapeEnvoyYamlString(context.route_path)}*"]`);
+        toOpLines.push(`            paths: ["${escapeEnvoyYamlString(context.route_path)}*"]`);
       } else if (attackClass === 'sensitive_endpoint_exposure') {
         toOpLines.push(
-          '          paths: ["/.env*", "/.git*", "/actuator*", "/swagger*", "/api-docs*", "/debug*", "/metrics*", "/pprof*"]'
+          '            paths: ["/.env*", "/.git*", "/actuator*", "/swagger*", "/api-docs*", "/debug*", "/metrics*", "/pprof*"]'
         );
       }
 
@@ -4619,6 +5005,10 @@ function buildRecommendedFollowup(
 // Public Entry Point
 // ---------------------------------------------------------------------------
 
+export interface SuggestWafMitigationsOptions {
+  readonly reservedModSecurityRuleIds?: Set<number> | undefined;
+}
+
 /**
  * Generates deterministic, reviewable, audit-first temporary WAF mitigation rules across
  * 7 native WAF providers (Cloudflare, AWS WAFv2, ModSecurity/CRS, NGINX, Google Cloud Armor,
@@ -4628,7 +5018,11 @@ function buildRecommendedFollowup(
  * (`is_remediation: false`, `remediation_required: true`) and never fabricated when
  * `waf_applicable` is `false`.
  */
-export function suggestWafMitigations(finding: WafFindingInput): WafMitigationSuggestion {
+export function suggestWafMitigations(
+  finding: WafFindingInput,
+  options?: SuggestWafMitigationsOptions
+): WafMitigationSuggestion {
+  const reservedModSecIds = options?.reservedModSecurityRuleIds ?? new Set<number>();
   const severity = normalizeSeverity(finding.severity);
   const recommendedTtlDays = recommendedMitigationTtlDaysForSeverity(severity);
   const maxTtlDays = maxMitigationTtlDaysForSeverity(severity);
@@ -4717,7 +5111,8 @@ export function suggestWafMitigations(finding: WafFindingInput): WafMitigationSu
       fpRisk,
       fpNotes,
       coverageGaps,
-      recommendedTtlDays
+      recommendedTtlDays,
+      reservedModSecIds
     ),
     buildNginxRule(
       attackClass,
@@ -4904,14 +5299,18 @@ function isWafMitigationSuggestion(
   );
 }
 
-/** Single-pass percent + form-space URL decoder that never throws on malformed encodings. */
-function safeSingleUrlDecode(raw: string): string {
-  const withSpaces = raw.replaceAll('+', ' ');
-  return withSpaces.replace(/%([0-9A-Fa-f]{2})/g, (_match, hex: string) => {
+/** Single-pass percent-only URL decoder (preserves literal '+' in URI paths and JSON bodies). */
+function safePercentOnlyDecode(raw: string): string {
+  return raw.replace(/%([0-9A-Fa-f]{2})/g, (_match, hex: string) => {
     const code = Number.parseInt(hex, 16);
     if (!Number.isFinite(code)) return _match;
     return String.fromCharCode(code);
   });
+}
+
+/** Single-pass query/form URL decoder: converts '+' to space before '%XX' percent decoding. */
+function safeQueryUrlDecode(raw: string): string {
+  return safePercentOnlyDecode(raw.replaceAll('+', ' '));
 }
 
 function normalizeDotSegments(path: string): string {
@@ -4951,6 +5350,7 @@ interface ProviderCapabilities {
   readonly inspectsBody: boolean;
   readonly singleUrlDecodesQuery: boolean;
   readonly singleUrlDecodesPath: boolean;
+  readonly decodesBodyUrl: 'none' | 'percent' | 'query';
   readonly normalizesDotSegments: boolean;
 }
 
@@ -4962,8 +5362,9 @@ function getProviderCapabilities(
     case 'cloudflare':
       return {
         inspectsBody: true,
-        singleUrlDecodesQuery: true,
-        singleUrlDecodesPath: true,
+        singleUrlDecodesQuery: false,
+        singleUrlDecodesPath: false,
+        decodesBodyUrl: 'none',
         normalizesDotSegments: false,
       };
     case 'aws_waf':
@@ -4971,6 +5372,8 @@ function getProviderCapabilities(
         inspectsBody: true,
         singleUrlDecodesQuery: true,
         singleUrlDecodesPath: true,
+        decodesBodyUrl:
+          attackClass === 'xxe_xml_injection' || attackClass === 'graphql_abuse' ? 'none' : 'query',
         normalizesDotSegments: false,
       };
     case 'modsecurity':
@@ -4978,6 +5381,7 @@ function getProviderCapabilities(
         inspectsBody: true,
         singleUrlDecodesQuery: true,
         singleUrlDecodesPath: true,
+        decodesBodyUrl: 'query',
         normalizesDotSegments: attackClass === 'sensitive_endpoint_exposure',
       };
     case 'nginx':
@@ -4985,6 +5389,7 @@ function getProviderCapabilities(
         inspectsBody: false,
         singleUrlDecodesQuery: false,
         singleUrlDecodesPath: true,
+        decodesBodyUrl: 'none',
         normalizesDotSegments: true,
       };
     case 'cloud_armor': {
@@ -4998,6 +5403,7 @@ function getProviderCapabilities(
         inspectsBody: usesPreconfiguredWaf,
         singleUrlDecodesQuery: usesPreconfiguredWaf,
         singleUrlDecodesPath: usesPreconfiguredWaf,
+        decodesBodyUrl: usesPreconfiguredWaf ? 'query' : 'none',
         normalizesDotSegments: false,
       };
     }
@@ -5006,6 +5412,7 @@ function getProviderCapabilities(
         inspectsBody: false,
         singleUrlDecodesQuery: true,
         singleUrlDecodesPath: false,
+        decodesBodyUrl: 'none',
         normalizesDotSegments: false,
       };
     case 'envoy':
@@ -5020,6 +5427,7 @@ function getProviderCapabilities(
           attackClass === 'deserialization_prototype_pollution',
         singleUrlDecodesQuery: true,
         singleUrlDecodesPath: true,
+        decodesBodyUrl: 'percent',
         normalizesDotSegments: false,
       };
   }
@@ -5047,7 +5455,7 @@ function matchesSimulatedRequest(
     };
   }
 
-  const effectivePathRaw = caps.singleUrlDecodesPath ? safeSingleUrlDecode(req.path) : req.path;
+  const effectivePathRaw = caps.singleUrlDecodesPath ? safePercentOnlyDecode(req.path) : req.path;
   const effectivePath = caps.normalizesDotSegments
     ? normalizeDotSegments(effectivePathRaw)
     : effectivePathRaw;
@@ -5064,9 +5472,18 @@ function matchesSimulatedRequest(
   }
 
   const queryForMatch = (
-    caps.singleUrlDecodesQuery ? safeSingleUrlDecode(req.query) : req.query
+    caps.singleUrlDecodesQuery ? safeQueryUrlDecode(req.query) : req.query
   ).toLowerCase();
-  const bodyForMatch = caps.inspectsBody ? safeSingleUrlDecode(req.body).toLowerCase() : '';
+  const reqContentTypeLower = getHeaderLower(req.headers, 'content-type').toLowerCase();
+  const bodyForMatch = !caps.inspectsBody
+    ? ''
+    : caps.decodesBodyUrl === 'query' ||
+        (caps.decodesBodyUrl === 'percent' &&
+          reqContentTypeLower.includes('application/x-www-form-urlencoded'))
+      ? safeQueryUrlDecode(req.body).toLowerCase()
+      : caps.decodesBodyUrl === 'percent'
+        ? safePercentOnlyDecode(req.body).toLowerCase()
+        : req.body.toLowerCase();
   const combinedQueryAndBody = `${queryForMatch}\n${bodyForMatch}`;
   const fullUri = `${pathLower}${queryForMatch ? `?${queryForMatch}` : ''}`;
 
@@ -5079,8 +5496,10 @@ function matchesSimulatedRequest(
     case 'sql_injection': {
       const sqliRe =
         provider === 'nginx'
-          ? /(?:union(?:\+|%20|\s)+select|pg_sleep|sleep\(|waitfor(?:\+|%20|\s)+delay|or(?:\+|%20|\s)+1=1)/i
-          : /(?:union\s+all\s+select|union\s+select|select\s+.{1,40}\s+from|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor\s+delay|or\s+1=1|'\s*or\s*'1'='1)/i;
+          ? /(?:union(?:\+|%20)+select|pg_sleep|sleep\(|waitfor(?:\+|%20)+delay|or(?:\+|%20)+1=1)/i
+          : provider === 'cloudflare'
+            ? /(?:union(?:\s|\+|%20)+all(?:\s|\+|%20)+select|union(?:\s|\+|%20)+select|select(?:\s|\+|%20)+.{1,40}(?:\s|\+|%20)+from|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor(?:\s|\+|%20)+delay|or(?:\s|\+|%20)+1=1|'\s*or\s*'1'='1)/i
+            : /(?:union\s+all\s+select|union\s+select|select\s+.{1,40}\s+from|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor\s+delay|or\s+1=1|'\s*or\s*'1'='1)/i;
       const paramGateOk =
         paramName === null ||
         provider === 'aws_waf' ||
@@ -5108,8 +5527,8 @@ function matchesSimulatedRequest(
 
     case 'cross_site_scripting': {
       const xssRe =
-        provider === 'nginx'
-          ? /(?:<\s*script\b|%3cscript|javascript\s*:|on(?:error|load|mouseover|focus|click)\s*=|<\s*iframe\b|<\s*svg\b)/i
+        provider === 'nginx' || provider === 'cloudflare'
+          ? /(?:<\s*script\b|%3c\s*script\b|javascript\s*:|on(?:error|load|mouseover|focus|click)\s*=|<\s*iframe\b|<\s*svg\b)/i
           : /(?:<\s*script\b|javascript\s*:|on(?:error|load|mouseover|focus|click)\s*=|<\s*iframe\b|<\s*svg\b)/i;
       const paramGateOk =
         paramName === null ||
@@ -5178,8 +5597,14 @@ function matchesSimulatedRequest(
 
     case 'command_injection_rce': {
       const rceRe =
-        /(?:\$\{jndi:(?:ldap|ldaps|rmi|dns|iiop|http):|class\.module\.classloader|\$\(|;[\s+]*(?:cat|id|whoami|uname|curl|wget|sh|bash|nc|python|perl)\b|\|[\s+]*(?:sh|bash|id|whoami|cat)\b|\{\{.*\}\})/i;
-      const uaLower = getHeaderLower(req.headers, 'user-agent').toLowerCase();
+        /(?:\$\{jndi:(?:ldap|ldaps|rmi|dns|iiop|http):|class\.module\.classloader|\$\(|;[\s+]*(?:cat|id|whoami|uname|curl|wget|sh|bash|nc|python|perl)\b|\|[\s+]*(?:sh|bash|id|whoami|cat)\b|\{\{[^\r\n]{0,200}\}\})/i;
+      const inspectsUa =
+        provider === 'cloudflare' ||
+        provider === 'cloud_armor' ||
+        provider === 'fastly' ||
+        provider === 'envoy' ||
+        provider === 'modsecurity';
+      const uaLower = inspectsUa ? getHeaderLower(req.headers, 'user-agent').toLowerCase() : '';
       if (rceRe.test(fullUri) || rceRe.test(bodyForMatch) || uaLower.includes('${jndi:')) {
         return {
           matched: true,
@@ -5198,14 +5623,41 @@ function matchesSimulatedRequest(
     case 'xxe_xml_injection': {
       const xxeRe = /<!(?:doctype|entity)\b/i;
       const ctLower = getHeaderLower(req.headers, 'content-type').toLowerCase();
-      if (
-        (provider === 'nginx' || provider === 'fastly') &&
-        (ctLower.includes('application/xml') || ctLower.includes('text/xml'))
-      ) {
-        return {
-          matched: true,
-          reason: `${provider} matched XML Content-Type header guard (cannot inspect XML body entities).`,
-        };
+      if (provider === 'nginx') {
+        return ctLower.includes('application/xml') || ctLower.includes('text/xml')
+          ? {
+              matched: true,
+              reason:
+                'nginx matched XML Content-Type header guard (cannot inspect XML body entities).',
+            }
+          : {
+              matched: false,
+              reason: 'nginx XML Content-Type header guard did not match request.',
+            };
+      }
+      if (provider === 'fastly') {
+        if (ctLower.includes('application/xml') || ctLower.includes('text/xml')) {
+          return {
+            matched: true,
+            reason:
+              'fastly matched XML Content-Type header guard (cannot inspect XML body entities).',
+          };
+        }
+        return xxeRe.test(queryForMatch)
+          ? { matched: true, reason: 'Matched XXE DOCTYPE/ENTITY marker in query on fastly.' }
+          : {
+              matched: false,
+              reason:
+                'fastly rule does not inspect XML request bodies and no query marker matched.',
+            };
+      }
+      if (provider === 'aws_waf' || provider === 'cloudflare' || provider === 'modsecurity') {
+        return xxeRe.test(bodyForMatch)
+          ? { matched: true, reason: `Matched XXE DOCTYPE/ENTITY marker in body on ${provider}.` }
+          : {
+              matched: false,
+              reason: `${provider} XXE rule inspects request body only; no body DOCTYPE/ENTITY marker matched.`,
+            };
       }
       if (xxeRe.test(bodyForMatch) || xxeRe.test(queryForMatch)) {
         return { matched: true, reason: `Matched XXE DOCTYPE/ENTITY marker on ${provider}.` };
@@ -5267,16 +5719,15 @@ function matchesSimulatedRequest(
     case 'open_redirect': {
       const targetParam = (context.parameter_name ?? 'redirect').toLowerCase();
       const escapedParam = escapeRegexLiteral(targetParam);
-      const redirRe =
-        provider === 'nginx'
-          ? new RegExp(
-              `(?:^|&)(?:${escapedParam}|redirect|next|return_to|url|callback)=(?:https?:|https?%3a|\\/\\/|%2f%2f)`,
-              'i'
-            )
-          : new RegExp(
-              `(?:^|&)(?:${escapedParam}|redirect|next|return_to|url|callback)=(?:https?:\\/\\/|https?:|\\/\\/|\\\\\\\\)`,
-              'i'
-            );
+      const redirRe = !caps.singleUrlDecodesQuery
+        ? new RegExp(
+            `(?:^|&)(?:${escapedParam}|redirect|next|return_to|url|callback)=(?:https?:|https?%3a|\\/\\/|%2f%2f|\\\\\\\\)`,
+            'i'
+          )
+        : new RegExp(
+            `(?:^|&)(?:${escapedParam}|redirect|next|return_to|url|callback)=(?:https?:\\/\\/|https?:|\\/\\/|\\\\\\\\)`,
+            'i'
+          );
       if (redirRe.test(queryForMatch)) {
         return {
           matched: true,
@@ -5345,6 +5796,7 @@ function matchesSimulatedRequest(
       const hasCrlf = /%0d|%0a|\r|\n/i.test(rawUri);
       const hasClTeConflict =
         provider !== 'nginx' &&
+        provider !== 'modsecurity' &&
         hasHeader(req.headers, 'transfer-encoding') &&
         hasHeader(req.headers, 'content-length');
       if (hasCrlf || hasClTeConflict) {
@@ -5399,9 +5851,10 @@ function matchesSimulatedRequest(
         return { matched: false, reason: `Content-Type did not match CVE guard.` };
       }
       const rawUri = `${req.path.toLowerCase()}${req.query ? `?${req.query.toLowerCase()}` : ''}`;
+      const checksMiddlewareHeader = provider !== 'nginx' && provider !== 'aws_waf';
       if (
         /(?:%ad|\.\.\/|%2e%2e)/i.test(rawUri) ||
-        (provider !== 'nginx' && hasHeader(req.headers, 'x-middleware-subrequest'))
+        (checksMiddlewareHeader && hasHeader(req.headers, 'x-middleware-subrequest'))
       ) {
         return {
           matched: true,
@@ -7131,9 +7584,48 @@ const PRIORITY_SORT_ORDER: Readonly<Record<string, number>> = Object.freeze({
 });
 
 /**
+ * Computes a canonical signature discriminator for consolidation grouping so findings
+ * with incompatible required headers, content types, or CVE-specific selectors are
+ * partitioned into separate groups instead of silently dropping selectors on regeneration.
+ */
+function computeConsolidationSignatureDiscriminator(
+  attackClass: WafAttackClass,
+  context: WafExtractedContext
+): string | null {
+  const knownCve = context.cve_id ? KNOWN_HTTP_CVES[context.cve_id] : undefined;
+  const parts: string[] = [];
+
+  let effectiveHeader: string | null = context.header_name;
+  if (effectiveHeader === null && attackClass === 'cve_http_virtual_patch') {
+    effectiveHeader = knownCve?.header ?? null;
+  } else if (effectiveHeader === null && attackClass === 'auth_bypass_missing_auth') {
+    effectiveHeader = 'x-original-url';
+  }
+
+  if (
+    effectiveHeader !== null &&
+    (attackClass === 'cve_http_virtual_patch' ||
+      attackClass === 'auth_bypass_missing_auth' ||
+      context.header_name !== null)
+  ) {
+    parts.push(`hdr=${effectiveHeader.toLowerCase()}`);
+  }
+
+  if (context.content_type !== null) {
+    parts.push(`ct=${context.content_type.toLowerCase()}`);
+  }
+
+  if (attackClass === 'cve_http_virtual_patch' && context.cve_id !== null) {
+    parts.push(`cve=${context.cve_id.toUpperCase()}`);
+  }
+
+  return parts.length > 0 ? parts.join(';') : null;
+}
+
+/**
  * Consolidates an array of findings into deduplicated temporary WAF rule groups sharing
- * `(attack_class, route_prefix_2_segments, hostname)`, computing exact rule & AWS WCU
- * savings alongside a unified Paired Root-Cause Remediation Sprint Plan.
+ * `(attack_class, route_prefix_2_segments, hostname, signature_discriminator)`, computing
+ * exact rule & AWS WCU savings alongside a unified Paired Root-Cause Remediation Sprint Plan.
  *
  * Non-applicable findings are cleanly separated with honest explanations and zero fake rules.
  */
@@ -7152,6 +7644,7 @@ export function consolidateWafSuggestions(
       readonly attackClass: WafAttackClass;
       readonly routePrefix2: string;
       readonly hostname: string | null;
+      readonly signatureDiscriminator: string | null;
       readonly entries: EvaluatedEntry[];
     }
   >();
@@ -7183,7 +7676,13 @@ export function consolidateWafSuggestions(
     const attackClass = suggestion.attack_class;
     const routePrefix2 = extractRoutePrefix2Segments(suggestion.extracted_context.route_path);
     const hostname = suggestion.extracted_context.hostname;
-    const groupKey = `${attackClass}|${routePrefix2}|${hostname ?? '*'}`;
+    const signatureDiscriminator = computeConsolidationSignatureDiscriminator(
+      attackClass,
+      suggestion.extracted_context
+    );
+    const groupKey = signatureDiscriminator
+      ? `${attackClass}|${routePrefix2}|${hostname ?? '*'}|${signatureDiscriminator}`
+      : `${attackClass}|${routePrefix2}|${hostname ?? '*'}`;
 
     const existing = applicableByGroup.get(groupKey);
     if (existing) {
@@ -7193,6 +7692,7 @@ export function consolidateWafSuggestions(
         attackClass,
         routePrefix2,
         hostname,
+        signatureDiscriminator,
         entries: [{ findingId, finding, suggestion }],
       });
     }
@@ -7200,8 +7700,14 @@ export function consolidateWafSuggestions(
 
   const consolidatedGroups: ConsolidatedWafGroup[] = [];
   const sprintItems: RemediationSprintItem[] = [];
+  const reservedModSecIds = new Set<number>();
 
-  for (const [groupKey, bucket] of applicableByGroup.entries()) {
+  // Deterministic sorted iteration ensures collision-resolved ModSecurity IDs are order-independent.
+  const sortedGroupEntries = [...applicableByGroup.entries()].sort(([a], [b]) =>
+    a.localeCompare(b)
+  );
+
+  for (const [groupKey, bucket] of sortedGroupEntries) {
     const entries = bucket.entries;
     const findingIds = entries.map((e) => e.findingId);
     const highestSeverity = entries.reduce<Severity>(
@@ -7223,7 +7729,14 @@ export function consolidateWafSuggestions(
       entries.map((e) => e.suggestion.extracted_context.parameter_name)
     );
     const sharedHeader = sharedExactValue(
-      entries.map((e) => e.suggestion.extracted_context.header_name)
+      entries.map((e) => {
+        const ctx = e.suggestion.extracted_context;
+        if (ctx.header_name !== null) return ctx.header_name;
+        if (bucket.attackClass === 'cve_http_virtual_patch' && ctx.cve_id) {
+          return KNOWN_HTTP_CVES[ctx.cve_id]?.header ?? null;
+        }
+        return null;
+      })
     );
     const sharedContentType = sharedExactValue(
       entries.map((e) => e.suggestion.extracted_context.content_type)
@@ -7322,7 +7835,8 @@ export function consolidateWafSuggestions(
         fpRisk,
         fpNotes,
         coverageGaps,
-        recommendedTtlDays
+        recommendedTtlDays,
+        reservedModSecIds
       ),
       buildNginxRule(
         attackClass,
@@ -7434,10 +7948,13 @@ export function consolidateWafSuggestions(
     const hostSlug = bucket.hostname
       ? `-${bucket.hostname.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`
       : '';
+    const sigSlug = bucket.signatureDiscriminator
+      ? `-${bucket.signatureDiscriminator.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`
+      : '';
 
     sprintItems.push({
       workstream_id: sanitizeAsciiSingleLine(
-        `ws-waf-${meta.shortSlug}-${routeSlug}${hostSlug}`,
+        `ws-waf-${meta.shortSlug}-${routeSlug}${hostSlug}${sigSlug}`,
         120
       ),
       title: unifiedFollowup.title,

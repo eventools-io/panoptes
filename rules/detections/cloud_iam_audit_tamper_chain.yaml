@@ -1,6 +1,6 @@
 key: 'cloud_iam_audit_tamper_chain'
 title: 'Cloud IAM escalation followed by audit or defense tamper'
-description: 'One identity executed a successful IAM policy or role change followed by cloud security configuration, MFA bypass, or database catalog defense tampering within 30 minutes.'
+description: 'One identity executed a successful IAM policy or role change followed by an explicit audit logging, guardrail, MFA bypass, or database catalog defense tamper event within 30 minutes.'
 severity: 'critical'
 events:
   {
@@ -14,6 +14,32 @@ events:
         'catalog_definer_unpinned',
       ],
     'where': [{ 'field': 'outcome', 'equals': 'success' }],
+    'action_where':
+      {
+        'cloud_config_changed':
+          [
+            {
+              'field': 'target_kind',
+              'in':
+                [
+                  'audit_log',
+                  'audit_trail',
+                  'cloudtrail',
+                  'aws::cloudtrail::trail',
+                  'logging_sink',
+                  'security_control',
+                  'guardrail',
+                  'guardduty',
+                  'security_hub',
+                  'mfa_policy',
+                  'rls_policy',
+                  'waf_policy',
+                  'branch_protection',
+                ],
+            },
+            { 'field': 'target_id', 'exists': true },
+          ],
+      },
   }
 match:
   {
@@ -65,7 +91,28 @@ tests:
             'action': 'cloud_config_changed',
             'outcome': 'success',
             'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
-            'target': { 'kind': 'cloud_account', 'id': 'acme-cloud-audit-trail' },
+            'target': { 'kind': 'audit_log', 'id': 'acme-cloud-audit-trail' },
+          },
+        ],
+    },
+    {
+      'name': 'IAM escalation followed by MFA bypass',
+      'expect': 'fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'role_change',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
+            'target': { 'kind': 'iam_role', 'id': 'northwind-org-admin' },
+          },
+          {
+            'at': '5m',
+            'action': 'idp_mfa_bypassed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
+            'target': { 'kind': 'account', 'id': 'acme-cloud-admin' },
           },
         ],
     },
@@ -86,7 +133,35 @@ tests:
             'action': 'cloud_config_changed',
             'outcome': 'success',
             'actor': { 'kind': 'user', 'id': 'acme-cloud-admin' },
-            'target': { 'kind': 'cloud_account', 'id': 'acme-cloud-audit-trail' },
+            'target': { 'kind': 'audit_log', 'id': 'acme-cloud-audit-trail' },
+          },
+        ],
+    },
+    {
+      'name': 'Routine cloud writes after IAM update',
+      'expect': 'no_fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'iam_policy_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-ops' },
+            'target': { 'kind': 'iam_role', 'id': 'northwind-deploy-role' },
+          },
+          {
+            'at': '3m',
+            'action': 'cloud_config_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-ops' },
+            'target': { 'kind': 'ec2_instance', 'id': 'CreateTags:i-0123456789' },
+          },
+          {
+            'at': '5m',
+            'action': 'cloud_config_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-ops' },
+            'target': { 'kind': 'vm_instance', 'id': 'StartInstances:i-0123456789' },
           },
         ],
     },

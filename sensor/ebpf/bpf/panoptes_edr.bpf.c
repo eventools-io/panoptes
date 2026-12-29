@@ -326,9 +326,41 @@ static __always_inline int is_proc_sensitive_path(const char *p) {
     return 0;
 }
 
-/* Classify sensitive openat paths in-kernel to suppress noisy library/cache opens. */
+/* Verifier-safe bounded scan for "/../" or trailing "/.." traversal segments. */
+static __always_inline int contains_dotdot(const char *p) {
+    for (__u32 i = 0; i < 160; i++) {
+        char c = p[i];
+        if (c == '\0') {
+            return 0;
+        }
+        if (c == '/' && p[i + 1] == '.' && p[i + 2] == '.' &&
+            (p[i + 3] == '/' || p[i + 3] == '\0')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Classify sensitive openat paths in-kernel to suppress noisy library/cache opens.
+ * Relative paths (path[0] != '/') and paths containing ".." traversal segments
+ * cannot be canonicalized safely inside a tracepoint without dirfd/cwd lookup,
+ * so they are tagged with PANOPTES_WATCH_RELATIVE_PATH and retained for userspace
+ * path resolution instead of being discarded as non-sensitive. */
 static __always_inline __u32 classify_sensitive_path(const char *p) {
     __u32 mask = PANOPTES_WATCH_NONE;
+
+    if (p[0] != '\0' && p[0] != '/') {
+        mask |= PANOPTES_WATCH_RELATIVE_PATH;
+    }
+    if (contains_ssh_dir(p)) {
+        mask |= PANOPTES_WATCH_SSH;
+    }
+    if (p[0] != '/') {
+        return mask;
+    }
+    if (contains_dotdot(p)) {
+        mask |= PANOPTES_WATCH_RELATIVE_PATH;
+    }
 
     if (has_prefix(p, "/etc/shadow", 11) || has_prefix(p, "/etc/gshadow", 12)) {
         mask |= PANOPTES_WATCH_SHADOW;
@@ -355,9 +387,6 @@ static __always_inline __u32 classify_sensitive_path(const char *p) {
     }
     if (is_proc_sensitive_path(p)) {
         mask |= PANOPTES_WATCH_PROC_MEM;
-    }
-    if (contains_ssh_dir(p)) {
-        mask |= PANOPTES_WATCH_SSH;
     }
 
     return mask;

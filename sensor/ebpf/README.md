@@ -51,9 +51,9 @@ Panoptes API: POST /v1/edr/heartbeat & POST /v1/edr/ingest
 
 When you already run Cilium Tetragon, Falco, or Linux `auditd`, or when running on kernels without BTF, run `agent.ts` with **zero added Linux capabilities** as non-root UID `1000`:
 
-- `PANOPTES_EDR_MODE=tetragon`: consumes Cilium Tetragon JSON exports (`process_exec`, `process_kprobe`, `process_connect`, `process_tracepoint`) via stdin, FIFO/file, or `unix:///path/to/socket`.
-- `PANOPTES_EDR_MODE=falco`: consumes Falco JSON event streams (`--json` / file output / Unix socket).
-- `PANOPTES_EDR_MODE=auditd`: consumes Linux `auditd` `type=SYSCALL` / `EXECVE` / `PATH` / `PROCTITLE` lines or JSON records.
+- `PANOPTES_EDR_MODE=tetragon`: consumes Cilium Tetragon JSON exports (`process_exec`, `process_kprobe`, `process_connect`, `process_tracepoint`) via stdin (`-`), continuously tailed file (supporting appends, truncation, and inode rotation), FIFO, or `unix:///path/to/socket`.
+- `PANOPTES_EDR_MODE=falco`: consumes Falco JSON event streams (`--json` / continuously tailed file output / Unix socket).
+- `PANOPTES_EDR_MODE=auditd`: consumes Linux `auditd` `type=SYSCALL` / `EXECVE` / `PATH` / `CWD` / `PROCTITLE` / `SOCKADDR` / `EOE` lines or JSON records with architecture-aware syscall mapping (`x86_64` and `aarch64`/`arm64`) and bounded `(node, serial)` multi-record assembly.
 - `PANOPTES_EDR_MODE=proc`: polls read-only `/proc/<pid>` snapshots as a portable fallback when kernel tracing is unavailable.
 - `PANOPTES_EDR_MODE=auto`: auto-detects native eBPF, Tetragon, Falco, and auditd lines.
 
@@ -102,7 +102,7 @@ PANOPTES_EDR_MODE=tetragon PANOPTES_EDR_INPUT=/var/run/cilium/tetragon.json \
 
 ## Running on Kubernetes (Opt-in Helm DaemonSet)
 
-The Helm chart disables the EDR DaemonSet by default (`edr.enabled: false`). Enable it explicitly with a pre-created Kubernetes Secret holding the collector token:
+The Helm chart disables the EDR DaemonSet by default (`edr.enabled: false`). Enable it explicitly with a pre-created Kubernetes Secret holding the collector token and an HTTPS endpoint (`edr.endpoint=https://...`) so the bearer token is encrypted in transit:
 
 ```bash
 kubectl create secret generic panoptes-edr-token \
@@ -113,10 +113,22 @@ helm upgrade --install panoptes ./charts/panoptes \
   --namespace panoptes \
   --set database.existingSecret=panoptes-db \
   --set edr.enabled=true \
+  --set edr.endpoint=https://panoptes.example.com \
   --set edr.tokenExistingSecret=panoptes-edr-token
 ```
 
-For Tetragon or Falco sidecar/stream mode with strictly non-root UID `1000` and zero added Linux capabilities:
+If pod-to-pod traffic to the in-cluster Panoptes Service is already protected by an mTLS service mesh (for example Cilium, Istio, or Linkerd) or an isolated cluster network, explicitly opt into plaintext HTTP with `--set edr.allowInsecureHttp=true`:
+
+```bash
+helm upgrade --install panoptes ./charts/panoptes \
+  --namespace panoptes \
+  --set database.existingSecret=panoptes-db \
+  --set edr.enabled=true \
+  --set edr.allowInsecureHttp=true \
+  --set edr.tokenExistingSecret=panoptes-edr-token
+```
+
+For Tetragon or Falco sidecar/stream mode with strictly non-root UID `1000` and zero added Linux capabilities (setting `edr.inputPath` automatically mounts that host file or Unix socket path read-only):
 
 ```bash
 helm upgrade --install panoptes ./charts/panoptes \
@@ -124,6 +136,8 @@ helm upgrade --install panoptes ./charts/panoptes \
   --set database.existingSecret=panoptes-db \
   --set edr.enabled=true \
   --set edr.mode=tetragon \
+  --set edr.inputPath=/var/run/cilium/tetragon.json \
+  --set edr.endpoint=https://panoptes.example.com \
   --set edr.tokenExistingSecret=panoptes-edr-token
 ```
 
@@ -131,4 +145,5 @@ helm upgrade --install panoptes ./charts/panoptes \
 
 - **Read-only defensive posture**: zero packet drops, zero process kills, zero kernel memory writes, zero offensive payloads.
 - **Secret hygiene**: bearer tokens are loaded exclusively from `0400`/`0440` secret files (`PANOPTES_EDR_TOKEN_FILE`), forbidden on CLI flags, and scrubbed from all error and diagnostic output.
-- **SSRF guard**: remote endpoints require `https://` resolving to public IPs; plaintext `http://` is restricted to loopback or explicit cluster-internal opt-in (`PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT=true` + `PANOPTES_EDR_ALLOWED_HOSTS`). Cloud metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `::ffff:169.254.169.254`, `::ffff:100.100.100.200`) and HTTP `3xx` redirects are unconditionally blocked, and every delivery re-validates DNS and pins the connect socket to the validated IP to prevent DNS-rebinding TOCTOU.
+- **Transport security & SSRF guard**: non-loopback endpoints require `https://` by default so collector bearer tokens are never sent in plaintext. Private-IP SSRF opt-in (`PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT=true`) is strictly separated from plaintext HTTP opt-in (`PANOPTES_EDR_ALLOW_INSECURE_HTTP=true`): private `https://` endpoints need only `PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT=true`, while non-loopback plaintext `http://` (for example on the internal Docker Compose bridge or inside an mTLS service mesh) requires BOTH `PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT=true` and `PANOPTES_EDR_ALLOW_INSECURE_HTTP=true` (plaintext `http://` to public IPs is always rejected). Cloud metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `::ffff:169.254.169.254`, `::ffff:100.100.100.200`) and HTTP `3xx` redirects are unconditionally blocked, and every delivery re-validates DNS and pins the connect socket to the validated IP to prevent DNS-rebinding TOCTOU.
+- **Backpressure & drop observability**: `panoptes-ebpf-loader` periodically sums the per-CPU `PANOPTES_STAT_RINGBUF_DROPPED` BPF counter and reports it to `agent.ts`, which merges kernel ring-buffer drops, userspace queue-full drops, and oversized single-event drops into heartbeat `events_dropped` and `status=degraded`. Batching enforces the exact serialized JSON request payload size (including envelope) against `PANOPTES_EDR_MAX_BATCH_BYTES` and bounds batch size via `PANOPTES_EDR_MAX_BATCH_EVENTS` (`1..500`, default `200`).

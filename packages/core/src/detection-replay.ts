@@ -193,8 +193,8 @@ export interface DetectionReplayReport {
   readonly false_negatives: number;
   readonly true_negatives: number;
   readonly false_positives: number;
-  readonly true_positive_rate: number;
-  readonly false_positive_rate: number;
+  readonly true_positive_rate: number | null;
+  readonly false_positive_rate: number | null;
   readonly siem_rules_evaluated: number;
   readonly edr_rules_evaluated: number;
   readonly mitre_techniques_covered: readonly string[];
@@ -2148,9 +2148,9 @@ export function runDetectionReplay(options: DetectionReplayOptions = {}): Detect
   }
 
   const truePositiveRate =
-    attackScenarios > 0 ? Math.round((truePositives / attackScenarios) * 10_000) / 10_000 : 1;
+    attackScenarios > 0 ? Math.round((truePositives / attackScenarios) * 10_000) / 10_000 : null;
   const falsePositiveRate =
-    benignScenarios > 0 ? Math.round((falsePositives / benignScenarios) * 10_000) / 10_000 : 0;
+    benignScenarios > 0 ? Math.round((falsePositives / benignScenarios) * 10_000) / 10_000 : null;
 
   const overallVerdict: DetectionReplayVerdict =
     failedCount > 0 ? 'fail' : warnedCount > 0 ? 'warn' : 'pass';
@@ -2184,7 +2184,8 @@ function escapeCell(raw: string): string {
   return raw.replaceAll('|', '\\|').replaceAll('\n', ' ');
 }
 
-function formatPct(ratio: number): string {
+function formatPct(ratio: number | null): string {
+  if (ratio === null) return 'N/A';
   return `${(ratio * 100).toFixed(1)}%`;
 }
 

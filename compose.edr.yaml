@@ -30,8 +30,12 @@ services:
       api:
         condition: service_healthy
     environment:
+      # Plaintext HTTP is explicitly opted in ONLY for the internal Docker Compose bridge network
+      # (http://api:58080). For any external or remote API endpoint, use https:// and set
+      # PANOPTES_EDR_ALLOW_INSECURE_HTTP=false so the collector bearer token is encrypted in transit.
       PANOPTES_EDR_ENDPOINT: ${PANOPTES_EDR_ENDPOINT:-http://api:58080}
       PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT: ${PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT:-true}
+      PANOPTES_EDR_ALLOW_INSECURE_HTTP: ${PANOPTES_EDR_ALLOW_INSECURE_HTTP:-true}
       PANOPTES_EDR_ALLOWED_HOSTS: ${PANOPTES_EDR_ALLOWED_HOSTS:-api}
       PANOPTES_EDR_TOKEN_FILE: /run/secrets/edr_token
       PANOPTES_EDR_MODE: ${PANOPTES_EDR_MODE:-ebpf}
@@ -41,7 +45,7 @@ services:
       PANOPTES_EDR_HEARTBEAT_INTERVAL_MS: ${PANOPTES_EDR_HEARTBEAT_INTERVAL_MS:-30000}
       PANOPTES_EDR_QUEUE_CAPACITY: ${PANOPTES_EDR_QUEUE_CAPACITY:-4096}
       PANOPTES_EDR_DEDUP_WINDOW_MS: ${PANOPTES_EDR_DEDUP_WINDOW_MS:-2000}
-      PANOPTES_EDR_MAX_BATCH_EVENTS: ${PANOPTES_EDR_MAX_BATCH_EVENTS:-2000}
+      PANOPTES_EDR_MAX_BATCH_EVENTS: ${PANOPTES_EDR_MAX_BATCH_EVENTS:-200}
       PANOPTES_EDR_GZIP: ${PANOPTES_EDR_GZIP:-true}
       PANOPTES_EDR_HEALTHCHECK_FILE: /tmp/panoptes-edr-ready
     secrets:

@@ -475,7 +475,7 @@ begin
     pg_catalog.hashtextextended('telemetry_partitions', 1)
   );
 
-  foreach v_parent in array array['siem_events', 'edr_events'] loop
+  foreach v_parent in array array['edr_events', 'siem_events'] loop
     v_default := v_parent || '_default';
     for v_offset in 0..p_days_ahead loop
       v_day := p_start_date + v_offset;
@@ -489,6 +489,19 @@ begin
         v_from := (v_day::timestamp at time zone 'UTC');
         v_to := ((v_day + 1)::timestamp at time zone 'UTC');
 
+        -- Acquire locks strictly in parent -> child order (consistent with
+        -- concurrent INSERTs into public.<parent>) before inspecting or
+        -- relocating rows out of *_default, avoiding lock-order deadlocks
+        -- and TOCTOU inserts into *_default before partition attachment.
+        execute pg_catalog.format(
+          'lock table public.%I in access exclusive mode',
+          v_parent
+        );
+        execute pg_catalog.format(
+          'lock table public.%I in access exclusive mode',
+          v_default
+        );
+
         -- If telemetry for this day arrived before the daily partition was created,
         -- relocate matching rows out of *_default atomically so PostgreSQL accepts
         -- the tighter default partition constraint without losing rows or IDs.
@@ -500,10 +513,6 @@ begin
         using v_from, v_to;
 
         if v_has_default_rows then
-          execute pg_catalog.format(
-            'lock table public.%I in access exclusive mode',
-            v_default
-          );
           v_stage := '_telemetry_relocate_' || v_parent;
           execute pg_catalog.format('drop table if exists pg_temp.%I', v_stage);
           execute pg_catalog.format(
@@ -588,7 +597,7 @@ begin
   );
 
   for v_rec in
-    select child.relname as part_name
+    select parent.relname as parent_name, child.relname as part_name
     from pg_catalog.pg_inherits inh
     join pg_catalog.pg_class child
       on child.oid = inh.inhrelid
@@ -608,7 +617,7 @@ begin
         (parent.relname = 'siem_events' and child.relname ~ '^siem_events_[0-9]{8}$')
         or (parent.relname = 'edr_events' and child.relname ~ '^edr_events_[0-9]{8}$')
       )
-    order by child.relname
+    order by parent.relname, child.relname
   loop
     v_suffix := pg_catalog.right(v_rec.part_name, 8);
     begin
@@ -620,6 +629,12 @@ begin
       continue;
     end if;
     if v_part_date < v_effective_cutoff then
+      -- Lock parent partitioned table before dropping child partition so lock
+      -- order remains strictly parent -> child consistent with concurrent DML.
+      execute pg_catalog.format(
+        'lock table public.%I in access exclusive mode',
+        v_rec.parent_name
+      );
       execute pg_catalog.format('drop table public.%I', v_rec.part_name);
       v_dropped := v_dropped + 1;
     end if;

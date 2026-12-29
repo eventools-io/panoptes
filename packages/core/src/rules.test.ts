@@ -194,4 +194,105 @@ describe('rule document DSL and anomaly match kind', () => {
       expect(ruleListNames(seq.document)).toEqual(['service_accounts']);
     }
   });
+
+  it('validates events.action_where, per-step sequence conditions, and threshold.distinct fallbacks', () => {
+    const withActionWhere = validateRuleDocument({
+      ...baseRule,
+      events: {
+        actions: ['cloud_config_changed', 'catalog_rls_disabled'],
+        where: [{ field: 'outcome', equals: 'success' }],
+        action_where: {
+          cloud_config_changed: [
+            { field: 'target_kind', in: ['audit_log', 'cloudtrail'] },
+            { field: 'target_id', not_in_list: 'allowed_trails' },
+          ],
+        },
+      },
+      match: { threshold: { window: '30m', group_by: ['identity'], count: 2 } },
+    });
+    expect(withActionWhere.ok).toBe(true);
+    if (withActionWhere.ok) {
+      expect(ruleListNames(withActionWhere.document)).toEqual(['allowed_trails']);
+    }
+
+    // action_where referencing an unselected action must fail
+    const badActionWhere = validateRuleDocument({
+      ...baseRule,
+      events: {
+        actions: ['catalog_rls_disabled'],
+        action_where: {
+          cloud_config_changed: [{ field: 'target_kind', equals: 'audit_log' }],
+        },
+      },
+      match: { single: {} },
+    });
+    expect(badActionWhere.ok).toBe(false);
+
+    // Per-step sequence conditions and list references
+    const stepFiltered = validateRuleDocument({
+      key: 'step_filtered_sequence',
+      title: 'Step filtered sequence',
+      description: 'Validates per-step where and unless conditions.',
+      severity: 'high',
+      events: { actions: ['rate_limit_counted', 'bulk_read'] },
+      match: {
+        sequence: {
+          by: 'network',
+          window: '15m',
+          steps: [
+            { name: 'edge_block', actions: ['rate_limit_counted'] },
+            {
+              name: 'origin_success',
+              actions: ['bulk_read'],
+              count: 2,
+              where: [{ field: 'outcome', equals: 'success' }],
+              unless: [{ field: 'identity', in_list: 'allowed_crawlers' }],
+            },
+          ],
+        },
+      },
+      alert: { subject: ['network'], title: 'Step filtered ({count} records)' },
+    });
+    expect(stepFiltered.ok).toBe(true);
+    if (stepFiltered.ok) {
+      expect(ruleListNames(stepFiltered.document)).toEqual(['allowed_crawlers']);
+    }
+
+    // threshold.distinct fallback accepts single-value fields and rejects set fields
+    const distinctFallback = validateRuleDocument({
+      key: 'distinct_fallback_rule',
+      title: 'Distinct fallback rule',
+      description: 'Validates fallback fields on distinct thresholds.',
+      severity: 'high',
+      events: { actions: ['sign_in_failed'] },
+      match: {
+        threshold: {
+          window: '10m',
+          group_by: ['network'],
+          count: 5,
+          distinct: [{ field: 'target_identity', fallback: ['identity', 'target_id'], count: 5 }],
+        },
+      },
+      alert: { subject: ['network'], title: 'Spray ({count} records)' },
+    });
+    expect(distinctFallback.ok).toBe(true);
+
+    const badDistinctFallback = validateRuleDocument({
+      key: 'bad_distinct_fallback_rule',
+      title: 'Bad distinct fallback rule',
+      description: 'Rejects set fields inside distinct fallback.',
+      severity: 'high',
+      events: { actions: ['sign_in_failed'] },
+      match: {
+        threshold: {
+          window: '10m',
+          group_by: ['network'],
+          count: 5,
+          distinct: [{ field: 'target_identity', fallback: ['address_lists'], count: 5 }],
+        },
+      },
+      alert: { subject: ['network'], title: 'Spray ({count} records)' },
+    });
+    expect(badDistinctFallback.ok).toBe(false);
+  });
 });

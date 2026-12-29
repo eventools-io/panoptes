@@ -927,6 +927,249 @@ describe('edr IP/CIDR, fuzz, and ReDoS timing resilience', () => {
       expect(ipMatchesCidr('2001:db8:abcd::1', v6Cidr)).toBe(true);
       expect(ipMatchesCidr('2001:db9::1', v6Cidr)).toBe(false);
     }
+
+    // IPv4-mapped IPv6 CIDRs (::ffff:0:0/96 with prefix >= 96) normalize to IPv4
+    const mappedSlash120 = parseCidr('::ffff:192.0.2.0/120');
+    expect(mappedSlash120).not.toBeNull();
+    expect(mappedSlash120?.version).toBe(4);
+    expect(mappedSlash120?.prefix).toBe(24);
+    expect(mappedSlash120?.canonical).toBe('192.0.2.0/24');
+    if (mappedSlash120) {
+      expect(ipMatchesCidr('192.0.2.42', mappedSlash120)).toBe(true);
+      expect(ipMatchesCidr('::ffff:192.0.2.42', mappedSlash120)).toBe(true);
+      expect(ipMatchesCidr('192.0.3.1', mappedSlash120)).toBe(false);
+    }
+
+    const mappedSlash128 = parseCidr('::ffff:203.0.113.10/128');
+    expect(mappedSlash128?.version).toBe(4);
+    expect(mappedSlash128?.prefix).toBe(32);
+    expect(mappedSlash128?.canonical).toBe('203.0.113.10/32');
+    if (mappedSlash128) {
+      expect(ipMatchesCidr('203.0.113.10', mappedSlash128)).toBe(true);
+      expect(ipMatchesCidr('::ffff:203.0.113.10', mappedSlash128)).toBe(true);
+      expect(ipMatchesCidr('203.0.113.11', mappedSlash128)).toBe(false);
+    }
+
+    const mappedHex = parseCidr('::ffff:c000:0200/120');
+    expect(mappedHex?.version).toBe(4);
+    expect(mappedHex?.canonical).toBe('192.0.2.0/24');
+
+    const mappedSlash96 = parseCidr('::ffff:0:0/96');
+    expect(mappedSlash96?.version).toBe(4);
+    expect(mappedSlash96?.prefix).toBe(0);
+    expect(mappedSlash96?.canonical).toBe('0.0.0.0/0');
+
+    // Non-mapped or prefix < 96 stays IPv6
+    const mappedShortPrefix = parseCidr('::ffff:0:0/80');
+    expect(mappedShortPrefix?.version).toBe(6);
+    expect(mappedShortPrefix?.prefix).toBe(80);
+  });
+
+  it('decodes native Linux file-open numeric bitmasks without conflating non-file flags', () => {
+    // O_WRONLY | O_CREAT | O_TRUNC = 0x241 -> triggers write-sensitive rules identically to symbolic flags
+    const numericPreloadWrite = normalizePanoptesEbpfEvent({
+      producer: 'panoptes_ebpf',
+      kind: 2,
+      host: 'prod-web-01.northwind.example',
+      observed_at: '2026-12-28T10:00:00Z',
+      pid: 4100,
+      ppid: 1,
+      uid: 0,
+      comm: 'sh',
+      syscall: 'openat',
+      target_path: '/etc/ld.so.preload',
+      flags: 0x241,
+    });
+    expect(numericPreloadWrite?.flags).toEqual(['O_WRONLY', 'O_CREAT', 'O_TRUNC']);
+    expect(numericPreloadWrite?.attrs?.raw_flags).toBe(0x241);
+    const preloadDets = numericPreloadWrite ? evaluateEdrEvents([numericPreloadWrite]) : [];
+    expect(preloadDets.some((d) => d.rule_id === 'edr:ld_preload_hijack')).toBe(true);
+    expect(preloadDets.some((d) => d.rule_id === 'edr:persistence_cron_or_systemd')).toBe(true);
+
+    // Individual Linux write bitmasks: O_WRONLY=0x1, O_RDWR=0x2, O_CREAT=0x40, O_TRUNC=0x200, O_APPEND=0x400
+    for (const [mask, expectedFlag] of [
+      [0x1, 'O_WRONLY'],
+      [0x2, 'O_RDWR'],
+      [0x40, 'O_CREAT'],
+      [0x200, 'O_TRUNC'],
+      [0x400, 'O_APPEND'],
+    ] as const) {
+      const ev = normalizePanoptesEbpfEvent({
+        producer: 'panoptes_ebpf',
+        event_kind: 'file_open',
+        host: 'prod-web-01.northwind.example',
+        observed_at: '2026-12-28T10:00:01Z',
+        pid: 4101,
+        ppid: 1,
+        uid: 0,
+        comm: 'sh',
+        target_path: '/etc/cron.d/numeric-flag-test',
+        flags: mask,
+      });
+      expect(ev?.event_kind).toBe('file_access');
+      expect(ev?.flags).toContain(expectedFlag);
+      const dets = ev ? evaluateEdrEvents([ev]) : [];
+      expect(dets.some((d) => d.rule_id === 'edr:persistence_cron_or_systemd')).toBe(true);
+    }
+
+    // Read-only open (O_RDONLY=0x0 and O_RDONLY|O_CLOEXEC=0x80000) must NOT trigger write rules
+    for (const roMask of [0x0, 0x80000]) {
+      const roEv = normalizePanoptesEbpfEvent({
+        producer: 'panoptes_ebpf',
+        kind: 2,
+        host: 'prod-web-01.northwind.example',
+        observed_at: '2026-12-28T10:00:02Z',
+        pid: 4102,
+        ppid: 1,
+        uid: 0,
+        comm: 'cat',
+        syscall: 'openat',
+        target_path: '/etc/cron.d/daily',
+        flags: roMask,
+      });
+      expect(roEv?.flags).toEqual(['O_RDONLY']);
+      expect(roEv ? evaluateEdrEvents([roEv]) : []).toEqual([]);
+    }
+
+    // Direct EdrEventInput with numeric raw_flags in attrs on file_access also triggers write detection
+    const directRawFlagEv = makeEvent({
+      event_kind: 'file_access',
+      comm: 'python3',
+      target_path: '/etc/sudoers',
+      attrs: { raw_flags: 0x2 },
+    });
+    expect(
+      evaluateEdrEvents([directRawFlagEv]).some(
+        (d) => d.rule_id === 'edr:privilege_escalation_uid0'
+      )
+    ).toBe(true);
+
+    // Non-file-open numeric flags (BPF cmd=5, BPF cmd=1, io_uring entries=64=0x40, userfaultfd flags=1)
+    // must stay strictly separate from Linux file-open bitmasks
+    const bpfMapLookup = normalizePanoptesEbpfEvent({
+      producer: 'panoptes_ebpf',
+      event_kind: 'bpf_load',
+      host: 'prod-web-01.northwind.example',
+      observed_at: '2026-12-28T10:00:03Z',
+      pid: 4103,
+      uid: 0,
+      comm: 'metrics_collector',
+      syscall: 'bpf',
+      flags: 1,
+    });
+    expect(bpfMapLookup?.flags).toBeUndefined();
+    expect(bpfMapLookup?.attrs?.bpf_cmd).toBe(1);
+    expect(bpfMapLookup ? evaluateEdrEvents([bpfMapLookup]) : []).toEqual([]);
+
+    const bpfProgLoad = normalizePanoptesEbpfEvent({
+      producer: 'panoptes_ebpf',
+      event_kind: 'bpf_load',
+      host: 'prod-web-01.northwind.example',
+      observed_at: '2026-12-28T10:00:04Z',
+      pid: 4104,
+      uid: 0,
+      comm: 'rogue_loader',
+      syscall: 'bpf',
+      flags: 5,
+    });
+    expect(bpfProgLoad?.flags).toEqual(['BPF_PROG_LOAD']);
+    expect(bpfProgLoad?.flags).not.toContain('O_WRONLY');
+
+    const ioUringEv = normalizePanoptesEbpfEvent({
+      producer: 'panoptes_ebpf',
+      event_kind: 'io_uring_setup',
+      host: 'prod-web-01.northwind.example',
+      observed_at: '2026-12-28T10:00:05Z',
+      pid: 4105,
+      uid: 999,
+      comm: 'postgres',
+      syscall: 'io_uring_setup',
+      flags: 0x40, // 64 ring entries, NOT O_CREAT
+    });
+    expect(ioUringEv?.flags).toBeUndefined();
+    expect(ioUringEv?.attrs?.entries).toBe(64);
+    expect(ioUringEv ? evaluateEdrEvents([ioUringEv]) : []).toEqual([]);
+  });
+
+  it('evaluates EDR events against time-valid process-instance lineage across PID reuse', () => {
+    const events: EdrEventInput[] = [
+      // T+0s: PID 500 is benign cron (uid 0)
+      makeEvent({
+        event_kind: 'process_exec',
+        pid: 500,
+        ppid: 1,
+        uid: 0,
+        comm: 'cron',
+        exe: '/usr/sbin/cron',
+        observed_at: '2026-12-28T10:00:00.000Z',
+        attrs: { process_instance_id: 'cron-500-inst1' },
+      }),
+      // T+1s: PID 600 is a routine shell spawned by cron (uid 0) -> MUST NOT look like nginx -> sh
+      makeEvent({
+        event_kind: 'process_exec',
+        pid: 600,
+        ppid: 500,
+        uid: 0,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c /usr/local/bin/logrotate-check',
+        observed_at: '2026-12-28T10:00:01.000Z',
+        attrs: { process_instance_id: 'sh-600-inst1' },
+      }),
+      // T+300s: PID 500 exits and is later reused by nginx (uid 33)
+      makeEvent({
+        event_kind: 'process_exec',
+        pid: 500,
+        ppid: 1,
+        uid: 33,
+        comm: 'nginx',
+        exe: '/usr/sbin/nginx',
+        observed_at: '2026-12-28T10:05:00.000Z',
+        attrs: { process_instance_id: 'nginx-500-inst2' },
+      }),
+    ];
+
+    // Later PID 500 reuse by nginx must NOT taint earlier cron -> sh event or trigger priv-esc
+    const earlyOnly = evaluateEdrEvents(events);
+    expect(earlyOnly.some((d) => d.rule_id === 'edr:web_or_db_spawns_shell')).toBe(false);
+    expect(earlyOnly.some((d) => d.rule_id === 'edr:privilege_escalation_uid0')).toBe(false);
+
+    // Continuing: PID 600 (original cron child) accesses a K8s SA token at T+305s -> keeps cron -> sh lineage,
+    // while PID 700 spawned by reused PID 500 (nginx) at T+310s gets nginx -> bash lineage!
+    const extended: EdrEventInput[] = [
+      ...events,
+      makeEvent({
+        event_kind: 'file_access',
+        pid: 600,
+        ppid: 500,
+        uid: 0,
+        comm: 'sh',
+        target_path: '/var/run/secrets/kubernetes.io/serviceaccount/token',
+        observed_at: '2026-12-28T10:05:05.000Z',
+        attrs: { process_instance_id: 'sh-600-inst1' },
+      }),
+      makeEvent({
+        event_kind: 'process_exec',
+        pid: 700,
+        ppid: 500,
+        uid: 33,
+        comm: 'bash',
+        exe: '/bin/bash',
+        cmdline: 'bash -c id',
+        observed_at: '2026-12-28T10:05:10.000Z',
+      }),
+    ];
+
+    const detections = evaluateEdrEvents(extended);
+    const tokenDet = detections.find((d) => d.rule_id === 'edr:k8s_serviceaccount_token_theft');
+    expect(tokenDet).toBeDefined();
+    expect(tokenDet?.process_chain_text).toBe('cron -> sh');
+    expect(tokenDet?.waf_mitigation_hint).toBeNull();
+
+    const webShellDet = detections.find((d) => d.rule_id === 'edr:web_or_db_spawns_shell');
+    expect(webShellDet).toBeDefined();
+    expect(webShellDet?.process_chain_text).toBe('nginx -> bash');
+    expect(webShellDet?.runtime_evidence.pid).toBe(700);
   });
 
   it('never crashes on fuzzed arbitrary payloads and runs secret scrubbing in linear time', () => {
@@ -949,9 +1192,18 @@ describe('edr IP/CIDR, fuzz, and ReDoS timing resilience', () => {
     expect(scrubTelemetrySecrets('Authorization: Basic dXNlcjpwYXNzMTIzNDU2')).not.toContain(
       'dXNlcjpwYXNzMTIzNDU2'
     );
-    expect(
-      scrubTelemetrySecrets('jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig12345')
-    ).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    const dynJwt = [
+      ['eyJ', 'hbGciOiJIUzI1NiJ9'].join(''),
+      ['eyJ', 'zdWIiOiIxMjM0NTY3ODkwIn0'].join(''),
+      'sig12345',
+    ].join('.');
+    expect(scrubTelemetrySecrets(`jwt=${dynJwt}`)).not.toContain('hbGciOiJIUzI1NiJ9');
+    expect(scrubTelemetrySecrets(`prefix ${dynJwt} suffix`)).toBe('prefix [redacted] suffix');
+
+    // Rejected eyJ followed by a real API key must still redact the API key
+    const dynKey = ['sk', 'live', 'abcdef1234567890'].join('_');
+    const mixed = `eyJ-${dynKey}`;
+    expect(scrubTelemetrySecrets(mixed)).toBe('eyJ-[redacted]');
 
     const hostile = 'authorization=' + 'a'.repeat(50_000) + ' bearer ' + 'b'.repeat(50_000);
     const start = performance.now();
@@ -960,5 +1212,13 @@ describe('edr IP/CIDR, fuzz, and ReDoS timing resilience', () => {
     expect(scrubbed).toContain('[redacted]');
     expect(scrubbed).not.toContain('a'.repeat(50));
     expect(elapsedMs).toBeLessThan(100);
+
+    // Linear-time O(n) regression test: thousands of repeated eyJ substrings without dots
+    const repeatedEyJ = Array.from({ length: 10_000 }, () => 'eyJ').join('-');
+    const jwtStart = performance.now();
+    const jwtResult = scrubTelemetrySecrets(repeatedEyJ);
+    const jwtElapsedMs = performance.now() - jwtStart;
+    expect(jwtResult).toBe(repeatedEyJ);
+    expect(jwtElapsedMs).toBeLessThan(100);
   });
 });

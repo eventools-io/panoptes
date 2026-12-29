@@ -24,9 +24,92 @@
 
 static volatile sig_atomic_t g_stop = 0;
 
+static const long long STATS_EMIT_INTERVAL_NS = 5000000000LL; /* 5 seconds */
+
 static void handle_signal(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static long long monotonic_time_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return ((long long)ts.tv_sec * 1000000000LL) + (long long)ts.tv_nsec;
+}
+
+static int read_percpu_stat_sum(
+    int stats_fd,
+    __u32 key,
+    int num_cpus,
+    __u64 *cpu_vals,
+    __u64 *out_sum
+) {
+    if (stats_fd < 0 || num_cpus <= 0 || !cpu_vals || !out_sum) {
+        return -1;
+    }
+    memset(cpu_vals, 0, (size_t)num_cpus * sizeof(*cpu_vals));
+    if (bpf_map_lookup_elem(stats_fd, &key, cpu_vals) != 0) {
+        return -1;
+    }
+    __u64 sum = 0;
+    for (int i = 0; i < num_cpus; i++) {
+        sum += cpu_vals[i];
+    }
+    *out_sum = sum;
+    return 0;
+}
+
+static void emit_loader_stats(
+    int stats_fd,
+    int num_cpus,
+    __u64 *cpu_vals,
+    __u64 *last_emitted_dropped,
+    long long *last_emit_ns,
+    int force
+) {
+    if (stats_fd < 0 || num_cpus <= 0 || !cpu_vals) {
+        return;
+    }
+    __u64 ringbuf_dropped = 0;
+    if (read_percpu_stat_sum(
+            stats_fd,
+            PANOPTES_STAT_RINGBUF_DROPPED,
+            num_cpus,
+            cpu_vals,
+            &ringbuf_dropped
+        ) != 0) {
+        return;
+    }
+
+    long long now_ns = monotonic_time_ns();
+    int dropped_changed = (*last_emitted_dropped != ringbuf_dropped);
+    int interval_elapsed = (*last_emit_ns == 0) || (now_ns - *last_emit_ns >= STATS_EMIT_INTERVAL_NS);
+    if (!force && !dropped_changed && !interval_elapsed) {
+        return;
+    }
+
+    __u64 events_emitted = 0;
+    __u64 filtered_out = 0;
+    (void)read_percpu_stat_sum(
+        stats_fd, PANOPTES_STAT_EVENTS_EMITTED, num_cpus, cpu_vals, &events_emitted
+    );
+    (void)read_percpu_stat_sum(
+        stats_fd, PANOPTES_STAT_FILTERED_OUT, num_cpus, cpu_vals, &filtered_out
+    );
+
+    fprintf(
+        stdout,
+        "{\"panoptes_loader_stats\":true,\"ringbuf_dropped\":%llu,\"events_emitted\":%llu,"
+        "\"filtered_out\":%llu}\n",
+        (unsigned long long)ringbuf_dropped,
+        (unsigned long long)events_emitted,
+        (unsigned long long)filtered_out
+    );
+    fflush(stdout);
+    *last_emitted_dropped = ringbuf_dropped;
+    *last_emit_ns = now_ns;
 }
 
 static const char *event_kind_name(__u32 kind) {
@@ -243,11 +326,23 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    struct bpf_map *stats_map = bpf_object__find_map_by_name(obj, "panoptes_stats");
+    int stats_fd = stats_map ? bpf_map__fd(stats_map) : -1;
+    int num_cpus = libbpf_num_possible_cpus();
+    __u64 *cpu_vals = NULL;
+    if (stats_fd >= 0 && num_cpus > 0) {
+        cpu_vals = (__u64 *)calloc((size_t)num_cpus, sizeof(*cpu_vals));
+        if (!cpu_vals) {
+            fprintf(stderr, "panoptes-ebpf-loader: warning: failed to allocate per-CPU stats buffer\n");
+        }
+    }
+
     struct ring_buffer *rb = ring_buffer__new(
         bpf_map__fd(rb_map), handle_ringbuf_event, NULL, NULL
     );
     if (!rb) {
         fprintf(stderr, "panoptes-ebpf-loader: failed to create ring buffer consumer\n");
+        free(cpu_vals);
         for (size_t i = 0; i < link_count; i++) {
             bpf_link__destroy(links[i]);
         }
@@ -255,14 +350,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    __u64 last_emitted_dropped = 0;
+    long long last_emit_ns = 0;
     while (!g_stop) {
         int rc = ring_buffer__poll(rb, 250);
         if (rc < 0 && rc != -EINTR) {
             fprintf(stderr, "panoptes-ebpf-loader: ring_buffer__poll error %d\n", rc);
             break;
         }
+        emit_loader_stats(stats_fd, num_cpus, cpu_vals, &last_emitted_dropped, &last_emit_ns, 0);
     }
 
+    /* Emit final drop/event stats before teardown so last-second drops are recorded. */
+    emit_loader_stats(stats_fd, num_cpus, cpu_vals, &last_emitted_dropped, &last_emit_ns, 1);
+
+    free(cpu_vals);
     ring_buffer__free(rb);
     for (size_t i = 0; i < link_count; i++) {
         bpf_link__destroy(links[i]);

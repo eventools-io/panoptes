@@ -657,10 +657,16 @@ export function validateMitigationModeTransition(input: {
         message: 'Retiring a temporary mitigation requires a non-empty retirement_reason.',
       };
     }
-    if (input.retired_at === null) {
+    if (input.retired_at === undefined || input.retired_at === null) {
       return {
         ok: false,
         message: 'Retiring a temporary mitigation requires a retired_at timestamp.',
+      };
+    }
+    if (!Number.isFinite(input.retired_at.getTime())) {
+      return {
+        ok: false,
+        message: 'retired_at must be a valid timestamp.',
       };
     }
   }
@@ -945,12 +951,23 @@ export function evaluateMitigationLifecycleAlerts(
       directFollowups.find((f) => f.finding_status != null)?.finding_status ??
       findingFollowups.find((f) => f.finding_status != null)?.finding_status ??
       null;
-    const findingStatus = isFindingStatusSchemaValue(rawFindingStatus) ? rawFindingStatus : null;
+    const normalizedRawStatus =
+      typeof rawFindingStatus === 'string' ? rawFindingStatus.trim().toLowerCase() : '';
+    const findingStatus = isFindingStatusSchemaValue(normalizedRawStatus)
+      ? normalizedRawStatus
+      : null;
+    // Never let a historical verified_fixed follow-up override an explicit current
+    // non-fixed finding status (e.g., reopened finding with status 'open' or 'triaged').
+    const hasExplicitNonFixedStatus =
+      normalizedRawStatus.length > 0 && normalizedRawStatus !== 'fixed';
 
     const fixedByFindingStatus = findingStatus === 'fixed';
     const fixedByDirectFollowup =
-      verifiedDirectFollowups.length > 0 && openDirectFollowups.length === 0;
+      !hasExplicitNonFixedStatus &&
+      verifiedDirectFollowups.length > 0 &&
+      openDirectFollowups.length === 0;
     const fixedByFindingFollowup =
+      !hasExplicitNonFixedStatus &&
       directFollowups.length === 0 &&
       verifiedFindingFollowups.length > 0 &&
       openFindingFollowups.length === 0;
@@ -1069,10 +1086,15 @@ export function evaluateMitigationLifecycleAlerts(
       const linkedMitigation = followup.mitigation_id
         ? mitigationsById.get(followup.mitigation_id)
         : undefined;
+      const followupRawStatus = followup.finding_status ?? linkedMitigation?.finding_status ?? null;
+      const normalizedFollowupStatus =
+        typeof followupRawStatus === 'string' ? followupRawStatus.trim().toLowerCase() : '';
+      const findingExplicitlyUnfixed =
+        normalizedFollowupStatus.length > 0 && normalizedFollowupStatus !== 'fixed';
       const alreadyRetired =
         linkedMitigation !== undefined &&
         (linkedMitigation.rule_mode === 'retired' || linkedMitigation.rule_mode === 'rejected');
-      if (!alreadyRetired) {
+      if (!alreadyRetired && !findingExplicitlyUnfixed) {
         alerts.push({
           kind: 'waf_cleanup_needed',
           severity: 'medium',
@@ -1188,9 +1210,9 @@ const TICKET_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_
 const TICKET_URL_CREDS_RE = /([a-z][a-z0-9+.-]{0,15}:\/\/)([^/\s@:]+:[^/\s@]+)@/gi;
 const TICKET_BEARER_RE = /\b(?:Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{12,}/gi;
 const TICKET_PEM_RE =
-  /-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----/g;
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g;
 const TICKET_KV_SECRET_RE =
-  /\b(password|passwd|passphrase|secret|client_secret|api_key|apikey|access_key|secret_key|private_key|auth_token|access_token|refresh_token|bearer_token|session_token|signing_key|database_url|connection_string|dsn)[ \t]*([:=])[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi;
+  /(["']?)\b(password|passwd|passphrase|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|token|auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|session[_-]?token|signing[_-]?key|database[_-]?url|connection[_-]?string|dsn)\1[ \t]*([:=])[ \t]*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,;}\]]+)/gi;
 const TICKET_QUERY_SECRET_RE =
   /([?&](?:token|access_token|api_key|apikey|key|secret|sig|signature|auth|password|passwd)=)([^&#\s]{8,})/gi;
 const TICKET_LONG_HEX_RE = /\b[0-9a-f]{40,}\b/gi;
@@ -1226,7 +1248,7 @@ function scrubTicketMultiline(raw: string, maxLen: number): string {
     .replace(TICKET_JWT_RE, TICKET_REDACTED)
     .replace(TICKET_URL_CREDS_RE, `$1${TICKET_REDACTED}@`)
     .replace(TICKET_BEARER_RE, `Bearer ${TICKET_REDACTED}`)
-    .replace(TICKET_KV_SECRET_RE, `$1$2${TICKET_REDACTED}`)
+    .replace(TICKET_KV_SECRET_RE, `$1$2$1$3${TICKET_REDACTED}`)
     .replace(TICKET_QUERY_SECRET_RE, `$1${TICKET_REDACTED}`)
     .replace(TICKET_LONG_HEX_RE, TICKET_REDACTED);
   const ascii = toTicketAscii(scrubbed, true)
@@ -1271,9 +1293,120 @@ const TECH_STACK_LABELS: Readonly<Record<RemediationTechStack, string>> = Object
   generic: 'Application / Service',
 });
 
+const TS_NODE_FILE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+]);
+const TS_NODE_MANIFEST_NAMES = new Set(['package.json', 'tsconfig.json', 'pnpm-lock.yaml']);
+const PYTHON_FILE_EXTENSIONS = new Set(['.py', '.pyi']);
+const PYTHON_MANIFEST_NAMES = new Set(['pyproject.toml', 'poetry.lock', 'pipfile']);
+const GO_MANIFEST_NAMES = new Set(['go.mod', 'go.sum']);
+const RUST_MANIFEST_NAMES = new Set(['cargo.toml', 'cargo.lock']);
+const TERRAFORM_FILE_EXTENSIONS = new Set(['.tf', '.tfvars', '.hcl']);
+const K8S_MANIFEST_NAMES = new Set([
+  'chart.yaml',
+  'values.yaml',
+  'kustomization.yaml',
+  'kustomization.yml',
+]);
+const INFRA_DIR_SEGMENTS = new Set([
+  'k8s',
+  'kubernetes',
+  'helm',
+  'charts',
+  'manifests',
+  'terraform',
+  'infra',
+]);
+
+const TS_NODE_RULE_TOKENS = new Set([
+  'ts',
+  'typescript',
+  'js',
+  'javascript',
+  'node',
+  'nodejs',
+  'react',
+  'next',
+  'nextjs',
+  'express',
+  'fastify',
+  'npm',
+  'pnpm',
+]);
+const PYTHON_RULE_TOKENS = new Set([
+  'py',
+  'python',
+  'django',
+  'flask',
+  'fastapi',
+  'pypi',
+  'pip',
+  'bandit',
+  'ruff',
+]);
+const GO_RULE_TOKENS = new Set(['go', 'golang', 'gosec', 'govulncheck', 'gin', 'echo', 'fiber']);
+const RUST_RULE_TOKENS = new Set([
+  'rs',
+  'rust',
+  'cargo',
+  'clippy',
+  'actix',
+  'axum',
+  'rocket',
+  'sqlx',
+]);
+const TERRAFORM_K8S_RULE_TOKENS = new Set([
+  'tf',
+  'terraform',
+  'hcl',
+  'tfsec',
+  'checkov',
+  'k8s',
+  'kubernetes',
+  'helm',
+  'kube',
+  'podsecurity',
+  'kspm',
+]);
+const SQL_RULE_TOKENS = new Set([
+  'sql',
+  'postgres',
+  'postgresql',
+  'pg',
+  'rls',
+  'securitymonitor',
+  'mysql',
+  'sqlite',
+  'catalog',
+]);
+
+function hasAdjacentHyphenOrUnderscorePair(
+  rule: string,
+  firstToken: string,
+  secondToken: string
+): boolean {
+  for (const segment of rule.split(/[:/]/)) {
+    const parts = segment.split(/[-_]/);
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      if (parts[i] === firstToken && parts[i + 1] === secondToken) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Deterministically detects the engineering technology stack from `source_file` and `rule_id`
  * to emit concrete language/framework-specific remediation guidance in tickets.
+ * Strictly O(n) linear string/Set operations with zero backtracking regexes.
  */
 export function detectRemediationTechStack(
   sourceFile?: string | null,
@@ -1284,67 +1417,67 @@ export function detectRemediationTechStack(
 
   // 1. Check file path extension and canonical manifest filenames first (highest signal).
   if (file.length > 0) {
-    if (
-      /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(file) ||
-      /(?:^|\/)(?:package\.json|tsconfig\.json|pnpm-lock\.yaml)$/.test(file)
-    ) {
+    const segments = file.split('/');
+    const basename = segments[segments.length - 1] ?? '';
+    const dotIdx = basename.lastIndexOf('.');
+    const ext = dotIdx >= 0 ? basename.slice(dotIdx) : '';
+
+    if (TS_NODE_FILE_EXTENSIONS.has(ext) || TS_NODE_MANIFEST_NAMES.has(basename)) {
       return 'typescript_node';
     }
     if (
-      /\.(?:py|pyi)$/.test(file) ||
-      /(?:^|\/)(?:pyproject\.toml|requirements[^/]*\.txt|poetry\.lock|pipfile)$/.test(file)
+      PYTHON_FILE_EXTENSIONS.has(ext) ||
+      PYTHON_MANIFEST_NAMES.has(basename) ||
+      (basename.length >= 'requirements.txt'.length &&
+        basename.startsWith('requirements') &&
+        basename.endsWith('.txt'))
     ) {
       return 'python';
     }
-    if (/\.go$/.test(file) || /(?:^|\/)(?:go\.mod|go\.sum)$/.test(file)) {
+    if (ext === '.go' || GO_MANIFEST_NAMES.has(basename)) {
       return 'go';
     }
-    if (/\.rs$/.test(file) || /(?:^|\/)(?:cargo\.toml|cargo\.lock)$/.test(file)) {
+    if (ext === '.rs' || RUST_MANIFEST_NAMES.has(basename)) {
       return 'rust';
     }
+    const isYaml = ext === '.yaml' || ext === '.yml';
+    const hasInfraDir = segments.slice(0, -1).some((seg) => INFRA_DIR_SEGMENTS.has(seg));
     if (
-      /\.(?:tf|tfvars|hcl)$/.test(file) ||
-      /(?:^|\/)(?:chart\.yaml|values\.yaml|kustomization\.ya?ml)$/.test(file) ||
-      /(?:^|\/)(?:k8s|kubernetes|helm|charts|manifests|terraform|infra)\/.*\.ya?ml$/.test(file)
+      TERRAFORM_FILE_EXTENSIONS.has(ext) ||
+      K8S_MANIFEST_NAMES.has(basename) ||
+      (isYaml && hasInfraDir)
     ) {
       return 'terraform_k8s';
     }
-    if (/\.sql$/.test(file) || /(?:^|\/)migrations\/[^/]+\.sql$/.test(file)) {
+    if (ext === '.sql') {
       return 'sql';
     }
   }
 
   // 2. Fall back to rule_id namespace and language/framework tokens.
   if (rule.length > 0) {
-    if (
-      /(?:^|[:_/-])(?:ts|typescript|js|javascript|node|nodejs|react|next|nextjs|express|fastify|npm|pnpm)(?:$|[:_/-])/.test(
-        rule
-      )
-    ) {
+    const tokens = rule.split(/[:_/-]/);
+    if (tokens.some((tok) => TS_NODE_RULE_TOKENS.has(tok))) {
       return 'typescript_node';
     }
-    if (
-      /(?:^|[:_/-])(?:py|python|django|flask|fastapi|pypi|pip|bandit|ruff)(?:$|[:_/-])/.test(rule)
-    ) {
+    if (tokens.some((tok) => PYTHON_RULE_TOKENS.has(tok))) {
       return 'python';
     }
-    if (/(?:^|[:_/-])(?:go|golang|gosec|govulncheck|gin|echo|fiber)(?:$|[:_/-])/.test(rule)) {
+    if (tokens.some((tok) => GO_RULE_TOKENS.has(tok))) {
       return 'go';
     }
-    if (/(?:^|[:_/-])(?:rs|rust|cargo|clippy|actix|axum|rocket|sqlx)(?:$|[:_/-])/.test(rule)) {
+    if (tokens.some((tok) => RUST_RULE_TOKENS.has(tok))) {
       return 'rust';
     }
     if (
-      /(?:^|[:_/-])(?:tf|terraform|hcl|tfsec|checkov|k8s|kubernetes|helm|kube|pod[-_]?security|kspm)(?:$|[:_/-])/.test(
-        rule
-      )
+      tokens.some((tok) => TERRAFORM_K8S_RULE_TOKENS.has(tok)) ||
+      hasAdjacentHyphenOrUnderscorePair(rule, 'pod', 'security')
     ) {
       return 'terraform_k8s';
     }
     if (
-      /(?:^|[:_/-])(?:sql|postgres|postgresql|pg|rls|security[-_]?monitor|mysql|sqlite|catalog)(?:$|[:_/-])/.test(
-        rule
-      )
+      tokens.some((tok) => SQL_RULE_TOKENS.has(tok)) ||
+      hasAdjacentHyphenOrUnderscorePair(rule, 'security', 'monitor')
     ) {
       return 'sql';
     }

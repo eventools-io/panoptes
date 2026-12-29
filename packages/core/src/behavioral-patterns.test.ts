@@ -511,6 +511,70 @@ describe('impossible travel detector', () => {
     expect(res.maxSpeedKmh).toBeGreaterThan(50_000);
     expect(res.score).toBeGreaterThan(0.85);
   });
+
+  it('detects destination-side follow-on sensitive actions after arrival and disables VPN dampening', () => {
+    // Arrival in CA is a benign read with identical UA/ASN, followed by a sensitive
+    // action in CA (same country as arrival). Must set sensitiveActionAfterJump and
+    // disable single-hop VPN dampening.
+    const followOnExport: BehavioralEventInput[] = [
+      {
+        at: BASE_TS,
+        action: 'sign_in',
+        country: 'US',
+        asn: 15169,
+        user_agent: 'NorthwindBrowser/12.0',
+      },
+      {
+        at: BASE_TS + 10 * 60_000,
+        action: 'read',
+        country: 'CA',
+        asn: 15169,
+        user_agent: 'NorthwindBrowser/12.0',
+      },
+      {
+        at: BASE_TS + 12 * 60_000,
+        action: 'export',
+        country: 'CA',
+        asn: 15169,
+        user_agent: 'NorthwindBrowser/12.0',
+      },
+    ];
+    const res = detectImpossibleTravel(followOnExport);
+    expect(res.sensitiveActionAfterJump).toBe(true);
+    expect(res.vpnMitigated).toBe(false);
+    expect(res.transitions).toHaveLength(1);
+    expect(res.transitions[0]?.sensitiveFollowOn).toBe(true);
+    expect(res.score).toBeGreaterThan(0.5);
+
+    // Pre-jump sensitive action in the origin country MUST NOT trigger post-jump sensitivity.
+    const preJumpOnly: BehavioralEventInput[] = [
+      {
+        at: BASE_TS,
+        action: 'export',
+        country: 'US',
+        asn: 15169,
+        user_agent: 'NorthwindBrowser/12.0',
+      },
+      {
+        at: BASE_TS + 2 * 60_000,
+        action: 'read',
+        country: 'US',
+        asn: 15169,
+        user_agent: 'NorthwindBrowser/12.0',
+      },
+      {
+        at: BASE_TS + 10 * 60_000,
+        action: 'read',
+        country: 'CA',
+        asn: 15169,
+        user_agent: 'NorthwindBrowser/12.0',
+      },
+    ];
+    const preRes = detectImpossibleTravel(preJumpOnly);
+    expect(preRes.sensitiveActionAfterJump).toBe(false);
+    expect(preRes.vpnMitigated).toBe(true);
+    expect(preRes.score).toBeLessThan(0.3);
+  });
 });
 
 describe('cross-actor behavioral campaign correlator', () => {
@@ -616,6 +680,108 @@ describe('cross-actor behavioral campaign correlator', () => {
       },
     ]);
     expect(again[0]?.campaign_key).toBe(camp.campaign_key);
+  });
+
+  it('enforces minLeadAnomalyScore strictly even for non-benign pattern classes', () => {
+    const lowScoreActors = [
+      {
+        source: 'northwind-app',
+        subject_kind: 'user' as const,
+        subject_id: 'alice',
+        anomaly_score: 20,
+        pattern_class: 'credential_stuffing_spray' as const,
+        first_seen_at: new Date(BASE_TS),
+        last_seen_at: new Date(BASE_TS + 5 * 60_000),
+        networks: ['198.51.100.0/24'],
+      },
+      {
+        source: 'northwind-app',
+        subject_kind: 'user' as const,
+        subject_id: 'bob',
+        anomaly_score: 34,
+        pattern_class: 'credential_stuffing_spray' as const,
+        first_seen_at: new Date(BASE_TS + 2 * 60_000),
+        last_seen_at: new Date(BASE_TS + 8 * 60_000),
+        networks: ['198.51.100.0/24'],
+      },
+    ];
+    // Default minLeadAnomalyScore is 35: both actors are below threshold -> rejected.
+    expect(correlateBehavioralCampaigns(lowScoreActors)).toEqual([]);
+    // Custom higher minLeadAnomalyScore also enforced strictly.
+    expect(
+      correlateBehavioralCampaigns(
+        lowScoreActors.map((a) => ({ ...a, anomaly_score: 45 })),
+        { minLeadAnomalyScore: 50 }
+      )
+    ).toEqual([]);
+    // Meeting threshold admits the campaign.
+    expect(
+      correlateBehavioralCampaigns(
+        [lowScoreActors[0]!, { ...lowScoreActors[1]!, anomaly_score: 50 }],
+        { minLeadAnomalyScore: 50 }
+      )
+    ).toHaveLength(1);
+  });
+
+  it('assigns distinct campaign_key values to separate clusters sharing source, class, UTC day, and indicators', () => {
+    const dayStart = Date.UTC(2026, 4, 15, 1, 0, 0); // 01:00 UTC
+    const laterSameDay = Date.UTC(2026, 4, 15, 14, 0, 0); // 14:00 UTC (> 4h gap -> separate cluster)
+    const campaigns = correlateBehavioralCampaigns([
+      {
+        source: 'northwind-app',
+        subject_kind: 'user',
+        subject_id: 'alice',
+        anomaly_score: 80,
+        pattern_class: 'credential_stuffing_spray',
+        first_seen_at: new Date(dayStart),
+        last_seen_at: new Date(dayStart + 15 * 60_000),
+        networks: ['198.51.100.0/24'],
+        asns: [64512],
+        user_agents: ['spray-cli/1.0'],
+        targets: ['vault:ledger-1'],
+      },
+      {
+        source: 'northwind-app',
+        subject_kind: 'user',
+        subject_id: 'bob',
+        anomaly_score: 78,
+        pattern_class: 'credential_stuffing_spray',
+        first_seen_at: new Date(dayStart + 5 * 60_000),
+        last_seen_at: new Date(dayStart + 20 * 60_000),
+        networks: ['198.51.100.0/24'],
+        asns: [64512],
+        user_agents: ['spray-cli/1.0'],
+        targets: ['vault:ledger-1'],
+      },
+      {
+        source: 'northwind-app',
+        subject_kind: 'user',
+        subject_id: 'carol',
+        anomaly_score: 81,
+        pattern_class: 'credential_stuffing_spray',
+        first_seen_at: new Date(laterSameDay),
+        last_seen_at: new Date(laterSameDay + 15 * 60_000),
+        networks: ['198.51.100.0/24'],
+        asns: [64512],
+        user_agents: ['spray-cli/1.0'],
+        targets: ['vault:ledger-1'],
+      },
+      {
+        source: 'northwind-app',
+        subject_kind: 'user',
+        subject_id: 'dave',
+        anomaly_score: 79,
+        pattern_class: 'credential_stuffing_spray',
+        first_seen_at: new Date(laterSameDay + 5 * 60_000),
+        last_seen_at: new Date(laterSameDay + 20 * 60_000),
+        networks: ['198.51.100.0/24'],
+        asns: [64512],
+        user_agents: ['spray-cli/1.0'],
+        targets: ['vault:ledger-1'],
+      },
+    ]);
+    expect(campaigns).toHaveLength(2);
+    expect(new Set(campaigns.map((c) => c.campaign_key)).size).toBe(2);
   });
 });
 
@@ -846,6 +1012,59 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
     expect(empty.firstEventAt).toBeNull();
     expect(empty.lastEventAt).toBeNull();
     expect(assessBehavioralAnomalyDeterministic(empty).pattern_class).toBe('benign_routine');
+  });
+
+  it('uses actual 30d and 90d observation durations for rates, baseline/peer ratios, and dwell while keeping ML window feature bounded at 168h', () => {
+    const startMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const hours90d = 90 * 24; // 2160 hours
+    const end90dMs = startMs + hours90d * 3_600_000;
+    const hourlyEvents90d: BehavioralEventInput[] = Array.from({ length: hours90d }, (_, i) => ({
+      at: startMs + i * 3_600_000,
+      action: 'read',
+      outcome: 'success',
+      actor_kind: 'user',
+      actor_id: 'northwind-steady',
+    }));
+
+    const extracted90d = extractBehavioralFeatures({
+      source: 'northwind-prod',
+      subject_kind: 'user',
+      subject_id: 'northwind-steady',
+      window_name: '90d',
+      window_start_ms: startMs,
+      window_end_ms: end90dMs,
+      events: hourlyEvents90d,
+      baseline: {
+        active_days: 90,
+        events: hours90d,
+        enough_history: true,
+        mean_events_per_hour: 1,
+      },
+      peer: {
+        peer_median_events_per_hour: 1,
+      },
+    });
+
+    expect(extracted90d.windowDurationHours).toBe(2160);
+    expect(extracted90d.features.window_duration_hours).toBe(168);
+    expect(extracted90d.baselineDeviations.events_per_hour).toBe(1);
+    expect(extracted90d.features.baseline_velocity_ratio).toBe(1);
+    expect(extracted90d.features.peer_velocity_ratio).toBe(1);
+
+    // Also verify 30d window duration fallback (when no explicit bounds) and dwell denominator.
+    const extracted30d = extractBehavioralFeatures({
+      source: 'northwind-prod',
+      subject_kind: 'user',
+      subject_id: 'northwind-dwell',
+      window_name: '30d',
+      events: [],
+      crossLayer: {
+        anomalousDaysInWindow: 10,
+      },
+    });
+    expect(extracted30d.windowDurationHours).toBe(720);
+    expect(extracted30d.features.window_duration_hours).toBe(168);
+    expect(extracted30d.features.dwell_time_persistence_score).toBeCloseTo(10 / 30, 4);
   });
 
   it('satisfies finite bounds and range invariants for arbitrary randomized event streams', () => {

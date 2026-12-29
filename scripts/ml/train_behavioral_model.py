@@ -413,11 +413,15 @@ def _finalize_window(
     """Enforce cross-feature physical coherence, sensor dropout, and jitter."""
     n = len(event_count)
     event_count = np.clip(event_count, 1.0, 1_000_000.0)
-    window_hours = np.clip(window_hours, 0.01, 168.0)
+    # Keep actual observation duration separate from ML feature clamping so
+    # events_per_hour reflects true multi-week/monthly rates while
+    # window_duration_hours stays clamped to [0.01, 168.0], matching
+    # packages/core/src/behavioral-patterns.ts.
+    observation_hours = np.maximum(window_hours, 0.01)
 
     x[:, 0] = np.log1p(event_count)
-    x[:, 1] = window_hours
-    events_per_hour = event_count / np.maximum(window_hours, 0.01)
+    x[:, 1] = np.clip(observation_hours, FEATURE_MIN[1], FEATURE_MAX[1])
+    events_per_hour = event_count / observation_hours
     x[:, 2] = np.log1p(events_per_hour)
 
     # Cold-start actors lack 90d baseline history.
@@ -619,6 +623,20 @@ def _sample_benign_ordinary(rng: np.random.Generator, n: int) -> np.ndarray:
         x[pwr, 12] = _beta_scaled(rng, k, 3.8, 2.4, 0.28, 0.86)
         x[pwr, 13] = np.log1p(_log_uniform(rng, k, 18.0, 280.0))
         x[pwr, 45] = _beta_scaled(rng, k, 1.4, 8.0, 0.02, 0.32)
+
+    # 8% multi-week/monthly observation-window tail (30d/90d windows where
+    # events_per_hour uses actual observation duration while window_duration_hours
+    # clamps to [0.01, 168], matching packages/core/src/behavioral-patterns.ts).
+    long_win = (~pwr) & (rng.random(n) < 0.08)
+    if np.any(long_win):
+        k = int(np.sum(long_win))
+        obs_h = _log_uniform(rng, k, 168.0, 2160.0)
+        rate = _log_uniform(rng, k, 0.05, 6.0)
+        hours[long_win] = obs_h
+        events[long_win] = np.clip(obs_h * rate, 10.0, 50_000.0)
+        x[long_win, 13] = np.log1p(
+            np.maximum(1.0, events[long_win] * _beta_scaled(rng, k, 1.4, 5.0, 0.02, 0.45))
+        )
 
     return _finalize_window(
         rng,
@@ -1559,6 +1577,12 @@ def _sample_attack_class(rng: np.random.Generator, class_name: str, n: int) -> n
     if class_name == "insider_slow_burn_drift":
         events = _log_uniform(rng, n, 35.0, 1100.0)
         hours = _log_uniform(rng, n, 36.0, 168.0)
+        long_win = rng.random(n) < 0.15
+        if np.any(long_win):
+            k = int(np.sum(long_win))
+            obs_h = _log_uniform(rng, k, 168.0, 2160.0)
+            hours[long_win] = obs_h
+            events[long_win] = np.clip(obs_h * _log_uniform(rng, k, 0.2, 4.0), 40.0, 20_000.0)
         x[:, 3] = _trunc_norm(rng, n, 2.1, 0.80, 1.0, 4.5)
         x[:, 4] = _trunc_norm(rng, n, 3.2, 1.5, 1.0, 7.5)
         x[:, 5] = _trunc_norm(rng, n, 2.4, 1.1, 0.9, 6.0)
@@ -2114,36 +2138,42 @@ def generate_datasets(seed: int, scale: float = 1.0) -> dict[str, Any]:
         "sub_test": [],
     }
 
-    def add_group(features: np.ndarray, label: int, sub_name: str) -> None:
+    def split_array(features: np.ndarray) -> dict[str, np.ndarray]:
         m = len(features)
         perm = rng.permutation(m)
-        features = features[perm]
+        shuffled = features[perm]
         n_train = int(m * 0.70)
         n_val = int(m * 0.15)
-        parts = [
-            ("train", features[:n_train]),
-            ("val", features[n_train : n_train + n_val]),
-            ("test", features[n_train + n_val :]),
-        ]
-        for split_name, arr in parts:
-            splits[f"X_{split_name}"].append(arr)
-            splits[f"y_{split_name}"].append(np.full(len(arr), label, dtype=np.int64))
-            splits[f"sub_{split_name}"].append(np.full(len(arr), sub_name, dtype=object))
+        return {
+            "train": shuffled[:n_train],
+            "val": shuffled[n_train : n_train + n_val],
+            "test": shuffled[n_train + n_val :],
+        }
 
-    # Benign routine: ordinary + 14 explicit hard-negative operational archetypes.
-    benign_ordinary = _sample_benign_ordinary(rng, n_ordinary)
-    add_group(benign_ordinary, 0, "ordinary_routine_user")
-    hard_neg_pool: list[np.ndarray] = []
+    def append_split(split_name: str, arr: np.ndarray, label: int, sub_name: str) -> None:
+        splits[f"X_{split_name}"].append(arr)
+        splits[f"y_{split_name}"].append(np.full(len(arr), label, dtype=np.int64))
+        splits[f"sub_{split_name}"].append(np.full(len(arr), sub_name, dtype=object))
+
+    # 1) Partition ALL benign source windows (ordinary + 14 hard-negative archetypes)
+    #    into disjoint train/val/test splits BEFORE selecting any blend donors.
+    benign_ordinary_splits = split_array(_sample_benign_ordinary(rng, n_ordinary))
+    for split_name in ("train", "val", "test"):
+        append_split(split_name, benign_ordinary_splits[split_name], 0, "ordinary_routine_user")
+
+    hard_neg_splits: dict[str, list[np.ndarray]] = {"train": [], "val": [], "test": []}
     for arch in HARD_NEGATIVE_ARCHETYPES:
-        arr = _sample_hard_negative(rng, arch, n_hard_neg_each)
-        hard_neg_pool.append(arr)
-        add_group(arr, 0, arch)
+        arch_splits = split_array(_sample_hard_negative(rng, arch, n_hard_neg_each))
+        for split_name in ("train", "val", "test"):
+            hard_neg_splits[split_name].append(arch_splits[split_name])
+            append_split(split_name, arch_splits[split_name], 0, arch)
 
-    # Generate all 15 attack pools before realistic boundary/multi-tactic overlap blending.
-    attack_pools: dict[int, np.ndarray] = {}
+    # 2) Partition ALL 15 base attack pools into disjoint train/val/test splits
+    #    BEFORE generating stealthy or multi-tactic blended mixtures.
+    attack_splits: dict[int, dict[str, np.ndarray]] = {}
     for class_idx in range(1, NUM_CLASSES):
         cname = BEHAVIORAL_PATTERN_CLASSES[class_idx]
-        attack_pools[class_idx] = _sample_attack_class(rng, cname, n_attack_each)
+        attack_splits[class_idx] = split_array(_sample_attack_class(rng, cname, n_attack_each))
 
     # Neighboring attack pairs that legitimately co-occur in real multi-stage incidents.
     neighbors: dict[int, tuple[int, ...]] = {
@@ -2164,45 +2194,58 @@ def generate_datasets(seed: int, scale: float = 1.0) -> dict[str, Any]:
         15: (4, 8, 9),     # ai_agent_mcp <-> data_exfil, scraping, supply_chain
     }
 
-    benign_mix_ref = np.concatenate(
-        [benign_ordinary[:5000], *[p[:400] for p in hard_neg_pool]], axis=0
-    )
+    # Build split-isolated benign donor pools strictly from each split's own windows
+    # (~47% ordinary routine, ~53% hard-negative archetypes, zero cross-split reuse).
+    benign_mix_ref_by_split: dict[str, np.ndarray] = {}
+    for split_name in ("train", "val", "test"):
+        ord_part = benign_ordinary_splits[split_name]
+        hn_parts = []
+        for p in hard_neg_splits[split_name]:
+            hn_take = min(len(p), max(1, int(round(len(p) * 0.56))))
+            hn_parts.append(p[:hn_take])
+        benign_mix_ref_by_split[split_name] = np.concatenate([ord_part, *hn_parts], axis=0)
 
-    for class_idx in range(1, NUM_CLASSES):
-        cname = BEHAVIORAL_PATTERN_CLASSES[class_idx]
-        arr = attack_pools[class_idx].copy()
+    # 3) Generate train mixtures strictly from train donors, val mixtures strictly from
+    #    val donors, and test mixtures strictly from test donors.
+    for split_name in ("train", "val", "test"):
+        benign_mix_ref = benign_mix_ref_by_split[split_name]
+        for class_idx in range(1, NUM_CLASSES):
+            cname = BEHAVIORAL_PATTERN_CLASSES[class_idx]
+            arr = attack_splits[class_idx][split_name].copy()
+            m_split = len(arr)
 
-        # 1) 12% attenuated/stealthy samples blended partially toward benign telemetry.
-        n_stealth = int(0.12 * n_attack_each)
-        if n_stealth > 0:
-            b_idx = rng.integers(0, len(benign_mix_ref), size=n_stealth)
-            alpha = rng.uniform(0.15, 0.36, size=(n_stealth, 1)).astype(np.float32)
-            blended = (1.0 - alpha) * arr[:n_stealth] + alpha * benign_mix_ref[b_idx]
-            blended[:, 6] = arr[:n_stealth, 6]
-            blended[:, 34] = arr[:n_stealth, 34]
-            blended[:, 29] = np.round(np.clip(blended[:, 29], 0.0, 1.0) * 6.0) / 6.0
-            arr[:n_stealth] = np.clip(blended, FEATURE_MIN, FEATURE_MAX)
+            # 1) 12% attenuated/stealthy samples blended partially toward same-split benign telemetry.
+            n_stealth = int(0.12 * m_split)
+            if n_stealth > 0 and len(benign_mix_ref) > 0:
+                b_idx = rng.integers(0, len(benign_mix_ref), size=n_stealth)
+                alpha = rng.uniform(0.15, 0.36, size=(n_stealth, 1)).astype(np.float32)
+                blended = (1.0 - alpha) * arr[:n_stealth] + alpha * benign_mix_ref[b_idx]
+                blended[:, 6] = arr[:n_stealth, 6]
+                blended[:, 34] = arr[:n_stealth, 34]
+                blended[:, 29] = np.round(np.clip(blended[:, 29], 0.0, 1.0) * 6.0) / 6.0
+                arr[:n_stealth] = np.clip(blended, FEATURE_MIN, FEATURE_MAX)
 
-        # 2) 10% multi-tactic blended samples sharing secondary signals with neighboring attacks.
-        n_multi = int(0.10 * n_attack_each)
-        if n_multi > 0:
-            start = n_stealth
-            end = min(n_attack_each, n_stealth + n_multi)
-            count = end - start
-            nbr_choices = neighbors[class_idx]
-            nbr_cls = rng.choice(nbr_choices, size=count)
-            nbr_rows = np.empty((count, NUM_FEATURES), dtype=np.float32)
-            for idx_k, c_nbr in enumerate(nbr_cls):
-                r_idx = int(rng.integers(0, n_attack_each))
-                nbr_rows[idx_k] = attack_pools[int(c_nbr)][r_idx]
-            beta = rng.uniform(0.15, 0.34, size=(count, 1)).astype(np.float32)
-            multi = (1.0 - beta) * arr[start:end] + beta * nbr_rows
-            multi[:, 6] = arr[start:end, 6]
-            multi[:, 34] = arr[start:end, 34]
-            multi[:, 29] = np.round(np.clip(multi[:, 29], 0.0, 1.0) * 6.0) / 6.0
-            arr[start:end] = np.clip(multi, FEATURE_MIN, FEATURE_MAX)
+            # 2) 10% multi-tactic blended samples sharing secondary signals with same-split neighbors.
+            n_multi = int(0.10 * m_split)
+            if n_multi > 0:
+                start = n_stealth
+                end = min(m_split, n_stealth + n_multi)
+                count = end - start
+                nbr_choices = neighbors[class_idx]
+                nbr_cls = rng.choice(nbr_choices, size=count)
+                nbr_rows = np.empty((count, NUM_FEATURES), dtype=np.float32)
+                for idx_k, c_nbr in enumerate(nbr_cls):
+                    nbr_pool = attack_splits[int(c_nbr)][split_name]
+                    r_idx = int(rng.integers(0, len(nbr_pool)))
+                    nbr_rows[idx_k] = nbr_pool[r_idx]
+                beta = rng.uniform(0.15, 0.34, size=(count, 1)).astype(np.float32)
+                multi = (1.0 - beta) * arr[start:end] + beta * nbr_rows
+                multi[:, 6] = arr[start:end, 6]
+                multi[:, 34] = arr[start:end, 34]
+                multi[:, 29] = np.round(np.clip(multi[:, 29], 0.0, 1.0) * 6.0) / 6.0
+                arr[start:end] = np.clip(multi, FEATURE_MIN, FEATURE_MAX)
 
-        add_group(arr, class_idx, cname)
+            append_split(split_name, arr, class_idx, cname)
 
     out: dict[str, Any] = {}
     for split_name in ("train", "val", "test"):

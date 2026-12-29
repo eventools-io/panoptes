@@ -145,6 +145,11 @@ spec:
         {{- else }}
         - podSelector: {}
         {{- end }}
+        {{- if .Values.edr.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "panoptes.componentSelectorLabels" (dict "root" . "component" "edr") | nindent 14 }}
+        {{- end }}
     {{- end }}
 {{- if .Values.postgresql.enabled }}
 ---

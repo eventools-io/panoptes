@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 import {
+  appendFileSync,
   chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -17,26 +20,33 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  AuditdEventAssembler,
   BoundedRingQueue,
   DEFAULT_DEDUP_WINDOW_MS,
   DEFAULT_EBPF_PROGRAMS,
   EdrCollectorAgent,
   SENSOR_VERSION,
   SlidingWindowBurstDeduplicator,
+  buildBurstDedupKey,
   classifyIpAddress,
   collectProcSnapshot,
   extractContainerIdFromCgroup,
+  extractContainerIdentityFromCgroup,
   loadConfigFromEnv,
   loadTokenFile,
+  normalizeIsoTimestamp,
   parseAuditdLine,
   parseFalcoRecord,
+  parseLoaderStatsLine,
   parseNativeEbpfRecord,
   parseStreamLine,
   parseTetragonRecord,
   postJsonWithRetry,
+  resolveAuditSyscallName,
   scrubSecret,
   validateEndpointUrl,
   type CollectorConfig,
+  type ContainerIdentity,
   type EdrIngestBatchPayload,
   type SensorHeartbeatPayload,
 } from './agent.js';
@@ -482,25 +492,61 @@ describe('Token file hygiene and SSRF endpoint validation', () => {
       })
     ).rejects.toThrow(/private IP/);
 
-    // Allow internal Docker/K8s Service with allowPrivateEndpoint + allowedHosts
+    // Allow private HTTPS without allowInsecureHttp
+    const internalHttps = await validateEndpointUrl('https://api:5443', {
+      allowPrivateEndpoint: true,
+      allowedHosts: ['api'],
+      resolveHost: () => Promise.resolve([{ address: '10.42.0.15', family: 4 }]),
+    });
+    expect(internalHttps.ingestUrl).toBe('https://api:5443/v1/edr/ingest');
+
+    // Reject plaintext HTTP to private host unless allowInsecureHttp=true is explicitly set
+    await expect(
+      validateEndpointUrl('http://api:58080', {
+        allowPrivateEndpoint: true,
+        allowedHosts: ['api'],
+        resolveHost: () => Promise.resolve([{ address: '10.42.0.15', family: 4 }]),
+      })
+    ).rejects.toThrow(/PANOPTES_EDR_ALLOW_INSECURE_HTTP/);
+
+    // Allow internal Docker/K8s plaintext Service only with BOTH allowPrivateEndpoint + allowInsecureHttp
     const internal = await validateEndpointUrl('http://api:58080', {
       allowPrivateEndpoint: true,
+      allowInsecureHttp: true,
       allowedHosts: ['api'],
       resolveHost: () => Promise.resolve([{ address: '10.42.0.15', family: 4 }]),
     });
     expect(internal.ingestUrl).toBe('http://api:58080/v1/edr/ingest');
 
-    // Unconditionally block IMDS (AWS/GCP/Azure + Alibaba 100.100.100.200) even when allowPrivateEndpoint=true!
+    // Still reject plaintext HTTP to public IP even when BOTH allowPrivateEndpoint + allowInsecureHttp are true
     await expect(
-      validateEndpointUrl('http://169.254.169.254', { allowPrivateEndpoint: true })
+      validateEndpointUrl('http://panoptes.example.com', {
+        allowPrivateEndpoint: true,
+        allowInsecureHttp: true,
+        resolveHost: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
+      })
+    ).rejects.toThrow(/requires https/);
+
+    // Unconditionally block IMDS (AWS/GCP/Azure + Alibaba 100.100.100.200) even when allowPrivateEndpoint=true and allowInsecureHttp=true!
+    await expect(
+      validateEndpointUrl('http://169.254.169.254', {
+        allowPrivateEndpoint: true,
+        allowInsecureHttp: true,
+      })
     ).rejects.toThrow(/blocked link-local, metadata, or reserved IP/);
 
     await expect(
-      validateEndpointUrl('http://100.100.100.200', { allowPrivateEndpoint: true })
+      validateEndpointUrl('http://100.100.100.200', {
+        allowPrivateEndpoint: true,
+        allowInsecureHttp: true,
+      })
     ).rejects.toThrow(/blocked link-local, metadata, or reserved IP/);
 
     await expect(
-      validateEndpointUrl('http://[::ffff:100.100.100.200]', { allowPrivateEndpoint: true })
+      validateEndpointUrl('http://[::ffff:100.100.100.200]', {
+        allowPrivateEndpoint: true,
+        allowInsecureHttp: true,
+      })
     ).rejects.toThrow(/blocked link-local, metadata, or reserved IP/);
 
     await expect(
@@ -511,7 +557,10 @@ describe('Token file hygiene and SSRF endpoint validation', () => {
     ).rejects.toThrow(/blocked link-local, metadata, or reserved IP/);
 
     await expect(
-      validateEndpointUrl('http://[fd00:ec2::254]', { allowPrivateEndpoint: true })
+      validateEndpointUrl('http://[fd00:ec2::254]', {
+        allowPrivateEndpoint: true,
+        allowInsecureHttp: true,
+      })
     ).rejects.toThrow(/blocked link-local, metadata, or reserved IP/);
 
     // Reject DNS rebinding of external host to loopback
@@ -639,6 +688,7 @@ describe('Token file hygiene and SSRF endpoint validation', () => {
           baseBackoffMs: 10,
           maxBackoffMs: 50,
           allowPrivateEndpoint: true,
+          allowInsecureHttp: true,
           allowedHosts: ['pinned-edr-api.invalid'],
           resolveHost: () => Promise.resolve([{ address: '127.0.0.1', family: 4 }]),
         }
@@ -669,6 +719,7 @@ describe('Token file hygiene and SSRF endpoint validation', () => {
           osKernel: '6.8.0-test',
           arch: 'amd64',
           allowPrivateEndpoint: true,
+          allowInsecureHttp: true,
           allowedHosts: ['rebind-edr-api.invalid'],
           queueCapacity: 64,
           batchSize: 10,
@@ -1005,12 +1056,843 @@ describe('EdrCollectorAgent end-to-end loopback delivery and graceful shutdown',
       PANOPTES_EDR_TOKEN_FILE: tokFile,
     });
     expect(defaultCfg.dedupWindowMs).toBe(2000);
+    expect(defaultCfg.batchSize).toBe(200);
+    expect(defaultCfg.allowInsecureHttp).toBe(false);
     const customCfg = loadConfigFromEnv({
       PANOPTES_EDR_ENDPOINT: 'http://127.0.0.1:58080',
       PANOPTES_EDR_TOKEN_FILE: tokFile,
       PANOPTES_EDR_DEDUP_WINDOW_MS: '5000',
+      PANOPTES_EDR_MAX_BATCH_EVENTS: '350',
+      PANOPTES_EDR_ALLOW_INSECURE_HTTP: 'true',
     });
     expect(customCfg.dedupWindowMs).toBe(5000);
+    expect(customCfg.batchSize).toBe(350);
+    expect(customCfg.allowInsecureHttp).toBe(true);
+
+    // Clamp out-of-bounds PANOPTES_EDR_MAX_BATCH_EVENTS to 1..500 and honor legacy PANOPTES_EDR_MAX_BATCH fallback.
+    expect(
+      loadConfigFromEnv({
+        PANOPTES_EDR_ENDPOINT: 'http://127.0.0.1:58080',
+        PANOPTES_EDR_TOKEN_FILE: tokFile,
+        PANOPTES_EDR_MAX_BATCH_EVENTS: '2000',
+      }).batchSize
+    ).toBe(500);
+    expect(
+      loadConfigFromEnv({
+        PANOPTES_EDR_ENDPOINT: 'http://127.0.0.1:58080',
+        PANOPTES_EDR_TOKEN_FILE: tokFile,
+        PANOPTES_EDR_MAX_BATCH_EVENTS: '0',
+      }).batchSize
+    ).toBe(1);
+    expect(
+      loadConfigFromEnv({
+        PANOPTES_EDR_ENDPOINT: 'http://127.0.0.1:58080',
+        PANOPTES_EDR_TOKEN_FILE: tokFile,
+        PANOPTES_EDR_MAX_BATCH: '125',
+      }).batchSize
+    ).toBe(125);
+  });
+});
+
+describe('CodeRabbit hardening regressions (timestamps, dedup, cgroup, auditd, batch ceiling, tailing, shutdown, kernel drops)', () => {
+  it('unifies epoch timestamp unit detection across numeric strings and numbers', () => {
+    const expectedSec = '2026-12-28T12:00:00.000Z';
+    const expectedMs = '2026-12-28T12:00:00.123Z';
+    // Epoch seconds (10 digits): 1798459200
+    expect(normalizeIsoTimestamp(1798459200, fixedNow)).toBe(expectedSec);
+    expect(normalizeIsoTimestamp('1798459200', fixedNow)).toBe(expectedSec);
+    // Fractional epoch seconds
+    expect(normalizeIsoTimestamp(1798459200.123, fixedNow)).toBe(expectedMs);
+    expect(normalizeIsoTimestamp('1798459200.123', fixedNow)).toBe(expectedMs);
+    // Epoch milliseconds (13 digits)
+    expect(normalizeIsoTimestamp(1798459200123, fixedNow)).toBe(expectedMs);
+    expect(normalizeIsoTimestamp('1798459200123', fixedNow)).toBe(expectedMs);
+    // Epoch microseconds (16 digits)
+    expect(normalizeIsoTimestamp(1798459200123456, fixedNow)).toBe(expectedMs);
+    expect(normalizeIsoTimestamp('1798459200123456', fixedNow)).toBe(expectedMs);
+    // Epoch nanoseconds (19 digits)
+    expect(normalizeIsoTimestamp(1798459200123456000, fixedNow)).toBe(expectedMs);
+    expect(normalizeIsoTimestamp('1798459200123456789', fixedNow)).toBe(expectedMs);
+    // ISO string and invalid fallback
+    expect(normalizeIsoTimestamp('2026-12-28T12:00:00.123Z', fixedNow)).toBe(expectedMs);
+    expect(normalizeIsoTimestamp('not-a-timestamp', fixedNow)).toBe(fixedNow().toISOString());
+    expect(normalizeIsoTimestamp(-5, fixedNow)).toBe(fixedNow().toISOString());
+  });
+
+  it('includes material event fields in burst dedup key while still coalescing timestamp-only bursts', () => {
+    const dedup = new SlidingWindowBurstDeduplicator(2000, 64);
+    const t0 = Date.parse('2026-12-28T12:00:00.000Z');
+
+    const baseExec = parseNativeEbpfRecord(
+      {
+        event_kind: 'process_exec',
+        observed_at: new Date(t0).toISOString(),
+        pid: 7777,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c id',
+        flags: 0,
+        container_id: 'ctr-alpha',
+        container_name: 'api',
+      },
+      baseCtx
+    )!;
+    const sameDifferentTime = parseNativeEbpfRecord(
+      {
+        event_kind: 'process_exec',
+        observed_at: new Date(t0 + 250).toISOString(),
+        pid: 7777,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c id',
+        flags: 0,
+        container_id: 'ctr-alpha',
+        container_name: 'api',
+      },
+      baseCtx
+    )!;
+    const diffCmdline = parseNativeEbpfRecord(
+      {
+        event_kind: 'process_exec',
+        observed_at: new Date(t0 + 300).toISOString(),
+        pid: 7777,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c cat /etc/shadow',
+        flags: 0,
+        container_id: 'ctr-alpha',
+        container_name: 'api',
+      },
+      baseCtx
+    )!;
+    const diffExe = parseNativeEbpfRecord(
+      {
+        event_kind: 'process_exec',
+        observed_at: new Date(t0 + 350).toISOString(),
+        pid: 7777,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'sh',
+        exe: '/usr/local/bin/sh',
+        cmdline: 'sh -c id',
+        flags: 0,
+        container_id: 'ctr-alpha',
+        container_name: 'api',
+      },
+      baseCtx
+    )!;
+    const diffFlags = parseNativeEbpfRecord(
+      {
+        event_kind: 'process_exec',
+        observed_at: new Date(t0 + 400).toISOString(),
+        pid: 7777,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c id',
+        flags: 524288,
+        container_id: 'ctr-alpha',
+        container_name: 'api',
+      },
+      baseCtx
+    )!;
+    const diffContainer = parseNativeEbpfRecord(
+      {
+        event_kind: 'process_exec',
+        observed_at: new Date(t0 + 450).toISOString(),
+        pid: 7777,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c id',
+        flags: 0,
+        container_id: 'ctr-beta',
+        container_name: 'worker',
+      },
+      baseCtx
+    )!;
+
+    expect(buildBurstDedupKey(baseExec)).toBe(buildBurstDedupKey(sameDifferentTime));
+    expect(buildBurstDedupKey(baseExec)).not.toBe(buildBurstDedupKey(diffCmdline));
+    expect(buildBurstDedupKey(baseExec)).not.toBe(buildBurstDedupKey(diffExe));
+    expect(buildBurstDedupKey(baseExec)).not.toBe(buildBurstDedupKey(diffFlags));
+    expect(buildBurstDedupKey(baseExec)).not.toBe(buildBurstDedupKey(diffContainer));
+
+    expect(dedup.shouldSuppress(baseExec, t0)).toBe(false);
+    expect(dedup.shouldSuppress(sameDifferentTime, t0 + 250)).toBe(true);
+    expect(dedup.shouldSuppress(diffCmdline, t0 + 300)).toBe(false);
+    expect(dedup.shouldSuppress(diffExe, t0 + 350)).toBe(false);
+    expect(dedup.shouldSuppress(diffFlags, t0 + 400)).toBe(false);
+    expect(dedup.shouldSuppress(diffContainer, t0 + 450)).toBe(false);
+    expect(dedup.dedupedTotal).toBe(1);
+  });
+
+  it('enriches native eBPF events with container identity from /proc/<pid>/cgroup, cgroup cache, and explicit fields', () => {
+    const procDir = makeTempDir('panoptes-cg-');
+    const pidDir = join(procDir, '8811');
+    mkdirSync(pidDir, { recursive: true });
+    writeFileSync(
+      join(pidDir, 'cgroup'),
+      '0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-abcdef0123456789abcdef0123456789.scope\n'
+    );
+    symlinkSync('/etc', join(pidDir, 'cwd'));
+
+    expect(
+      extractContainerIdentityFromCgroup(
+        '0::/system.slice/docker-0123456789abcdef0123456789abcdef.scope'
+      )
+    ).toEqual({
+      container_id: '0123456789abcdef0123456789abcdef',
+      container_runtime: 'docker',
+    });
+
+    const cgroupCache = new Map<string, ContainerIdentity>();
+    const ctx = { ...baseCtx, procRoot: procDir, cgroupCache };
+
+    // 1. Native mount_op resolves numeric cgroup_id via /proc/8811/cgroup and populates cache.
+    const mountEv1 = parseNativeEbpfRecord(
+      {
+        event_kind: 'mount_op',
+        syscall: 'mount',
+        pid: 8811,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        cgroup_id: '42424242',
+        comm: 'mount',
+        path: '/mnt/host',
+        aux: 'ext4',
+      },
+      ctx
+    );
+    expect(mountEv1).toMatchObject({
+      event_kind: 'mount_op',
+      cgroup_id: '42424242',
+      container_id: 'abcdef0123456789abcdef0123456789',
+      container_runtime: 'containerd',
+      target_path: '/mnt/host',
+    });
+
+    // 2. Subsequent mount_op for an exited PID (no /proc/8899/cgroup) hits cgroupCache by cgroup_id.
+    const mountEv2 = parseNativeEbpfRecord(
+      {
+        event_kind: 'mount_op',
+        syscall: 'mount',
+        pid: 8899,
+        ppid: 8811,
+        uid: 0,
+        gid: 0,
+        cgroup_id: '42424242',
+        comm: 'mount',
+        path: '/mnt/host2',
+      },
+      ctx
+    );
+    expect(mountEv2).toMatchObject({
+      event_kind: 'mount_op',
+      cgroup_id: '42424242',
+      container_id: 'abcdef0123456789abcdef0123456789',
+      container_runtime: 'containerd',
+    });
+
+    // 3. Explicit container context fields pass through untouched (including nested container/k8s).
+    const explicitEv = parseNativeEbpfRecord(
+      {
+        event_kind: 'mount_op',
+        pid: 9901,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'mount',
+        container_id: 'docker://fedcba9876543210',
+        container_name: 'edge-proxy',
+        k8s_namespace: 'payments',
+        k8s_pod: 'edge-proxy-0',
+      },
+      ctx
+    );
+    expect(explicitEv).toMatchObject({
+      container_id: 'docker://fedcba9876543210',
+      container_runtime: 'docker',
+      container_name: 'edge-proxy',
+      k8s_namespace: 'payments',
+      k8s_pod: 'edge-proxy-0',
+    });
+
+    // 4. Relative openat path is enriched via /proc/<pid>/cwd when readable, and retained if not.
+    const relOpen = parseNativeEbpfRecord(
+      {
+        event_kind: 'file_access',
+        syscall: 'openat',
+        pid: 8811,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'cat',
+        path: 'shadow',
+      },
+      ctx
+    );
+    expect(relOpen?.cwd).toBe('/etc');
+    expect(relOpen?.target_path).toBe('/etc/shadow');
+
+    const relUnresolved = parseNativeEbpfRecord(
+      {
+        event_kind: 'file_access',
+        syscall: 'openat',
+        pid: 99999,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'cat',
+        path: '../etc/shadow',
+      },
+      ctx
+    );
+    expect(relUnresolved?.target_path).toBe('../etc/shadow');
+  });
+
+  it('selects arch-aware auditd syscall tables (arm64 syscall 221 -> execve), rejects unknown numeric syscalls, and assembles multi-record events', () => {
+    // arm64 / aarch64 (c00000b7) syscall 221 = execve -> process_exec (NOT openat!)
+    expect(resolveAuditSyscallName('221', 'c00000b7')).toBe('execve');
+    expect(resolveAuditSyscallName('221', 'arm64')).toBe('execve');
+    expect(resolveAuditSyscallName('56', 'aarch64')).toBe('openat');
+    expect(resolveAuditSyscallName('280', 'c00000b7')).toBe('bpf');
+    expect(resolveAuditSyscallName('221', 'c000003e')).toBeUndefined();
+    expect(resolveAuditSyscallName('999', 'c000003e')).toBeUndefined();
+
+    const arm64Exec = parseAuditdLine(
+      'type=SYSCALL msg=audit(1798459200.500:501): arch=c00000b7 syscall=221 success=yes pid=3310 ppid=1200 uid=0 gid=0 comm="sh" exe="/bin/sh"',
+      baseCtx
+    );
+    expect(arm64Exec).toMatchObject({
+      producer: 'auditd',
+      event_kind: 'process_exec',
+      syscall: 'execve',
+      pid: 3310,
+      comm: 'sh',
+      exe: '/bin/sh',
+    });
+
+    // Unknown numeric syscall MUST return null (never fall back to openat!)
+    expect(
+      parseAuditdLine(
+        'type=SYSCALL msg=audit(1798459200.500:502): arch=c000003e syscall=999 success=yes pid=3311 ppid=1200 uid=0 gid=0 comm="probe"',
+        baseCtx
+      )
+    ).toBeNull();
+    expect(
+      parseAuditdLine(
+        JSON.stringify({
+          type: 'SYSCALL',
+          arch: 'c000003e',
+          syscall: 999,
+          pid: 3311,
+          comm: 'probe',
+        }),
+        baseCtx
+      )
+    ).toBeNull();
+
+    // Multi-record raw auditd assembly: SYSCALL + CWD + PATH + EXECVE + EOE -> 1 merged event!
+    let nowMs = Date.parse('2026-12-28T12:00:00.000Z');
+    const assembler = new AuditdEventAssembler({ maxPendingEntries: 2, ttlMs: 1000 });
+    const asmCtx = { ...baseCtx, now: () => new Date(nowMs) };
+
+    const r1 = assembler.ingest(
+      'node=arm-worker-01 type=SYSCALL msg=audit(1798459200.500:601): arch=c00000b7 syscall=221 success=yes pid=4401 ppid=1000 uid=0 gid=0 comm="cat" exe="/usr/bin/cat"',
+      asmCtx
+    );
+    expect(r1.handled).toBe(true);
+    expect(r1.events).toHaveLength(0);
+    expect(assembler.pendingCount).toBe(1);
+
+    assembler.ingest(
+      'node=arm-worker-01 type=EXECVE msg=audit(1798459200.500:601): argc=2 a0="/usr/bin/cat" a1="/etc/shadow"',
+      asmCtx
+    );
+    assembler.ingest(
+      'node=arm-worker-01 type=CWD msg=audit(1798459200.500:601): cwd="/etc"',
+      asmCtx
+    );
+    assembler.ingest(
+      'node=arm-worker-01 type=PATH msg=audit(1798459200.500:601): item=0 name="/etc" nametype=PARENT',
+      asmCtx
+    );
+    assembler.ingest(
+      'node=arm-worker-01 type=PATH msg=audit(1798459200.500:601): item=1 name="shadow" nametype=NORMAL',
+      asmCtx
+    );
+    const done1 = assembler.ingest(
+      'node=arm-worker-01 type=EOE msg=audit(1798459200.500:601):',
+      asmCtx
+    );
+    expect(done1.events).toHaveLength(1);
+    expect(done1.events[0]).toMatchObject({
+      producer: 'auditd',
+      event_kind: 'process_exec',
+      host: 'arm-worker-01',
+      pid: 4401,
+      ppid: 1000,
+      comm: 'cat',
+      exe: '/usr/bin/cat',
+      cwd: '/etc',
+      cmdline: '/usr/bin/cat /etc/shadow',
+      target_path: '/etc/shadow',
+      syscall: 'execve',
+    });
+    expect(assembler.pendingCount).toBe(0);
+
+    // Multi-record SOCKADDR connect assembly (IPv4 169.254.169.254:80)
+    assembler.ingest(
+      'node=arm-worker-01 type=SYSCALL msg=audit(1798459201.000:602): arch=c00000b7 syscall=203 pid=4402 ppid=4401 uid=1000 gid=1000 comm="curl" exe="/usr/bin/curl"',
+      asmCtx
+    );
+    assembler.ingest(
+      'node=arm-worker-01 type=SOCKADDR msg=audit(1798459201.000:602): saddr=02000050A9FEA9FE0000000000000000',
+      asmCtx
+    );
+    const doneSock = assembler.ingest(
+      'node=arm-worker-01 type=EOE msg=audit(1798459201.000:602):',
+      asmCtx
+    );
+    expect(doneSock.events).toHaveLength(1);
+    expect(doneSock.events[0]).toMatchObject({
+      event_kind: 'network_connect',
+      syscall: 'connect',
+      pid: 4402,
+      dest_ip: '169.254.169.254',
+      dest_port: 80,
+      protocol: 'tcp',
+    });
+
+    // Multi-record JSON auditd assembly by (node, serial)
+    assembler.ingest(
+      JSON.stringify({
+        type: 'SYSCALL',
+        node: 'json-node',
+        serial: 701,
+        arch: 'arm64',
+        syscall: 56,
+        pid: 5100,
+        ppid: 1,
+        uid: 0,
+        gid: 0,
+        comm: 'cat',
+        exe: '/usr/bin/cat',
+      }),
+      asmCtx
+    );
+    assembler.ingest(
+      JSON.stringify({
+        type: 'PATH',
+        node: 'json-node',
+        serial: 701,
+        name: '/etc/shadow',
+        nametype: 'NORMAL',
+      }),
+      asmCtx
+    );
+    const doneJson = assembler.ingest(
+      JSON.stringify({ type: 'EOE', node: 'json-node', serial: 701 }),
+      asmCtx
+    );
+    expect(doneJson.events).toHaveLength(1);
+    expect(doneJson.events[0]).toMatchObject({
+      event_kind: 'file_access',
+      syscall: 'openat',
+      host: 'json-node',
+      pid: 5100,
+      target_path: '/etc/shadow',
+    });
+
+    // Bounded storage eviction (maxPendingEntries = 2) + TTL eviction
+    assembler.ingest(
+      'type=SYSCALL msg=audit(1798459202.000:801): arch=c000003e syscall=59 pid=801 comm="a"',
+      asmCtx
+    );
+    assembler.ingest(
+      'type=SYSCALL msg=audit(1798459202.000:802): arch=c000003e syscall=59 pid=802 comm="b"',
+      asmCtx
+    );
+    const capEvicted = assembler.ingest(
+      'type=SYSCALL msg=audit(1798459202.000:803): arch=c000003e syscall=59 pid=803 comm="c"',
+      asmCtx
+    );
+    expect(assembler.pendingCount).toBe(2);
+    expect(capEvicted.events).toHaveLength(1);
+    expect(capEvicted.events[0]?.pid).toBe(801);
+
+    nowMs += 1500;
+    const ttlEvicted = assembler.flushExpired(nowMs);
+    expect(ttlEvicted.map((e) => e.pid)).toEqual([802, 803]);
+    expect(assembler.pendingCount).toBe(0);
+  });
+
+  it('tracks kernel BPF ringbuffer drops from loader stats lines in heartbeat events_dropped', () => {
+    expect(
+      parseLoaderStatsLine(
+        '{"panoptes_loader_stats":true,"ringbuf_dropped":7,"events_emitted":100,"filtered_out":50}'
+      )
+    ).toEqual({
+      panoptes_loader_stats: true,
+      ringbuf_dropped: 7,
+      events_emitted: 100,
+      filtered_out: 50,
+    });
+
+    const agent = new EdrCollectorAgent(
+      {
+        endpoint: 'http://127.0.0.1:58080',
+        token: 'pnt_edr_synthetic_secret_token_stats_123',
+        mode: 'ebpf',
+        sensorKey: 'stats-node:panoptes_ebpf',
+        hostname: 'stats-node.example',
+        osKernel: '6.8.0-test',
+        arch: 'amd64',
+        allowPrivateEndpoint: false,
+        allowedHosts: [],
+        queueCapacity: 2,
+        batchSize: 50,
+        maxBatchBytes: 64 * 1024,
+        flushIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        procPollIntervalMs: 60_000,
+        requestTimeoutMs: 5000,
+        maxRetries: 0,
+        baseBackoffMs: 10,
+        maxBackoffMs: 50,
+        dedupWindowMs: 0,
+        gzip: false,
+        procRoot: '/proc',
+        labels: {},
+      },
+      { nowFn: fixedNow }
+    );
+
+    // Queue overflow drops 1 event
+    for (let pid = 100; pid < 103; pid += 1) {
+      agent.ingestLine(JSON.stringify({ event_kind: 'process_exec', pid, comm: 'sh' }));
+    }
+    // Cumulative kernel ringbuffer stats (5 -> 12 -> loader restart 3 => total 15 kernel drops)
+    agent.ingestLine('{"panoptes_loader_stats":true,"ringbuf_dropped":5}');
+    agent.ingestLine('{"panoptes_loader_stats":true,"ringbuf_dropped":12}');
+    agent.ingestLine('{"panoptes_loader_stats":true,"ringbuf_dropped":3}');
+
+    const stats = agent.getStats();
+    expect(stats.parseErrors).toBe(0);
+    expect(stats.droppedQueueFull).toBe(1);
+    expect(stats.kernelRingbufDropped).toBe(15);
+
+    const hb = agent.buildHeartbeatPayload();
+    expect(hb.events_dropped).toBe(16);
+    expect(hb.status).toBe('degraded');
+    expect(hb.labels.events_dropped).toBe('16');
+    expect(hb.labels.kernel_ringbuf_dropped).toBe('15');
+  });
+
+  it('enforces exact serialized maxBatchBytes ceiling including envelope and drops oversized single events cleanly', async () => {
+    const sentPayloads: Buffer[] = [];
+    const logs: string[] = [];
+    const maxBatchBytes = 1000;
+
+    const agent = new EdrCollectorAgent(
+      {
+        endpoint: 'http://127.0.0.1:58080',
+        token: 'pnt_edr_synthetic_secret_token_bytes_123',
+        mode: 'ebpf',
+        sensorKey: `long-sensor-key-${'k'.repeat(120)}`,
+        hostname: `long-host-${'h'.repeat(120)}.example.com`,
+        osKernel: '6.8.0-test',
+        arch: 'amd64',
+        allowPrivateEndpoint: false,
+        allowedHosts: [],
+        queueCapacity: 64,
+        batchSize: 50,
+        maxBatchBytes,
+        flushIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        procPollIntervalMs: 60_000,
+        requestTimeoutMs: 5000,
+        maxRetries: 0,
+        baseBackoffMs: 10,
+        maxBackoffMs: 50,
+        dedupWindowMs: 0,
+        gzip: false,
+        procRoot: '/proc',
+        labels: {},
+      },
+      {
+        nowFn: fixedNow,
+        logFn: (_level, msg) => logs.push(msg),
+        fetchFn: (_url, init) => {
+          const body = init?.body as Uint8Array;
+          sentPayloads.push(Buffer.from(body));
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        },
+      }
+    );
+
+    // 1 oversized event that alone exceeds maxBatchBytes=700 even when current batch is empty
+    agent.ingestLine(
+      JSON.stringify({
+        event_kind: 'process_exec',
+        pid: 1,
+        comm: 'oversized',
+        cmdline: 'x'.repeat(1000),
+      })
+    );
+    // 2 small events that each fit individually under 700 bytes (including 300+ byte envelope)
+    // but together exceed 700 bytes -> must split into 2 separate requests!
+    agent.ingestLine(JSON.stringify({ event_kind: 'process_exec', pid: 2, comm: 'ok1' }));
+    agent.ingestLine(JSON.stringify({ event_kind: 'process_exec', pid: 3, comm: 'ok2' }));
+
+    const sent = await agent.flushOnce();
+    expect(sent).toBe(2);
+    expect(sentPayloads).toHaveLength(2);
+    for (const buf of sentPayloads) {
+      expect(buf.byteLength).toBeLessThanOrEqual(maxBatchBytes);
+    }
+    expect(agent.getStats().droppedOversized).toBe(1);
+    expect(agent.buildHeartbeatPayload().events_dropped).toBe(1);
+    expect(logs.some((m) => m.includes('Dropped oversized EDR event'))).toBe(true);
+  });
+
+  it('continuously tails appended records after initial EOF, handles truncation and file rotation, and tears down on stop()', async () => {
+    const dir = makeTempDir('panoptes-tail-');
+    const logPath = join(dir, 'tetragon.json');
+    const receivedEvents: Array<{ pid: number; comm: string }> = [];
+
+    const makeTetragonLine = (pid: number, comm: string) =>
+      JSON.stringify({
+        node_name: 'tail-node',
+        time: '2026-12-28T12:00:00.000Z',
+        process_exec: { process: { pid, uid: 1000, binary: `/usr/bin/${comm}`, comm } },
+      });
+
+    writeFileSync(logPath, `${makeTetragonLine(1001, 'first')}\n`);
+
+    const agent = new EdrCollectorAgent(
+      {
+        endpoint: 'http://127.0.0.1:58080',
+        token: 'pnt_edr_synthetic_secret_token_tail_1234',
+        mode: 'tetragon',
+        sensorKey: 'tail-node:tetragon',
+        hostname: 'tail-node.example',
+        osKernel: '6.8.0-test',
+        arch: 'amd64',
+        allowPrivateEndpoint: false,
+        allowedHosts: [],
+        queueCapacity: 64,
+        batchSize: 50,
+        maxBatchBytes: 64 * 1024,
+        flushIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        procPollIntervalMs: 60_000,
+        filePollIntervalMs: 20,
+        requestTimeoutMs: 5000,
+        maxRetries: 0,
+        baseBackoffMs: 10,
+        maxBackoffMs: 50,
+        dedupWindowMs: 0,
+        gzip: false,
+        inputPath: logPath,
+        procRoot: '/proc',
+        labels: {},
+      },
+      {
+        nowFn: fixedNow,
+        fetchFn: (url, init) => {
+          const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+          if (urlStr.endsWith('/v1/edr/ingest')) {
+            const parsed = JSON.parse(
+              Buffer.from(init?.body as Uint8Array).toString('utf8')
+            ) as EdrIngestBatchPayload;
+            for (const ev of parsed.events) {
+              receivedEvents.push({ pid: ev.pid, comm: ev.comm });
+            }
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        },
+      }
+    );
+
+    await agent.start();
+    // Initial record read before EOF
+    expect(agent.getStats().enqueued).toBe(1);
+
+    // Append a partial line, then complete it after initial EOF
+    const appendedLine = makeTetragonLine(1002, 'appended');
+    appendFileSync(logPath, appendedLine.slice(0, 30));
+    await new Promise((r) => setTimeout(r, 45));
+    expect(agent.getStats().enqueued).toBe(1);
+    appendFileSync(logPath, `${appendedLine.slice(30)}\n`);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(agent.getStats().enqueued).toBe(2);
+
+    // Truncate in place (copytruncate) and write a shorter line
+    truncateSync(logPath, 0);
+    writeFileSync(logPath, `${makeTetragonLine(1003, 'trunc')}\n`);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(agent.getStats().enqueued).toBe(3);
+
+    // Rotate file (rename + write new inode)
+    renameSync(logPath, `${logPath}.1`);
+    writeFileSync(logPath, `${makeTetragonLine(1004, 'rotated')}\n`);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(agent.getStats().enqueued).toBe(4);
+
+    await agent.stop();
+    expect(receivedEvents).toEqual([
+      { pid: 1001, comm: 'first' },
+      { pid: 1002, comm: 'appended' },
+      { pid: 1003, comm: 'trunc' },
+      { pid: 1004, comm: 'rotated' },
+    ]);
+
+    // Appending after stop() is ignored (clean timer teardown)
+    appendFileSync(logPath, `${makeTetragonLine(1005, 'after-stop')}\n`);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(agent.getStats().enqueued).toBe(4);
+  });
+
+  it('awaits in-flight flushOnce() during stop() before draining remaining queued events and keeps procTimer referenced', async () => {
+    const deliveredPids: number[] = [];
+    let releaseFirstFlush!: () => void;
+    let firstIngestStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((resolve) => {
+      firstIngestStarted = resolve;
+    });
+    let ingestCall = 0;
+
+    const agent = new EdrCollectorAgent(
+      {
+        endpoint: 'http://127.0.0.1:58080',
+        token: 'pnt_edr_synthetic_secret_token_race_1234',
+        mode: 'ebpf',
+        sensorKey: 'race-node:panoptes_ebpf',
+        hostname: 'race-node.example',
+        osKernel: '6.8.0-test',
+        arch: 'amd64',
+        allowPrivateEndpoint: false,
+        allowedHosts: [],
+        queueCapacity: 64,
+        batchSize: 1,
+        maxBatchBytes: 64 * 1024,
+        flushIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        procPollIntervalMs: 60_000,
+        requestTimeoutMs: 5000,
+        maxRetries: 0,
+        baseBackoffMs: 10,
+        maxBackoffMs: 50,
+        dedupWindowMs: 0,
+        gzip: false,
+        procRoot: '/proc',
+        labels: {},
+      },
+      {
+        nowFn: fixedNow,
+        fetchFn: async (url, init) => {
+          const urlStr = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+          if (urlStr.endsWith('/v1/edr/ingest')) {
+            ingestCall += 1;
+            const parsed = JSON.parse(
+              Buffer.from(init?.body as Uint8Array).toString('utf8')
+            ) as EdrIngestBatchPayload;
+            if (ingestCall === 1) {
+              firstIngestStarted();
+              await new Promise<void>((resolve) => {
+                releaseFirstFlush = resolve;
+              });
+            }
+            for (const ev of parsed.events) deliveredPids.push(ev.pid);
+          }
+          return new Response('{}', { status: 200 });
+        },
+      }
+    );
+
+    const stream = new PassThrough();
+    await agent.start(stream);
+
+    // Enqueue first event and start an in-flight flush
+    agent.ingestLine(JSON.stringify({ event_kind: 'process_exec', pid: 7001, comm: 'first' }));
+    const inFlightFlush = agent.flushOnce();
+    await firstStartedPromise;
+
+    // Enqueue second event while first flush is still in flight, then call stop()
+    agent.ingestLine(JSON.stringify({ event_kind: 'process_exec', pid: 7002, comm: 'second' }));
+    let stopResolved = false;
+    const stopPromise = agent.stop().then(() => {
+      stopResolved = true;
+    });
+
+    // stop() MUST NOT resolve while the first flush is still in flight!
+    await new Promise((r) => setTimeout(r, 25));
+    expect(stopResolved).toBe(false);
+
+    releaseFirstFlush();
+    await Promise.all([inFlightFlush, stopPromise]);
+    expect(stopResolved).toBe(true);
+    expect(deliveredPids).toEqual([7001, 7002]);
+    expect(agent.getStats().delivered).toBe(2);
+    expect(agent.getStats().queueSize).toBe(0);
+
+    // Verify proc mode keeps procTimer referenced while running and clears it on stop()
+    const procDir = makeTempDir('panoptes-proc-ref-');
+    const procAgent = new EdrCollectorAgent(
+      {
+        endpoint: 'http://127.0.0.1:58080',
+        token: 'pnt_edr_synthetic_secret_token_proc_1234',
+        mode: 'proc',
+        sensorKey: 'proc-node:auditd',
+        hostname: 'proc-node.example',
+        osKernel: '6.8.0-test',
+        arch: 'amd64',
+        allowPrivateEndpoint: false,
+        allowedHosts: [],
+        queueCapacity: 64,
+        batchSize: 50,
+        maxBatchBytes: 64 * 1024,
+        flushIntervalMs: 60_000,
+        heartbeatIntervalMs: 60_000,
+        procPollIntervalMs: 60_000,
+        requestTimeoutMs: 5000,
+        maxRetries: 0,
+        baseBackoffMs: 10,
+        maxBackoffMs: 50,
+        dedupWindowMs: 0,
+        gzip: false,
+        procRoot: procDir,
+        labels: {},
+      },
+      {
+        nowFn: fixedNow,
+        fetchFn: () => Promise.resolve(new Response('{}', { status: 200 })),
+      }
+    );
+    await procAgent.start();
+    const internalProcTimer = (procAgent as unknown as { procTimer?: { hasRef?: () => boolean } })
+      .procTimer;
+    expect(internalProcTimer).toBeDefined();
+    expect(internalProcTimer?.hasRef?.()).toBe(true);
+    await procAgent.stop();
+    expect((procAgent as unknown as { procTimer?: unknown }).procTimer).toBeUndefined();
   });
 });
 

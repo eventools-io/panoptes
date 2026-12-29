@@ -877,4 +877,92 @@ describe('0089_edr_and_high_volume_siem migration', () => {
         scanner`select public.drop_expired_telemetry_partitions(${day0}::date)`
       ).rejects.toMatchObject({ code: '42501' });
     }));
+
+  it('acquires parent table locks before child/_default partitions to stay deadlock-free under concurrent inserts', () =>
+    withEdrSiemRolesDb(async ({ owner, app }) => {
+      const [ensureDef] = await owner<{ def: string }[]>`
+        select pg_catalog.pg_get_functiondef(
+          'public.ensure_telemetry_partitions(date, integer)'::regprocedure
+        ) as def`;
+      const ensureSql = ensureDef?.def ?? '';
+      const lockParentIdx = ensureSql.indexOf(
+        "lock table public.%I in access exclusive mode',\n          v_parent"
+      );
+      const lockDefaultIdx = ensureSql.indexOf(
+        "lock table public.%I in access exclusive mode',\n          v_default"
+      );
+      const inspectDefaultIdx = ensureSql.indexOf('select exists (select 1 from public.%I');
+      expect(lockParentIdx).toBeGreaterThan(-1);
+      expect(lockDefaultIdx).toBeGreaterThan(lockParentIdx);
+      expect(inspectDefaultIdx).toBeGreaterThan(lockDefaultIdx);
+
+      const [dropDef] = await owner<{ def: string }[]>`
+        select pg_catalog.pg_get_functiondef(
+          'public.drop_expired_telemetry_partitions(date)'::regprocedure
+        ) as def`;
+      const dropSql = dropDef?.def ?? '';
+      const dropLockParentIdx = dropSql.indexOf("lock table public.%I in access exclusive mode'");
+      const dropTableIdx = dropSql.indexOf("drop table public.%I'");
+      expect(dropLockParentIdx).toBeGreaterThan(-1);
+      expect(dropTableIdx).toBeGreaterThan(dropLockParentIdx);
+
+      // Run concurrent inserts into edr_events and siem_events while ensure_telemetry_partitions
+      // creates and relocates rows out of *_default on multiple connections.
+      const [nowRow] = await owner<{ db_now: Date }[]>`select now() as db_now`;
+      const targetDay = utcDateOffset(new Date(nowRow!.db_now), 55);
+      const targetTs = `${targetDay}T09:30:00Z`;
+
+      // Seed initial default rows so relocation path is exercised.
+      await app`
+        insert into public.edr_events (
+          observed_at, producer, event_kind, hostname, pid, comm, raw_digest
+        ) values (
+          ${targetTs}::timestamptz, 'panoptes_ebpf', 'process_exec',
+          'concurrent-node.example', 100, 'init', ${sha256Hex('concurrent-edr-seed')}
+        )`;
+      await app`
+        insert into public.siem_events (
+          observed_at, source_type, source_name, category, action, raw_digest
+        ) values (
+          ${targetTs}::timestamptz, 'waf_http', 'acme-waf', 'http', 'request',
+          ${sha256Hex('concurrent-siem-seed')}
+        )`;
+
+      const tasks: Array<Promise<unknown>> = [
+        app`select public.ensure_telemetry_partitions(${targetDay}::date, 1)`,
+      ];
+      for (let i = 0; i < 16; i += 1) {
+        tasks.push(
+          app`
+            insert into public.edr_events (
+              observed_at, producer, event_kind, hostname, pid, comm, raw_digest
+            ) values (
+              ${targetTs}::timestamptz, 'panoptes_ebpf', 'process_exec',
+              'concurrent-node.example', ${200 + i}, 'worker', ${sha256Hex(`concurrent-edr-${i}`)}
+            )`
+        );
+        tasks.push(
+          app`
+            insert into public.siem_events (
+              observed_at, source_type, source_name, category, action, raw_digest
+            ) values (
+              ${targetTs}::timestamptz, 'waf_http', 'acme-waf', 'http', 'request',
+              ${sha256Hex(`concurrent-siem-${i}`)}
+            )`
+        );
+      }
+
+      await Promise.all(tasks);
+
+      const [edrCount] = await app<{ n: number }[]>`
+        select count(*)::int as n
+        from public.edr_events
+        where tableoid = ${`public.edr_events_${dateSuffix(targetDay)}`}::regclass`;
+      const [siemCount] = await app<{ n: number }[]>`
+        select count(*)::int as n
+        from public.siem_events
+        where tableoid = ${`public.siem_events_${dateSuffix(targetDay)}`}::regclass`;
+      expect(edrCount?.n).toBe(17);
+      expect(siemCount?.n).toBe(17);
+    }));
 });

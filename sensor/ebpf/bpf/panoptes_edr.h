@@ -26,6 +26,9 @@ typedef __u16 __be16;
 typedef __u32 __be32;
 #else
 #include <stdint.h>
+#ifdef __linux__
+#include <linux/types.h>
+#else
 typedef uint8_t __u8;
 typedef uint16_t __u16;
 typedef uint32_t __u32;
@@ -34,6 +37,7 @@ typedef int8_t __s8;
 typedef int16_t __s16;
 typedef int32_t __s32;
 typedef int64_t __s64;
+#endif
 #endif
 #endif
 
@@ -90,6 +94,7 @@ enum panoptes_event_kind {
 #define PANOPTES_WATCH_BPF_PROG_LOAD   (1U << 10)
 #define PANOPTES_WATCH_IO_URING        (1U << 11)
 #define PANOPTES_WATCH_USERFAULTFD     (1U << 12)
+#define PANOPTES_WATCH_RELATIVE_PATH   (1U << 13)
 
 /* Per-CPU observability counters for backpressure and drop accounting. */
 enum panoptes_stat_key {

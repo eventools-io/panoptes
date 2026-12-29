@@ -1,6 +1,6 @@
 key: 'edr_container_escape_with_siem_exfil'
-title: 'Container runtime escape followed by data exfiltration'
-description: 'One identity executed a Kubernetes RBAC, container runtime configuration, or scheduled-job mutation followed by bulk read, export, or external share creation within 30 minutes.'
+title: 'Kubernetes or container runtime mutation followed by data exfiltration'
+description: 'One identity executed a successful Kubernetes RBAC, container runtime, or host workload mutation followed by a bulk read, export, or external share creation within 30 minutes.'
 severity: 'critical'
 events:
   {
@@ -26,6 +26,26 @@ match:
             {
               'name': 'runtime_escape_mutation',
               'actions': ['k8s_rbac_changed', 'cloud_config_changed', 'cron_job_changed'],
+              'where':
+                [
+                  {
+                    'field': 'target_kind',
+                    'in':
+                      [
+                        'k8s_workload',
+                        'k8s_rbac',
+                        'k8s_cluster',
+                        'k8s_namespace',
+                        'cluster_role',
+                        'pod',
+                        'container',
+                        'container_runtime',
+                        'runtime',
+                        'host',
+                      ],
+                  },
+                  { 'field': 'target_id', 'exists': true },
+                ],
             },
             {
               'name': 'siem_exfiltration_stage',
@@ -36,7 +56,7 @@ match:
   }
 alert:
   {
-    'title': 'Container runtime escape followed by data exfiltration ({count} records)',
+    'title': 'Kubernetes or container runtime mutation followed by data exfiltration ({count} records)',
     'subject': ['identity'],
     'severity_for_team_admins': 'critical',
   }
@@ -80,6 +100,27 @@ tests:
             'action': 'export',
             'outcome': 'success',
             'actor': { 'kind': 'user', 'id': 'acme-runtime-sa' },
+            'target': { 'kind': 'storage_bucket', 'id': 'northwind-backups' },
+          },
+        ],
+    },
+    {
+      'name': 'Non-container cloud change followed by export',
+      'expect': 'no_fire',
+      'events':
+        [
+          {
+            'at': '0s',
+            'action': 'cloud_config_changed',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-ops' },
+            'target': { 'kind': 'ec2_instance', 'id': 'CreateTags:i-0123456789' },
+          },
+          {
+            'at': '4m',
+            'action': 'export',
+            'outcome': 'success',
+            'actor': { 'kind': 'user', 'id': 'acme-cloud-ops' },
             'target': { 'kind': 'storage_bucket', 'id': 'northwind-backups' },
           },
         ],

@@ -8,6 +8,8 @@ import {
 import { untrusted, untrustedJson } from './untrusted.js';
 import {
   WAF_ATTACK_CLASSES,
+  allocateModSecurityRuleId,
+  assessWafApplicability,
   consolidateWafSuggestions,
   escapeAwsWafJsonString,
   escapeCloudArmorCelString,
@@ -1329,5 +1331,1401 @@ describe('waf-mitigations: consolidateWafSuggestions (multi-finding grouping & s
     expect(empty.rules_saved_count).toBe(0);
     expect(empty.estimated_wcu_saved).toBe(0);
     expect(empty.remediation_sprint_plan.items).toEqual([]);
+  });
+
+  it('partitions signature-incompatible findings (distinct headers, content types, or CVEs) into separate groups without dropping selectors', () => {
+    const cveFindingA: WafFindingInput = {
+      id: 'fnd-cve-hdr-a',
+      rule_id: 'trivy_vuln:CVE-2025-29927',
+      source: 'scanner',
+      title: 'CVE-2025-29927 Next.js middleware bypass via x-middleware-subrequest',
+      evidence: { package: 'next', cve: 'CVE-2025-29927', header: 'x-middleware-subrequest' },
+      location: { route: '/api/v1/admin', host: 'api.example.com' },
+      severity: 'critical',
+    };
+    const cveFindingB: WafFindingInput = {
+      id: 'fnd-cve-hdr-b',
+      rule_id: 'trivy_vuln:CVE-2025-49999',
+      source: 'scanner',
+      title: 'CVE-2025-49999 HTTP proxy header bypass via x-custom-bypass',
+      evidence: { package: 'next', cve: 'CVE-2025-49999', header: 'x-custom-bypass' },
+      location: { route: '/api/v1/orders', host: 'api.example.com' },
+      severity: 'high',
+    };
+
+    const partitioned = wafConsolidationResultSchema.parse(
+      consolidateWafSuggestions([cveFindingA, cveFindingB])
+    );
+    expect(partitioned.consolidated_groups_count).toBe(2);
+    expect(partitioned.rules_saved_count).toBe(0);
+
+    const groupA = partitioned.consolidated_groups.find((g) =>
+      g.finding_ids.includes('fnd-cve-hdr-a')
+    );
+    const groupB = partitioned.consolidated_groups.find((g) =>
+      g.finding_ids.includes('fnd-cve-hdr-b')
+    );
+    expect(groupA).toBeDefined();
+    expect(groupB).toBeDefined();
+    expect(groupA!.group_key).not.toBe(groupB!.group_key);
+
+    // Every provider in Group A must retain x-middleware-subrequest, and Group B must retain x-custom-bypass.
+    for (const rule of groupA!.rules) {
+      expect(rule.enforce_expression.toLowerCase()).toContain(
+        rule.provider === 'nginx' ? 'x_middleware_subrequest' : 'x-middleware-subrequest'
+      );
+    }
+    for (const rule of groupB!.rules) {
+      expect(rule.enforce_expression.toLowerCase()).toContain(
+        rule.provider === 'nginx' ? 'x_custom_bypass' : 'x-custom-bypass'
+      );
+    }
+
+    // Distinct workstream IDs in the sprint plan.
+    const wsIds = partitioned.remediation_sprint_plan.items.map((i) => i.workstream_id);
+    expect(new Set(wsIds).size).toBe(2);
+
+    // Signature-compatible findings (same CVE and same effective header) still consolidate cleanly!
+    const sameCveSecond: WafFindingInput = {
+      id: 'fnd-cve-hdr-a2',
+      rule_id: 'trivy_vuln:CVE-2025-29927',
+      source: 'scanner',
+      title: 'CVE-2025-29927 Next.js middleware bypass on settings route',
+      evidence: { package: 'next', cve: 'CVE-2025-29927' },
+      location: { route: '/api/v1/settings', host: 'api.example.com' },
+      severity: 'critical',
+    };
+    const mergedSameCve = consolidateWafSuggestions([cveFindingA, sameCveSecond]);
+    expect(mergedSameCve.consolidated_groups_count).toBe(1);
+    expect(mergedSameCve.rules_saved_count).toBe(1);
+    for (const rule of mergedSameCve.consolidated_groups[0]!.rules) {
+      expect(rule.enforce_expression.toLowerCase()).toContain(
+        rule.provider === 'nginx' ? 'x_middleware_subrequest' : 'x-middleware-subrequest'
+      );
+    }
+
+    // Distinct content_type selectors on CVE findings and distinct spoof headers on auth_bypass also partition.
+    const ctA: WafFindingInput = {
+      id: 'fnd-ct-a',
+      rule_id: 'trivy_vuln:CVE-2025-51001',
+      title: 'CVE-2025-51001 multipart parser DoS',
+      evidence: { package: 'multer', cve: 'CVE-2025-51001', content_type: 'multipart/form-data' },
+      location: { route: '/api/v1/upload' },
+      severity: 'high',
+    };
+    const ctB: WafFindingInput = {
+      id: 'fnd-ct-b',
+      rule_id: 'trivy_vuln:CVE-2025-51002',
+      title: 'CVE-2025-51002 xml parser issue',
+      evidence: { package: 'express', cve: 'CVE-2025-51002', content_type: 'application/xml' },
+      location: { route: '/api/v1/import' },
+      severity: 'high',
+    };
+    const ctConsolidated = consolidateWafSuggestions([ctA, ctB]);
+    expect(ctConsolidated.consolidated_groups_count).toBe(2);
+    expect(
+      ctConsolidated.consolidated_groups.some((g) =>
+        g.rules.every((r) =>
+          r.enforce_expression.toLowerCase().replaceAll('\\/', '/').includes('multipart/form-data')
+        )
+      )
+    ).toBe(true);
+    expect(
+      ctConsolidated.consolidated_groups.some((g) =>
+        g.rules.every((r) =>
+          r.enforce_expression.toLowerCase().replaceAll('\\/', '/').includes('application/xml')
+        )
+      )
+    ).toBe(true);
+  });
+});
+
+describe('waf-mitigations: CodeQL & CodeRabbit hardening regressions', () => {
+  it('uses linear O(n) checks for exposed HTTP .env / surface:dotenv applicability without polynomial backtracking', () => {
+    const exposedDotenv = assessWafApplicability({
+      rule_id: 'surface:exposed-dotenv-check',
+      title: 'Leaked secret detected on http://api.example.com/.env',
+      description: 'Publicly reachable dotenv file exposes secrets.',
+      severity: 'critical',
+    });
+    expect(exposedDotenv.waf_applicable).toBe(true);
+    expect(exposedDotenv.attack_class).toBe('sensitive_endpoint_exposure');
+
+    // Pathological repeated prefixes without /.env or dotenv must complete linearly (< 200ms).
+    const start = Date.now();
+    const pathological = assessWafApplicability({
+      rule_id: 'gitleaks:generic-secret',
+      title: `${'http '.repeat(1_500)} ${'surface: '.repeat(1_500)} committed secret`,
+      description: 'Leaked secret in Git history.',
+      severity: 'high',
+    });
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(pathological.waf_applicable).toBe(false);
+    expect(pathological.non_waf_category).toBe('leaked_secret');
+  });
+
+  it('redacts quoted JSON secret keys, unquoted key-values, and both exact and algorithm-prefixed PEM private keys', () => {
+    const jsonPass = ['Northwind', 'DbPass', '1234'].join('');
+    const jsonSecret = ['Northwind', 'ApiSecret', '5678'].join('');
+    const jsonApiKey = ['nw', 'key', '987654321'].join('_');
+    const jsonToken = ['nw', 'tok', '112233445'].join('_');
+    const unquotedPass = ['Unquoted', 'Secret', '999'].join('');
+    const pkcs8Body = ['MIIEvgIBADANBgkq', 'SyntheticPkcs8KeyBody'].join('');
+    const ecBody = ['MHcCAQEEIPayload', 'SyntheticEcKeyBody'].join('');
+
+    const pkcs8Pem = [
+      ['-----BEGIN ', 'PRIVATE KEY-----'].join(''),
+      pkcs8Body,
+      ['-----END ', 'PRIVATE KEY-----'].join(''),
+    ].join('\n');
+    const ecPem = [
+      ['-----BEGIN ', 'EC PRIVATE KEY-----'].join(''),
+      ecBody,
+      ['-----END ', 'EC PRIVATE KEY-----'].join(''),
+    ].join('\n');
+
+    const jsonInput = JSON.stringify({
+      password: jsonPass,
+      secret: jsonSecret,
+      api_key: jsonApiKey,
+      token: jsonToken,
+    });
+    const scrubbed = scrubSensitiveEvidence(
+      `${jsonInput} password=${unquotedPass}\n${pkcs8Pem}\n${ecPem}`
+    );
+
+    for (const secret of [
+      jsonPass,
+      jsonSecret,
+      jsonApiKey,
+      jsonToken,
+      unquotedPass,
+      pkcs8Body,
+      ecBody,
+    ]) {
+      expect(scrubbed).not.toContain(secret);
+    }
+    expect(scrubbed).not.toContain('PRIVATE KEY');
+    expect(scrubbed).toContain('password=[REDACTED]');
+    expect(scrubbed).toContain('"password":[REDACTED]');
+    expect(scrubbed).toContain('"secret":[REDACTED]');
+    expect(scrubbed).toContain('"api_key":[REDACTED]');
+    expect(scrubbed).toContain('"token":[REDACTED]');
+  });
+
+  it('rejects credential-shaped paths before assigning extracted_context.source_file', () => {
+    const fakeGhp = ['ghp', '1234567890abcdef1234567890abcdef1234'].join('_');
+    const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const fakeHex = ['deadbeef', '0123456789abcdef', 'fedcba9876543210', '00112233'].join('');
+
+    for (const badPath of [
+      `secrets/${fakeGhp}/handler.ts`,
+      `config/${fakeAwsKey}.ts`,
+      `artifacts/${fakeHex}/query.ts`,
+    ]) {
+      const ctx = extractWafContext({
+        rule_id: 'opengrep:cwe-89-sqli',
+        title: 'CWE-89 SQLi on /api/v1/orders',
+        location: { file: badPath, route: '/api/v1/orders' },
+      });
+      expect(ctx.source_file).toBeNull();
+      expect(ctx.caveats.some((c) => c.includes('source file path'))).toBe(true);
+
+      const suggestion = suggestWafMitigations({
+        rule_id: 'opengrep:cwe-89-sqli',
+        title: 'CWE-89 SQLi on /api/v1/orders',
+        location: { file: badPath, route: '/api/v1/orders' },
+        severity: 'high',
+      });
+      const serialized = JSON.stringify(suggestion);
+      expect(serialized).not.toContain(fakeGhp);
+      expect(serialized).not.toContain(fakeAwsKey);
+      expect(serialized).not.toContain(fakeHex);
+    }
+  });
+
+  it('reuses a prose-derived http_method ONLY when its associated route matches the selected route_path', () => {
+    const mismatched = extractWafContext({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQL injection on checkout handler',
+      description: 'Health probes call GET /healthz while checkout processes orders.',
+      location: { route: '/api/v1/checkout' },
+    });
+    expect(mismatched.route_path).toBe('/api/v1/checkout');
+    expect(mismatched.http_method).toBeNull();
+
+    const matched = extractWafContext({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQL injection on POST /api/v1/checkout',
+      description: 'Health probes call GET /healthz while POST /api/v1/checkout fails validation.',
+      location: { route: '/api/v1/checkout' },
+    });
+    expect(matched.route_path).toBe('/api/v1/checkout');
+    expect(matched.http_method).toBe('POST');
+  });
+
+  it('resolves ModSecurity rule ID collisions deterministically and guarantees unique IDs across emitted rules', () => {
+    const preferred = allocateModSecurityRuleId('sql_injection', 'rule-a', 'path=/api/v1/orders');
+    expect(preferred).toBeGreaterThanOrEqual(990100);
+    expect(preferred).toBeLessThanOrEqual(999999);
+
+    // Pre-reserve preferred ID -> allocator deterministically probes to a unique slot.
+    const reserved = new Set<number>([preferred]);
+    const resolved1 = allocateModSecurityRuleId(
+      'sql_injection',
+      'rule-a',
+      'path=/api/v1/orders',
+      reserved
+    );
+    expect(resolved1).not.toBe(preferred);
+    expect(resolved1).toBeGreaterThanOrEqual(990100);
+    expect(resolved1).toBeLessThanOrEqual(999999);
+    expect(reserved.has(resolved1)).toBe(true);
+
+    // Deterministic repeat with same pre-reserved state produces identical fallback ID.
+    const resolvedRepeat = allocateModSecurityRuleId(
+      'sql_injection',
+      'rule-a',
+      'path=/api/v1/orders',
+      new Set<number>([preferred])
+    );
+    expect(resolvedRepeat).toBe(resolved1);
+
+    // Shared reservedModSecurityRuleIds across identical findings guarantees unique emitted IDs.
+    const sharedReserved = new Set<number>();
+    const finding: WafFindingInput = {
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQLi',
+      location: { route: '/api/v1/orders' },
+      severity: 'high',
+    };
+    const first = suggestWafMitigations(finding, { reservedModSecurityRuleIds: sharedReserved });
+    const second = suggestWafMitigations(finding, { reservedModSecurityRuleIds: sharedReserved });
+    const id1 = first.rules.find((r) => r.provider === 'modsecurity')!.modsecurity_rule_id!;
+    const id2 = second.rules.find((r) => r.provider === 'modsecurity')!.modsecurity_rule_id!;
+    expect(id1).not.toBe(id2);
+
+    // Many consolidated groups across distinct hosts guarantee 100% unique ModSecurity IDs.
+    const batchFindings: WafFindingInput[] = Array.from({ length: 30 }, (_, idx) => ({
+      id: `fnd-batch-${idx}`,
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: `CWE-89 SQLi on host-${idx}.example.com`,
+      location: { route: '/api/v1/orders', host: `host-${idx}.example.com` },
+      severity: 'high',
+    }));
+    const consolidated = consolidateWafSuggestions(batchFindings);
+    const allModSecIds = consolidated.consolidated_groups.map(
+      (g) => g.rules.find((r) => r.provider === 'modsecurity')!.modsecurity_rule_id!
+    );
+    expect(allModSecIds).toHaveLength(30);
+    expect(new Set(allModSecIds).size).toBe(30);
+  });
+
+  it('maintains 100% AWS WAFv2 Terraform <-> JSON statement parity across all 15 attack classes', () => {
+    const allClassFindings: readonly WafFindingInput[] = [
+      {
+        rule_id: 'opengrep:cwe-89-sqli',
+        title: 'CWE-89 SQLi',
+        location: { route: '/api/v1/orders', method: 'GET', host: 'api.example.com' },
+        severity: 'critical',
+      },
+      {
+        rule_id: 'opengrep:cwe-79-xss',
+        title: 'CWE-79 XSS',
+        location: { route: '/search', method: 'GET', host: 'app.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'opengrep:cwe-918-ssrf',
+        title: 'CWE-918 SSRF',
+        location: { route: '/api/v1/fetch', method: 'POST', host: 'api.example.com' },
+        severity: 'critical',
+      },
+      {
+        rule_id: 'opengrep:cwe-22-lfi',
+        title: 'CWE-22 Path traversal',
+        location: { route: '/files/download', method: 'GET', host: 'files.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'opengrep:cwe-78-rce',
+        title: 'CWE-78 Command injection',
+        location: { route: '/api/v1/export', method: 'POST', host: 'api.example.com' },
+        severity: 'critical',
+      },
+      {
+        rule_id: 'opengrep:cwe-611-xxe',
+        title: 'CWE-611 XXE',
+        location: { route: '/api/v1/xml', method: 'POST', host: 'api.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'auth-parity:admin',
+        title: 'Auth bypass via X-Original-URL',
+        location: {
+          route: '/admin/users',
+          method: 'GET',
+          host: 'admin.example.com',
+          header: 'x-original-url',
+        },
+        severity: 'critical',
+      },
+      {
+        rule_id: 'detection:credential_stuffing_spray',
+        title: 'Credential stuffing login spray',
+        location: { route: '/api/v1/auth/login', method: 'POST', host: 'auth.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'opengrep:cwe-601-redirect',
+        title: 'CWE-601 Open redirect',
+        location: {
+          route: '/auth/callback',
+          method: 'GET',
+          host: 'auth.example.com',
+          parameter: 'return_to',
+        },
+        severity: 'medium',
+      },
+      {
+        rule_id: 'surface:graphql-introspection',
+        title: 'GraphQL introspection abuse',
+        location: { route: '/graphql', method: 'POST', host: 'api.example.com' },
+        severity: 'medium',
+      },
+      {
+        rule_id: 'surface:exposed-dotenv',
+        title: 'Exposed /.env endpoint',
+        location: { route: '/.env', method: 'GET', host: 'api.example.com' },
+        severity: 'critical',
+      },
+      {
+        rule_id: 'opengrep:cwe-1321-proto',
+        title: 'CWE-1321 Prototype pollution',
+        location: { route: '/api/v1/prefs', method: 'PATCH', host: 'api.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'pentest:cwe-113-crlf',
+        title: 'CWE-113 CRLF smuggling',
+        location: { route: '/api/v1/redir', method: 'GET', host: 'api.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'pentest:cwe-352-csrf',
+        title: 'CWE-352 CORS/CSRF guard',
+        location: { route: '/api/v1/account', host: 'app.example.com' },
+        severity: 'high',
+      },
+      {
+        rule_id: 'trivy_vuln:CVE-2025-29927',
+        title: 'CVE-2025-29927 Next.js middleware bypass',
+        evidence: { package: 'next', cve: 'CVE-2025-29927', header: 'x-middleware-subrequest' },
+        location: { route: '/api/v1/internal', method: 'GET', host: 'app.example.com' },
+        severity: 'critical',
+      },
+    ];
+
+    const assertStatementPresentInHcl = (stmt: Record<string, unknown>, hcl: string): void => {
+      if (stmt['AndStatement']) {
+        expect(hcl).toContain('and_statement {');
+        const children = (stmt['AndStatement'] as { Statements: Record<string, unknown>[] })
+          .Statements;
+        for (const child of children) assertStatementPresentInHcl(child, hcl);
+      } else if (stmt['OrStatement']) {
+        expect(hcl).toContain('or_statement {');
+        const children = (stmt['OrStatement'] as { Statements: Record<string, unknown>[] })
+          .Statements;
+        for (const child of children) assertStatementPresentInHcl(child, hcl);
+      } else if (stmt['NotStatement']) {
+        expect(hcl).toContain('not_statement {');
+        assertStatementPresentInHcl(
+          (stmt['NotStatement'] as { Statement: Record<string, unknown> }).Statement,
+          hcl
+        );
+      } else if (stmt['RateBasedStatement']) {
+        const node = stmt['RateBasedStatement'] as Record<string, unknown>;
+        expect(hcl).toContain('rate_based_statement {');
+        expect(hcl).toContain(`limit                 = ${String(node['Limit'])}`);
+        expect(hcl).toContain(`evaluation_window_sec = ${String(node['EvaluationWindowSec'])}`);
+        expect(hcl).toContain(`aggregate_key_type    = "${String(node['AggregateKeyType'])}"`);
+        if (node['ScopeDownStatement']) {
+          expect(hcl).toContain('scope_down_statement {');
+          assertStatementPresentInHcl(node['ScopeDownStatement'] as Record<string, unknown>, hcl);
+        }
+      } else {
+        const keyMap: Readonly<Record<string, string>> = {
+          ByteMatchStatement: 'byte_match_statement {',
+          RegexMatchStatement: 'regex_match_statement {',
+          SizeConstraintStatement: 'size_constraint_statement {',
+          SqliMatchStatement: 'sqli_match_statement {',
+          XssMatchStatement: 'xss_match_statement {',
+        };
+        for (const [jsonKey, hclBlock] of Object.entries(keyMap)) {
+          if (stmt[jsonKey]) {
+            expect(hcl).toContain(hclBlock);
+            const node = stmt[jsonKey] as Record<string, unknown>;
+            const ftm = node['FieldToMatch'] as Record<string, unknown>;
+            if ('QueryString' in ftm) expect(hcl).toContain('query_string {}');
+            if ('UriPath' in ftm) expect(hcl).toContain('uri_path {}');
+            if ('Method' in ftm) expect(hcl).toContain('method {}');
+            if ('Body' in ftm) expect(hcl).toContain('oversize_handling = "CONTINUE"');
+            if ('SingleHeader' in ftm) {
+              const hdrName = (ftm['SingleHeader'] as { Name: string }).Name;
+              expect(hcl).toContain(`name = "${escapeHclString(hdrName)}"`);
+            }
+            if (typeof node['SearchString'] === 'string') {
+              expect(hcl).toContain(
+                `search_string         = "${escapeHclString(node['SearchString'])}"`
+              );
+            }
+            if (typeof node['RegexString'] === 'string') {
+              expect(hcl).toContain(`regex_string = "${escapeHclString(node['RegexString'])}"`);
+            }
+            const transforms = (node['TextTransformations'] as Array<{ Type: string }>) ?? [];
+            for (const tx of transforms) {
+              expect(hcl).toContain(`type     = "${escapeHclString(tx.Type)}"`);
+            }
+          }
+        }
+      }
+    };
+
+    const coveredClasses = new Set<string>();
+    for (const finding of allClassFindings) {
+      const suggestion = suggestWafMitigations(finding);
+      expect(suggestion.waf_applicable).toBe(true);
+      coveredClasses.add(suggestion.attack_class!);
+      const aws = suggestion.rules.find((r) => r.provider === 'aws_waf')!;
+      const parsed = JSON.parse(aws.enforce_expression) as { Statement: Record<string, unknown> };
+      assertStatementPresentInHcl(parsed.Statement, aws.terraform_snippet!);
+    }
+    expect(coveredClasses).toEqual(new Set(WAF_ATTACK_CLASSES));
+
+    // Explicitly verify SQLi Terraform preserves BOTH QueryString AND Body + Host + Method + UriPath.
+    const sqliAws = suggestWafMitigations(allClassFindings[0]!).rules.find(
+      (r) => r.provider === 'aws_waf'
+    )!;
+    expect(sqliAws.terraform_snippet).toContain('or_statement {');
+    expect(sqliAws.terraform_snippet).toContain('query_string {}');
+    expect(sqliAws.terraform_snippet).toContain('oversize_handling = "CONTINUE"');
+    expect(sqliAws.terraform_snippet).toContain('name = "host"');
+    expect(sqliAws.terraform_snippet).toContain('method {}');
+    expect(sqliAws.terraform_snippet).toContain('uri_path {}');
+  });
+
+  it('emits bounded per-client IP rate state + threshold check for ModSecurity rate_limit (never unconditional 429 on request #1)', () => {
+    const rateResult = suggestWafMitigations({
+      rule_id: 'detection:credential_stuffing_spray',
+      title: 'Credential stuffing spray on /api/v1/auth/login',
+      location: { route: '/api/v1/auth/login', method: 'POST', host: 'auth.example.com' },
+      severity: 'high',
+    });
+    const modsec = rateResult.rules.find((r) => r.provider === 'modsecurity')!;
+    const primaryId = modsec.modsecurity_rule_id!;
+
+    // Must contain two distinct rule IDs: tracking rule (pass) and threshold deny rule (429).
+    const ruleIds = [...modsec.enforce_expression.matchAll(/\bid:(\d+)\b/g)].map((m) =>
+      Number.parseInt(m[1]!, 10)
+    );
+    expect(ruleIds).toHaveLength(2);
+    expect(ruleIds[0]).not.toBe(ruleIds[1]);
+    expect(ruleIds[1]).toBe(primaryId);
+
+    // Tracking rule initializes per-IP state and increments/expires counter with `pass` (never deny!).
+    const [trackBlock, thresholdBlock] = modsec.enforce_expression.split(`id:${primaryId},`);
+    expect(trackBlock).toContain('initcol:ip=%{REMOTE_ADDR}');
+    expect(trackBlock).toContain(`setvar:ip.panoptes_rl_${primaryId}=+1`);
+    expect(trackBlock).toContain(`expirevar:ip.panoptes_rl_${primaryId}=60`);
+    expect(trackBlock).toContain('nolog,pass');
+    expect(trackBlock).not.toContain('deny');
+
+    // Threshold rule checks @gt 20 before returning 429 in enforce mode (and pass in audit mode).
+    expect(thresholdBlock).toContain(`SecRule IP:panoptes_rl_${primaryId} "@gt 20"`);
+    expect(thresholdBlock).toContain('deny,status:429,log,auditlog');
+    expect(modsec.audit_expression).toContain(`SecRule IP:panoptes_rl_${primaryId} "@gt 20"`);
+    expect(modsec.audit_expression).toContain('log,auditlog,pass');
+    expect(modsec.audit_expression).not.toContain('deny,status:429');
+
+    // Non-rate-limit classes keep standard 403 behavior without initcol / @gt.
+    const sqliModsec = suggestWafMitigations({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQLi',
+      location: { route: '/api/v1/orders' },
+      severity: 'high',
+    }).rules.find((r) => r.provider === 'modsecurity')!;
+    expect(sqliModsec.enforce_expression).toContain('deny,status:403,log,auditlog');
+    expect(sqliModsec.enforce_expression).not.toContain('initcol:');
+  });
+
+  it('enforces advertised hostname and HTTP method selectors in BOTH ModSecurity chains and NGINX location blocks', () => {
+    const scopedSqli = suggestWafMitigations({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQLi on POST /api/v1/orders',
+      location: { route: '/api/v1/orders', method: 'POST', host: 'api.example.com' },
+      severity: 'critical',
+    });
+    const modsec = scopedSqli.rules.find((r) => r.provider === 'modsecurity')!;
+    expect(modsec.enforce_expression).toContain(
+      'SecRule REQUEST_HEADERS:Host "@rx ^api\\.example\\.com(?::[0-9]+)?$"'
+    );
+    expect(modsec.enforce_expression).toContain('SecRule REQUEST_METHOD "@streq POST"');
+    expect(modsec.enforce_expression).toContain('SecRule REQUEST_URI "@beginsWith /api/v1/orders"');
+
+    const nginx = scopedSqli.rules.find((r) => r.provider === 'nginx')!;
+    expect(nginx.enforce_expression).toContain('location ^~ /api/v1/orders {');
+    expect(nginx.enforce_expression).toContain('$host = "api.example.com"');
+    expect(nginx.enforce_expression).toContain('$request_method = "POST"');
+    expect(nginx.enforce_expression).toContain('if ($panoptes_match = "HMS")');
+
+    // Also verify NGINX rate-limit scopes limit_req key by host & method without putting limit_req inside if.
+    const scopedRate = suggestWafMitigations({
+      rule_id: 'detection:credential_stuffing_spray',
+      title: 'Credential stuffing on POST /api/v1/auth/login',
+      location: { route: '/api/v1/auth/login', method: 'POST', host: 'auth.example.com' },
+      severity: 'high',
+    });
+    const rateNginx = scopedRate.rules.find((r) => r.provider === 'nginx')!;
+    expect(rateNginx.enforce_expression).toContain('limit_req_zone $panoptes_rl_key');
+    expect(rateNginx.enforce_expression).toContain('$host = "auth.example.com"');
+    expect(rateNginx.enforce_expression).toContain('$request_method = "POST"');
+    expect(rateNginx.enforce_expression).toContain(
+      'if ($panoptes_rl_scope = "HM") { set $panoptes_rl_key $binary_remote_addr; }'
+    );
+
+    // Unscoped host/method must not spuriously emit $host or REQUEST_HEADERS:Host checks.
+    const unscopedSqli = suggestWafMitigations({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQLi on /api/v1/orders',
+      location: { route: '/api/v1/orders' },
+      severity: 'high',
+    });
+    expect(
+      unscopedSqli.rules.find((r) => r.provider === 'modsecurity')!.enforce_expression
+    ).not.toContain('REQUEST_HEADERS:Host');
+    expect(
+      unscopedSqli.rules.find((r) => r.provider === 'nginx')!.enforce_expression
+    ).not.toContain('$host =');
+  });
+
+  it('emits complete rateLimitOptions for Google Cloud Armor throttle rules across both YAML variants and Terraform', () => {
+    const rateResult = suggestWafMitigations({
+      rule_id: 'detection:credential_stuffing_spray',
+      title: 'Credential stuffing on /api/v1/auth/login',
+      location: { route: '/api/v1/auth/login', method: 'POST', host: 'auth.example.com' },
+      severity: 'high',
+    });
+    const armor = rateResult.rules.find((r) => r.provider === 'cloud_armor')!;
+    for (const yamlVariant of [armor.audit_expression, armor.enforce_expression]) {
+      expect(yamlVariant).toContain('action: "throttle"');
+      expect(yamlVariant).toContain('rateLimitOptions:');
+      expect(yamlVariant).toContain('conformAction: allow');
+      expect(yamlVariant).toContain('exceedAction: "deny(429)"');
+      expect(yamlVariant).toContain('enforceOnKey: IP');
+      expect(yamlVariant).toContain('rateLimitThreshold:');
+      expect(yamlVariant).toContain('count: 20');
+      expect(yamlVariant).toContain('intervalSec: 60');
+    }
+    expect(armor.terraform_snippet).toContain('action      = "throttle"');
+    expect(armor.terraform_snippet).toContain('rate_limit_options {');
+    expect(armor.terraform_snippet).toContain('conform_action = "allow"');
+    expect(armor.terraform_snippet).toContain('exceed_action  = "deny(429)"');
+    expect(armor.terraform_snippet).toContain('enforce_on_key = "IP"');
+    expect(armor.terraform_snippet).toContain('rate_limit_threshold {');
+    expect(armor.terraform_snippet).toContain('count        = 20');
+    expect(armor.terraform_snippet).toContain('interval_sec = 60');
+
+    // Non-rate-limit Cloud Armor rule must not emit rateLimitOptions.
+    const sqliArmor = suggestWafMitigations({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQLi',
+      location: { route: '/api/v1/orders' },
+      severity: 'high',
+    }).rules.find((r) => r.provider === 'cloud_armor')!;
+    expect(sqliArmor.enforce_expression).not.toContain('rateLimitOptions');
+    expect(sqliArmor.terraform_snippet).not.toContain('rate_limit_options');
+  });
+
+  it('scopes Envoy and Istio local_rate_limit rules to route/host/method and keys buckets per client IP via remote_address descriptor', () => {
+    const rateResult = suggestWafMitigations({
+      rule_id: 'detection:credential_stuffing_spray',
+      title: 'Credential stuffing on POST /api/v1/auth/login',
+      location: { route: '/api/v1/auth/login', method: 'POST', host: 'auth.example.com' },
+      severity: 'high',
+    });
+    const envoy = rateResult.rules.find((r) => r.provider === 'envoy')!;
+
+    for (const expr of [envoy.audit_expression, envoy.enforce_expression]) {
+      // Top-level http_filters must NOT declare a process-wide 20-request shared bucket.
+      const [httpFiltersPart, routeConfigPart] = expr.split('route_config:');
+      expect(httpFiltersPart).toContain('envoy.filters.http.local_ratelimit');
+      expect(httpFiltersPart).not.toContain('max_tokens: 20');
+      expect(routeConfigPart).toBeDefined();
+      expect(routeConfigPart).toContain('domains: ["auth.example.com"]');
+      expect(routeConfigPart).toContain('prefix: "/api/v1/auth/login"');
+      expect(routeConfigPart).toContain('name: ":method"');
+      expect(routeConfigPart).toContain('exact: "POST"');
+      expect(routeConfigPart).toContain('remote_address: {}');
+      expect(routeConfigPart).toContain('typed_per_filter_config:');
+      expect(routeConfigPart).toContain('always_consume_default_token_bucket: false');
+      expect(routeConfigPart).toContain('descriptors:');
+      expect(routeConfigPart).toContain('key: "remote_address"');
+      expect(routeConfigPart).toContain('max_tokens: 20');
+    }
+
+    // Istio EnvoyFilter must use an HTTP_FILTER stub + route-scoped HTTP_ROUTE patch with per-IP descriptor.
+    const istio = envoy.terraform_snippet!;
+    const [filterPatch, routePatch] = istio.split('- applyTo: HTTP_ROUTE');
+    expect(filterPatch).toContain('- applyTo: HTTP_FILTER');
+    expect(filterPatch).not.toContain('max_tokens: 20');
+    expect(routePatch).toBeDefined();
+    expect(routePatch).toContain('name: "auth.example.com:443"');
+    expect(routePatch).toContain('prefix: "/api/v1/auth/login"');
+    expect(routePatch).toContain('exact: "POST"');
+    expect(routePatch).toContain('remote_address: {}');
+    expect(routePatch).toContain('typed_per_filter_config:');
+    expect(routePatch).toContain('always_consume_default_token_bucket: false');
+    expect(routePatch).toContain('key: "remote_address"');
+    expect(routePatch).toContain('max_tokens: 20');
+  });
+
+  it('indents populated Istio AuthorizationPolicy operation selectors (hosts, methods, paths) 2 spaces beneath operation:', () => {
+    const assertOperationSelectorIndentation = (yaml: string, expectedKeys: readonly string[]) => {
+      const lines = yaml.split('\n');
+      const opIdx = lines.findIndex((line) => line.trim() === '- operation:');
+      expect(opIdx).toBeGreaterThan(0);
+      const opLine = lines[opIdx]!;
+      // `- operation:` starts with 8 spaces, so the `operation:` mapping key sits at column 10.
+      const opKeyCol = opLine.indexOf('operation:');
+      expect(opKeyCol).toBe(10);
+
+      const childKeys: string[] = [];
+      for (let i = opIdx + 1; i < lines.length; i += 1) {
+        const line = lines[i]!;
+        if (line.trim().length === 0 || line.trim().startsWith('#')) continue;
+        const indent = line.length - line.trimStart().length;
+        if (indent <= opKeyCol) break;
+        // Every child selector inside `operation:` must be indented 2 spaces deeper (12 spaces).
+        expect(indent, `Line "${line}" must be indented beneath operation:`).toBe(opKeyCol + 2);
+        const key = line.trim().split(':')[0]!;
+        childKeys.push(key);
+      }
+      expect(childKeys).toEqual(expectedKeys);
+    };
+
+    // Populated branch with hosts + methods + paths.
+    const populated = suggestWafMitigations({
+      rule_id: 'trivy_vuln:CVE-2025-29927',
+      title: 'CVE-2025-29927 Next.js middleware bypass',
+      evidence: { package: 'next', cve: 'CVE-2025-29927', header: 'x-middleware-subrequest' },
+      location: { route: '/api/v1/internal', method: 'POST', host: 'app.example.com' },
+      severity: 'critical',
+    });
+    const populatedEnvoy = populated.rules.find((r) => r.provider === 'envoy')!;
+    expect(populatedEnvoy.terraform_snippet).toContain('kind: AuthorizationPolicy');
+    assertOperationSelectorIndentation(populatedEnvoy.terraform_snippet!, [
+      'hosts',
+      'methods',
+      'paths',
+    ]);
+
+    // Fallback branch (no host/method/route) must match the same 12-space indentation.
+    const fallback = suggestWafMitigations({
+      rule_id: 'auth-parity:header-spoof',
+      title: 'Auth bypass via X-Original-URL header',
+      location: { header: 'x-original-url' },
+      severity: 'critical',
+    });
+    const fallbackEnvoy = fallback.rules.find((r) => r.provider === 'envoy')!;
+    expect(fallbackEnvoy.terraform_snippet).toContain('kind: AuthorizationPolicy');
+    assertOperationSelectorIndentation(fallbackEnvoy.terraform_snippet!, ['paths']);
+  });
+
+  it('aligns Envoy Lua query + decoding and simulateWafRule with every emitted provider rule across all 15 classes and 7 providers', () => {
+    const percentOnlyDecode = (raw: string): string =>
+      raw.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16))
+      );
+    const queryDecode = (raw: string): string => percentOnlyDecode(raw.replaceAll('+', ' '));
+
+    // 1. Direct verification: Envoy Lua decodes `+` to space before `%XX` on `q=1+or+1=1`.
+    const sqliSuggestion = suggestWafMitigations({
+      rule_id: 'opengrep:cwe-89-sqli',
+      title: 'CWE-89 SQLi on /api/v1/orders',
+      location: { route: '/api/v1/orders', method: 'GET', host: 'api.example.com' },
+      severity: 'critical',
+    });
+    const envoySqli = sqliSuggestion.rules.find((r) => r.provider === 'envoy')!;
+    expect(envoySqli.enforce_expression).toContain('local function query_decode(s)');
+    expect(envoySqli.enforce_expression).toContain('string.gsub(s, "%+", " ")');
+
+    const evalEmittedEnvoyLua = (
+      enforceYaml: string,
+      req: {
+        method: string;
+        host: string;
+        path: string;
+        query: string;
+        headers: Record<string, string>;
+        body: string;
+      }
+    ): boolean => {
+      const luaStart = enforceYaml.indexOf('inline_string: |');
+      expect(luaStart).toBeGreaterThan(-1);
+      const lua = enforceYaml.slice(luaStart);
+      const rawPath = req.query ? `${req.path}?${req.query}` : req.path;
+      const rawPathLower = rawPath.toLowerCase();
+      const rawQueryLower = req.query.toLowerCase();
+      const decodedUriPath = percentOnlyDecode(req.path).toLowerCase();
+      const decodedQuery = queryDecode(req.query).toLowerCase();
+      const decodedPath = req.query ? `${decodedUriPath}?${decodedQuery}` : decodedUriPath;
+
+      const hostGuard = lua.match(/if host ~= "([^"]+)" then return end/)?.[1];
+      if (hostGuard && req.host.toLowerCase() !== hostGuard) return false;
+      const methodGuard = lua.match(/if method ~= "([^"]+)" then return end/)?.[1];
+      if (methodGuard && req.method.toUpperCase() !== methodGuard) return false;
+      const routeGuard = lua.match(
+        /if string\.sub\(decoded_uri_path, 1, \d+\) ~= "([^"]+)" then return end/
+      )?.[1];
+      if (routeGuard && !decodedUriPath.startsWith(routeGuard)) return false;
+
+      let matched = false;
+      const inspectsBody = lua.includes('request_handle:body()');
+      const ctLower = (req.headers['content-type'] ?? '').toLowerCase();
+      const bodyLower = !inspectsBody
+        ? ''
+        : ctLower.includes('application/x-www-form-urlencoded')
+          ? queryDecode(req.body).toLowerCase()
+          : percentOnlyDecode(req.body).toLowerCase();
+
+      const maxBytesMatch = lua.match(/body_buf:length\(\) > (\d+)/);
+      if (maxBytesMatch && req.body.length > Number.parseInt(maxBytesMatch[1]!, 10)) {
+        matched = true;
+      }
+
+      const markersLine = lua.match(/local markers = \{([^\n]+)\}/)?.[1];
+      if (markersLine) {
+        const markers = [...markersLine.matchAll(/"((?:\\.|[^"])*)"/g)].map((m) =>
+          m[1]!.replaceAll('\\"', '"').replaceAll("\\'", "'").replaceAll('\\\\', '\\')
+        );
+        if (lua.includes('string.sub(decoded_uri_path, 1, string.len(m)) == m')) {
+          if (markers.some((m) => decodedUriPath.startsWith(m))) matched = true;
+        } else {
+          const parts = [decodedPath];
+          if (lua.includes('raw_path_lower')) parts.push(rawPathLower);
+          if (inspectsBody) parts.push(bodyLower);
+          if (lua.includes('ua_lower')) parts.push((req.headers['user-agent'] ?? '').toLowerCase());
+          const haystack = parts.join(' ');
+          const paramGateMatch = lua.match(/string\.find\(raw_query_lower, "([^"]+)", 1, true\)/);
+          const checkOk =
+            !paramGateMatch ||
+            rawQueryLower.includes(paramGateMatch[1]!) ||
+            (inspectsBody && bodyLower.length > 0);
+          if (checkOk && markers.some((m) => haystack.includes(m))) {
+            matched = true;
+          }
+        }
+      }
+
+      const authSpoofMatch = lua.match(
+        /if \(hdrs:get\("([^"]+)"\) ~= nil\) or \(hdrs:get\("x-rewrite-url"\) ~= nil\)/
+      );
+      if (authSpoofMatch) {
+        const spoofHdr = authSpoofMatch[1]!;
+        if (
+          req.headers[spoofHdr] ||
+          req.headers['x-rewrite-url'] ||
+          (!req.headers['authorization'] && !req.headers['cookie'])
+        ) {
+          matched = true;
+        }
+      }
+
+      const originMatch = lua.match(/origin ~= "" and origin ~= "([^"]+)"/);
+      if (originMatch) {
+        const origin = (req.headers['origin'] ?? '').toLowerCase();
+        if (
+          ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+          origin !== '' &&
+          origin !== originMatch[1]
+        ) {
+          matched = true;
+        }
+      }
+
+      if (
+        lua.includes(
+          'hdrs:get("transfer-encoding") ~= nil and hdrs:get("content-length") ~= nil'
+        ) &&
+        req.headers['transfer-encoding'] &&
+        req.headers['content-length']
+      ) {
+        matched = true;
+      }
+
+      const cveHdrMatch = lua.match(/if hdrs:get\("([^"]+)"\) ~= nil then matched = true end/);
+      if (cveHdrMatch && req.headers[cveHdrMatch[1]!]) {
+        matched = true;
+      }
+
+      const cveCtMatch = lua.match(
+        /string\.find\(string\.lower\(hdrs:get\("content-type"\) or ""\), "([^"]+)", 1, true\)/
+      );
+      if (cveCtMatch && ctLower.includes(cveCtMatch[1]!)) {
+        matched = true;
+      }
+
+      return matched;
+    };
+
+    // Confirm Envoy Lua catches `q=1+or+1=1` directly AND matches simulateWafRule.
+    expect(
+      evalEmittedEnvoyLua(envoySqli.enforce_expression, {
+        method: 'GET',
+        host: 'api.example.com',
+        path: '/api/v1/orders',
+        query: 'q=1+or+1=1',
+        headers: {},
+        body: '',
+      })
+    ).toBe(true);
+    const envoySqliSim = simulateWafRule(sqliSuggestion, 'envoy');
+    expect(envoySqliSim.attack_test_results.find((v) => v.id === 'vec-raw')?.detected).toBe(true);
+
+    // 2. Verify AWS WAFv2 JSON Statement evaluator + Envoy Lua evaluator agree with every
+    //    `detected: true` vector reported by simulateWafRule across all 15 classes!
+    const evalAwsStatement = (
+      stmt: Record<string, unknown>,
+      req: {
+        method: string;
+        host: string;
+        path: string;
+        query: string;
+        headers: Record<string, string>;
+        body: string;
+        burst: number;
+      }
+    ): boolean => {
+      const applyTransforms = (val: string, txs: Array<{ Type: string }>): string => {
+        let out = val;
+        for (const tx of txs) {
+          if (tx.Type === 'URL_DECODE') out = queryDecode(out);
+          else if (tx.Type === 'LOWERCASE') out = out.toLowerCase();
+        }
+        return out;
+      };
+      const readField = (ftm: Record<string, unknown>): string => {
+        if ('QueryString' in ftm) return req.query;
+        if ('UriPath' in ftm) return req.path;
+        if ('Method' in ftm) return req.method;
+        if ('Body' in ftm) return req.body;
+        if ('SingleHeader' in ftm) {
+          const name = (ftm['SingleHeader'] as { Name: string }).Name.toLowerCase();
+          if (name === 'host') return req.host;
+          return req.headers[name] ?? '';
+        }
+        return '';
+      };
+
+      if (stmt['AndStatement']) {
+        return (stmt['AndStatement'] as { Statements: Record<string, unknown>[] }).Statements.every(
+          (child) => evalAwsStatement(child, req)
+        );
+      }
+      if (stmt['OrStatement']) {
+        return (stmt['OrStatement'] as { Statements: Record<string, unknown>[] }).Statements.some(
+          (child) => evalAwsStatement(child, req)
+        );
+      }
+      if (stmt['NotStatement']) {
+        return !evalAwsStatement(
+          (stmt['NotStatement'] as { Statement: Record<string, unknown> }).Statement,
+          req
+        );
+      }
+      if (stmt['RateBasedStatement']) {
+        const node = stmt['RateBasedStatement'] as Record<string, unknown>;
+        const scopeOk = node['ScopeDownStatement']
+          ? evalAwsStatement(node['ScopeDownStatement'] as Record<string, unknown>, req)
+          : true;
+        return scopeOk && req.burst > 20;
+      }
+      if (stmt['ByteMatchStatement']) {
+        const node = stmt['ByteMatchStatement'] as {
+          SearchString: string;
+          PositionalConstraint: string;
+          FieldToMatch: Record<string, unknown>;
+          TextTransformations: Array<{ Type: string }>;
+        };
+        const val = applyTransforms(readField(node.FieldToMatch), node.TextTransformations);
+        if (node.PositionalConstraint === 'EXACTLY') return val === node.SearchString;
+        if (node.PositionalConstraint === 'STARTS_WITH') return val.startsWith(node.SearchString);
+        if (node.PositionalConstraint === 'CONTAINS') return val.includes(node.SearchString);
+        return false;
+      }
+      if (stmt['RegexMatchStatement']) {
+        const node = stmt['RegexMatchStatement'] as {
+          RegexString: string;
+          FieldToMatch: Record<string, unknown>;
+          TextTransformations: Array<{ Type: string }>;
+        };
+        const val = applyTransforms(readField(node.FieldToMatch), node.TextTransformations);
+        return new RegExp(node.RegexString).test(val);
+      }
+      if (stmt['SizeConstraintStatement']) {
+        const node = stmt['SizeConstraintStatement'] as {
+          ComparisonOperator: string;
+          Size: number;
+          FieldToMatch: Record<string, unknown>;
+          TextTransformations: Array<{ Type: string }>;
+        };
+        const val = applyTransforms(readField(node.FieldToMatch), node.TextTransformations);
+        return node.ComparisonOperator === 'GT' ? val.length > node.Size : false;
+      }
+      if (stmt['SqliMatchStatement']) {
+        const node = stmt['SqliMatchStatement'] as {
+          FieldToMatch: Record<string, unknown>;
+          TextTransformations: Array<{ Type: string }>;
+        };
+        const val = applyTransforms(
+          readField(node.FieldToMatch),
+          node.TextTransformations
+        ).toLowerCase();
+        return /(?:union\s+select|or\s+1=1|pg_sleep\(|sleep\()/i.test(val);
+      }
+      if (stmt['XssMatchStatement']) {
+        const node = stmt['XssMatchStatement'] as {
+          FieldToMatch: Record<string, unknown>;
+          TextTransformations: Array<{ Type: string }>;
+        };
+        const val = applyTransforms(
+          readField(node.FieldToMatch),
+          node.TextTransformations
+        ).toLowerCase();
+        return /(?:<\s*script\b|javascript\s*:|on(?:error|load)\s*=|<\s*svg\b)/i.test(val);
+      }
+      return false;
+    };
+
+    const classFindings: readonly {
+      readonly finding: WafFindingInput;
+      readonly jsonBody: string;
+      readonly extraHeaders?: Record<string, string>;
+    }[] = [
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-89-sqli',
+          title: 'CWE-89 SQLi',
+          location: { route: '/api/v1/orders', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: JSON.stringify({ q: '1 union select 1' }),
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-79-xss',
+          title: 'CWE-79 XSS',
+          location: { route: '/search', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: JSON.stringify({ q: '<svg onload=inert>' }),
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-918-ssrf',
+          title: 'CWE-918 SSRF',
+          location: { route: '/api/v1/fetch', host: 'api.example.com' },
+          severity: 'critical',
+        },
+        jsonBody: JSON.stringify({ q: 'http://169.254.169.254/latest' }),
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-22-lfi',
+          title: 'CWE-22 Path traversal',
+          location: { route: '/files/download', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: JSON.stringify({ q: '../../etc/passwd' }),
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-78-rce',
+          title: 'CWE-78 Command injection',
+          location: { route: '/api/v1/export', host: 'api.example.com' },
+          severity: 'critical',
+        },
+        jsonBody: JSON.stringify({ q: '${jndi:ldap://example.invalid/inert}' }),
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-611-xxe',
+          title: 'CWE-611 XXE',
+          location: { route: '/api/v1/xml', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: '<?xml version="1.0"?><!DOCTYPE inert [<!ENTITY x SYSTEM "file:///inert">]><r/>',
+        extraHeaders: { 'content-type': 'application/xml' },
+      },
+      {
+        finding: {
+          rule_id: 'auth-parity:admin',
+          title: 'Auth bypass via X-Original-URL',
+          location: { route: '/admin/users', header: 'x-original-url', host: 'api.example.com' },
+          severity: 'critical',
+        },
+        jsonBody: JSON.stringify({ note: 'unauthenticated-body-probe' }),
+        extraHeaders: { 'x-original-url': '/admin/internal' },
+      },
+      {
+        finding: {
+          rule_id: 'detection:credential_stuffing_spray',
+          title: 'Credential stuffing login spray',
+          location: { route: '/api/v1/auth/login', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: JSON.stringify({ email: 'user@example.com', attempt: 'burst-json' }),
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-601-redirect',
+          title: 'CWE-601 Open redirect',
+          location: { route: '/auth/callback', parameter: 'return_to', host: 'api.example.com' },
+          severity: 'medium',
+        },
+        jsonBody: JSON.stringify({ return_to: 'https://evil.example/landing' }),
+      },
+      {
+        finding: {
+          rule_id: 'surface:graphql-introspection',
+          title: 'GraphQL introspection abuse',
+          location: { route: '/graphql', host: 'api.example.com' },
+          severity: 'medium',
+        },
+        jsonBody: JSON.stringify({
+          query: 'query IntrospectionQuery { __schema { types { name } } }',
+        }),
+      },
+      {
+        finding: {
+          rule_id: 'surface:exposed-dotenv',
+          title: 'Exposed /.env endpoint',
+          location: { route: '/.env', host: 'api.example.com' },
+          severity: 'critical',
+        },
+        jsonBody: '',
+      },
+      {
+        finding: {
+          rule_id: 'opengrep:cwe-1321-proto',
+          title: 'CWE-1321 Prototype pollution',
+          location: { route: '/api/v1/prefs', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: '{"__proto__":{"inert":true}}',
+      },
+      {
+        finding: {
+          rule_id: 'pentest:cwe-113-crlf',
+          title: 'CWE-113 CRLF smuggling',
+          location: { route: '/api/v1/redir', host: 'api.example.com' },
+          severity: 'high',
+        },
+        jsonBody: JSON.stringify({ next: 'inert\r\nX-Inert-Test: 1' }),
+        extraHeaders: { 'transfer-encoding': 'chunked', 'content-length': '20' },
+      },
+      {
+        finding: {
+          rule_id: 'pentest:cwe-352-csrf',
+          title: 'CWE-352 CORS/CSRF guard',
+          location: { route: '/api/v1/account', host: 'app.example.com' },
+          severity: 'high',
+        },
+        jsonBody: JSON.stringify({ email: 'attacker@evil.example' }),
+        extraHeaders: { origin: 'https://evil.example' },
+      },
+      {
+        finding: {
+          rule_id: 'trivy_vuln:CVE-2025-29927',
+          title: 'CVE-2025-29927 Next.js middleware bypass',
+          evidence: { package: 'next', cve: 'CVE-2025-29927' },
+          location: { route: '/api/v1/internal', host: 'api.example.com' },
+          severity: 'critical',
+        },
+        jsonBody: JSON.stringify({ probe: 'inert-cve-body' }),
+        extraHeaders: { 'x-middleware-subrequest': 'middleware:middleware:middleware' },
+      },
+    ];
+
+    for (const item of classFindings) {
+      const suggestion = suggestWafMitigations(item.finding);
+      const attackClass = suggestion.attack_class!;
+      const host = suggestion.extracted_context.hostname ?? 'api.example.com';
+
+      // Verify Envoy emitted rule semantics match EVERY `detected: true` vector in simulateWafRule.
+      const envoyRule = suggestion.rules.find((r) => r.provider === 'envoy')!;
+      const envoySim = simulateWafRule(suggestion, 'envoy');
+      for (const vec of envoySim.attack_test_results) {
+        if (!vec.detected) continue;
+        const headers: Record<string, string> = {
+          authorization: 'Bearer panoptes-sim-placeholder',
+          'user-agent': 'PanoptesDefensiveSimulator/2.0',
+          ...(vec.id === 'vec-double-url-encoded' ? {} : (item.extraHeaders ?? {})),
+          ...(vec.id === 'vec-json-body'
+            ? {
+                'content-type':
+                  attackClass === 'xxe_xml_injection' ? 'application/xml' : 'application/json',
+              }
+            : {}),
+        };
+        const body = vec.id === 'vec-json-body' ? item.jsonBody : '';
+        if (attackClass === 'credential_stuffing_rate_abuse') {
+          expect(envoyRule.enforce_expression).toContain('key: "remote_address"');
+          expect(envoyRule.enforce_expression).toContain(
+            `prefix: "${suggestion.extracted_context.route_path}"`
+          );
+        } else {
+          expect(
+            evalEmittedEnvoyLua(envoyRule.enforce_expression, {
+              method: vec.method,
+              host,
+              path: vec.path,
+              query: vec.query,
+              headers,
+              body,
+            }),
+            `Envoy emitted Lua must match simulateWafRule detected=true for ${attackClass}/${vec.id} (${vec.path}?${vec.query})`
+          ).toBe(true);
+        }
+      }
+
+      // Verify AWS WAFv2 emitted JSON Statement matches EVERY `detected: true` vector in simulateWafRule.
+      const awsRule = suggestion.rules.find((r) => r.provider === 'aws_waf')!;
+      const awsStmt = (
+        JSON.parse(awsRule.enforce_expression) as { Statement: Record<string, unknown> }
+      ).Statement;
+      const awsSim = simulateWafRule(suggestion, 'aws_waf');
+      for (const vec of awsSim.attack_test_results) {
+        if (!vec.detected) continue;
+        const headers: Record<string, string> = {
+          authorization: 'Bearer panoptes-sim-placeholder',
+          'user-agent': 'PanoptesDefensiveSimulator/2.0',
+          ...(vec.id === 'vec-double-url-encoded' ? {} : (item.extraHeaders ?? {})),
+          ...(vec.id === 'vec-crlf-h2-downgrade'
+            ? { 'transfer-encoding': 'chunked', 'content-length': '16' }
+            : {}),
+        };
+        const body = vec.id === 'vec-json-body' ? item.jsonBody : '';
+        const burst =
+          attackClass === 'credential_stuffing_rate_abuse' &&
+          vec.id !== 'vec-double-url-encoded' &&
+          vec.id !== 'vec-rate-distributed-low-slow'
+            ? 60
+            : 1;
+        expect(
+          evalAwsStatement(awsStmt, {
+            method: vec.method,
+            host,
+            path: vec.path,
+            query: vec.query,
+            headers,
+            body,
+            burst,
+          }),
+          `AWS emitted Statement must match simulateWafRule detected=true for ${attackClass}/${vec.id}`
+        ).toBe(true);
+      }
+
+      // Verify ModSecurity emitted SecRule chain matches EVERY `detected: true` vector in simulateWafRule.
+      const modsecRule = suggestion.rules.find((r) => r.provider === 'modsecurity')!;
+      const modsecSim = simulateWafRule(suggestion, 'modsecurity');
+      for (const vec of modsecSim.attack_test_results) {
+        if (!vec.detected) continue;
+        const headers: Record<string, string> = {
+          host,
+          authorization: 'Bearer panoptes-sim-placeholder',
+          'user-agent': 'PanoptesDefensiveSimulator/2.0',
+          ...(vec.id === 'vec-double-url-encoded' ? {} : (item.extraHeaders ?? {})),
+        };
+        const body = vec.id === 'vec-json-body' ? item.jsonBody : '';
+        const evalModSecBlock = (expr: string): boolean => {
+          // For rate_limit, evaluate the threshold block (last chain starting with primary ID).
+          const blocks = expr.split(/\n(?=SecRule )/);
+          const activeBlock = blocks[blocks.length - 1] ?? '';
+          const lines = activeBlock
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l.startsWith('SecRule '));
+          const evalTransforms = (val: string, actions: string): string => {
+            let out = val;
+            if (actions.includes('t:urlDecodeUni')) out = queryDecode(out);
+            if (actions.includes('t:normalisePath')) {
+              const parts: string[] = [];
+              for (const p of out.split('/')) {
+                if (p === '' || p === '.') continue;
+                if (p === '..') parts.pop();
+                else parts.push(p);
+              }
+              out = `/${parts.join('/')}`;
+            }
+            if (actions.includes('t:lowercase')) out = out.toLowerCase();
+            return out;
+          };
+          return lines.every((line) => {
+            const match = line.match(/^SecRule (\S+) "((?:\\.|[^"])*)" "((?:\\.|[^"])*)"$/);
+            if (!match) return false;
+            const [, varSpec, rawOp, actions] = match as [string, string, string, string];
+            const op = rawOp
+              .replaceAll('\\x22', '"')
+              .replaceAll('\\%', '%')
+              .replaceAll('\\;', ';')
+              .replaceAll('\\"', '"')
+              .replaceAll("\\'", "'");
+            const values: string[] = [];
+            for (const v of varSpec.split('|')) {
+              if (v === 'REQUEST_URI') {
+                values.push(vec.query ? `${vec.path}?${vec.query}` : vec.path);
+              } else if (v === 'REQUEST_METHOD') {
+                values.push(vec.method);
+              } else if (v === 'REQUEST_BODY') {
+                values.push(body);
+              } else if (v === 'ARGS' || v === 'ARGS_NAMES') {
+                for (const pair of vec.query.split('&').filter(Boolean)) {
+                  const eq = pair.indexOf('=');
+                  values.push(
+                    v === 'ARGS_NAMES'
+                      ? eq >= 0
+                        ? pair.slice(0, eq)
+                        : pair
+                      : eq >= 0
+                        ? pair.slice(eq + 1)
+                        : pair
+                  );
+                }
+                if (body) values.push(body);
+              } else if (v.startsWith('ARGS:')) {
+                const targetArg = v.slice(5).toLowerCase();
+                for (const pair of vec.query.split('&').filter(Boolean)) {
+                  const eq = pair.indexOf('=');
+                  const k = (eq >= 0 ? pair.slice(0, eq) : pair).toLowerCase();
+                  if (k === targetArg) values.push(eq >= 0 ? pair.slice(eq + 1) : '');
+                }
+              } else if (v.startsWith('REQUEST_HEADERS:')) {
+                const hdrName = v.slice('REQUEST_HEADERS:'.length).toLowerCase();
+                const hdrVal = headers[hdrName];
+                if (hdrVal !== undefined) values.push(hdrVal);
+              } else if (v === 'REQUEST_HEADERS') {
+                values.push(...Object.values(headers));
+              } else if (v === 'REQUEST_HEADERS_NAMES') {
+                values.push(...Object.keys(headers));
+              } else if (v.startsWith('IP:panoptes_rl_')) {
+                values.push('60');
+              }
+            }
+            const negated = op.startsWith('!');
+            const coreOp = negated ? op.slice(1) : op;
+            const testSingle = (candidate: string): boolean => {
+              const transformed = evalTransforms(candidate, actions);
+              if (coreOp.startsWith('@rx ')) return new RegExp(coreOp.slice(4)).test(transformed);
+              if (coreOp.startsWith('@beginsWith '))
+                return transformed.startsWith(coreOp.slice(12));
+              if (coreOp.startsWith('@streq ')) return transformed === coreOp.slice(7);
+              if (coreOp.startsWith('@contains ')) return transformed.includes(coreOp.slice(10));
+              if (coreOp.startsWith('@gt ')) {
+                return Number(transformed) > Number(coreOp.slice(4));
+              }
+              return false;
+            };
+            const anyMatched = values.some((val) => (negated ? !testSingle(val) : testSingle(val)));
+            return anyMatched;
+          });
+        };
+        expect(
+          evalModSecBlock(modsecRule.enforce_expression),
+          `ModSecurity emitted SecRule must match simulateWafRule detected=true for ${attackClass}/${vec.id}`
+        ).toBe(true);
+      }
+
+      // Verify NGINX emitted location + regex matches EVERY `detected: true` vector in simulateWafRule.
+      const nginxRule = suggestion.rules.find((r) => r.provider === 'nginx')!;
+      const nginxSim = simulateWafRule(suggestion, 'nginx');
+      for (const vec of nginxSim.attack_test_results) {
+        if (!vec.detected) continue;
+        const headers: Record<string, string> = {
+          authorization: 'Bearer panoptes-sim-placeholder',
+          'user-agent': 'PanoptesDefensiveSimulator/2.0',
+          ...(vec.id === 'vec-double-url-encoded' ? {} : (item.extraHeaders ?? {})),
+          ...(vec.id === 'vec-json-body'
+            ? {
+                'content-type':
+                  attackClass === 'xxe_xml_injection' ? 'application/xml' : 'application/json',
+              }
+            : {}),
+        };
+        const expr = nginxRule.enforce_expression;
+        // Check location prefix against dot-normalized decoded path (NGINX behavior).
+        const normParts: string[] = [];
+        for (const p of percentOnlyDecode(vec.path).split('/')) {
+          if (p === '' || p === '.') continue;
+          if (p === '..') normParts.pop();
+          else normParts.push(p);
+        }
+        const normPath = `/${normParts.join('/')}`;
+        const locPrefix = expr.match(/location \^~ (\S+) \{/)?.[1];
+        if (locPrefix) {
+          expect(
+            normPath.toLowerCase().startsWith(locPrefix.toLowerCase()),
+            `NGINX location prefix ${locPrefix} must match ${normPath} for ${attackClass}/${vec.id}`
+          ).toBe(true);
+        }
+        const hostCheck = expr.match(/\$host = "([^"]+)"/)?.[1];
+        if (hostCheck) expect(host.toLowerCase()).toBe(hostCheck);
+        const methodCheck = expr.match(/\$request_method = "([^"]+)"/)?.[1];
+        if (methodCheck) expect(vec.method).toBe(methodCheck);
+        const argsRx = expr.match(/\$args ~\* "([^"]+)"/)?.[1];
+        if (argsRx) {
+          expect(
+            new RegExp(argsRx, 'i').test(vec.query),
+            `NGINX $args regex ${argsRx} must match "${vec.query}" for ${attackClass}/${vec.id}`
+          ).toBe(true);
+        }
+        const reqUriRx = expr.match(/\$request_uri ~\* "([^"]+)"/)?.[1];
+        if (reqUriRx) {
+          const rawReqUri = vec.query ? `${vec.path}?${vec.query}` : vec.path;
+          expect(
+            new RegExp(reqUriRx, 'i').test(rawReqUri),
+            `NGINX $request_uri regex ${reqUriRx} must match "${rawReqUri}" for ${attackClass}/${vec.id}`
+          ).toBe(true);
+        }
+        const httpHdrRx = expr.match(/\$http_([a-z0-9_]+) ~\* "([^"]+)"/);
+        if (httpHdrRx) {
+          const hdrKey = httpHdrRx[1]!.replaceAll('_', '-');
+          expect(new RegExp(httpHdrRx[2]!, 'i').test(headers[hdrKey] ?? '')).toBe(true);
+        }
+      }
+
+      // Verify XXE query-only vectors are NOT falsely reported as detected on body-only providers (AWS, Cloudflare, ModSecurity).
+      if (attackClass === 'xxe_xml_injection') {
+        for (const bodyOnlyProvider of ['aws_waf', 'cloudflare', 'modsecurity'] as const) {
+          const sim = simulateWafRule(suggestion, bodyOnlyProvider);
+          expect(sim.attack_test_results.find((v) => v.id === 'vec-raw')?.detected).toBe(false);
+          expect(sim.attack_test_results.find((v) => v.id === 'vec-json-body')?.detected).toBe(
+            true
+          );
+        }
+      }
+
+      // Verify Fastly VCL emits `+`-to-space normalization via regsuball for SQLi/XSS/SSRF/RCE/XXE/open_redirect/GraphQL.
+      if (
+        attackClass === 'sql_injection' ||
+        attackClass === 'cross_site_scripting' ||
+        attackClass === 'ssrf' ||
+        attackClass === 'open_redirect' ||
+        attackClass === 'graphql_abuse'
+      ) {
+        const fastlyRule = suggestion.rules.find((r) => r.provider === 'fastly')!;
+        expect(fastlyRule.core_expression).toContain('regsuball(req.url.qs, "\\+", " ")');
+      }
+    }
   });
 });

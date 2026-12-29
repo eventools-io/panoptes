@@ -8,17 +8,19 @@
 {{- $useMcpService := or .Values.service.mcp.enabled .Values.api.mcpPort.enabled }}
 {{- $defaultServiceHost := ternary (printf "%s-mcp" (include "panoptes.fullname" .)) (include "panoptes.fullname" .) $useMcpService }}
 {{- $defaultServicePort := ternary .Values.service.mcp.port .Values.service.port $useMcpService }}
-{{- $endpoint := default (printf "http://%s:%v" $defaultServiceHost $defaultServicePort) .Values.edr.endpoint }}
+{{- $endpoint := trim (default (printf "http://%s:%v" $defaultServiceHost $defaultServicePort) .Values.edr.endpoint) }}
+{{- if not (or (hasPrefix "https://" $endpoint) (and (hasPrefix "http://" $endpoint) .Values.edr.allowInsecureHttp)) }}
+{{- fail "edr.endpoint must use https:// to protect the EDR collector bearer token in transit (set edr.endpoint=https://... or explicitly set edr.allowInsecureHttp=true only when pod-to-pod traffic is protected by an mTLS service mesh or isolated cluster network)." }}
+{{- end }}
+{{- $rawInputPath := trim (default "" .Values.edr.inputPath) }}
+{{- $hostInputPath := "" }}
+{{- if and $rawInputPath (ne $rawInputPath "-") }}
+{{- $hostInputPath = trimPrefix "unix://" $rawInputPath }}
+{{- if or (not (hasPrefix "/" $hostInputPath)) (contains ".." $hostInputPath) }}
+{{- fail "edr.inputPath must be \"-\", an absolute file/FIFO path, or a unix:///absolute/socket/path without '..' segments." }}
+{{- end }}
+{{- end }}
 {{- $isNativeEbpf := eq .Values.edr.mode "ebpf" }}
-{{- $edrPodAnnotations := dict }}
-{{- if .Values.edr.prometheusAnnotations }}
-{{- $_ := set $edrPodAnnotations "prometheus.io/scrape" "true" }}
-{{- $_ := set $edrPodAnnotations "prometheus.io/path" "/metrics" }}
-{{- $_ := set $edrPodAnnotations "prometheus.io/port" "9402" }}
-{{- end }}
-{{- with .Values.edr.podAnnotations }}
-{{- $edrPodAnnotations = mergeOverwrite $edrPodAnnotations (deepCopy .) }}
-{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -37,9 +39,9 @@ spec:
     metadata:
       labels:
         {{- include "panoptes.componentLabels" (dict "root" . "component" "edr") | nindent 8 }}
-      {{- if $edrPodAnnotations }}
+      {{- with .Values.edr.podAnnotations }}
       annotations:
-        {{- toYaml $edrPodAnnotations | nindent 8 }}
+        {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "panoptes.serviceAccountName" . }}
@@ -95,6 +97,8 @@ spec:
               value: {{ $endpoint | quote }}
             - name: PANOPTES_EDR_ALLOW_PRIVATE_ENDPOINT
               value: {{ ternary "true" (printf "%v" .Values.edr.allowPrivateEndpoint) (not .Values.edr.endpoint) | quote }}
+            - name: PANOPTES_EDR_ALLOW_INSECURE_HTTP
+              value: {{ ternary "true" "false" .Values.edr.allowInsecureHttp | quote }}
             {{- if or (not .Values.edr.endpoint) .Values.edr.allowedHosts }}
             - name: PANOPTES_EDR_ALLOWED_HOSTS
               value: {{ default $defaultServiceHost .Values.edr.allowedHosts | quote }}
@@ -168,6 +172,11 @@ spec:
               mountPath: /sys/kernel/tracing
               readOnly: true
             {{- end }}
+            {{- if $hostInputPath }}
+            - name: edr-input
+              mountPath: {{ $hostInputPath | quote }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -186,6 +195,11 @@ spec:
           hostPath:
             path: /sys/kernel/tracing
             type: Directory
+        {{- end }}
+        {{- if $hostInputPath }}
+        - name: edr-input
+          hostPath:
+            path: {{ $hostInputPath | quote }}
         {{- end }}
       {{- with .Values.edr.nodeSelector }}
       nodeSelector:

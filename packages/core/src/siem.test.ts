@@ -19,6 +19,7 @@ import {
   parseSiemQuery,
   scoreDnsTunnelingAndDga,
   SIEM_BEHAVIORAL_FEATURE_NAMES,
+  SIEM_MAX_BATCH_BYTES,
   SIEM_PARSER_FORMATS,
   SIEM_QUERY_ALLOWED_FIELDS,
   SIEM_SOURCE_TYPES,
@@ -363,6 +364,7 @@ describe('8 zero-ReDoS linear-time SIEM parsers', () => {
     expect(batch.events[2]?.tags).toContain('dns_tunneling_suspect');
 
     expect(batch.events[3]?.source_name).toBe('bind_dns');
+    expect(batch.events[3]?.observed_at).toBe('2026-12-28T12:20:15.250Z');
     expect(batch.events[3]?.severity).toBe('info');
     expect(batch.events[3]?.tags).not.toContain('dns_tunneling_suspect');
 
@@ -1577,5 +1579,405 @@ describe('siemRecords TableRecords & fuzz/ReDoS resilience', () => {
     if (parsedCef.ok) {
       expect(parsedCef.event.src_ip).toBe('198.51.100.10');
     }
+  });
+
+  it('scrubs URL-path credentials in both OCSF and CEF target fields while preserving hostname fallback', () => {
+    const dynGhp = ['ghp', '1234567890abcdefghij'].join('_');
+    const dynStripe = ['sk', 'live', 'abcdef1234567890'].join('_');
+
+    const ocsfWithSecretPath = JSON.stringify({
+      time: 1798459200000,
+      class_uid: 4002,
+      category_uid: 4,
+      activity_id: 1,
+      severity_id: 3,
+      dst_endpoint: { hostname: 'api.northwind.example' },
+      http_request: {
+        http_method: 'GET',
+        url: { path: `/api/v1/export?token=${dynGhp}&api_key=${dynStripe}` },
+      },
+    });
+    const ocsfRes = parseSiemLine(ocsfWithSecretPath);
+    expect(ocsfRes.ok).toBe(true);
+    if (ocsfRes.ok) {
+      expect(ocsfRes.event.http_path).not.toContain(dynGhp);
+      expect(ocsfRes.event.http_path).not.toContain(dynStripe);
+      expect(ocsfRes.event.target).not.toContain(dynGhp);
+      expect(ocsfRes.event.target).not.toContain(dynStripe);
+      expect(ocsfRes.event.target).toContain('[redacted]');
+    }
+
+    const ocsfHostFallback = JSON.stringify({
+      time: 1798459200000,
+      class_uid: 4002,
+      category_uid: 4,
+      activity_id: 1,
+      severity_id: 1,
+      dst_endpoint: { hostname: 'fallback.northwind.example' },
+    });
+    const ocsfFallbackRes = parseSiemLine(ocsfHostFallback);
+    expect(ocsfFallbackRes.ok).toBe(true);
+    if (ocsfFallbackRes.ok) {
+      expect(ocsfFallbackRes.event.target).toBe('fallback.northwind.example');
+    }
+
+    const cefWithSecretPath = `CEF:0|Northwind|Edge|1.0|101|Leak|5|src=198.51.100.10 dhost=edge.northwind.example request=/v1/hook?token\\=${dynGhp}&api_key\\=${dynStripe} act=block`;
+    const cefRes = parseSiemLine(cefWithSecretPath);
+    expect(cefRes.ok).toBe(true);
+    if (cefRes.ok) {
+      expect(cefRes.event.http_path).not.toContain(dynGhp);
+      expect(cefRes.event.http_path).not.toContain(dynStripe);
+      expect(cefRes.event.target).not.toContain(dynGhp);
+      expect(cefRes.event.target).not.toContain(dynStripe);
+      expect(cefRes.event.target).toContain('[redacted]');
+    }
+
+    const cefHostFallback =
+      'CEF:0|Northwind|Edge|1.0|102|HostOnly|3|src=198.51.100.11 dhost=cef-fallback.northwind.example act=allow';
+    const cefFallbackRes = parseSiemLine(cefHostFallback);
+    expect(cefFallbackRes.ok).toBe(true);
+    if (cefFallbackRes.ok) {
+      expect(cefFallbackRes.event.target).toBe('cef-fallback.northwind.example');
+    }
+  });
+
+  it('rejects deeply nested JSON payloads (>500 levels) in AWS, GCP, and K8s audit logs without aborting parseSiemBatch', () => {
+    const deepJson = `${'{"n":'.repeat(600)}1${'}'.repeat(600)}`;
+    const deepAws = `{"eventSource":"s3.amazonaws.com","eventName":"PutBucketPolicy","eventTime":"2026-12-28T12:00:00Z","sourceIPAddress":"198.51.100.10","requestParameters":${deepJson}}`;
+    const deepGcp = `{"timestamp":"2026-12-28T12:00:01Z","protoPayload":{"serviceName":"storage.googleapis.com","methodName":"storage.setIamPolicy","request":${deepJson}}}`;
+    const deepK8s = `{"apiVersion":"audit.k8s.io/v1","kind":"Event","auditID":"deep-1","requestReceivedTimestamp":"2026-12-28T12:00:02Z","verb":"create","objectRef":{"resource":"clusterrolebindings","name":"test"},"requestObject":${deepJson}}`;
+    const validAws = JSON.stringify({
+      eventSource: 's3.amazonaws.com',
+      eventName: 'PutBucketPolicy',
+      eventTime: '2026-12-28T12:00:03Z',
+      sourceIPAddress: '198.51.100.12',
+      requestParameters: { bucketName: 'northwind-exports', bucketPolicy: { Principal: '*' } },
+    });
+
+    const batch = parseSiemBatch([deepAws, deepGcp, deepK8s, validAws]);
+    expect(batch.events).toHaveLength(1);
+    expect(batch.events[0]?.source_name).toBe('aws_cloudtrail');
+    expect(batch.events[0]?.tags).toContain('public_exposure');
+    expect(batch.rejected).toHaveLength(3);
+    expect(batch.rejected.every((r) => r.reason.toLowerCase().includes('nesting depth'))).toBe(
+      true
+    );
+  });
+
+  it('preserves full BIND DNS date+time timestamps before ISO fallback', () => {
+    const bindLine =
+      '28-Dec-2026 14:35:42.875 queries: info: client @0x7f99 198.51.100.60#51234 (ledger.northwind.example): query: ledger.northwind.example IN A + (192.0.2.53)';
+    const res = parseDnsQueryLine(bindLine);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.event.observed_at).toBe('2026-12-28T14:35:42.875Z');
+      expect(res.event.source_name).toBe('bind_dns');
+    }
+
+    const isoBindLine =
+      '2026-12-28T14:36:00.125Z queries: info: client 198.51.100.61#51235 (ledger.northwind.example): query: ledger.northwind.example IN AAAA + (192.0.2.53)';
+    const isoRes = parseDnsQueryLine(isoBindLine);
+    expect(isoRes.ok).toBe(true);
+    if (isoRes.ok) {
+      expect(isoRes.event.observed_at).toBe('2026-12-28T14:36:00.125Z');
+    }
+  });
+
+  it('parses multiline pretty-printed CloudTrail Records envelopes and enforces incremental byte/line bounds on array inputs', () => {
+    const prettyCloudTrail = JSON.stringify(
+      {
+        Records: [
+          {
+            eventSource: 'iam.amazonaws.com',
+            eventName: 'CreateAccessKey',
+            eventTime: '2026-12-28T12:10:00Z',
+            sourceIPAddress: '198.51.100.70',
+            userIdentity: { type: 'IAMUser', arn: 'arn:aws:iam::111122223333:user/alice' },
+          },
+          {
+            eventSource: 'cloudtrail.amazonaws.com',
+            eventName: 'StopLogging',
+            eventTime: '2026-12-28T12:11:00Z',
+            sourceIPAddress: '198.51.100.70',
+            userIdentity: { type: 'IAMUser', arn: 'arn:aws:iam::111122223333:user/alice' },
+          },
+        ],
+      },
+      null,
+      2
+    );
+    expect(prettyCloudTrail).toContain('\n');
+    const ctBatch = parseSiemBatch(prettyCloudTrail);
+    expect(ctBatch.rejected).toEqual([]);
+    expect(ctBatch.events).toHaveLength(2);
+    expect(ctBatch.events.map((e) => e.action)).toEqual(['CreateAccessKey', 'StopLogging']);
+
+    // Incremental byte-limit enforcement on string-array inputs stops before touching trailing elements
+    const bigChunk = 'x'.repeat(2 * 1024 * 1024);
+    let accessedIndices = 0;
+    const lazyOversized = new Proxy(new Array<string>(20).fill(bigChunk), {
+      get(target, prop, receiver): unknown {
+        if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) accessedIndices += 1;
+        return Reflect.get(target, prop, receiver) as unknown;
+      },
+    });
+    const byteBounded = parseSiemBatch(lazyOversized);
+    expect(byteBounded.events).toEqual([]);
+    expect(byteBounded.rejected).toHaveLength(1);
+    expect(byteBounded.rejected[0]?.reason).toContain(String(SIEM_MAX_BATCH_BYTES));
+    expect(accessedIndices).toBeLessThanOrEqual(6);
+
+    // Incremental maxLines enforcement on string-array inputs stops before reading tail elements
+    let lineAccessed = 0;
+    const sampleLine =
+      'CEF:0|Northwind|Edge|1.0|200|Ok|1|src=198.51.100.10 dhost=api.northwind.example act=allow';
+    const lazyManyLines = new Proxy(
+      Array.from({ length: 100 }, (_, i) => `${sampleLine} msg=req-${i}`),
+      {
+        get(target, prop, receiver): unknown {
+          if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) lineAccessed += 1;
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      }
+    );
+    const lineBounded = parseSiemBatch(lazyManyLines, { maxLines: 5 });
+    expect(lineBounded.events).toHaveLength(5);
+    expect(lineBounded.rejected).toHaveLength(1);
+    expect(lineBounded.rejected[0]?.reason).toContain('maximum of 5 events');
+    expect(lineAccessed).toBeLessThanOrEqual(7);
+  });
+
+  it('normalizes IPv4-mapped IPv6 CIDRs and addresses consistently in SIEM IOC index', () => {
+    const iocs: SiemIocEntry[] = [
+      {
+        ioc_type: 'cidr',
+        ioc_value: '::ffff:192.0.2.0/120',
+        severity: 'high',
+        confidence: 90,
+        source: 'northwind-feed',
+      },
+      {
+        ioc_type: 'cidr',
+        ioc_value: '::ffff:203.0.113.10/128',
+        severity: 'critical',
+        confidence: 95,
+        source: 'northwind-feed',
+      },
+    ];
+    const index = compileIocIndex(iocs);
+    expect(index.cidrV4ByPrefix.get(24)?.size).toBe(1);
+    expect(index.cidrV4ByPrefix.get(32)?.size).toBe(1);
+    expect(index.cidrV6ByPrefix.size).toBe(0);
+
+    const makeIpEvent = (srcIp: string, seed: string): NormalizedSiemEvent => ({
+      observed_at: '2026-12-28T12:00:00.000Z',
+      source_type: 'waf_http',
+      source_name: 'edge',
+      category: 'http',
+      action: 'request',
+      outcome: 'logged',
+      severity: 'info',
+      src_ip: srcIp,
+      tags: [],
+      indicators: [],
+      mitre_techniques: [],
+      attrs: {},
+      raw_digest: seed.padStart(64, 'c'),
+    });
+
+    const plainHit = matchSiemIocs([makeIpEvent('192.0.2.55', '1')], index);
+    expect(plainHit).toHaveLength(1);
+    expect(plainHit[0]?.ioc.ioc_value).toBe('::ffff:192.0.2.0/120');
+
+    const mappedHit = matchSiemIocs([makeIpEvent('::ffff:192.0.2.55', '2')], index);
+    expect(mappedHit).toHaveLength(1);
+    expect(mappedHit[0]?.ioc.ioc_value).toBe('::ffff:192.0.2.0/120');
+
+    const mappedHostHit = matchSiemIocs([makeIpEvent('::ffff:203.0.113.10', '3')], index);
+    expect(mappedHostHit).toHaveLength(1);
+    expect(mappedHostHit[0]?.ioc.ioc_value).toBe('::ffff:203.0.113.10/128');
+
+    const miss = matchSiemIocs([makeIpEvent('192.0.3.1', '4')], index);
+    expect(miss).toEqual([]);
+  });
+
+  it('round-trips reserved boolean words and free-text prefix wildcards in parseSiemQuery normalized output', () => {
+    const roundTripCases = [
+      '-AND',
+      '-OR',
+      '-NOT',
+      '-"AND" AND "OR" AND "NOT"',
+      'admin*',
+      'NOT admin* AND path:/api/v1/*',
+      'AND* AND severity:high',
+    ];
+
+    for (const raw of roundTripCases) {
+      const first = parseSiemQuery(raw);
+      expect(first.errors, raw).toEqual([]);
+      const reparsed = parseSiemQuery(first.normalized);
+      expect(reparsed.errors, `reparsed(${raw}) => ${first.normalized}`).toEqual([]);
+      expect(
+        reparsed.clauses.map(({ field, operator, value, negated }) => ({
+          field,
+          operator,
+          value,
+          negated,
+        })),
+        raw
+      ).toEqual(
+        first.clauses.map(({ field, operator, value, negated }) => ({
+          field,
+          operator,
+          value,
+          negated,
+        }))
+      );
+    }
+
+    expect(parseSiemQuery('-AND').normalized).toBe('NOT "AND"');
+    expect(parseSiemQuery('-OR').normalized).toBe('NOT "OR"');
+    expect(parseSiemQuery('-NOT').normalized).toBe('NOT "NOT"');
+    expect(parseSiemQuery('admin* AND path:/api/v1/*').normalized).toBe(
+      'admin* AND path:/api/v1/*'
+    );
+  });
+
+  it('enforces target_scope hostname matching in WAF mitigation effectiveness scoring', () => {
+    const deployedAt = '2026-12-26T00:00:00.000Z';
+    const now = new Date('2026-12-28T00:00:00.000Z');
+    const mitigation = {
+      rule_name: 'waf-orders-sqli',
+      target_scope: 'api.northwind.example/api/v1/orders',
+      rule_mode: 'audit_only' as const,
+      deployed_at: deployedAt,
+    };
+
+    const lines: string[] = [];
+    // Only 5 matching requests on the scoped host (below 20-request traffic floor)
+    for (let i = 0; i < 5; i += 1) {
+      lines.push(
+        JSON.stringify({
+          RayID: `scoped-${i}`,
+          EdgeStartTimestamp: '2026-12-27T10:00:00Z',
+          ClientIP: `192.0.2.${i + 1}`,
+          ClientRequestHost: 'api.northwind.example',
+          ClientRequestMethod: 'GET',
+          ClientRequestURI: `/api/v1/orders/${i}`,
+          EdgeResponseStatus: 200,
+          Action: 'allow',
+        })
+      );
+    }
+    // 50 requests on a DIFFERENT host sharing the same path AND even the same rule ID must be ignored
+    for (let i = 0; i < 50; i += 1) {
+      lines.push(
+        JSON.stringify({
+          RayID: `other-host-${i}`,
+          EdgeStartTimestamp: '2026-12-27T11:00:00Z',
+          ClientIP: '198.51.100.77',
+          ClientRequestHost: 'other.northwind.example',
+          ClientRequestMethod: 'GET',
+          ClientRequestURI: `/api/v1/orders?id=${i}%20union%20select%201`,
+          EdgeResponseStatus: 403,
+          Action: 'block',
+          RuleID: 'waf-orders-sqli',
+        })
+      );
+    }
+
+    const report = analyzeWafMitigationTelemetry(mitigation, parseSiemBatch(lines).events, { now });
+    expect(report.total_scope_requests).toBe(5);
+    expect(report.rule_matched_hits).toBe(0);
+    expect(report.attack_hits).toBe(0);
+    expect(report.blocked_hits).toBe(0);
+    expect(report.promotion_readiness).toBe('insufficient_traffic');
+  });
+
+  it('keeps temporally separated runtime clusters as distinct stories when both share one open finding', () => {
+    const sharedFinding = {
+      id: randomUUID(),
+      rule_id: 'panoptes:sqli-orders',
+      title: 'SQL injection in orders endpoint',
+      severity: 'high' as const,
+      status: 'open',
+      host: 'api-prod-01.northwind.example',
+      route: '/api/v1/orders',
+    };
+
+    const batch = parseSiemBatch([
+      JSON.stringify({
+        RayID: 'cluster-a-1',
+        EdgeStartTimestamp: '2026-12-28T08:00:00Z',
+        ClientIP: '198.51.100.11',
+        ClientRequestHost: 'api-prod-01.northwind.example',
+        ClientRequestMethod: 'GET',
+        ClientRequestURI: '/api/v1/orders?id=1%20union%20select%201',
+        EdgeResponseStatus: 403,
+        Action: 'block',
+      }),
+      JSON.stringify({
+        RayID: 'cluster-b-1',
+        EdgeStartTimestamp: '2026-12-28T14:00:00Z',
+        ClientIP: '203.0.113.22',
+        ClientRequestHost: 'api-prod-01.northwind.example',
+        ClientRequestMethod: 'GET',
+        ClientRequestURI: '/api/v1/orders?id=2%20union%20select%202',
+        EdgeResponseStatus: 403,
+        Action: 'block',
+      }),
+    ]);
+
+    const stories = correlateCrossLayerAttackStory({
+      siem_events: batch.events,
+      open_findings: [sharedFinding],
+      window_seconds: 1800,
+    });
+
+    expect(stories).toHaveLength(2);
+    expect(stories[0]?.story_key).not.toBe(stories[1]?.story_key);
+    for (const story of stories) {
+      expect(story.layers_involved).toContain('waf_siem');
+      expect(story.layers_involved).toContain('static_finding');
+      expect(story.timeline.some((entry) => entry.ref_id === sharedFinding.id)).toBe(true);
+    }
+  });
+
+  it('formats IPv6 /48 network buckets canonically with colon-separated hextets', () => {
+    const v6Event: NormalizedSiemEvent = {
+      observed_at: '2026-12-28T12:00:00.000Z',
+      source_type: 'waf_http',
+      source_name: 'edge',
+      category: 'http',
+      action: 'request',
+      outcome: 'success',
+      severity: 'info',
+      src_ip: '2001:db8:abcd:1234::1',
+      tags: [],
+      indicators: [],
+      mitre_techniques: [],
+      attrs: {},
+      raw_digest: 'd'.repeat(64),
+    };
+
+    const novelIdx = SIEM_BEHAVIORAL_FEATURE_NAMES.indexOf('novel_network_ratio');
+    expect(novelIdx).toBeGreaterThanOrEqual(0);
+
+    const matchingBaseline = siemAndEdrToBehavioralWindow({
+      subject_kind: 'network',
+      subject_id: '2001:db8:abcd:1234::1',
+      siem_events: [v6Event],
+      baseline: { known_networks: ['2001:db8:abcd::/48'] },
+    });
+    expect(matchingBaseline.feature_vector[novelIdx]).toBe(0);
+
+    // Malformed unseparated hex string must NOT match canonical /48 bucket
+    const legacyMalformed = siemAndEdrToBehavioralWindow({
+      subject_kind: 'network',
+      subject_id: '2001:db8:abcd:1234::1',
+      siem_events: [v6Event],
+      baseline: { known_networks: ['20010db8abcd::/48'] },
+    });
+    expect(legacyMalformed.feature_vector[novelIdx]).toBe(1);
   });
 });

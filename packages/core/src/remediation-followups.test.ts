@@ -473,8 +473,40 @@ describe('remediation-followups: state transition validators & input schemas', (
       from: 'enforcing',
       to: 'retired',
       retirement_reason: '   ',
+      retired_at: new Date('2026-06-10T00:00:00.000Z'),
     });
     expect(retireWithoutReason.ok).toBe(false);
+
+    // Retiring must reject omitted (undefined), explicit null, and invalid Date retired_at.
+    const retireOmittedTimestamp = validateMitigationModeTransition({
+      from: 'enforcing',
+      to: 'retired',
+      retirement_reason: 'Root-cause patch merged.',
+    });
+    expect(retireOmittedTimestamp.ok).toBe(false);
+
+    const retireNullTimestamp = validateMitigationModeTransition({
+      from: 'enforcing',
+      to: 'retired',
+      retirement_reason: 'Root-cause patch merged.',
+      retired_at: null,
+    });
+    expect(retireNullTimestamp.ok).toBe(false);
+
+    const retireInvalidTimestamp = validateMitigationModeTransition({
+      from: 'enforcing',
+      to: 'retired',
+      retirement_reason: 'Root-cause patch merged.',
+      retired_at: new Date(Number.NaN),
+    });
+    expect(retireInvalidTimestamp.ok).toBe(false);
+
+    const retireAuditOmittedTimestamp = validateMitigationModeTransition({
+      from: 'audit_only',
+      to: 'retired',
+      retirement_reason: 'Superseded by code fix.',
+    });
+    expect(retireAuditOmittedTimestamp.ok).toBe(false);
 
     const retireOk = validateMitigationModeTransition({
       from: 'enforcing',
@@ -835,6 +867,104 @@ describe('remediation-followups: evaluateMitigationLifecycleAlerts', () => {
     );
     expect(result.total_alerts).toBe(0);
   });
+
+  it('never lets a historical verified_fixed follow-up override an explicit reopened/non-fixed finding status', () => {
+    const reopenedFindingId = randomUUID();
+    const expiredMitigationId = randomUUID();
+    const historicalFollowupId = randomUUID();
+
+    // Regression: finding reopened (status='open'), historical verified_fixed follow-up exists,
+    // and mitigation expired -> must flag expired_while_unfixed + unpaired_mitigation and set has_blocking_gaps=true!
+    const reopenedResult = evaluateMitigationLifecycleAlerts(
+      [
+        {
+          id: expiredMitigationId,
+          finding_id: reopenedFindingId,
+          provider: 'cloudflare',
+          rule_mode: 'enforcing',
+          expires_at: new Date(now.getTime() - 6 * HOUR_MS),
+          finding_status: 'open',
+          finding_severity: 'critical',
+        },
+      ],
+      [
+        {
+          id: historicalFollowupId,
+          finding_id: reopenedFindingId,
+          mitigation_id: expiredMitigationId,
+          status: 'verified_fixed',
+          priority: 'p0_immediate',
+          due_at: new Date(now.getTime() - 10 * DAY_MS),
+          waf_cleanup_required: true,
+          waf_retired_at: null,
+        },
+      ],
+      now
+    );
+
+    expect(reopenedResult.has_blocking_gaps).toBe(true);
+    expect(reopenedResult.counts.expired_while_unfixed).toBe(1);
+    expect(reopenedResult.counts.unpaired_mitigation).toBe(1);
+    expect(reopenedResult.counts.waf_cleanup_needed).toBe(0);
+
+    // Same guarantee when finding_status is 'triaged' and follow-up is finding-scoped (mitigation_id=null).
+    const triagedFindingId = randomUUID();
+    const triagedResult = evaluateMitigationLifecycleAlerts(
+      [
+        {
+          id: randomUUID(),
+          finding_id: triagedFindingId,
+          provider: 'aws_waf',
+          rule_mode: 'enforcing',
+          expires_at: new Date(now.getTime() - 2 * HOUR_MS),
+          finding_status: 'triaged',
+          finding_severity: 'high',
+        },
+      ],
+      [
+        {
+          id: randomUUID(),
+          finding_id: triagedFindingId,
+          mitigation_id: null,
+          status: 'verified_fixed',
+          due_at: new Date(now.getTime() - 5 * DAY_MS),
+        },
+      ],
+      now
+    );
+    expect(triagedResult.has_blocking_gaps).toBe(true);
+    expect(triagedResult.counts.expired_while_unfixed).toBe(1);
+    expect(triagedResult.counts.waf_cleanup_needed).toBe(0);
+
+    // When current finding_status is unavailable (null/undefined), a verified_fixed follow-up
+    // still infers isFixed and flags waf_cleanup_needed.
+    const unknownStatusFindingId = randomUUID();
+    const unknownStatusMitId = randomUUID();
+    const inferredFixedResult = evaluateMitigationLifecycleAlerts(
+      [
+        {
+          id: unknownStatusMitId,
+          finding_id: unknownStatusFindingId,
+          provider: 'nginx',
+          rule_mode: 'enforcing',
+          expires_at: new Date(now.getTime() + 5 * DAY_MS),
+          finding_status: null,
+        },
+      ],
+      [
+        {
+          id: randomUUID(),
+          finding_id: unknownStatusFindingId,
+          mitigation_id: unknownStatusMitId,
+          status: 'verified_fixed',
+          due_at: new Date(now.getTime() - 1 * DAY_MS),
+        },
+      ],
+      now
+    );
+    expect(inferredFixedResult.has_blocking_gaps).toBe(false);
+    expect(inferredFixedResult.counts.waf_cleanup_needed).toBe(1);
+  });
 });
 
 describe('remediation-followups: buildRemediationTicketMarkdown & stack detection', () => {
@@ -862,12 +992,25 @@ describe('remediation-followups: buildRemediationTicketMarkdown & stack detectio
     expect(detectRemediationTechStack(null, 'clippy:rust-unsafe-block')).toBe('rust');
     expect(detectRemediationTechStack('infra/prod/iam.tf', null)).toBe('terraform_k8s');
     expect(detectRemediationTechStack('charts/panoptes/values.yaml', null)).toBe('terraform_k8s');
+    expect(detectRemediationTechStack('deploy/k8s/prod/deployment.yml', null)).toBe(
+      'terraform_k8s'
+    );
+    expect(detectRemediationTechStack('myk8s/prod/deployment.yml', null)).toBe('generic');
+    expect(detectRemediationTechStack('services/api/requirements-dev.txt', null)).toBe('python');
     expect(detectRemediationTechStack(null, 'checkov:k8s-pod-security')).toBe('terraform_k8s');
+    expect(detectRemediationTechStack(null, 'custom:pod_security')).toBe('terraform_k8s');
+    expect(detectRemediationTechStack(null, 'custom:pod/security')).toBe('generic');
     expect(
       detectRemediationTechStack('packages/db/migrations/0088_waf_mitigations.sql', null)
     ).toBe('sql');
     expect(detectRemediationTechStack(null, 'security_monitor:catalog_rls_disabled')).toBe('sql');
     expect(detectRemediationTechStack(null, 'custom:unclassified-rule')).toBe('generic');
+
+    // Linear O(n) path matching guard: long pathological inputs must resolve instantly without ReDoS.
+    const pathologicalPath = `k8s/${'a/'.repeat(5_000)}readme.txt`;
+    const started = Date.now();
+    expect(detectRemediationTechStack(pathologicalPath, null)).toBe('generic');
+    expect(Date.now() - started).toBeLessThan(200);
   });
 
   it('generates deterministic, pure-ASCII Markdown with stack fix steps, WAF-cannot-verify note, and 4-step retirement runbook', () => {
@@ -1017,5 +1160,67 @@ describe('remediation-followups: buildRemediationTicketMarkdown & stack detectio
       expect(md).toContain('Envoy / Istio Service Mesh');
       expect(md).toContain('Bounded TTL: 14 days');
     }
+  });
+
+  it('redacts quoted JSON secret keys, unquoted key-values, and both exact and algorithm-prefixed PEM private keys', () => {
+    const jsonPass = ['Northwind', 'JsonPass', '42!'].join('');
+    const jsonSecret = ['Northwind', 'JsonSecret', '88!'].join('');
+    const jsonApiKey = ['nw', 'api', 'secret', '9911'].join('_');
+    const jsonToken = ['nw', 'tok', 'value', '7744'].join('_');
+    const plainPass = ['Plain', 'UnquotedPass', '55'].join('');
+    const pemBody1 = ['MIIEvQIBADANBgkq', 'SyntheticPkcs8Payload111'].join('');
+    const pemBody2 = ['MIIEpAIBAAKCAQEA', 'SyntheticRsaPayload222'].join('');
+    const pemBody3 = ['b3BlbnNzaC1rZXkt', 'SyntheticOpenSshPayload333'].join('');
+
+    const pkcs8Pem = [
+      ['-----BEGIN ', 'PRIVATE KEY-----'].join(''),
+      pemBody1,
+      ['-----END ', 'PRIVATE KEY-----'].join(''),
+    ].join('\n');
+    const rsaPem = [
+      ['-----BEGIN ', 'RSA PRIVATE KEY-----'].join(''),
+      pemBody2,
+      ['-----END ', 'RSA PRIVATE KEY-----'].join(''),
+    ].join('\n');
+    const opensshPem = [
+      ['-----BEGIN ', 'OPENSSH PRIVATE KEY-----'].join(''),
+      pemBody3,
+      ['-----END ', 'OPENSSH PRIVATE KEY-----'].join(''),
+    ].join('\n');
+
+    const jsonBlob = JSON.stringify({
+      password: jsonPass,
+      secret: jsonSecret,
+      api_key: jsonApiKey,
+      token: jsonToken,
+    });
+
+    const md = buildRemediationTicketMarkdown({
+      finding_id: 'fnd-redact-1',
+      rule_id: 'opengrep:ts-sqli',
+      severity: 'high',
+      title: `Redact JSON ${jsonBlob}`,
+      remediation_kind: 'code_fix',
+      root_cause_summary: `Captured payload ${jsonBlob} and password=${plainPass}\n${pkcs8Pem}`,
+      fix_plan: `Remove embedded keys:\n${rsaPem}\n${opensshPem}`,
+      verification_criteria: 'Confirm zero secrets remain in logs or tickets.',
+    });
+
+    assertPureAscii(md, 'redactedJsonAndPemTicket');
+    for (const secret of [
+      jsonPass,
+      jsonSecret,
+      jsonApiKey,
+      jsonToken,
+      plainPass,
+      pemBody1,
+      pemBody2,
+      pemBody3,
+    ]) {
+      expect(md).not.toContain(secret);
+    }
+    expect(md).not.toContain('PRIVATE KEY');
+    expect(md).toContain('[REDACTED]');
+    expect(md).toContain('password=[REDACTED]');
   });
 });

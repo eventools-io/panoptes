@@ -121,7 +121,13 @@ const match = z
         group_by: z.array(field).min(1).max(3),
         count: total.optional(),
         distinct: z
-          .array(z.strictObject({ field, count: total }))
+          .array(
+            z.strictObject({
+              field,
+              fallback: z.union([field, z.array(field).min(1).max(3)]).optional(),
+              count: total,
+            })
+          )
           .min(1)
           .max(3)
           .optional(),
@@ -138,6 +144,8 @@ const match = z
               actions: z.array(action).min(1).max(12),
               key: z.enum(['identity', 'target_identity', 'network']).optional(),
               count: total.optional(),
+              where: z.array(conditionSchema).max(20).optional(),
+              unless: z.array(conditionSchema).max(20).optional(),
             })
           )
           .min(2)
@@ -229,6 +237,7 @@ export const ruleDocumentSchema = z.strictObject({
     actions: z.array(action).min(1).max(24),
     where: z.array(conditionSchema).max(20).optional(),
     unless: z.array(conditionSchema).max(20).optional(),
+    action_where: z.partialRecord(action, z.array(conditionSchema).min(1).max(10)).optional(),
   }),
   match,
   alert: z.strictObject({
@@ -243,9 +252,14 @@ export type RuleValidation = { ok: true; document: RuleDocument } | { ok: false;
 export function hasBothTestKinds(d: RuleDocument) {
   return new Set(d.tests?.map((t) => t.expect)).size === 2;
 }
+function allRuleConditions(d: RuleDocument): RuleCondition[] {
+  const actionWhere = Object.values(d.events.action_where ?? {}).flatMap((list) => list ?? []);
+  const stepConditions =
+    d.match.sequence?.steps.flatMap((s) => [...(s.where ?? []), ...(s.unless ?? [])]) ?? [];
+  return [...(d.events.where ?? []), ...(d.events.unless ?? []), ...actionWhere, ...stepConditions];
+}
 export function ruleListNames(d: RuleDocument) {
-  const conditions = [...(d.events.where ?? []), ...(d.events.unless ?? [])];
-  return [...new Set(conditions.flatMap((c) => c.in_list ?? c.not_in_list ?? []))].sort();
+  return [...new Set(allRuleConditions(d).flatMap((c) => c.in_list ?? c.not_in_list ?? []))].sort();
 }
 export function matchKindOf(d: RuleDocument) {
   return MATCH_KINDS.find((k) => d.match[k] !== undefined) ?? 'single';
@@ -268,7 +282,11 @@ export function validateRuleDocument(value: unknown): RuleValidation {
     issues.push('Select each subject once.');
   if (/\{|\}/.test(d.alert.title.replaceAll('{count}', '').replaceAll('{minutes}', '')))
     issues.push('Only {count} and {minutes} can be inserted into a summary.');
-  for (const c of [...(d.events.where ?? []), ...(d.events.unless ?? [])]) {
+  for (const act of Object.keys(d.events.action_where ?? {})) {
+    if (!d.events.actions.some((selected) => selected === act))
+      issues.push('Scope action_where only to selected actions.');
+  }
+  for (const c of allRuleConditions(d)) {
     const kind = RULE_FIELD_TYPES[c.field];
     const op = operatorOf(c);
     if (
@@ -292,7 +310,19 @@ export function validateRuleDocument(value: unknown): RuleValidation {
             (s === 'identity' && threshold.group_by.includes('target_identity'));
       if (!matched) issues.push('Group the threshold by its subject.');
     }
-    if (threshold.distinct?.some((d) => RULE_FIELD_TYPES[d.field] === 'set'))
+    if (
+      threshold.distinct?.some((entry) => {
+        const distinctFields = [
+          entry.field,
+          ...(entry.fallback === undefined
+            ? []
+            : Array.isArray(entry.fallback)
+              ? entry.fallback
+              : [entry.fallback]),
+        ];
+        return distinctFields.some((f) => RULE_FIELD_TYPES[f] === 'set');
+      })
+    )
       issues.push('Count distinct values only on single-value fields.');
     if (threshold.group_by.some((k) => RULE_FIELD_TYPES[k] === 'set'))
       issues.push('Group by individual values.');

@@ -1681,6 +1681,7 @@ export function detectImpossibleTravel(
   }
 
   const transitions: ImpossibleTravelTransition[] = [];
+  const transitionRawSpeeds: number[] = [];
   let maxSpeedKmh = 0;
   let sensitiveActionAfterJump = false;
 
@@ -1689,7 +1690,26 @@ export function detectImpossibleTravel(
     const curr = withCountry[i]!;
     const c1 = prev.country.toUpperCase();
     const c2 = curr.country.toUpperCase();
-    if (c1 === c2) continue;
+    if (c1 === c2) {
+      if (transitions.length > 0 && SENSITIVE_POST_JUMP_ACTIONS.has(curr.action)) {
+        sensitiveActionAfterJump = true;
+        const lastIdx = transitions.length - 1;
+        const last = transitions[lastIdx]!;
+        if (!last.sensitiveFollowOn && last.toCountry === c2) {
+          const rawSpeed = transitionRawSpeeds[lastIdx] ?? last.impliedSpeedKmh;
+          const boosted =
+            rawSpeed >= 900
+              ? round4(clamp(last.transitionScore + 0.15, 0, 1))
+              : last.transitionScore;
+          transitions[lastIdx] = {
+            ...last,
+            sensitiveFollowOn: true,
+            transitionScore: boosted,
+          };
+        }
+      }
+      continue;
+    }
 
     const deltaMs = Math.max(0, toEpochMs(curr.at) - toEpochMs(prev.at));
     const deltaHours = deltaMs / 3_600_000;
@@ -1741,6 +1761,7 @@ export function detectImpossibleTravel(
       sensitiveFollowOn,
       transitionScore: round4(clamp(transitionScore, 0, 1)),
     });
+    transitionRawSpeeds.push(impliedSpeedKmh);
   }
 
   if (transitions.length === 0) {
@@ -2021,8 +2042,7 @@ export function correlateBehavioralCampaigns(
       if (memberIndices.length < 2) continue;
       const members = memberIndices.map((idx) => prepared[idx]!);
       const maxAnomaly = Math.max(...members.map((m) => m.actor.anomaly_score));
-      const hasNonBenign = members.some((m) => m.actor.pattern_class !== 'benign_routine');
-      if (maxAnomaly < minLeadScore && !hasNonBenign) continue;
+      if (maxAnomaly < minLeadScore) continue;
 
       // Collect indicators shared by at least 2 actors in this cluster.
       const netFreq = new Map<string, number>();
@@ -2115,7 +2135,7 @@ export function correlateBehavioralCampaigns(
       const primaryIndicator =
         sharedNetworks[0] ?? sharedAsnUas[0] ?? sharedTargets[0] ?? actorKeys[0] ?? 'cluster';
       const digest = stableHashHex(
-        `${source}|${dominantClass}|${utcDayBucket}|${sharedNetworks.join(',')}|${sharedAsnUas.join(',')}|${sharedTargets.join(',')}`
+        `${source}|${dominantClass}|${utcDayBucket}|${sharedNetworks.join(',')}|${sharedAsnUas.join(',')}|${sharedTargets.join(',')}|${actorKeys.join(',')}|${firstMs}`
       ).slice(0, 16);
       const safeSource = source.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
       const campaignKey = `camp_${safeSource}_${utcDayBucket}_${digest}`.slice(0, 200);
@@ -2370,11 +2390,15 @@ export function extractBehavioralFeatures(
         : input.window_name === '7d'
           ? 168
           : input.window_name === '30d'
-            ? 168
-            : 168;
+            ? 720
+            : 2160;
   }
-  const windowDurationHours = clamp(rawDurationHours, 0.01, 168);
-  const eventsPerHour = eventCount / windowDurationHours;
+  const actualDurationHours = Math.max(
+    0.01,
+    Number.isFinite(rawDurationHours) ? rawDurationHours : 1
+  );
+  const mlWindowDurationHours = clamp(actualDurationHours, 0.01, 168);
+  const eventsPerHour = eventCount / actualDurationHours;
 
   // Baseline history assessment (supports legacy baselineSchema + enriched stats).
   const baseline = input.baseline ?? null;
@@ -2394,10 +2418,12 @@ export function extractBehavioralFeatures(
   let baselineMadZscore = 0;
 
   if (hasBaselineHistory && baseline) {
-    const historyWindowHours = clamp(
-      baseline.baseline_window_hours ?? windowDurationHours,
+    const rawHistoryHours = baseline.baseline_window_hours ?? actualDurationHours;
+    const historyWindowHours = Math.max(
       0.01,
-      168
+      Number.isFinite(rawHistoryHours) && rawHistoryHours > 0
+        ? rawHistoryHours
+        : actualDurationHours
     );
     if (baseline.window_counts_history && baseline.window_counts_history.length >= 2) {
       const sortedHist = [...baseline.window_counts_history]
@@ -2407,14 +2433,14 @@ export function extractBehavioralFeatures(
       const absDevs = sortedHist.map((v) => Math.abs(v - medianCount)).sort((a, b) => a - b);
       const madCount = computeMedian(absDevs);
       baselineEventsPerHour = medianCount / historyWindowHours;
-      const expectedCountForWindow = baselineEventsPerHour * windowDurationHours;
+      const expectedCountForWindow = baselineEventsPerHour * actualDurationHours;
       baselineVelocityRatio =
         baselineEventsPerHour > 0
           ? clamp(eventsPerHour / baselineEventsPerHour, 0, 50)
           : eventCount > 0
             ? clamp(eventCount, 0, 50)
             : 1.0;
-      const scaledMad = (madCount / historyWindowHours) * windowDurationHours;
+      const scaledMad = (madCount / historyWindowHours) * actualDurationHours;
       baselineMadZscore = computeRobustMadZScore(
         eventCount,
         expectedCountForWindow,
@@ -2699,7 +2725,7 @@ export function extractBehavioralFeatures(
   const activeSpanHours =
     firstMs !== null && lastMs !== null && lastMs > firstMs
       ? clamp((lastMs - firstMs) / 3_600_000, 1, 24)
-      : clamp(windowDurationHours, 1, 24);
+      : clamp(actualDurationHours, 1, 24);
   const edrRuntimeAlertDensity =
     edrAlertCount > 0 ? clamp(edrAlertCount / Math.sqrt(activeSpanHours), 0, 10) : 0;
 
@@ -2768,7 +2794,7 @@ export function extractBehavioralFeatures(
       1,
       cross.windowDays !== undefined
         ? nonNegativeFinite(cross.windowDays)
-        : Math.max(1, windowDurationHours / 24)
+        : Math.max(1, actualDurationHours / 24)
     );
     dwellTimePersistenceScore = anomalousDays > 0 ? clamp(anomalousDays / windowDays, 0, 1) : 0;
   } else if (eventCount > 0) {
@@ -2788,14 +2814,14 @@ export function extractBehavioralFeatures(
       }
     }
     if (suspiciousDays.size >= 2) {
-      const windowDays = Math.max(2, Math.ceil(windowDurationHours / 24));
+      const windowDays = Math.max(2, Math.ceil(actualDurationHours / 24));
       dwellTimePersistenceScore = clamp(suspiciousDays.size / windowDays, 0, 1);
     }
   }
 
   const features: Record<BehavioralFeatureName, number> = {
     event_count_log1p: round4(safeLog1p(eventCount)),
-    window_duration_hours: round4(windowDurationHours),
+    window_duration_hours: round4(mlWindowDurationHours),
     events_per_hour_log1p: round4(safeLog1p(eventsPerHour)),
     baseline_velocity_ratio: round4(clamp(baselineVelocityRatio, 0, 50)),
     baseline_mad_zscore: round4(clamp(baselineMadZscore, -5, 25)),
@@ -2945,7 +2971,7 @@ export function extractBehavioralFeatures(
     },
     diagnostics,
     eventCount,
-    windowDurationHours: round4(windowDurationHours),
+    windowDurationHours: round4(actualDurationHours),
     firstEventAt: firstMs !== null ? new Date(firstMs) : null,
     lastEventAt: lastMs !== null ? new Date(lastMs) : null,
   };

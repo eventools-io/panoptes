@@ -462,6 +462,26 @@ interface DecodedAutoencoder {
   readonly dec2B: Float32Array;
 }
 
+interface ForwardScratch {
+  readonly zCls: Float64Array;
+  readonly zAe: Float64Array;
+  readonly b128a: Float64Array;
+  readonly b128b: Float64Array;
+  readonly b128c: Float64Array;
+  readonly b112a: Float64Array;
+  readonly b112b: Float64Array;
+  readonly b112c: Float64Array;
+  readonly b96a: Float64Array;
+  readonly b96b: Float64Array;
+  readonly b64: Float64Array;
+  readonly b48a: Float64Array;
+  readonly b48b: Float64Array;
+  readonly b32: Float64Array;
+  readonly b24a: Float64Array;
+  readonly b24b: Float64Array;
+  readonly b16: Float64Array;
+}
+
 interface DecodedRuntime {
   readonly modelVersion: string;
   readonly lnEps: number;
@@ -497,6 +517,7 @@ interface DecodedRuntime {
   readonly ae: DecodedAutoencoder;
   readonly mahalMean: Float32Array;
   readonly mahalPrecision: Float32Array;
+  readonly scratch: ForwardScratch;
   readonly metadata: BehavioralModelMetadata;
 }
 
@@ -766,6 +787,25 @@ function getRuntime(): DecodedRuntime {
     },
     mahalMean: decodeFloat32Tensor(mahRaw.latent_mean, LATENT_DIM),
     mahalPrecision: decodeFloat32Tensor(mahRaw.latent_precision, LATENT_DIM * LATENT_DIM),
+    scratch: {
+      zCls: new Float64Array(NUM_FEATURES),
+      zAe: new Float64Array(NUM_FEATURES),
+      b128a: new Float64Array(128),
+      b128b: new Float64Array(128),
+      b128c: new Float64Array(128),
+      b112a: new Float64Array(112),
+      b112b: new Float64Array(112),
+      b112c: new Float64Array(112),
+      b96a: new Float64Array(96),
+      b96b: new Float64Array(96),
+      b64: new Float64Array(64),
+      b48a: new Float64Array(NUM_FEATURES),
+      b48b: new Float64Array(NUM_FEATURES),
+      b32: new Float64Array(32),
+      b24a: new Float64Array(LATENT_DIM),
+      b24b: new Float64Array(LATENT_DIM),
+      b16: new Float64Array(NUM_CLASSES),
+    },
     metadata,
   };
 
@@ -799,6 +839,32 @@ function sigmoidForward(x: Float64Array): Float64Array {
   return out;
 }
 
+function linearForwardInto(
+  x: Float64Array,
+  w: Float32Array,
+  b: Float32Array,
+  outDim: number,
+  inDim: number,
+  y: Float64Array
+): void {
+  for (let o = 0; o < outDim; o++) {
+    let acc = b[o]!;
+    const rowOffset = o * inDim;
+    let i = 0;
+    for (; i + 3 < inDim; i += 4) {
+      acc +=
+        w[rowOffset + i]! * x[i]! +
+        w[rowOffset + i + 1]! * x[i + 1]! +
+        w[rowOffset + i + 2]! * x[i + 2]! +
+        w[rowOffset + i + 3]! * x[i + 3]!;
+    }
+    for (; i < inDim; i++) {
+      acc += w[rowOffset + i]! * x[i]!;
+    }
+    y[o] = acc;
+  }
+}
+
 function linearForward(
   x: Float64Array,
   w: Float32Array,
@@ -807,22 +873,7 @@ function linearForward(
   inDim: number
 ): Float64Array {
   const y = new Float64Array(outDim);
-  for (let o = 0; o < outDim; o++) {
-    let acc = b[o] ?? 0;
-    const rowOffset = o * inDim;
-    let i = 0;
-    for (; i + 3 < inDim; i += 4) {
-      acc +=
-        (w[rowOffset + i] ?? 0) * (x[i] ?? 0) +
-        (w[rowOffset + i + 1] ?? 0) * (x[i + 1] ?? 0) +
-        (w[rowOffset + i + 2] ?? 0) * (x[i + 2] ?? 0) +
-        (w[rowOffset + i + 3] ?? 0) * (x[i + 3] ?? 0);
-    }
-    for (; i < inDim; i++) {
-      acc += (w[rowOffset + i] ?? 0) * (x[i] ?? 0);
-    }
-    y[o] = acc;
-  }
+  linearForwardInto(x, w, b, outDim, inDim, y);
   return y;
 }
 
@@ -834,20 +885,81 @@ function linearBackwardInput(
 ): Float64Array {
   const dx = new Float64Array(inDim);
   for (let o = 0; o < outDim; o++) {
-    const gradOut = dy[o] ?? 0;
+    const gradOut = dy[o]!;
     const rowOffset = o * inDim;
     let i = 0;
     for (; i + 3 < inDim; i += 4) {
-      dx[i] = (dx[i] ?? 0) + gradOut * (w[rowOffset + i] ?? 0);
-      dx[i + 1] = (dx[i + 1] ?? 0) + gradOut * (w[rowOffset + i + 1] ?? 0);
-      dx[i + 2] = (dx[i + 2] ?? 0) + gradOut * (w[rowOffset + i + 2] ?? 0);
-      dx[i + 3] = (dx[i + 3] ?? 0) + gradOut * (w[rowOffset + i + 3] ?? 0);
+      dx[i] = dx[i]! + gradOut * w[rowOffset + i]!;
+      dx[i + 1] = dx[i + 1]! + gradOut * w[rowOffset + i + 1]!;
+      dx[i + 2] = dx[i + 2]! + gradOut * w[rowOffset + i + 2]!;
+      dx[i + 3] = dx[i + 3]! + gradOut * w[rowOffset + i + 3]!;
     }
     for (; i < inDim; i++) {
-      dx[i] = (dx[i] ?? 0) + gradOut * (w[rowOffset + i] ?? 0);
+      dx[i] = dx[i]! + gradOut * w[rowOffset + i]!;
     }
   }
   return dx;
+}
+
+function layerNormInPlace(
+  x: Float64Array,
+  gamma: Float32Array,
+  beta: Float32Array,
+  eps: number
+): void {
+  const dim = x.length;
+  let mean = 0;
+  for (let i = 0; i < dim; i++) {
+    mean += x[i]!;
+  }
+  mean /= dim;
+
+  let variance = 0;
+  for (let i = 0; i < dim; i++) {
+    const diff = x[i]! - mean;
+    variance += diff * diff;
+  }
+  variance /= dim;
+
+  const invStd = 1 / Math.sqrt(variance + eps);
+  for (let i = 0; i < dim; i++) {
+    x[i] = gamma[i]! * ((x[i]! - mean) * invStd) + beta[i]!;
+  }
+}
+
+function geluTanhInPlace(x: Float64Array): void {
+  const dim = x.length;
+  for (let i = 0; i < dim; i++) {
+    const xi = x[i]!;
+    const u = SQRT_2_OVER_PI * (xi + GELU_COEFF * xi * xi * xi);
+    x[i] = 0.5 * xi * (1 + Math.tanh(u));
+  }
+}
+
+function sigmoidInPlace(x: Float64Array): void {
+  const dim = x.length;
+  for (let i = 0; i < dim; i++) {
+    x[i] = sigmoidScalar(x[i]!);
+  }
+}
+
+function softmaxBenignProb(logits: Float64Array, temperature: number): number {
+  const dim = logits.length;
+  const invT = 1 / Math.max(temperature, 1e-6);
+  let maxVal = -Infinity;
+  for (let i = 0; i < dim; i++) {
+    const v = logits[i]! * invT;
+    logits[i] = v;
+    if (v > maxVal) maxVal = v;
+  }
+  let sumExp = 0;
+  let exp0 = 0;
+  for (let i = 0; i < dim; i++) {
+    const e = Math.exp(logits[i]! - maxVal);
+    if (i === 0) exp0 = e;
+    sumExp += e;
+  }
+  return sumExp > 0 ? exp0 / sumExp : 1 / dim;
 }
 
 interface LayerNormCache {
@@ -998,26 +1110,35 @@ function calibratePercentileScore(
   return 75 + 25 * (1 - Math.exp(-(m - p999) / scale));
 }
 
+function computeMahalanobisDistanceInto(
+  latent: Float64Array,
+  mean: Float32Array,
+  precision: Float32Array,
+  diff: Float64Array
+): number {
+  for (let i = 0; i < LATENT_DIM; i++) {
+    diff[i] = latent[i]! - mean[i]!;
+  }
+  let quad = 0;
+  for (let i = 0; i < LATENT_DIM; i++) {
+    const di = diff[i]!;
+    const rowOffset = i * LATENT_DIM;
+    let rowSum = 0;
+    for (let j = 0; j < LATENT_DIM; j++) {
+      rowSum += precision[rowOffset + j]! * diff[j]!;
+    }
+    quad += di * rowSum;
+  }
+  return Math.sqrt(quad > 0 && Number.isFinite(quad) ? quad : 0);
+}
+
 function computeMahalanobisDistance(
   latent: Float64Array,
   mean: Float32Array,
   precision: Float32Array
 ): number {
   const diff = new Float64Array(LATENT_DIM);
-  for (let i = 0; i < LATENT_DIM; i++) {
-    diff[i] = (latent[i] ?? 0) - (mean[i] ?? 0);
-  }
-  let quad = 0;
-  for (let i = 0; i < LATENT_DIM; i++) {
-    const di = diff[i] ?? 0;
-    const rowOffset = i * LATENT_DIM;
-    let rowSum = 0;
-    for (let j = 0; j < LATENT_DIM; j++) {
-      rowSum += (precision[rowOffset + j] ?? 0) * (diff[j] ?? 0);
-    }
-    quad += di * rowSum;
-  }
-  return Math.sqrt(quad > 0 && Number.isFinite(quad) ? quad : 0);
+  return computeMahalanobisDistanceInto(latent, mean, precision, diff);
 }
 
 function computeCompositeScore(
@@ -1399,21 +1520,120 @@ function forwardHeadB(zAe: Float64Array, rt: DecodedRuntime): HeadBResult {
   return { aeMse, aeScore, mahalDist, mahalScore, signedResiduals, sqResiduals };
 }
 
-// Fast forward-only composite anomaly evaluation for counterfactual simulation.
+// Zero-allocation forward-only composite anomaly evaluation for counterfactual simulation.
+// Executes identical IEEE-754 float64 arithmetic to evaluateFullState without retaining
+// intermediate backpropagation caches or allocating per-layer typed arrays.
 function evaluateForwardComposite(sanitized: Float64Array, rt: DecodedRuntime): number {
-  const zCls = new Float64Array(NUM_FEATURES);
-  const zAe = new Float64Array(NUM_FEATURES);
+  const s = rt.scratch;
+  const zCls = s.zCls;
+  const zAe = s.zAe;
   for (let i = 0; i < NUM_FEATURES; i++) {
-    const x = sanitized[i] ?? 0;
-    zCls[i] = clamp((x - (rt.clsMean[i] ?? 0)) / (rt.clsStd[i] ?? 1), -rt.clsZClip, rt.clsZClip);
-    zAe[i] = clamp((x - (rt.aeMean[i] ?? 0)) / (rt.aeStd[i] ?? 1), -rt.aeZClip, rt.aeZClip);
+    const x = sanitized[i]!;
+    zCls[i] = clamp((x - rt.clsMean[i]!) / rt.clsStd[i]!, -rt.clsZClip, rt.clsZClip);
+    zAe[i] = clamp((x - rt.aeMean[i]!) / rt.aeStd[i]!, -rt.aeZClip, rt.aeZClip);
   }
-  const p0 = forwardSeResMlp(zCls, rt).probs[0] ?? 0;
-  const p1 = forwardGatedResMlp(zCls, rt).probs[0] ?? 0;
-  const p2 = forwardFeatureAttnMlp(zCls, rt).probs[0] ?? 0;
+
+  // Member 0 (se_resmlp) -> p0[0]
+  const m0 = rt.m0;
+  linearForwardInto(zCls, m0.fcInW, m0.fcInB, 128, NUM_FEATURES, s.b128a);
+  layerNormInPlace(s.b128a, m0.lnInW, m0.lnInB, rt.lnEps);
+  geluTanhInPlace(s.b128a);
+  linearForwardInto(s.b128a, m0.fcRes1W, m0.fcRes1B, 32, 128, s.b32);
+  layerNormInPlace(s.b32, m0.lnRes1W, m0.lnRes1B, rt.lnEps);
+  geluTanhInPlace(s.b32);
+  linearForwardInto(s.b32, m0.fcRes2W, m0.fcRes2B, 128, 32, s.b128b);
+  linearForwardInto(s.b128b, m0.seFc1W, m0.seFc1B, 32, 128, s.b32);
+  geluTanhInPlace(s.b32);
+  linearForwardInto(s.b32, m0.seFc2W, m0.seFc2B, 128, 32, s.b128c);
+  sigmoidInPlace(s.b128c);
+  for (let i = 0; i < 128; i++) {
+    s.b128a[i] = s.b128a[i]! + s.b128b[i]! * s.b128c[i]!;
+  }
+  layerNormInPlace(s.b128a, m0.lnRes2W, m0.lnRes2B, rt.lnEps);
+  linearForwardInto(s.b128a, m0.fcMidW, m0.fcMidB, 64, 128, s.b64);
+  layerNormInPlace(s.b64, m0.lnMidW, m0.lnMidB, rt.lnEps);
+  geluTanhInPlace(s.b64);
+  linearForwardInto(s.b64, m0.fcOutW, m0.fcOutB, NUM_CLASSES, 64, s.b16);
+  const p0 = softmaxBenignProb(s.b16, rt.temp0);
+
+  // Member 1 (gated_resmlp) -> p1[0]
+  const m1 = rt.m1;
+  linearForwardInto(zCls, m1.fcInW, m1.fcInB, 112, NUM_FEATURES, s.b112a);
+  layerNormInPlace(s.b112a, m1.lnInW, m1.lnInB, rt.lnEps);
+  geluTanhInPlace(s.b112a);
+  linearForwardInto(s.b112a, m1.fcValW, m1.fcValB, 112, 112, s.b112b);
+  layerNormInPlace(s.b112b, m1.lnValW, m1.lnValB, rt.lnEps);
+  geluTanhInPlace(s.b112b);
+  linearForwardInto(s.b112a, m1.fcGateW, m1.fcGateB, 112, 112, s.b112c);
+  sigmoidInPlace(s.b112c);
+  for (let i = 0; i < 112; i++) {
+    s.b112a[i] = s.b112a[i]! + s.b112b[i]! * s.b112c[i]!;
+  }
+  layerNormInPlace(s.b112a, m1.lnResW, m1.lnResB, rt.lnEps);
+  linearForwardInto(s.b112a, m1.fcMidW, m1.fcMidB, 64, 112, s.b64);
+  layerNormInPlace(s.b64, m1.lnMidW, m1.lnMidB, rt.lnEps);
+  geluTanhInPlace(s.b64);
+  linearForwardInto(s.b64, m1.fcOutW, m1.fcOutB, NUM_CLASSES, 64, s.b16);
+  const p1 = softmaxBenignProb(s.b16, rt.temp1);
+
+  // Member 2 (feature_attn_mlp) -> p2[0]
+  const m2 = rt.m2;
+  linearForwardInto(zCls, m2.fcAttnW, m2.fcAttnB, NUM_FEATURES, NUM_FEATURES, s.b48a);
+  sigmoidInPlace(s.b48a);
+  for (let i = 0; i < NUM_FEATURES; i++) {
+    s.b48b[i] = zCls[i]! * (0.5 + s.b48a[i]!);
+  }
+  linearForwardInto(s.b48b, m2.fcInW, m2.fcInB, 96, NUM_FEATURES, s.b96a);
+  layerNormInPlace(s.b96a, m2.lnInW, m2.lnInB, rt.lnEps);
+  geluTanhInPlace(s.b96a);
+  linearForwardInto(s.b96a, m2.fcResW, m2.fcResB, 96, 96, s.b96b);
+  layerNormInPlace(s.b96b, m2.lnRes1W, m2.lnRes1B, rt.lnEps);
+  geluTanhInPlace(s.b96b);
+  for (let i = 0; i < 96; i++) {
+    s.b96a[i] = s.b96a[i]! + s.b96b[i]!;
+  }
+  layerNormInPlace(s.b96a, m2.lnRes2W, m2.lnRes2B, rt.lnEps);
+  linearForwardInto(s.b96a, m2.fcMidW, m2.fcMidB, 64, 96, s.b64);
+  layerNormInPlace(s.b64, m2.lnMidW, m2.lnMidB, rt.lnEps);
+  geluTanhInPlace(s.b64);
+  linearForwardInto(s.b64, m2.fcOutW, m2.fcOutB, NUM_CLASSES, 64, s.b16);
+  const p2 = softmaxBenignProb(s.b16, rt.temp2);
+
   const benignProb = (p0 + p1 + p2) / 3;
-  const headB = forwardHeadB(zAe, rt);
-  return computeCompositeScore(benignProb, headB.aeScore, headB.mahalScore, rt);
+
+  // Head B: Autoencoder MSE + 24-dim Latent Mahalanobis
+  const a = rt.ae;
+  linearForwardInto(zAe, a.enc1W, a.enc1B, 64, NUM_FEATURES, s.b64);
+  layerNormInPlace(s.b64, a.enc1LnW, a.enc1LnB, rt.lnEps);
+  geluTanhInPlace(s.b64);
+  linearForwardInto(s.b64, a.enc2W, a.enc2B, LATENT_DIM, 64, s.b24a);
+  layerNormInPlace(s.b24a, a.enc2LnW, a.enc2LnB, rt.lnEps);
+  geluTanhInPlace(s.b24a);
+  linearForwardInto(s.b24a, a.dec1W, a.dec1B, 64, LATENT_DIM, s.b64);
+  layerNormInPlace(s.b64, a.dec1LnW, a.dec1LnB, rt.lnEps);
+  geluTanhInPlace(s.b64);
+  linearForwardInto(s.b64, a.dec2W, a.dec2B, NUM_FEATURES, 64, s.b48a);
+
+  let mseSum = 0;
+  for (let i = 0; i < NUM_FEATURES; i++) {
+    const diff = zAe[i]! - s.b48a[i]!;
+    mseSum += diff * diff;
+  }
+  const aeMse = mseSum / NUM_FEATURES;
+  const aeScore = clamp(
+    calibratePercentileScore(aeMse, rt.aeP95, rt.aeP99, rt.aeP999, 0.25),
+    0,
+    100
+  );
+
+  const mahalDist = computeMahalanobisDistanceInto(s.b24a, rt.mahalMean, rt.mahalPrecision, s.b24b);
+  const mahalScore = clamp(
+    calibratePercentileScore(mahalDist, rt.mahalP95, rt.mahalP99, rt.mahalP999, 0.5),
+    0,
+    100
+  );
+
+  return computeCompositeScore(benignProb, aeScore, mahalScore, rt);
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,17 +1823,18 @@ function computeCounterfactualsFromState(
     readonly scoreDelta: number;
   }[] = [];
 
+  const mutated = new Float64Array(state.sanitized);
   for (const idx of candidateIndices) {
     const feature = BEHAVIORAL_FEATURE_NAMES[idx];
     if (feature === undefined) continue;
     const cur = state.sanitized[idx] ?? 0;
     const tgt = targets[idx] ?? 0;
-    const mutated = new Float64Array(state.sanitized);
     mutated[idx] = tgt;
     const projRaw = evaluateForwardComposite(mutated, rt);
+    mutated[idx] = cur;
     const projScore = roundMetric(projRaw);
     const scoreDelta = roundMetric(projScore - baseScoreRounded);
-    if (scoreDelta <= -0.01) {
+    if (projRaw < baseRaw && projScore < baseScoreRounded && scoreDelta < 0) {
       singleResults.push({ index: idx, feature, cur, tgt, projScore, scoreDelta });
     }
   }
@@ -1623,7 +1844,8 @@ function computeCounterfactualsFromState(
     return singleResults.slice(0, 3).map((item) => ({
       feature: item.feature,
       current_value: roundMetric(item.cur),
-      target_value: roundMetric(item.tgt),
+      // Preserve full simulation precision in target_value so reapplying it reproduces projected_score.
+      target_value: item.tgt,
       projected_score: item.projScore,
       score_delta: item.scoreDelta,
       summary: `Nudging ${item.feature} from ${formatNum(item.cur)} toward benign baseline ${formatNum(item.tgt)} lowers composite anomaly score from ${formatNum(baseScoreRounded)} to ${formatNum(item.projScore)} (${formatNum(item.scoreDelta)}).`,
@@ -1632,11 +1854,15 @@ function computeCounterfactualsFromState(
 
   // Fallback for multi-signal saturated anomalies where single-feature edits leave
   // the composite anomaly score saturated near 100: progressively nudge top residual
-  // dimensions together toward benign baseline to surface concrete risk-reducing levers.
+  // dimensions together toward benign baseline, preserving signed score deltas and
+  // returning ONLY interventions that strictly reduce the score (projected_score < base_score).
+  if (byRes.length < 2) {
+    return [];
+  }
   const progressive = new Float64Array(state.sanitized);
   const jointResults: BehavioralCounterfactual[] = [];
-  const maxSteps = Math.min(3, byRes.length);
-  for (let step = 0; step < maxSteps; step++) {
+  const maxSteps = Math.min(12, byRes.length);
+  for (let step = 0; step < maxSteps && jointResults.length < 3; step++) {
     const item = byRes[step];
     if (item === undefined) break;
     const idx = item.index;
@@ -1645,17 +1871,23 @@ function computeCounterfactualsFromState(
     const cur = state.sanitized[idx] ?? 0;
     const tgt = targets[idx] ?? 0;
     progressive[idx] = tgt;
+    // step === 0 was already evaluated individually in singleResults and did not lower the score.
+    if (step === 0 && seen.has(idx)) {
+      continue;
+    }
     const projRaw = evaluateForwardComposite(progressive, rt);
     const projScore = roundMetric(projRaw);
-    const scoreDelta = Math.min(0, roundMetric(projScore - baseScoreRounded));
-    jointResults.push({
-      feature,
-      current_value: roundMetric(cur),
-      target_value: roundMetric(tgt),
-      projected_score: projScore,
-      score_delta: scoreDelta,
-      summary: `With prior baseline adjustments, nudging ${feature} from ${formatNum(cur)} toward benign baseline ${formatNum(tgt)} yields projected anomaly score ${formatNum(projScore)} (${formatNum(scoreDelta)}).`,
-    });
+    const scoreDelta = roundMetric(projScore - baseScoreRounded);
+    if (projRaw < baseRaw && projScore < baseScoreRounded && scoreDelta < 0) {
+      jointResults.push({
+        feature,
+        current_value: roundMetric(cur),
+        target_value: tgt,
+        projected_score: projScore,
+        score_delta: scoreDelta,
+        summary: `With prior baseline adjustments, nudging ${feature} from ${formatNum(cur)} toward benign baseline ${formatNum(tgt)} lowers projected anomaly score from ${formatNum(baseScoreRounded)} to ${formatNum(projScore)} (${formatNum(scoreDelta)}).`,
+      });
+    }
   }
   return jointResults;
 }
