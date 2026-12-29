@@ -164,6 +164,15 @@ it.runIf(process.env.PANOPTES_TEST_RECOVERY === '1')(
       await owner`insert into events(source,at,actor_kind,action,outcome,ingest_key)
         select 'sample',now(),'system','read','success','bulk-'||n from generate_series(1,20000) n`;
       await owner`select setval('events_id_seq',50000)`;
+      // One telemetry event goes to a daily partition and one to the default partition.
+      await owner`select ensure_telemetry_partitions('2026-12-01'::date,2)`;
+      await owner`insert into siem_events(observed_at,source_type,source_name,category,action,raw_digest)
+        values('2026-12-01T12:00:00Z','syslog','Sample','auth','login',${'a'.repeat(64)}),
+          ('2019-01-01T12:00:00Z','syslog','Sample','auth','login',${'b'.repeat(64)})`;
+      const telemetry = (db: typeof owner) =>
+        db`select tableoid::regclass::text as part,* from siem_events order by id`;
+      const recorded = await telemetry(owner);
+      expect(new Set(recorded.map((row) => String(row.part))).size).toBe(2);
       await owner`create database desk_recovered_01`;
       const beside = connect('desk_recovered_01');
       await beside`create table kept(name text primary key)`;
@@ -236,6 +245,13 @@ it.runIf(process.env.PANOPTES_TEST_RECOVERY === '1')(
       expect(await owner`select count(*)::int as n from events`).toEqual([{ n: 20000 }]);
       expect(await owner`select nextval('events_id_seq')::int as n`).toEqual([{ n: 50001 }]);
       expect(await migrate(owner)).toEqual([]);
+      expect(await telemetry(app)).toEqual(recorded);
+      await app`insert into siem_events(observed_at,source_type,source_name,category,action,raw_digest)
+        values('2026-12-02T12:00:00Z','syslog','Sample','auth','login',${'c'.repeat(64)})`;
+      const added = (await telemetry(app)).at(-1);
+      expect(added).toMatchObject({ id: '3' });
+      expect(recorded.map((row) => String(row.part))).not.toContain(added?.part);
+      expect(added?.part).not.toBe('siem_events_default');
       await expect(app`create table forbidden(id int)`).rejects.toThrow();
       const restored = connect('desk_recovered_01', true);
       expect(await restored`select name from kept`).toEqual([{ name: 'Beside' }]);
