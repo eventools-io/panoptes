@@ -907,12 +907,26 @@ describe('edrRecords TableRecords contract & untrusted wrapping', () => {
       last_seen_at: now,
       created_at: now,
       updated_at: now,
+      triaged_at: null,
+      triaged_severity: null,
     });
     expect(det.title).toEqual({ untrusted: true, text: 'Web process spawned shell' });
     expect(det.summary).toEqual({ untrusted: true, text: 'nginx spawned sh' });
     expect(det.process_chain.untrusted).toBe(true);
   });
 });
+
+/** The fastest of five runs. A busy machine can stall one of them; a slow pattern slows them all. */
+function fastestScrub(text: string): { result: string; ms: number } {
+  let result = '';
+  let ms = Infinity;
+  for (let run = 0; run < 5; run += 1) {
+    const start = performance.now();
+    result = scrubTelemetrySecrets(text);
+    ms = Math.min(ms, performance.now() - start);
+  }
+  return { result, ms };
+}
 
 describe('edr IP/CIDR, fuzz, and ReDoS timing resilience', () => {
   it('handles IPv4/IPv6 normalization and CIDR math accurately', () => {
@@ -1278,18 +1292,14 @@ describe('edr IP/CIDR, fuzz, and ReDoS timing resilience', () => {
     expect(scrubTelemetrySecrets(mixed)).toBe('eyJ-[redacted]');
 
     const hostile = 'authorization=' + 'a'.repeat(50_000) + ' bearer ' + 'b'.repeat(50_000);
-    const start = performance.now();
-    const scrubbed = scrubTelemetrySecrets(hostile);
-    const elapsedMs = performance.now() - start;
+    const { result: scrubbed, ms: elapsedMs } = fastestScrub(hostile);
     expect(scrubbed).toContain('[redacted]');
     expect(scrubbed).not.toContain('a'.repeat(50));
     expect(elapsedMs).toBeLessThan(100);
 
     // Linear-time O(n) regression test: thousands of repeated eyJ substrings without dots
     const repeatedEyJ = Array.from({ length: 10_000 }, () => 'eyJ').join('-');
-    const jwtStart = performance.now();
-    const jwtResult = scrubTelemetrySecrets(repeatedEyJ);
-    const jwtElapsedMs = performance.now() - jwtStart;
+    const { result: jwtResult, ms: jwtElapsedMs } = fastestScrub(repeatedEyJ);
     expect(jwtResult).toBe(repeatedEyJ);
     expect(jwtElapsedMs).toBeLessThan(100);
   });
