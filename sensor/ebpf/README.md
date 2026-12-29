@@ -67,6 +67,8 @@ When you already run Cilium Tetragon, Falco, or Linux `auditd`, or when running 
 
 Releases after v1.4.0 publish `ghcr.io/eventools-io/panoptes/edr-sensor` for `linux/amd64` and `linux/arm64`, with an SBOM and build provenance. The Helm chart pulls it when `edr.enabled` is `true`. Docker Compose builds the image from `sensor/ebpf` instead.
 
+The chart asks for the image of its own version. A chart from a `nightly` checkout can name a version that has no image, such as v1.4.0. Add `--set edr.image.tag=nightly` to the commands below for the latest nightly build, or set `edr.image.digest` to stay on one build.
+
 ## Building Locally
 
 ```bash

@@ -105,6 +105,12 @@ Tagged releases and `main` builds publish signed, multi-arch (`linux/amd64`, `li
 
 `scripts/helm-chart.test.ts` fails when the chart defaults to an image that the nightly or release workflow does not publish.
 
+GitHub creates a new package as private. After an image is published for the first time, an organization owner has to change the package's visibility to public. Check it with a pull that has no credentials, which fails while the package is private:
+
+```sh
+DOCKER_CONFIG="$(mktemp -d)" docker manifest inspect ghcr.io/eventools-io/panoptes/edr-sensor:nightly
+```
+
 Each release publishes exact immutable digests, semantic tags (`vX.Y.Z`, `vX.Y`), CycloneDX SBOMs, SLSA Build Provenance attestations for both OCI images and release assets, and an immutable GitHub Release with attached `panoptes-release.sigstore.json` verifiable with `gh attestation verify`. In `Dockerfile` and `infra/actions/{build-guest.sh,toolchain.sh}`, standalone `pnpm` release archives are downloaded over HTTPS and verified against pinned SHA-256 digests (`PNPM_SHA256_AMD64`/`PNPM_SHA256_ARM64` and `infra/actions/versions.json`) with zero unpinned `npm install` commands.
 
 ### Self-hosted `panoptes-autoupdate` systemd lifecycle
