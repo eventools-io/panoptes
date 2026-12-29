@@ -105,7 +105,7 @@ Tagged releases and `main` builds publish signed, multi-arch (`linux/amd64`, `li
 
 `scripts/helm-chart.test.ts` fails when the chart defaults to an image that the nightly or release workflow does not publish.
 
-After an image is published for the first time, check that it can be pulled without credentials. This request succeeds for a public package and fails with HTTP 403 for one that is private or missing:
+After an image is published for the first time, check that its package is public. This request needs no credentials. It succeeds for a public package and fails with HTTP 403 for one that is private or missing. It does not check that a tag exists:
 
 ```sh
 curl -fsS -o /dev/null 'https://ghcr.io/token?scope=repository:eventools-io/panoptes/edr-sensor:pull&service=ghcr.io'
