@@ -2105,7 +2105,7 @@ describe('waf-mitigations: CodeQL & CodeRabbit hardening regressions', () => {
 
       const markersLine = lua.match(/local markers = \{([^\n]+)\}/)?.[1];
       if (markersLine) {
-        const markers = [...markersLine.matchAll(/"((?:\\.|[^"])*)"/g)].map((m) =>
+        const markers = [...markersLine.matchAll(/"((?:\\.|[^"\\])*)"/g)].map((m) =>
           m[1]!.replaceAll('\\"', '"').replaceAll("\\'", "'").replaceAll('\\\\', '\\')
         );
         if (lua.includes('string.sub(decoded_uri_path, 1, string.len(m)) == m')) {
@@ -2572,7 +2572,7 @@ describe('waf-mitigations: CodeQL & CodeRabbit hardening regressions', () => {
             return out;
           };
           return lines.every((line) => {
-            const match = line.match(/^SecRule (\S+) "((?:\\.|[^"])*)" "((?:\\.|[^"])*)"$/);
+            const match = line.match(/^SecRule (\S+) "((?:\\.|[^"\\])*)" "((?:\\.|[^"\\])*)"$/);
             if (!match) return false;
             const [, varSpec, rawOp, actions] = match as [string, string, string, string];
             const op = rawOp

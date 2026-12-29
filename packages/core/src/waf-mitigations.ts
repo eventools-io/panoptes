@@ -5494,12 +5494,49 @@ function matchesSimulatedRequest(
 
   switch (attackClass) {
     case 'sql_injection': {
+      const hasSelectFromClause = (input: string, allowEncodedSpaces: boolean): boolean => {
+        const lower = input.toLowerCase();
+        const isSpace = (ch: string): boolean =>
+          ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v';
+        const skipSeps = (pos: number): number => {
+          let i = pos;
+          while (i < lower.length) {
+            const ch = lower.charAt(i);
+            if (isSpace(ch) || (allowEncodedSpaces && ch === '+')) {
+              i += 1;
+            } else if (allowEncodedSpaces && lower.startsWith('%20', i)) {
+              i += 3;
+            } else {
+              break;
+            }
+          }
+          return i;
+        };
+        let searchFrom = 0;
+        while (searchFrom < lower.length) {
+          const idx = lower.indexOf('select', searchFrom);
+          if (idx === -1) return false;
+          const afterSelect = idx + 6;
+          const afterFirstSep = skipSeps(afterSelect);
+          if (afterFirstSep > afterSelect) {
+            const maxProjEnd = Math.min(lower.length, afterFirstSep + 40);
+            for (let mid = afterFirstSep + 1; mid <= maxProjEnd; mid += 1) {
+              const afterSecondSep = skipSeps(mid);
+              if (afterSecondSep > mid && lower.startsWith('from', afterSecondSep)) {
+                return true;
+              }
+            }
+          }
+          searchFrom = afterSelect;
+        }
+        return false;
+      };
       const sqliRe =
         provider === 'nginx'
           ? /(?:union(?:\+|%20)+select|pg_sleep|sleep\(|waitfor(?:\+|%20)+delay|or(?:\+|%20)+1=1)/i
           : provider === 'cloudflare'
-            ? /(?:union(?:\s|\+|%20)+all(?:\s|\+|%20)+select|union(?:\s|\+|%20)+select|select(?:\s|\+|%20)+.{1,40}(?:\s|\+|%20)+from|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor(?:\s|\+|%20)+delay|or(?:\s|\+|%20)+1=1|'\s*or\s*'1'='1)/i
-            : /(?:union\s+all\s+select|union\s+select|select\s+.{1,40}\s+from|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor\s+delay|or\s+1=1|'\s*or\s*'1'='1)/i;
+            ? /(?:union(?:\s|\+|%20)+all(?:\s|\+|%20)+select|union(?:\s|\+|%20)+select|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor(?:\s|\+|%20)+delay|or(?:\s|\+|%20)+1=1|'\s*or\s*'1'='1)/i
+            : /(?:union\s+all\s+select|union\s+select|sleep\s*\(|benchmark\s*\(|pg_sleep\s*\(|waitfor\s+delay|or\s+1=1|'\s*or\s*'1'='1)/i;
       const paramGateOk =
         paramName === null ||
         provider === 'aws_waf' ||
@@ -5513,7 +5550,11 @@ function matchesSimulatedRequest(
           reason: `Payload omitted scoped query parameter '${paramName}' on ${provider}.`,
         };
       }
-      if (sqliRe.test(combinedQueryAndBody)) {
+      if (
+        sqliRe.test(combinedQueryAndBody) ||
+        (provider !== 'nginx' &&
+          hasSelectFromClause(combinedQueryAndBody, provider === 'cloudflare'))
+      ) {
         return { matched: true, reason: `Matched SQL injection signature on ${provider}.` };
       }
       return {
@@ -5760,11 +5801,12 @@ function matchesSimulatedRequest(
     }
 
     case 'sensitive_endpoint_exposure': {
-      const sensRe =
-        /^\/(?:\.env|\.git|actuator|swagger|api-docs|debug|metrics|pprof|phpinfo)|\.(?:bak|sql|dump|old|orig|swp|tar\.gz)$/i;
+      const sensPrefixRe =
+        /^\/(?:\.env|\.git|actuator|swagger|api-docs|debug|metrics|pprof|phpinfo)/i;
+      const sensSuffixRe = /\.(?:bak|sql|dump|old|orig|swp|tar\.gz)$/i;
       const matched = context.route_path
         ? pathLower.startsWith(context.route_path.toLowerCase())
-        : sensRe.test(pathLower);
+        : sensPrefixRe.test(pathLower) || sensSuffixRe.test(pathLower);
       return matched
         ? { matched: true, reason: `Matched exposed sensitive endpoint path on ${provider}.` }
         : {
@@ -5775,7 +5817,7 @@ function matchesSimulatedRequest(
 
     case 'deserialization_prototype_pollution': {
       const deserRe =
-        /(?:__proto__|constructor\s*\[?\s*["']?prototype|prototype\s*\[|ro0ab|aced0005)/i;
+        /(?:__proto__|constructor(?:\s{0,8}\[\s{0,8}|\s{0,8}\.\s{0,8}|)["']?prototype|prototype\s{0,8}\[|ro0ab|aced0005)/i;
       if (deserRe.test(queryForMatch) || deserRe.test(bodyForMatch) || deserRe.test(pathLower)) {
         return {
           matched: true,
@@ -6721,8 +6763,8 @@ function buildInertAttackTestVectors(
         mixedCaseQuery: '',
         jsonBody: '',
         rawPath: scopedPath,
-        urlEncodedPath: scopedPath.replace('.', '%2e'),
-        doubleEncodedPath: scopedPath.replace('.', '%252e'),
+        urlEncodedPath: scopedPath.replaceAll('.', '%2e'),
+        doubleEncodedPath: scopedPath.replaceAll('.', '%252e'),
         mixedCasePath: scopedPath.toUpperCase(),
         dotNormPath: dotPath,
         classSpecific: {
@@ -7252,7 +7294,17 @@ function computeProviderBudget(rule: WafProviderRule): WafProviderBudget {
 
     case 'envoy': {
       const rbacClauses = (rule.enforce_expression.match(/\bheader:/g) ?? []).length;
-      const luaMarkers = (rule.enforce_expression.match(/local markers = \{([^}]*)\}/)?.[1] ?? '')
+      const markersPrefix = 'local markers = {';
+      const markersStart = rule.enforce_expression.indexOf(markersPrefix);
+      const markersEnd =
+        markersStart === -1
+          ? -1
+          : rule.enforce_expression.indexOf('}', markersStart + markersPrefix.length);
+      const markersBody =
+        markersStart === -1 || markersEnd === -1
+          ? ''
+          : rule.enforce_expression.slice(markersStart + markersPrefix.length, markersEnd);
+      const luaMarkers = markersBody
         .split(',')
         .map((s) => s.trim())
         .filter((s) => s.length > 0).length;

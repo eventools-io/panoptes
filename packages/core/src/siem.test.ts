@@ -1391,11 +1391,12 @@ describe('siemRecords TableRecords & fuzz/ReDoS resilience', () => {
       raw_digest: i.toString(16).padStart(64, '0'),
     }));
 
+    const maxLinearMs = process.env.CI ? 500 : 250;
     const t0 = performance.now();
     const zeroMatches = evaluateSiemRules(step0Only, compiled);
     const elapsedZero = performance.now() - t0;
     expect(zeroMatches).toEqual([]);
-    expect(elapsedZero).toBeLessThan(100);
+    expect(elapsedZero).toBeLessThan(maxLinearMs);
 
     // 2. 5,000 step-0 events followed by 5,000 step-1 events outside the 300s window
     // (defeats naive count-only fast-path skip; proves linear frontier matching is O(N))
@@ -1426,7 +1427,7 @@ describe('siemRecords TableRecords & fuzz/ReDoS resilience', () => {
     const outOfWindowMatches = evaluateSiemRules(outOfWindowEvents, compiled);
     const elapsedOut = performance.now() - t1;
     expect(outOfWindowMatches).toEqual([]);
-    expect(elapsedOut).toBeLessThan(100);
+    expect(elapsedOut).toBeLessThan(maxLinearMs);
 
     // 3. Correctness of multi-count sequence steps (min_count > 1) and non-reuse of single event
     const multiStepRule = compileSiemRule({

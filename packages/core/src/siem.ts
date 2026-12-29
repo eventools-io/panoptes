@@ -1105,7 +1105,17 @@ function extractSyslogAuthSignals(msg: string): {
         actor = cleanText(tokens[i + 1], 120);
       }
     } else if (tok === 'from' && !srcIp && i + 1 < tokens.length) {
-      const candidate = (tokens[i + 1] ?? '').replace(/[,;:\]]+$/, '');
+      const rawCandidate = tokens[i + 1] ?? '';
+      let end = rawCandidate.length;
+      while (end > 0) {
+        const ch = rawCandidate.charCodeAt(end - 1);
+        if (ch === 44 || ch === 59 || ch === 58 || ch === 93) {
+          end -= 1;
+        } else {
+          break;
+        }
+      }
+      const candidate = rawCandidate.slice(0, end);
       srcIp = normalizeIpAddress(candidate) ?? undefined;
     } else if (tok.startsWith('rhost=') && !srcIp) {
       srcIp = normalizeIpAddress(tok.slice(6)) ?? undefined;
