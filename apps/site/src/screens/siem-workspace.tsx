@@ -515,7 +515,9 @@ export function formatSiemQueryClauseChip(clause: SiemQueryClause): string {
   const prefix = clause.negated ? '-' : '';
   const suffix = clause.operator === 'prefix' ? '*' : '';
   const needsQuotes = clause.quoted || clause.value.includes(' ');
-  const val = needsQuotes ? `"${clause.value.replaceAll('"', '\\"')}"` : `${clause.value}${suffix}`;
+  const val = needsQuotes
+    ? `"${clause.value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+    : `${clause.value}${suffix}`;
   if (clause.field === 'text') return `${prefix}${val}`;
   return `${prefix}${clause.field}:${val}`;
 }
@@ -669,6 +671,22 @@ export function validateIocInput(input: {
   return null;
 }
 
+/** Keeps displayed and submitted correlation rule values consistent for source_type equals. */
+export function normalizeRuleMatchValue(
+  field: SiemRuleBaseField,
+  operator: SiemRuleOperator,
+  value: string
+): string {
+  if (
+    field === 'source_type' &&
+    operator === 'equals' &&
+    !(SIEM_SOURCE_TYPES as readonly string[]).includes(value)
+  ) {
+    return 'dns_query';
+  }
+  return value;
+}
+
 export function buildCorrelationRuleDefinition(input: {
   mode: 'single' | 'threshold';
   field: SiemRuleBaseField;
@@ -686,8 +704,10 @@ export function buildCorrelationRuleDefinition(input: {
     if (!trimmedValue || trimmedValue.length > 300) {
       return { ok: false, error: 'Enter a condition value between 1 and 300 characters.' };
     }
+    const isTextOperator =
+      input.operator === 'contains' || input.operator === 'prefix' || input.operator === 'suffix';
     const parsedScalar: string | number =
-      input.field === 'http_status' && /^[1-5][0-9]{2}$/.test(trimmedValue)
+      !isTextOperator && input.field === 'http_status' && /^[1-5][0-9]{2}$/.test(trimmedValue)
         ? Number.parseInt(trimmedValue, 10)
         : trimmedValue;
     condition = {
@@ -758,7 +778,7 @@ export function buildSiemSummaryMarkdown(
     `- Generated (UTC): ${generatedAtIso}`,
     `- Window: ${stats ? `${stats.hours} hours` : 'Not run'}`,
     `- Events in window: ${stats ? formatDecimalCount(stats.total_events) : '0'} (avg ${stats ? formatEps(stats.avg_eps) : '0.00'} EPS)`,
-    `- Blocked/Denied: ${stats ? formatDecimalCount(stats.blocked_events) : '0'} | High/Critical: ${stats ? formatDecimalCount(stats.high_crit_events) : '0'}`,
+    `- Blocked: ${stats ? formatDecimalCount(stats.blocked_events) : '0'} | High/Critical: ${stats ? formatDecimalCount(stats.high_crit_events) : '0'}`,
     `- Active partitions: ${stats ? `${stats.siem_partition_count} SIEM, ${stats.edr_partition_count} EDR` : 'Not run'}`,
     `- Correlated attack stories: ${stories ? stories.stories.length : 0}`,
     '',
@@ -1011,7 +1031,7 @@ export function SiemHourlyVolumeChart({
   const labelStride = Math.max(1, Math.ceil(bars.length / 8));
   const halfTick = Math.round(maxTotal / 2);
 
-  const chartSummary = `Hourly SIEM volume stacked bar chart over ${windowHours} hours across ${bars.length} UTC buckets: ${formatDecimalCount(String(sumTotal))} total events, ${formatDecimalCount(String(sumBlocked))} blocked or denied, and ${formatDecimalCount(String(sumHighCrit))} high or critical.`;
+  const chartSummary = `Hourly SIEM volume stacked bar chart over ${windowHours} hours across ${bars.length} UTC buckets: ${formatDecimalCount(String(sumTotal))} total events, ${formatDecimalCount(String(sumBlocked))} blocked, and ${formatDecimalCount(String(sumHighCrit))} high or critical.`;
 
   return (
     <div
@@ -1038,7 +1058,7 @@ export function SiemHourlyVolumeChart({
               className="inline-block size-2.5 rounded-sm"
               style={{ backgroundColor: 'var(--status-warn)' }}
             />
-            Blocked / Denied
+            Blocked
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span
@@ -1113,7 +1133,7 @@ export function SiemHourlyVolumeChart({
           return (
             <g key={bar.bucketStart}>
               <title>
-                {`${formatTime(bar.bucketStart)}: ${formatDecimalCount(String(bar.total))} total events, ${formatDecimalCount(String(bar.blocked))} blocked/denied, ${formatDecimalCount(String(bar.highCrit))} high/critical, ${formatDecimalCount(String(bar.errors))} errors`}
+                {`${formatTime(bar.bucketStart)}: ${formatDecimalCount(String(bar.total))} total events, ${formatDecimalCount(String(bar.blocked))} blocked, ${formatDecimalCount(String(bar.highCrit))} high/critical, ${formatDecimalCount(String(bar.errors))} errors`}
               </title>
               {baseH > 0 ? (
                 <rect
@@ -1412,7 +1432,7 @@ export function SiemWorkspaceView(props: SiemWorkspaceViewProps): ReactNode {
             value: props.statsError && !props.notWired ? '-' : formatEps(props.stats?.avg_eps ?? 0),
           },
           {
-            term: 'Blocked/Denied',
+            term: 'Blocked',
             value:
               props.statsError && !props.notWired
                 ? '-'
@@ -1901,7 +1921,7 @@ export function SiemWorkspaceView(props: SiemWorkspaceViewProps): ReactNode {
                     Events
                   </th>
                   <th scope="col" className={TH}>
-                    Blocked/Denied
+                    Blocked
                   </th>
                   <th scope="col" className={TH}>
                     High/Critical
@@ -1939,7 +1959,7 @@ export function SiemWorkspaceView(props: SiemWorkspaceViewProps): ReactNode {
                     <DataCell label="Events" className={TD + ' font-mono text-xs'}>
                       {formatDecimalCount(row.event_count)}
                     </DataCell>
-                    <DataCell label="Blocked/Denied" className={TD + ' font-mono text-xs'}>
+                    <DataCell label="Blocked" className={TD + ' font-mono text-xs'}>
                       {formatDecimalCount(row.blocked_count)}
                     </DataCell>
                     <DataCell label="High/Critical" className={TD + ' font-mono text-xs'}>
@@ -1970,7 +1990,7 @@ export function SiemWorkspaceView(props: SiemWorkspaceViewProps): ReactNode {
                     Errors
                   </th>
                   <th scope="col" className={TH}>
-                    Blocked/Denied
+                    Blocked
                   </th>
                   <th scope="col" className={TH}>
                     High/Critical
@@ -1999,7 +2019,7 @@ export function SiemWorkspaceView(props: SiemWorkspaceViewProps): ReactNode {
                     <DataCell label="Errors" className={TD + ' font-mono text-xs'}>
                       {formatDecimalCount(bucket.error_count)}
                     </DataCell>
-                    <DataCell label="Blocked/Denied" className={TD + ' font-mono text-xs'}>
+                    <DataCell label="Blocked" className={TD + ' font-mono text-xs'}>
                       {formatDecimalCount(bucket.blocked_count)}
                     </DataCell>
                     <DataCell label="High/Critical" className={TD + ' font-mono text-xs'}>
@@ -2727,6 +2747,7 @@ export function SiemWorkspace(): ReactNode {
 
   function saveIoc(event: FormEvent): void {
     event.preventDefault();
+    if (iocAction.busy) return;
     const confidence = Number(newIocConfidence);
     const validationError = validateIocInput({
       iocType: newIocType,
@@ -2788,8 +2809,10 @@ export function SiemWorkspace(): ReactNode {
 
   function saveCorrelationRule(event: FormEvent): void {
     event.preventDefault();
+    if (ruleAction.busy) return;
+    const submittedRuleKey = ruleKey.trim();
     const formError = validateCorrelationRuleForm({
-      ruleKey,
+      ruleKey: submittedRuleKey,
       title: ruleTitle,
       description: ruleDesc,
     });
@@ -2797,11 +2820,12 @@ export function SiemWorkspace(): ReactNode {
       setRuleFormError(formError);
       return;
     }
+    const normalizedRuleVal = normalizeRuleMatchValue(ruleField, ruleOp, ruleVal);
     const built = buildCorrelationRuleDefinition({
       mode: ruleMode,
       field: ruleField,
       operator: ruleOp,
-      value: ruleVal,
+      value: normalizedRuleVal,
       groupBy: ruleGroupBy,
       windowSeconds: Number(ruleWindowSec),
       threshold: Number(ruleThreshold),
@@ -2821,7 +2845,7 @@ export function SiemWorkspace(): ReactNode {
       await api.call(
         'siem.rule_save',
         {
-          rule_key: ruleKey.trim(),
+          rule_key: submittedRuleKey,
           title: ruleTitle.trim(),
           description: ruleDesc.trim(),
           severity: ruleSeverity,
@@ -2836,7 +2860,7 @@ export function SiemWorkspace(): ReactNode {
       setRuleTitle('');
       setRuleDesc('');
       rulesLoad.reload();
-      action.announce(`Saved correlation rule ${ruleKey.trim()}.`);
+      action.announce(`Saved correlation rule ${submittedRuleKey}.`);
     });
   }
 
@@ -2954,7 +2978,7 @@ export function SiemWorkspace(): ReactNode {
         onRefreshAll={refreshAll}
         onCopySummary={copySummary}
         actionBusy={action.busy}
-        actionFeedback={action.feedback}
+        actionFeedback={revokingIoc ? null : action.feedback}
       />
 
       {canTriage ? (
@@ -2970,105 +2994,107 @@ export function SiemWorkspace(): ReactNode {
               Add a deterministic indicator matched against incoming SIEM telemetry. Matching uses
               exact, CIDR, or substring comparison with zero regular expressions.
             </p>
-            <Field label="IOC type" htmlFor={iocTypeFieldId}>
-              <select
-                id={iocTypeFieldId}
-                className={INPUT}
-                value={newIocType}
-                onChange={(e) => setNewIocType(e.target.value as SiemIocType)}
-              >
-                {SIEM_IOC_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {siemIocTypeLabel(t)}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field
-              label="Indicator value"
-              htmlFor={iocValFieldId}
-              hint="Synthetic example: 198.51.100.42, 203.0.113.0/24, or c2.example.test"
-            >
-              <input
-                id={iocValFieldId}
-                className={INPUT + ' ph-no-capture font-mono'}
-                required
-                maxLength={512}
-                value={newIocValue}
-                onChange={(e) => {
-                  setNewIocValue(e.target.value);
-                  if (iocFormError) setIocFormError(null);
-                }}
-              />
-            </Field>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Severity" htmlFor={iocSevFieldId}>
+            <fieldset className="flex min-w-0 flex-col gap-3" disabled={iocAction.busy}>
+              <Field label="IOC type" htmlFor={iocTypeFieldId}>
                 <select
-                  id={iocSevFieldId}
+                  id={iocTypeFieldId}
                   className={INPUT}
-                  value={newIocSeverity}
-                  onChange={(e) => setNewIocSeverity(e.target.value as Severity)}
+                  value={newIocType}
+                  onChange={(e) => setNewIocType(e.target.value as SiemIocType)}
                 >
-                  {SEVERITIES.map((s) => (
-                    <option key={s} value={s}>
-                      {label(s)}
+                  {SIEM_IOC_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {siemIocTypeLabel(t)}
                     </option>
                   ))}
                 </select>
               </Field>
-              <Field label="Confidence (1 to 100)" htmlFor={iocConfFieldId}>
+              <Field
+                label="Indicator value"
+                htmlFor={iocValFieldId}
+                hint="Synthetic example: 198.51.100.42, 203.0.113.0/24, or c2.example.test"
+              >
                 <input
-                  id={iocConfFieldId}
-                  type="number"
-                  min={1}
-                  max={100}
+                  id={iocValFieldId}
+                  className={INPUT + ' ph-no-capture font-mono'}
                   required
-                  className={INPUT}
-                  value={newIocConfidence}
-                  onChange={(e) => setNewIocConfidence(e.target.value)}
+                  maxLength={512}
+                  value={newIocValue}
+                  onChange={(e) => {
+                    setNewIocValue(e.target.value);
+                    if (iocFormError) setIocFormError(null);
+                  }}
                 />
               </Field>
-            </div>
-            <Field label="Source" htmlFor={iocSrcFieldId} hint="e.g. soc-analyst or threat-feed">
-              <input
-                id={iocSrcFieldId}
-                className={INPUT + ' ph-no-capture'}
-                required
-                maxLength={120}
-                value={newIocSource}
-                onChange={(e) => setNewIocSource(e.target.value)}
-              />
-            </Field>
-            <Field label="Description (optional)" htmlFor={iocDescFieldId}>
-              <textarea
-                id={iocDescFieldId}
-                rows={2}
-                maxLength={1000}
-                className={INPUT + ' ph-no-capture py-2'}
-                value={newIocDescription}
-                onChange={(e) => setNewIocDescription(e.target.value)}
-              />
-            </Field>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Tags (comma-separated)" htmlFor={iocTagsFieldId}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Severity" htmlFor={iocSevFieldId}>
+                  <select
+                    id={iocSevFieldId}
+                    className={INPUT}
+                    value={newIocSeverity}
+                    onChange={(e) => setNewIocSeverity(e.target.value as Severity)}
+                  >
+                    {SEVERITIES.map((s) => (
+                      <option key={s} value={s}>
+                        {label(s)}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Confidence (1 to 100)" htmlFor={iocConfFieldId}>
+                  <input
+                    id={iocConfFieldId}
+                    type="number"
+                    min={1}
+                    max={100}
+                    required
+                    className={INPUT}
+                    value={newIocConfidence}
+                    onChange={(e) => setNewIocConfidence(e.target.value)}
+                  />
+                </Field>
+              </div>
+              <Field label="Source" htmlFor={iocSrcFieldId} hint="e.g. soc-analyst or threat-feed">
                 <input
-                  id={iocTagsFieldId}
+                  id={iocSrcFieldId}
                   className={INPUT + ' ph-no-capture'}
-                  placeholder="scanner, staging"
-                  value={newIocTags}
-                  onChange={(e) => setNewIocTags(e.target.value)}
+                  required
+                  maxLength={120}
+                  value={newIocSource}
+                  onChange={(e) => setNewIocSource(e.target.value)}
                 />
               </Field>
-              <Field label="Expires at (optional)" htmlFor={iocExpFieldId}>
-                <input
-                  id={iocExpFieldId}
-                  type="datetime-local"
-                  className={INPUT}
-                  value={newIocExpires}
-                  onChange={(e) => setNewIocExpires(e.target.value)}
+              <Field label="Description (optional)" htmlFor={iocDescFieldId}>
+                <textarea
+                  id={iocDescFieldId}
+                  rows={2}
+                  maxLength={1000}
+                  className={INPUT + ' ph-no-capture py-2'}
+                  value={newIocDescription}
+                  onChange={(e) => setNewIocDescription(e.target.value)}
                 />
               </Field>
-            </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Tags (comma-separated)" htmlFor={iocTagsFieldId}>
+                  <input
+                    id={iocTagsFieldId}
+                    className={INPUT + ' ph-no-capture'}
+                    placeholder="scanner, staging"
+                    value={newIocTags}
+                    onChange={(e) => setNewIocTags(e.target.value)}
+                  />
+                </Field>
+                <Field label="Expires at (optional)" htmlFor={iocExpFieldId}>
+                  <input
+                    id={iocExpFieldId}
+                    type="datetime-local"
+                    className={INPUT}
+                    value={newIocExpires}
+                    onChange={(e) => setNewIocExpires(e.target.value)}
+                  />
+                </Field>
+              </div>
+            </fieldset>
             {iocFormError ? (
               <p role="alert" className="text-xs text-danger">
                 {iocFormError}
@@ -3092,7 +3118,10 @@ export function SiemWorkspace(): ReactNode {
           open={revokingIoc !== null}
           title="Revoke threat-intel IOC?"
           onClose={() => {
-            if (!action.busy) setRevokingIoc(null);
+            if (!action.busy) {
+              action.reset();
+              setRevokingIoc(null);
+            }
           }}
         >
           {revokingIoc ? (
@@ -3105,8 +3134,15 @@ export function SiemWorkspace(): ReactNode {
                 ({siemIocTypeLabel(revokingIoc.ioc_type)}) stops matching it against incoming SIEM
                 events immediately. Existing historical events remain unchanged.
               </p>
+              {action.feedback}
               <div className="flex justify-end gap-2 pt-2">
-                <Button disabled={action.busy} onClick={() => setRevokingIoc(null)}>
+                <Button
+                  disabled={action.busy}
+                  onClick={() => {
+                    action.reset();
+                    setRevokingIoc(null);
+                  }}
+                >
                   Cancel
                 </Button>
                 <Button
@@ -3136,149 +3172,85 @@ export function SiemWorkspace(): ReactNode {
               Define a declarative Sigma-style correlation rule evaluated in linear time with zero
               regular expressions.
             </p>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field
-                label="Rule key"
-                htmlFor={ruleKeyId}
-                hint="Lowercase letters, digits, _, :, or -"
-              >
-                <input
-                  id={ruleKeyId}
-                  className={INPUT + ' ph-no-capture font-mono'}
-                  required
-                  maxLength={100}
-                  placeholder="custom:waf-block-burst"
-                  value={ruleKey}
-                  onChange={(e) => {
-                    setRuleKey(e.target.value);
-                    if (ruleFormError) setRuleFormError(null);
-                  }}
-                />
-              </Field>
-              <Field label="Severity" htmlFor={ruleSevId}>
-                <select
-                  id={ruleSevId}
-                  className={INPUT}
-                  value={ruleSeverity}
-                  onChange={(e) => setRuleSeverity(e.target.value as Severity)}
+            <fieldset className="flex min-w-0 flex-col gap-3" disabled={ruleAction.busy}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field
+                  label="Rule key"
+                  htmlFor={ruleKeyId}
+                  hint="Lowercase letters, digits, _, :, or -"
                 >
-                  {SEVERITIES.map((s) => (
-                    <option key={s} value={s}>
-                      {label(s)}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            </div>
-            <Field label="Title" htmlFor={ruleTitleId}>
-              <input
-                id={ruleTitleId}
-                className={INPUT + ' ph-no-capture'}
-                required
-                maxLength={200}
-                placeholder="Repeated WAF blocks from a single source IP"
-                value={ruleTitle}
-                onChange={(e) => setRuleTitle(e.target.value)}
-              />
-            </Field>
-            <Field label="Description" htmlFor={ruleDescId}>
-              <textarea
-                id={ruleDescId}
-                rows={2}
-                required
-                maxLength={2000}
-                className={INPUT + ' ph-no-capture py-2'}
-                value={ruleDesc}
-                onChange={(e) => setRuleDesc(e.target.value)}
-              />
-            </Field>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Mode" htmlFor={ruleModeId}>
-                <select
-                  id={ruleModeId}
-                  className={INPUT}
-                  value={ruleMode}
-                  onChange={(e) => setRuleMode(e.target.value as 'single' | 'threshold')}
-                >
-                  <option value="threshold">Threshold</option>
-                  <option value="single">Single event</option>
-                </select>
-              </Field>
-              <Field label="Match field" htmlFor={ruleFieldId}>
-                <select
-                  id={ruleFieldId}
-                  className={INPUT}
-                  value={ruleField}
-                  onChange={(e) => {
-                    const nextField = e.target.value as SiemRuleBaseField;
-                    setRuleField(nextField);
-                    if (
-                      nextField === 'source_type' &&
-                      !(SIEM_SOURCE_TYPES as readonly string[]).includes(ruleVal)
-                    ) {
-                      setRuleVal('dns_query');
-                    }
-                  }}
-                >
-                  {SIEM_RULE_FIELDS.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Operator" htmlFor={ruleOpId}>
-                <select
-                  id={ruleOpId}
-                  className={INPUT}
-                  value={ruleOp}
-                  onChange={(e) => setRuleOp(e.target.value as SiemRuleOperator)}
-                >
-                  {SIEM_RULE_OPERATORS.map((op) => (
-                    <option key={op} value={op}>
-                      {op}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            </div>
-            <Field label="Match value" htmlFor={ruleValId}>
-              {ruleField === 'source_type' && ruleOp === 'equals' ? (
-                <select
-                  id={ruleValId}
-                  className={INPUT}
-                  value={
-                    (SIEM_SOURCE_TYPES as readonly string[]).includes(ruleVal)
-                      ? ruleVal
-                      : 'dns_query'
-                  }
-                  onChange={(e) => setRuleVal(e.target.value)}
-                >
-                  {SIEM_SOURCE_TYPES.map((st) => (
-                    <option key={st} value={st}>
-                      {siemSourceTypeLabel(st)} ({st})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  id={ruleValId}
-                  className={INPUT + ' ph-no-capture font-mono'}
-                  required={ruleOp !== 'exists'}
-                  maxLength={300}
-                  value={ruleVal}
-                  onChange={(e) => setRuleVal(e.target.value)}
-                />
-              )}
-            </Field>
-            {ruleMode === 'threshold' ? (
-              <div className="grid gap-3 sm:grid-cols-3">
-                <Field label="Group by" htmlFor={ruleGroupId}>
+                  <input
+                    id={ruleKeyId}
+                    className={INPUT + ' ph-no-capture font-mono'}
+                    required
+                    maxLength={100}
+                    placeholder="custom:waf-block-burst"
+                    value={ruleKey}
+                    onChange={(e) => {
+                      setRuleKey(e.target.value);
+                      if (ruleFormError) setRuleFormError(null);
+                    }}
+                  />
+                </Field>
+                <Field label="Severity" htmlFor={ruleSevId}>
                   <select
-                    id={ruleGroupId}
+                    id={ruleSevId}
                     className={INPUT}
-                    value={ruleGroupBy}
-                    onChange={(e) => setRuleGroupBy(e.target.value as SiemRuleBaseField)}
+                    value={ruleSeverity}
+                    onChange={(e) => setRuleSeverity(e.target.value as Severity)}
+                  >
+                    {SEVERITIES.map((s) => (
+                      <option key={s} value={s}>
+                        {label(s)}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              <Field label="Title" htmlFor={ruleTitleId}>
+                <input
+                  id={ruleTitleId}
+                  className={INPUT + ' ph-no-capture'}
+                  required
+                  maxLength={200}
+                  placeholder="Repeated WAF blocks from a single source IP"
+                  value={ruleTitle}
+                  onChange={(e) => setRuleTitle(e.target.value)}
+                />
+              </Field>
+              <Field label="Description" htmlFor={ruleDescId}>
+                <textarea
+                  id={ruleDescId}
+                  rows={2}
+                  required
+                  maxLength={2000}
+                  className={INPUT + ' ph-no-capture py-2'}
+                  value={ruleDesc}
+                  onChange={(e) => setRuleDesc(e.target.value)}
+                />
+              </Field>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Field label="Mode" htmlFor={ruleModeId}>
+                  <select
+                    id={ruleModeId}
+                    className={INPUT}
+                    value={ruleMode}
+                    onChange={(e) => setRuleMode(e.target.value as 'single' | 'threshold')}
+                  >
+                    <option value="threshold">Threshold</option>
+                    <option value="single">Single event</option>
+                  </select>
+                </Field>
+                <Field label="Match field" htmlFor={ruleFieldId}>
+                  <select
+                    id={ruleFieldId}
+                    className={INPUT}
+                    value={ruleField}
+                    onChange={(e) => {
+                      const nextField = e.target.value as SiemRuleBaseField;
+                      setRuleField(nextField);
+                      setRuleVal((prev) => normalizeRuleMatchValue(nextField, ruleOp, prev));
+                    }}
                   >
                     {SIEM_RULE_FIELDS.map((f) => (
                       <option key={f} value={f}>
@@ -3287,49 +3259,110 @@ export function SiemWorkspace(): ReactNode {
                     ))}
                   </select>
                 </Field>
-                <Field label="Window (sec)" htmlFor={ruleWinId}>
-                  <input
-                    id={ruleWinId}
-                    type="number"
-                    min={1}
-                    max={86400}
-                    required
+                <Field label="Operator" htmlFor={ruleOpId}>
+                  <select
+                    id={ruleOpId}
                     className={INPUT}
-                    value={ruleWindowSec}
-                    onChange={(e) => setRuleWindowSec(e.target.value)}
-                  />
-                </Field>
-                <Field label="Hit threshold" htmlFor={ruleThreshId}>
-                  <input
-                    id={ruleThreshId}
-                    type="number"
-                    min={1}
-                    max={100000}
-                    required
-                    className={INPUT}
-                    value={ruleThreshold}
-                    onChange={(e) => setRuleThreshold(e.target.value)}
-                  />
+                    value={ruleOp}
+                    onChange={(e) => {
+                      const nextOp = e.target.value as SiemRuleOperator;
+                      setRuleOp(nextOp);
+                      setRuleVal((prev) => normalizeRuleMatchValue(ruleField, nextOp, prev));
+                    }}
+                  >
+                    {SIEM_RULE_OPERATORS.map((op) => (
+                      <option key={op} value={op}>
+                        {op}
+                      </option>
+                    ))}
+                  </select>
                 </Field>
               </div>
-            ) : null}
-            <Field label="MITRE ATT&CK techniques (comma-separated)" htmlFor={ruleMitreId}>
-              <input
-                id={ruleMitreId}
-                className={INPUT + ' ph-no-capture font-mono'}
-                placeholder="T1190, T1110.003"
-                value={ruleMitre}
-                onChange={(e) => setRuleMitre(e.target.value)}
-              />
-            </Field>
-            <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={ruleEnabled}
-                onChange={(e) => setRuleEnabled(e.target.checked)}
-              />
-              <span>Enable rule immediately</span>
-            </label>
+              <Field label="Match value" htmlFor={ruleValId}>
+                {ruleField === 'source_type' && ruleOp === 'equals' ? (
+                  <select
+                    id={ruleValId}
+                    className={INPUT}
+                    value={normalizeRuleMatchValue(ruleField, ruleOp, ruleVal)}
+                    onChange={(e) => setRuleVal(e.target.value)}
+                  >
+                    {SIEM_SOURCE_TYPES.map((st) => (
+                      <option key={st} value={st}>
+                        {siemSourceTypeLabel(st)} ({st})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id={ruleValId}
+                    className={INPUT + ' ph-no-capture font-mono'}
+                    required={ruleOp !== 'exists'}
+                    maxLength={300}
+                    value={ruleVal}
+                    onChange={(e) => setRuleVal(e.target.value)}
+                  />
+                )}
+              </Field>
+              {ruleMode === 'threshold' ? (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Field label="Group by" htmlFor={ruleGroupId}>
+                    <select
+                      id={ruleGroupId}
+                      className={INPUT}
+                      value={ruleGroupBy}
+                      onChange={(e) => setRuleGroupBy(e.target.value as SiemRuleBaseField)}
+                    >
+                      {SIEM_RULE_FIELDS.map((f) => (
+                        <option key={f} value={f}>
+                          {f}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Window (sec)" htmlFor={ruleWinId}>
+                    <input
+                      id={ruleWinId}
+                      type="number"
+                      min={1}
+                      max={86400}
+                      required
+                      className={INPUT}
+                      value={ruleWindowSec}
+                      onChange={(e) => setRuleWindowSec(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Hit threshold" htmlFor={ruleThreshId}>
+                    <input
+                      id={ruleThreshId}
+                      type="number"
+                      min={1}
+                      max={100000}
+                      required
+                      className={INPUT}
+                      value={ruleThreshold}
+                      onChange={(e) => setRuleThreshold(e.target.value)}
+                    />
+                  </Field>
+                </div>
+              ) : null}
+              <Field label="MITRE ATT&CK techniques (comma-separated)" htmlFor={ruleMitreId}>
+                <input
+                  id={ruleMitreId}
+                  className={INPUT + ' ph-no-capture font-mono'}
+                  placeholder="T1190, T1110.003"
+                  value={ruleMitre}
+                  onChange={(e) => setRuleMitre(e.target.value)}
+                />
+              </Field>
+              <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={ruleEnabled}
+                  onChange={(e) => setRuleEnabled(e.target.checked)}
+                />
+                <span>Enable rule immediately</span>
+              </label>
+            </fieldset>
             {ruleFormError ? (
               <p role="alert" className="text-xs text-danger">
                 {ruleFormError}

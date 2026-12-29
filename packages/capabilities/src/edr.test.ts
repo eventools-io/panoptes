@@ -3,12 +3,16 @@ import { withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  EDR_SENSOR_OFFLINE_AFTER_SECONDS,
   edrCapabilities,
   edrDetectionViewSchema,
   edrEventViewSchema,
   edrHeartbeatOutputSchema,
   edrIngestOutputSchema,
   edrSensorViewSchema,
+  ingestEdrEvents,
+  pinNamespace,
+  recordEdrHeartbeat,
   sanitizeEdrJsonObject,
 } from './edr.js';
 import { invokeWith } from './invoke.js';
@@ -424,4 +428,364 @@ describe('EDR capabilities', () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(({} as Record<string, unknown>).deep).toBeUndefined();
   });
+
+  it('preserves sensor-key uniqueness with deterministic SHA-256 suffix when collector prefix exceeds maxLen', () =>
+    withRuntimeTestDb(async (db) => {
+      const longKeyA = 's'.repeat(199) + 'a';
+      const longKeyB = 's'.repeat(199) + 'b';
+      expect(longKeyA).toHaveLength(200);
+      expect(longKeyB).toHaveLength(200);
+
+      const pinnedA = pinNamespace('collector-northwind', longKeyA, 200);
+      const pinnedB = pinNamespace('collector-northwind', longKeyB, 200);
+      expect(pinnedA.length).toBeLessThanOrEqual(200);
+      expect(pinnedB.length).toBeLessThanOrEqual(200);
+      expect(pinnedA).not.toBe(pinnedB);
+      expect(pinnedA.startsWith('collector-northwind:')).toBe(true);
+      expect(pinnedB.startsWith('collector-northwind:')).toBe(true);
+      expect(pinnedA).toBe(pinNamespace('collector-northwind', longKeyA, 200));
+
+      const hbA = await db.begin((tx) =>
+        recordEdrHeartbeat(
+          tx,
+          {
+            sensor_key: longKeyA,
+            producer: 'panoptes_ebpf',
+            hostname: 'long-a.example.com',
+            sensor_version: '1.2.0',
+            status: 'online',
+            ebpf_programs: [],
+            events_ingested: 0,
+            events_dropped: 0,
+            labels: {},
+          },
+          NOW,
+          { pinCollector: 'collector-northwind' }
+        )
+      );
+      const hbB = await db.begin((tx) =>
+        recordEdrHeartbeat(
+          tx,
+          {
+            sensor_key: longKeyB,
+            producer: 'panoptes_ebpf',
+            hostname: 'long-b.example.com',
+            sensor_version: '1.2.0',
+            status: 'online',
+            ebpf_programs: [],
+            events_ingested: 0,
+            events_dropped: 0,
+            labels: {},
+          },
+          NOW,
+          { pinCollector: 'collector-northwind' }
+        )
+      );
+      expect(hbA.sensor_id).not.toBe(hbB.sensor_id);
+      expect(hbA.sensor_key).toBe(pinnedA);
+      expect(hbB.sensor_key).toBe(pinnedB);
+    }));
+
+  it('isolates EDR detections across distinct collector scopes (CWE-863) so collector A cannot overwrite collector B', () =>
+    withRuntimeTestDb(async (db) => {
+      const readCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000051', ['read']), NOW);
+      const hbA = await db.begin((tx) =>
+        recordEdrHeartbeat(
+          tx,
+          {
+            sensor_key: 'edge-01',
+            producer: 'panoptes_ebpf',
+            hostname: 'shared-host.example.com',
+            sensor_version: '1.2.0',
+            status: 'online',
+            ebpf_programs: [],
+            events_ingested: 0,
+            events_dropped: 0,
+            labels: {},
+          },
+          NOW,
+          { pinCollector: 'collector-alpha' }
+        )
+      );
+      const hbB = await db.begin((tx) =>
+        recordEdrHeartbeat(
+          tx,
+          {
+            sensor_key: 'edge-01',
+            producer: 'panoptes_ebpf',
+            hostname: 'shared-host.example.com',
+            sensor_version: '1.2.0',
+            status: 'online',
+            ebpf_programs: [],
+            events_ingested: 0,
+            events_dropped: 0,
+            labels: {},
+          },
+          NOW,
+          { pinCollector: 'collector-beta' }
+        )
+      );
+
+      const baseEvents = (offsetMs: number) => [
+        {
+          producer: 'panoptes_ebpf',
+          event_kind: 'file_access',
+          host: 'shared-host.example.com',
+          observed_at: new Date(NOW.getTime() - offsetMs).toISOString(),
+          severity: 'high',
+          pid: 4001,
+          ppid: 1,
+          uid: 1000,
+          gid: 1000,
+          comm: 'curl',
+          target_path: '/var/run/docker.sock',
+          container_id: 'ctr-shared-1',
+        },
+      ];
+
+      await db.begin((tx) =>
+        ingestEdrEvents(
+          tx,
+          { sensor_key: 'edge-01', producer: 'panoptes_ebpf', events: baseEvents(60_000) },
+          NOW,
+          { pinCollector: 'collector-alpha' }
+        )
+      );
+      await db.begin((tx) =>
+        ingestEdrEvents(
+          tx,
+          { sensor_key: 'edge-01', producer: 'panoptes_ebpf', events: baseEvents(30_000) },
+          NOW,
+          { pinCollector: 'collector-beta' }
+        )
+      );
+
+      const dets = z
+        .object({
+          items: z.array(edrDetectionViewSchema),
+          open_count: z.int(),
+          critical_high_count: z.int(),
+          runtime_linked_count: z.int(),
+        })
+        .parse(await invokeWith(edrCapabilities, readCtx, 'edr.detections_list', {}));
+
+      const sockDets = dets.items.filter((d) => d.rule_id === 'edr:docker_socket_access');
+      expect(sockDets).toHaveLength(2);
+      const detA = sockDets.find((d) => d.sensor_id === hbA.sensor_id);
+      const detB = sockDets.find((d) => d.sensor_id === hbB.sensor_id);
+      expect(detA).toBeDefined();
+      expect(detB).toBeDefined();
+      expect(detA?.fingerprint).not.toBe(detB?.fingerprint);
+      expect(detA?.event_count).toBe(1);
+      expect(detB?.event_count).toBe(1);
+
+      // Re-ingesting a second distinct event from collector-alpha updates ONLY collector-alpha's detection.
+      await db.begin((tx) =>
+        ingestEdrEvents(
+          tx,
+          { sensor_key: 'edge-01', producer: 'panoptes_ebpf', events: baseEvents(10_000) },
+          NOW,
+          { pinCollector: 'collector-alpha' }
+        )
+      );
+      const after = z
+        .object({
+          items: z.array(edrDetectionViewSchema),
+          open_count: z.int(),
+          critical_high_count: z.int(),
+          runtime_linked_count: z.int(),
+        })
+        .parse(await invokeWith(edrCapabilities, readCtx, 'edr.detections_list', {}));
+      const detAAfter = after.items.find((d) => d.sensor_id === hbA.sensor_id);
+      const detBAfter = after.items.find((d) => d.sensor_id === hbB.sensor_id);
+      expect(detAAfter?.event_count).toBe(2);
+      expect(detBAfter?.event_count).toBe(1);
+    }));
+
+  it('reconstructs process lineage across split EDR ingest batches and excludes replayed events from detection counts', () =>
+    withRuntimeTestDb(async (db) => {
+      const runCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000052', ['run']), NOW);
+      const readCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000053', ['read']), NOW);
+
+      await invokeWith(edrCapabilities, runCtx, 'edr.heartbeat', {
+        sensor_key: 'split-lineage-node',
+        producer: 'panoptes_ebpf',
+        hostname: 'split-api.example.com',
+        sensor_version: '1.2.0',
+      });
+
+      const batch1Event = {
+        producer: 'panoptes_ebpf',
+        event_kind: 'process_exec',
+        host: 'split-api.example.com',
+        observed_at: new Date(NOW.getTime() - 120_000).toISOString(),
+        severity: 'info',
+        pid: 7100,
+        ppid: 1,
+        uid: 1000,
+        gid: 1000,
+        comm: 'node',
+        exe: '/usr/bin/node',
+        cmdline: 'node dist/server.js',
+        container_id: 'ctr-split-01',
+      };
+      const res1 = edrIngestOutputSchema.parse(
+        await invokeWith(edrCapabilities, runCtx, 'edr.ingest', {
+          sensor_key: 'split-lineage-node',
+          producer: 'panoptes_ebpf',
+          events: [batch1Event],
+        })
+      );
+      expect(res1.inserted).toBe(1);
+      expect(res1.detections_upserted).toBe(0);
+
+      // Batch 2 arrives separately with ONLY the child sh event referencing ppid=7100.
+      const batch2Event = {
+        producer: 'panoptes_ebpf',
+        event_kind: 'process_exec',
+        host: 'split-api.example.com',
+        observed_at: new Date(NOW.getTime() - 60_000).toISOString(),
+        severity: 'high',
+        pid: 7105,
+        ppid: 7100,
+        uid: 1000,
+        gid: 1000,
+        comm: 'sh',
+        exe: '/bin/sh',
+        cmdline: 'sh -c id',
+        container_id: 'ctr-split-01',
+      };
+      const res2 = edrIngestOutputSchema.parse(
+        await invokeWith(edrCapabilities, runCtx, 'edr.ingest', {
+          sensor_key: 'split-lineage-node',
+          producer: 'panoptes_ebpf',
+          events: [batch2Event],
+        })
+      );
+      expect(res2.inserted).toBe(1);
+      expect(res2.detections_upserted).toBe(1);
+
+      const listed = z
+        .object({
+          items: z.array(edrDetectionViewSchema),
+          open_count: z.int(),
+          critical_high_count: z.int(),
+          runtime_linked_count: z.int(),
+        })
+        .parse(await invokeWith(edrCapabilities, readCtx, 'edr.detections_list', {}));
+      const shellDet = listed.items.find((d) => d.rule_id === 'edr:web_or_db_spawns_shell');
+      expect(shellDet).toBeDefined();
+      expect(shellDet?.event_count).toBe(1);
+      expect(shellDet?.process_chain.map((step) => step.comm)).toEqual([
+        untrusted('node'),
+        untrusted('sh'),
+      ]);
+
+      // Replaying batch 2 reports duplicate=1, detections_upserted=0, and does NOT increment event_count.
+      const replayRes = edrIngestOutputSchema.parse(
+        await invokeWith(edrCapabilities, runCtx, 'edr.ingest', {
+          sensor_key: 'split-lineage-node',
+          producer: 'panoptes_ebpf',
+          events: [batch2Event],
+        })
+      );
+      expect(replayRes.inserted).toBe(0);
+      expect(replayRes.duplicates).toBe(1);
+      expect(replayRes.detections_upserted).toBe(0);
+
+      const afterReplay = z
+        .object({
+          items: z.array(edrDetectionViewSchema),
+          open_count: z.int(),
+          critical_high_count: z.int(),
+          runtime_linked_count: z.int(),
+        })
+        .parse(await invokeWith(edrCapabilities, readCtx, 'edr.detections_list', {}));
+      const shellDetAfter = afterReplay.items.find(
+        (d) => d.rule_id === 'edr:web_or_db_spawns_shell'
+      );
+      expect(shellDetAfter?.event_count).toBe(1);
+    }));
+
+  it('treats sensors with stale heartbeats as offline consistently across rows, filters, and fleet totals', () =>
+    withRuntimeTestDb(async (db) => {
+      const staleTime = new Date(NOW.getTime() - (EDR_SENSOR_OFFLINE_AFTER_SECONDS + 30) * 1000);
+      const staleCtx = ctxFor(
+        db,
+        tokenActor('00000000-0000-4000-8000-000000000054', ['run']),
+        staleTime
+      );
+      const freshCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000055', ['run']), NOW);
+      const readCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000056', ['read']), NOW);
+
+      // Stale online & stale degraded sensors (last_heartbeat_at older than 180s) -> effective offline.
+      await invokeWith(edrCapabilities, staleCtx, 'edr.heartbeat', {
+        sensor_key: 'stale-online-node',
+        producer: 'panoptes_ebpf',
+        hostname: 'stale-online.example.com',
+        sensor_version: '1.2.0',
+        status: 'online',
+      });
+      await invokeWith(edrCapabilities, staleCtx, 'edr.heartbeat', {
+        sensor_key: 'stale-degraded-node',
+        producer: 'tetragon',
+        hostname: 'stale-degraded.example.com',
+        sensor_version: '1.2.0',
+        status: 'degraded',
+      });
+      // Stale retired sensor stays retired (never reclassified as offline).
+      await invokeWith(edrCapabilities, staleCtx, 'edr.heartbeat', {
+        sensor_key: 'stale-retired-node',
+        producer: 'falco',
+        hostname: 'stale-retired.example.com',
+        sensor_version: '1.2.0',
+        status: 'retired',
+      });
+      // Fresh online sensor stays online.
+      await invokeWith(edrCapabilities, freshCtx, 'edr.heartbeat', {
+        sensor_key: 'fresh-online-node',
+        producer: 'panoptes_ebpf',
+        hostname: 'fresh-online.example.com',
+        sensor_version: '1.2.0',
+        status: 'online',
+      });
+
+      const listSchema = z.object({
+        items: z.array(edrSensorViewSchema),
+        online_count: z.int(),
+        degraded_count: z.int(),
+        offline_count: z.int(),
+        total_events_ingested: z.string(),
+      });
+
+      const all = listSchema.parse(
+        await invokeWith(edrCapabilities, readCtx, 'edr.sensors_list', {})
+      );
+      expect(all.online_count).toBe(1);
+      expect(all.degraded_count).toBe(0);
+      expect(all.offline_count).toBe(2);
+      expect(all.items.find((s) => s.sensor_key === 'stale-online-node')?.status).toBe('offline');
+      expect(all.items.find((s) => s.sensor_key === 'stale-degraded-node')?.status).toBe('offline');
+      expect(all.items.find((s) => s.sensor_key === 'stale-retired-node')?.status).toBe('retired');
+      expect(all.items.find((s) => s.sensor_key === 'fresh-online-node')?.status).toBe('online');
+
+      const offlineOnly = listSchema.parse(
+        await invokeWith(edrCapabilities, readCtx, 'edr.sensors_list', { status: 'offline' })
+      );
+      expect(offlineOnly.items.map((s) => s.sensor_key).sort()).toEqual([
+        'stale-degraded-node',
+        'stale-online-node',
+      ]);
+      expect(offlineOnly.offline_count).toBe(2);
+
+      const onlineOnly = listSchema.parse(
+        await invokeWith(edrCapabilities, readCtx, 'edr.sensors_list', { status: 'online' })
+      );
+      expect(onlineOnly.items.map((s) => s.sensor_key)).toEqual(['fresh-online-node']);
+
+      const degradedOnly = listSchema.parse(
+        await invokeWith(edrCapabilities, readCtx, 'edr.sensors_list', { status: 'degraded' })
+      );
+      expect(degradedOnly.items).toEqual([]);
+    }));
 });

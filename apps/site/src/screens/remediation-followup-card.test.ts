@@ -14,6 +14,7 @@ import {
   WorkFollowupsView,
   buildFollowupCreateDraft,
   canManageFollowups,
+  findConsolidatedGroupForSprintItem,
   followupCreateResponseSchema,
   followupPriorityLabel,
   followupPriorityTone,
@@ -242,10 +243,34 @@ describe('Remediation Follow-Up Tracker schemas, helpers, and rendering', () => 
             attack_class: 'sql_injection',
             route_prefix: '/api/v1',
             shared_root_cause_action: 'Plain string action from server.',
+            consolidated_group_key: 'sql_injection|/api/v1|api.example.com',
+          },
+          {
+            priority: 'p1_urgent',
+            finding_count: 1,
+            attack_class: 'secret_rotation',
+            route_prefix: 'non-http',
+            shared_root_cause_action: 'Rotate leaked credentials directly.',
+            consolidated_group_key: null,
           },
         ],
       }).success
     ).toBe(true);
+    expect(
+      mitigationsConsolidatePreviewClientSchema.safeParse({
+        ...SAMPLE_CONSOLIDATION,
+        remediation_sprint_plan: [
+          {
+            priority: 'p0_immediate',
+            finding_count: 4,
+            attack_class: 'sql_injection',
+            route_prefix: '/api/v1',
+            shared_root_cause_action: 'Empty group key rejected.',
+            consolidated_group_key: '',
+          },
+        ],
+      }).success
+    ).toBe(false);
     expect(
       mitigationsConsolidatePreviewClientSchema.safeParse({
         ...SAMPLE_CONSOLIDATION,
@@ -311,6 +336,49 @@ describe('Remediation Follow-Up Tracker schemas, helpers, and rendering', () => 
     expect(sprintTicket).toContain('# [Security Remediation]');
     expect(sprintTicket).toContain('Fastly VCL');
     expect(sprintTicket).toContain('is_remediation: false');
+
+    // Matches sprint workstream to exact group by consolidated_group_key even when two hosts share class + route_prefix
+    const secondHostGroup = {
+      ...SAMPLE_CONSOLIDATION.consolidated_groups[0]!,
+      group_key: 'sql_injection|/api/v1|admin.example.com',
+      hostname: { untrusted: true as const, text: 'admin.example.com' },
+      finding_ids: ['66666666-6666-4666-8666-666666666666'],
+      rule_name: { untrusted: true as const, text: 'panoptes-consolidated-sqli-admin-v1' },
+      target_scope: { untrusted: true as const, text: 'admin.example.com/api/v1*' },
+    };
+    const multiHostGroups = [SAMPLE_CONSOLIDATION.consolidated_groups[0]!, secondHostGroup];
+    const keyedSprintItem = {
+      ...SAMPLE_CONSOLIDATION.remediation_sprint_plan[0]!,
+      consolidated_group_key: secondHostGroup.group_key,
+    };
+    const matchedByKey = findConsolidatedGroupForSprintItem(keyedSprintItem, multiHostGroups);
+    expect(matchedByKey?.group_key).toBe(secondHostGroup.group_key);
+    const keyedTicket = formatSprintWorkstreamTicketMarkdown(
+      keyedSprintItem,
+      'cloudflare',
+      matchedByKey
+    );
+    expect(keyedTicket).toContain('panoptes-consolidated-sqli-admin-v1');
+    expect(keyedTicket).toContain('66666666-6666-4666-8666-666666666666');
+
+    // Explicit null consolidated_group_key (non-applicable direct workstream) never binds to a WAF group
+    expect(
+      findConsolidatedGroupForSprintItem(
+        { ...SAMPLE_CONSOLIDATION.remediation_sprint_plan[0]!, consolidated_group_key: null },
+        multiHostGroups
+      )
+    ).toBeUndefined();
+
+    // Legacy mock without consolidated_group_key falls back to attack_class + route_prefix
+    const legacyGroup = {
+      ...SAMPLE_CONSOLIDATION.consolidated_groups[0]!,
+      route_prefix: { untrusted: true as const, text: '/api/v1' },
+    };
+    expect(
+      findConsolidatedGroupForSprintItem(SAMPLE_CONSOLIDATION.remediation_sprint_plan[0]!, [
+        legacyGroup,
+      ])?.group_key
+    ).toBe(legacyGroup.group_key);
 
     const openSteps = nextFollowupProgressions('open');
     expect(openSteps.map((s) => s.label)).toEqual([
@@ -483,6 +551,41 @@ describe('Remediation Follow-Up Tracker schemas, helpers, and rendering', () => 
     expect(notWiredConsolidationHtml).toContain('Not run');
     expect(notWiredConsolidationHtml).toContain('data-tone="neutral"');
     expect(notWiredConsolidationHtml).not.toContain('role="alert"');
+
+    // Stale consolidationData bound to a prior provider or severity is never mislabeled under a newly selected filter
+    const mismatchedProviderHtml = renderInApp(
+      createElement(WafConsolidationPreviewPanel, {
+        provider: 'aws_waf',
+        severity: '',
+        data: SAMPLE_CONSOLIDATION,
+        dataProvider: 'cloudflare',
+        dataSeverity: '',
+        loading: false,
+        error: null,
+        onProviderChange: vi.fn(),
+        onSeverityChange: vi.fn(),
+        onRunPreview: vi.fn(),
+      })
+    );
+    expect(mismatchedProviderHtml).not.toContain('panoptes-consolidated-sqli-api-v1');
+    expect(mismatchedProviderHtml).not.toContain('Audit and enforce expressions (AWS WAFv2)');
+    expect(mismatchedProviderHtml).not.toContain('Audit and enforce expressions (Cloudflare)');
+
+    const mismatchedSeverityHtml = renderInApp(
+      createElement(WafConsolidationPreviewPanel, {
+        provider: 'cloudflare',
+        severity: 'critical',
+        data: SAMPLE_CONSOLIDATION,
+        dataProvider: 'cloudflare',
+        dataSeverity: '',
+        loading: false,
+        error: null,
+        onProviderChange: vi.fn(),
+        onSeverityChange: vi.fn(),
+        onRunPreview: vi.fn(),
+      })
+    );
+    expect(mismatchedSeverityHtml).not.toContain('panoptes-consolidated-sqli-api-v1');
 
     // Smoke render connected wrappers
     const cardRootHtml = renderInApp(

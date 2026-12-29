@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { BEHAVIORAL_PATTERN_CLASSES } from '@panoptes/core/behavioral-patterns';
 import type { SiteAnalytics } from '../analytics.js';
-import type { Account, ApiClient } from '../api.js';
+import { ApiError, type Account, type ApiClient } from '../api.js';
 import { AppContext } from '../ui.js';
 import {
   BehavioralIntelligenceView,
@@ -39,6 +39,7 @@ import {
   formatMetricValue,
   formatPatternClassName,
   formatSpectralPeriod,
+  handleInsightMutationError,
   insightStatusLabel,
   insightStatusTone,
   mahalanobisResidualDisplay,
@@ -581,6 +582,57 @@ describe('behavioral intelligence pure helpers and role gating', () => {
     ]);
     expect(parseStructuredSummaryPairs('not-json')).toBeNull();
   });
+
+  it('reloads on 409 conflict in both insight review and promote error handling while preserving other errors', () => {
+    const onUpdatedReview = vi.fn();
+    expect(
+      handleInsightMutationError(
+        new ApiError('conflict', 409),
+        'behavior.insight_review',
+        onUpdatedReview
+      )
+    ).toEqual({
+      code: 'conflict',
+      capability: 'behavior.insight_review',
+    });
+    expect(onUpdatedReview).toHaveBeenCalledTimes(1);
+
+    const onUpdatedPromote = vi.fn();
+    expect(
+      handleInsightMutationError(
+        new ApiError('conflict', 409),
+        'behavior.insight_promote',
+        onUpdatedPromote
+      )
+    ).toEqual({
+      code: 'conflict',
+      capability: 'behavior.insight_promote',
+    });
+    expect(onUpdatedPromote).toHaveBeenCalledTimes(1);
+
+    const onUpdatedOther = vi.fn();
+    expect(
+      handleInsightMutationError(
+        new ApiError('forbidden', 403),
+        'behavior.insight_review',
+        onUpdatedOther
+      )
+    ).toEqual({
+      code: 'forbidden',
+      capability: 'behavior.insight_review',
+    });
+    expect(
+      handleInsightMutationError(
+        new Error('socket reset'),
+        'behavior.insight_promote',
+        onUpdatedOther
+      )
+    ).toEqual({
+      code: 'internal',
+      capability: 'behavior.insight_promote',
+    });
+    expect(onUpdatedOther).not.toHaveBeenCalled();
+  });
 });
 
 describe('behavioral intelligence rendered views', () => {
@@ -906,6 +958,24 @@ describe('behavioral intelligence rendered views', () => {
     );
     expect(unreviewedHtml).toContain('Precision: Not run');
     expect(unreviewedHtml).not.toContain('data-tone="go"');
+    expect(unreviewedHtml).toContain(
+      'No behavioral insights recorded yet. Choose Analyze window above to run an on-demand behavioral analysis.'
+    );
+    expect(unreviewedHtml).not.toContain('scheduled worker');
+
+    const unreviewedReadHtml = renderInApp(
+      createElement(BehavioralIntelligenceView, {
+        ...basePanelProps,
+        modelInfo: v2ModelInfo,
+        insights: { items: [], total: 0, open_count: 0, high_or_critical_count: 0 },
+        role: 'read',
+      }),
+      'member'
+    );
+    expect(unreviewedReadHtml).toContain(
+      'No behavioral insights recorded yet. Ask an administrator to run an on-demand behavioral window analysis.'
+    );
+    expect(unreviewedReadHtml).not.toContain('scheduled worker');
 
     // Profile view renders v2 uncertainty, Mahalanobis, spectral beacon, and counterfactuals too
     const v2ProfileHtml = renderInApp(

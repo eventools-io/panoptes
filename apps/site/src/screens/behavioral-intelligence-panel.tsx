@@ -1037,6 +1037,24 @@ function InsightEvidenceDisclosure({ insightId }: { insightId: string }): ReactN
 
 type InsightAction = 'acknowledge' | 'dismiss' | 'reopen' | 'promote';
 
+type InsightMutationCapability = 'behavior.insight_review' | 'behavior.insight_promote';
+
+/**
+ * Classifies an insight review/promotion error and triggers a reload on 409 conflict
+ * so stale status or case links refresh immediately while preserving error display.
+ */
+export function handleInsightMutationError(
+  caught: unknown,
+  capability: InsightMutationCapability,
+  onUpdated?: () => void
+): { code: string; capability: InsightMutationCapability } {
+  const code = errorCodeOf(caught);
+  if (code === 'conflict') {
+    onUpdated?.();
+  }
+  return { code, capability };
+}
+
 function BehavioralInsightCard({
   insight,
   headingLevel = 4,
@@ -1087,7 +1105,7 @@ function BehavioralInsightCard({
       setStatusMessage(`Insight marked ${insightStatusLabel(updated.status).toLowerCase()}.`);
       onUpdated?.();
     } catch (caught) {
-      setError({ code: errorCodeOf(caught), capability: 'behavior.insight_review' });
+      setError(handleInsightMutationError(caught, 'behavior.insight_review', onUpdated));
     } finally {
       setBusy(null);
     }
@@ -1108,7 +1126,7 @@ function BehavioralInsightCard({
       setStatusMessage(`Promoted to case ${shortId(promoted.case_id)}.`);
       onUpdated?.();
     } catch (caught) {
-      setError({ code: errorCodeOf(caught), capability: 'behavior.insight_promote' });
+      setError(handleInsightMutationError(caught, 'behavior.insight_promote', onUpdated));
     } finally {
       setBusy(null);
     }
@@ -1645,7 +1663,9 @@ export function BehavioralIntelligenceView({
                   <span>
                     {hasFilters
                       ? 'No behavioral insights match these filters. Clear filters to view all insights.'
-                      : 'No behavioral insights recorded yet. Run a window analysis or wait for the scheduled worker cycle.'}
+                      : canAnalyze
+                        ? 'No behavioral insights recorded yet. Choose Analyze window above to run an on-demand behavioral analysis.'
+                        : 'No behavioral insights recorded yet. Ask an administrator to run an on-demand behavioral window analysis.'}
                   </span>
                 </div>
                 {hasFilters ? (
@@ -1800,6 +1820,7 @@ export function BehavioralIntelligencePanel({ revision = 0 }: { revision?: numbe
   );
 
   function reloadAll() {
+    modelLoad.reload();
     insightsLoad.reload();
     campaignsLoad.reload();
   }

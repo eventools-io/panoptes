@@ -34545,6 +34545,9 @@
             "items": {
               "type": "object",
               "properties": {
+                "consolidated_group_key": {
+                  "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }]
+                },
                 "priority": {
                   "type": "string",
                   "enum": ["p0_immediate", "p1_urgent", "p2_scheduled", "p3_backlog"]
@@ -34564,6 +34567,7 @@
                 "shared_root_cause_action": { "type": "string" }
               },
               "required": [
+                "consolidated_group_key",
                 "priority",
                 "finding_count",
                 "attack_class",

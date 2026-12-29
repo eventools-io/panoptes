@@ -1125,10 +1125,16 @@ export async function runBehavioralAnalysis(
         select observed_at, source_type, source_name, category, action, outcome, severity,
                host, actor, target, host(src_ip) as src_ip, host(dest_ip) as dest_ip,
                http_path, http_status, waf_action, user_agent, tags, indicators, attrs, raw_digest
-        from public.siem_events
-        where observed_at >= ${since} and observed_at <= ${now}
-        order by observed_at asc, id asc
-        limit ${CROSS_LAYER_SIEM_LIMIT}`,
+        from (
+          select id, observed_at, source_type, source_name, category, action, outcome, severity,
+                 host, actor, target, src_ip, dest_ip,
+                 http_path, http_status, waf_action, user_agent, tags, indicators, attrs, raw_digest
+          from public.siem_events
+          where observed_at >= ${since} and observed_at <= ${now}
+          order by observed_at desc, id desc
+          limit ${CROSS_LAYER_SIEM_LIMIT}
+        ) recent_siem
+        order by observed_at asc, id asc`,
       tx<RawIocCrossRow[]>`
         select id, ioc_type, ioc_value, severity, confidence, source, description,
                tags, active, expires_at
@@ -1246,7 +1252,7 @@ export async function runBehavioralAnalysis(
       siemTotalCount: number;
       siemIocHitCount: number;
       siemK8sOrCloudAdminCount: number;
-      fingerprints: Array<{ ms: number; fp: string }>;
+      fingerprints: Array<{ ms: number; seq: number; ja3: string | null; ua: string | null }>;
       hasSiemFingerprint: boolean;
       suspiciousSiemHosts: Set<string>;
       siemTargets: Set<string>;
@@ -1274,14 +1280,27 @@ export async function runBehavioralAnalysis(
       return acc;
     };
 
+    const TYPED_ACTOR_PREFIXES = new Set(['user', 'admin', 'api_key', 'share_link']);
+    let fpSeq = 0;
+
     for (const row of siemRows) {
       const matched = new Set<SubjectGroup>();
       if (row.actor) {
         const actorLower = row.actor.trim().toLowerCase();
-        for (const g of groupsByActor.get(actorLower) ?? []) matched.add(g);
-        const stripped = stripTargetPrefix(actorLower);
-        if (stripped !== actorLower) {
-          for (const g of groupsByActor.get(stripped) ?? []) matched.add(g);
+        const exactMatches = groupsByActor.get(actorLower);
+        if (exactMatches && exactMatches.length > 0) {
+          for (const g of exactMatches) matched.add(g);
+        } else {
+          const colonIdx = actorLower.indexOf(':');
+          if (colonIdx > 0 && colonIdx < actorLower.length - 1) {
+            const prefix = actorLower.slice(0, colonIdx);
+            const stripped = stripTargetPrefix(actorLower);
+            if (prefix === 'admin') {
+              for (const g of groupsByActor.get(`user:${stripped}`) ?? []) matched.add(g);
+            } else if (!TYPED_ACTOR_PREFIXES.has(prefix)) {
+              for (const g of groupsByActor.get(stripped) ?? []) matched.add(g);
+            }
+          }
         }
       }
       if (row.src_ip) {
@@ -1331,9 +1350,11 @@ export async function runBehavioralAnalysis(
         row.indicators.length > 0 ||
         row.tags.some((t) => IOC_SIGNAL_TAGS.has(t.toLowerCase()));
       const isCloudK8sAdmin = isCloudOrK8sAdminSiemEvent(row);
-      const ja3 = pickJsonStr(row.attrs, ['ja3', 'ja3_hash', 'tls_ja3']) ?? '';
-      const ua = row.user_agent?.trim() ?? '';
-      const fp = ja3.length > 0 || ua.length > 0 ? `${ja3}|${ua}` : null;
+      const ja3Raw = pickJsonStr(row.attrs, ['ja3', 'ja3_hash', 'tls_ja3']);
+      const ja3 = ja3Raw !== null && ja3Raw.length > 0 ? ja3Raw : null;
+      const uaTrim = row.user_agent?.trim() ?? '';
+      const ua = uaTrim.length > 0 ? uaTrim : null;
+      const hasFp = ja3 !== null || ua !== null;
       const isSuspiciousSiem =
         isWafBlocked ||
         isIocHit ||
@@ -1354,9 +1375,9 @@ export async function runBehavioralAnalysis(
         }
         if (isIocHit) acc.siemIocHitCount += 1;
         if (isCloudK8sAdmin) acc.siemK8sOrCloudAdminCount += 1;
-        if (fp !== null) {
+        if (hasFp) {
           acc.hasSiemFingerprint = true;
-          acc.fingerprints.push({ ms: row.observed_at.getTime(), fp });
+          acc.fingerprints.push({ ms: row.observed_at.getTime(), seq: ++fpSeq, ja3, ua });
         }
         if (row.host) {
           const hostLower = row.host.trim().toLowerCase();
@@ -1469,7 +1490,7 @@ export async function runBehavioralAnalysis(
     // Compute peer-group median velocity per (source, subject_kind) and per-subject normalized action vectors.
     const peerRatesByCohort = new Map<string, number[]>();
     const normalizedActionByGroup = new Map<string, Map<string, number>>();
-    const windowDurationHours = Math.max(0.01, Math.min(168, windowMs / 3_600_000));
+    const windowDurationHours = Math.max(0.01, windowMs / 3_600_000);
 
     for (const group of groups.values()) {
       const cohortKey = `${group.source}\0${group.subject_kind}`;
@@ -1524,19 +1545,25 @@ export async function runBehavioralAnalysis(
       let sessionTransitions: number | undefined;
       let sessionTotal: number | undefined;
       if (acc?.hasSiemFingerprint) {
-        const timeline: Array<{ ms: number; fp: string }> = [...acc.fingerprints];
+        const timeline: Array<{ ms: number; seq: number; ja3: string | null; ua: string | null }> =
+          [...acc.fingerprints];
+        let actSeq = fpSeq;
         for (const ev of group.events) {
           const ua = ev.user_agent?.trim() ?? '';
           if (ua.length > 0) {
-            timeline.push({ ms: ev.at.getTime(), fp: `|${ua}` });
+            timeline.push({ ms: ev.at.getTime(), seq: ++actSeq, ja3: null, ua });
           }
         }
-        timeline.sort((a, b) => a.ms - b.ms);
+        timeline.sort((a, b) => a.ms - b.ms || a.seq - b.seq);
         let transitions = 0;
-        let prevFp: string | null = null;
+        let prevJa3: string | null = null;
+        let prevUa: string | null = null;
         for (const entry of timeline) {
-          if (prevFp !== null && entry.fp !== prevFp) transitions += 1;
-          prevFp = entry.fp;
+          const ja3Changed = entry.ja3 !== null && prevJa3 !== null && entry.ja3 !== prevJa3;
+          const uaChanged = entry.ua !== null && prevUa !== null && entry.ua !== prevUa;
+          if (ja3Changed || uaChanged) transitions += 1;
+          if (entry.ja3 !== null) prevJa3 = entry.ja3;
+          if (entry.ua !== null) prevUa = entry.ua;
         }
         sessionTransitions = transitions;
         sessionTotal = timeline.length;
@@ -2071,7 +2098,7 @@ export async function runBehavioralAnalysis(
         )
         on conflict (fingerprint) do update set
           severity = excluded.severity,
-          anomaly_score = greatest(behavioral_insights.anomaly_score, excluded.anomaly_score),
+          anomaly_score = excluded.anomaly_score,
           ml_confidence = excluded.ml_confidence,
           autoencoder_error = excluded.autoencoder_error,
           epistemic_uncertainty = excluded.epistemic_uncertainty,
@@ -2093,6 +2120,9 @@ export async function runBehavioralAnalysis(
           updated_at = excluded.updated_at`;
       insightsUpserted += 1;
     }
+
+    ctx.signal?.throwIfAborted();
+    ctx.assertActive?.();
 
     return {
       window: windowName,

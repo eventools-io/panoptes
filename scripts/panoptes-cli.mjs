@@ -2849,6 +2849,44 @@ const WAF_LOCATION_KEYS = Object.freeze([
   'content_type',
 ]);
 
+function normalizeWafSeverity(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    if (raw >= 9.0) return 'critical';
+    if (raw >= 7.0) return 'high';
+    if (raw >= 4.0) return 'medium';
+    if (raw > 0) return 'low';
+    return 'info';
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase();
+  if (!text) return null;
+  if (
+    text === 'critical' ||
+    text === 'high' ||
+    text === 'medium' ||
+    text === 'low' ||
+    text === 'info'
+  ) {
+    return text;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const score = Number(text);
+    if (Number.isFinite(score)) {
+      if (score >= 9.0) return 'critical';
+      if (score >= 7.0) return 'high';
+      if (score >= 4.0) return 'medium';
+      if (score > 0) return 'low';
+      return 'info';
+    }
+  }
+  if (text === 'error') return 'high';
+  if (text === 'warning') return 'medium';
+  if (text === 'note') return 'low';
+  if (text === 'none') return 'info';
+  return null;
+}
+
 function extractWafFindingsFromSarif(parsed, remediationEngine) {
   const sarifItems = remediationEngine.extractFindingsFromSarif(parsed);
   return sarifItems.map((item) => {
@@ -2873,6 +2911,13 @@ function extractWafFindingsFromSarif(parsed, remediationEngine) {
       ...(item.engine ? { engine: item.engine } : {}),
     };
     const title = item.title || item.message || item.rule_id;
+    const rawSeverity =
+      typeof props.severity === 'string' && props.severity.trim()
+        ? props.severity
+        : typeof props['security-severity'] === 'number'
+          ? props['security-severity']
+          : item.severity;
+    const severity = normalizeWafSeverity(rawSeverity);
     return {
       finding: {
         id: readFirstCliString(props, ['id']),
@@ -2885,13 +2930,13 @@ function extractWafFindingsFromSarif(parsed, remediationEngine) {
         evidence,
         asset_key: item.asset_key ?? null,
         asset_kind: readFirstCliString(props, ['asset_kind', 'assetKind']),
-        severity: item.severity ?? null,
+        severity,
       },
       summary: {
         id: readFirstCliString(props, ['id']),
         rule_id: item.rule_id,
         title,
-        severity: item.severity ?? 'medium',
+        severity: severity ?? 'medium',
         source: item.engine ?? readFirstCliString(props, ['source']),
         path: item.path ?? null,
       },
@@ -2956,7 +3001,11 @@ function extractWafFindingsFromJson(parsed) {
       ruleId;
     const description = readFirstCliString(item, ['description', 'message', 'detail']);
     const remediation = readFirstCliString(item, ['remediation', 'resolution']);
-    const severity = readFirstCliString(item, ['severity', 'level']);
+    const rawSeverity =
+      typeof item.severity === 'number'
+        ? item.severity
+        : readFirstCliString(item, ['severity', 'security-severity', 'level']);
+    const severity = normalizeWafSeverity(rawSeverity);
     const assetKey = readFirstCliString(item, ['asset_key', 'assetKey']);
     const assetKind = readFirstCliString(item, ['asset_kind', 'assetKind']);
     const path =

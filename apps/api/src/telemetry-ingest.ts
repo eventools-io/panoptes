@@ -12,30 +12,32 @@ import {
   EDR_INGEST_BATCH_MAX,
   INVOKE_TIMEOUT_MS,
   SIEM_INGEST_BATCH_MAX,
-  actorAllows,
   auditArgs,
   edrHeartbeatInputSchema,
   ingestEdrEvents,
   ingestSiemRecords,
+  permitsTelemetryIngestActor,
   recordEdrHeartbeat,
   redact,
   writeAudit,
   type Actor,
+  type TelemetryIngestCapabilityName,
 } from '@panoptes/capabilities';
 import {
   EDR_PRODUCERS,
   PanoptesError,
   SIEM_PARSER_FORMATS,
   type EdrProducer,
+  type ErrorCode,
   type SiemParserFormat,
 } from '@panoptes/core';
 import type { Sql, TransactionSql } from '@panoptes/db';
 import type { Access } from './auth.js';
 import { BodyLimit, boundedBody, publicError } from './request.js';
 
-const SIEM_MAX_BYTES = 10 * 1024 * 1024;
-const EDR_MAX_BYTES = 5 * 1024 * 1024;
-const HEARTBEAT_MAX_BYTES = 64 * 1024;
+export const SIEM_MAX_BYTES = 10 * 1024 * 1024;
+export const EDR_MAX_BYTES = 5 * 1024 * 1024;
+export const HEARTBEAT_MAX_BYTES = 64 * 1024;
 const DECOMPRESS_CHUNK_BYTES = 64 * 1024;
 // 2^24 = 16 MiB window cap safely covers <= 10 MiB payloads while blocking giant-window OOM frames.
 const ZSTD_MAX_WINDOW_LOG = 24;
@@ -270,6 +272,16 @@ function telemetryActorRateLimitKey(actor: Actor): string {
   return 'system';
 }
 
+export function consumeTelemetryRateLimit(
+  scope: TelemetryRateLimitScope,
+  actor: Actor,
+  now: Date,
+  options?: TelemetryIngestOptions
+): RateLimitDecision {
+  const limiter = options?.rateLimiter ?? defaultTelemetryRateLimiter;
+  return limiter.consume(scope, telemetryActorRateLimitKey(actor), now.getTime());
+}
+
 function enforceTelemetryRateLimit(
   c: Context,
   scope: TelemetryRateLimitScope,
@@ -277,8 +289,7 @@ function enforceTelemetryRateLimit(
   now: Date,
   options?: TelemetryIngestOptions
 ) {
-  const limiter = options?.rateLimiter ?? defaultTelemetryRateLimiter;
-  const decision = limiter.consume(scope, telemetryActorRateLimitKey(actor), now.getTime());
+  const decision = consumeTelemetryRateLimit(scope, actor, now, options);
   if (!decision.allowed) {
     c.header('retry-after', String(decision.retryAfterSeconds));
     return c.json(
@@ -351,18 +362,14 @@ function parseSiemFormatParam(value: string): SiemIngestFormatParam | undefined 
   return undefined;
 }
 
-async function authenticateTelemetryActor(
+export async function authenticateTelemetryActor(
   c: Context,
   access: Access,
   db: Sql,
   capability: string
 ): Promise<Extract<Actor, { kind: 'token' }>> {
   const actor = await access.actor(c, true);
-  const allowedCollector = actor.kind === 'token' && Boolean(actor.collector) && !actor.ci;
-  const allowedServiceRun =
-    actor.kind === 'token' && !actor.ci && !actor.collector && actorAllows(actor, 'run');
-
-  if (!allowedCollector && !allowedServiceRun) {
+  if (!permitsTelemetryIngestActor(actor)) {
     try {
       await writeAudit(db, {
         actor,
@@ -524,6 +531,36 @@ function splitNonEmptyLines(text: string): string[] {
   return lines;
 }
 
+async function recordTelemetryFailureAudit(
+  db: Sql,
+  actor: Extract<Actor, { kind: 'token' }> | undefined,
+  capability: TelemetryIngestCapabilityName,
+  error: unknown,
+  receiptMeta: Readonly<Record<string, unknown>>
+): Promise<void> {
+  if (!actor) return;
+  const errorCode: ErrorCode =
+    error instanceof BodyLimit ? 'invalid_input' : publicError(error).code;
+  const outcome = errorCode === 'forbidden' || errorCode === 'unauthenticated' ? 'denied' : 'error';
+  try {
+    await writeAudit(db, {
+      actor,
+      capability,
+      args: auditArgs(
+        redact({
+          transport: 'http',
+          ...receiptMeta,
+          ...(error instanceof BodyLimit ? { payload_limit_exceeded: true } : {}),
+        })
+      ),
+      outcome,
+      errorCode,
+    });
+  } catch {
+    // Preserve the original HTTP error response if failure auditing fails.
+  }
+}
+
 function handleTelemetryError(c: Context, error: unknown, limitMessage: string) {
   if (error instanceof BodyLimit) {
     return c.json({ message: limitMessage }, 413);
@@ -551,8 +588,10 @@ export async function receiveSiemIngest(
   options?: TelemetryIngestOptions
 ) {
   const startedAt = performance.now();
+  let actor: Extract<Actor, { kind: 'token' }> | undefined;
+  const receiptMeta: Record<string, unknown> = {};
   try {
-    const actor = await authenticateTelemetryActor(c, access, db, 'siem.ingest');
+    actor = await authenticateTelemetryActor(c, access, db, 'siem.ingest');
     const rateLimited = enforceTelemetryRateLimit(c, 'siem_ingest', actor, now(), options);
     if (rateLimited) return rateLimited;
 
@@ -571,6 +610,7 @@ export async function receiveSiemIngest(
       );
     }
     const coding = parsedEncoding.encoding;
+    receiptMeta.content_encoding = coding;
     const zstdFactory = coding === 'zstd' ? resolveZstdFactory(options) : undefined;
     if (coding === 'zstd' && !zstdFactory) {
       return c.json({ message: 'Zstandard compression is not supported by this runtime.' }, 415);
@@ -585,6 +625,7 @@ export async function receiveSiemIngest(
       }
       format = parsedFormat;
     }
+    receiptMeta.format = format;
     const querySourceName = c.req.query('source_name');
     if (querySourceName !== undefined && hasControlOrMalformedChars(querySourceName)) {
       return c.json(
@@ -593,6 +634,7 @@ export async function receiveSiemIngest(
       );
     }
     let sourceName = querySourceName?.trim() || undefined;
+    if (sourceName !== undefined) receiptMeta.source_name = sourceName;
 
     const body = await readBoundedText(
       c,
@@ -601,6 +643,8 @@ export async function receiveSiemIngest(
       'Invalid SIEM telemetry payload.',
       zstdFactory
     );
+    receiptMeta.compressed_bytes = body.compressedBytes;
+    receiptMeta.decompressed_bytes = body.decompressedBytes;
 
     let records: (string | Record<string, unknown>)[];
     if (mime === 'application/json') {
@@ -678,19 +722,23 @@ export async function receiveSiemIngest(
       if (sourceName.length > 120) {
         return c.json({ message: 'source_name must be at most 120 characters.' }, 400);
       }
+      receiptMeta.source_name = sourceName;
     }
+    receiptMeta.format = format;
+    receiptMeta.received = records.length;
 
     const nonEmptyRecordCount = records.reduce(
       (count, item) => count + (typeof item !== 'string' || item.trim().length > 0 ? 1 : 0),
       0
     );
 
+    const authenticatedActor = actor;
     const at = now();
     const signal = c.req.raw.signal;
     const output = await db.begin('read write', async (tx) => {
       if (signal.aborted) throw new PanoptesError('internal', 'Request aborted.');
       await tx`select set_config('statement_timeout', ${String(INVOKE_TIMEOUT_MS)}, true)`;
-      await assertLiveTokenGrant(tx, actor, at);
+      await assertLiveTokenGrant(tx, authenticatedActor, at);
       const res = await ingestSiemRecords(
         tx,
         {
@@ -699,14 +747,14 @@ export async function receiveSiemIngest(
           records,
         },
         at,
-        { pinCollector: actor.collector }
+        { pinCollector: authenticatedActor.collector }
       );
       const deduplicatedInBatch = Math.min(
         res.duplicates,
         Math.max(0, nonEmptyRecordCount - res.accepted - res.rejected)
       );
       await writeAudit(tx, {
-        actor,
+        actor: authenticatedActor,
         capability: 'siem.ingest',
         args: auditArgs(
           redact({
@@ -741,6 +789,7 @@ export async function receiveSiemIngest(
       200
     );
   } catch (error) {
+    await recordTelemetryFailureAudit(db, actor, 'siem.ingest', error, receiptMeta);
     return handleTelemetryError(
       c,
       error,
@@ -761,8 +810,10 @@ export async function receiveEdrIngest(
   options?: TelemetryIngestOptions
 ) {
   const startedAt = performance.now();
+  let actor: Extract<Actor, { kind: 'token' }> | undefined;
+  const receiptMeta: Record<string, unknown> = {};
   try {
-    const actor = await authenticateTelemetryActor(c, access, db, 'edr.ingest');
+    actor = await authenticateTelemetryActor(c, access, db, 'edr.ingest');
     const rateLimited = enforceTelemetryRateLimit(c, 'edr_ingest', actor, now(), options);
     if (rateLimited) return rateLimited;
 
@@ -781,6 +832,7 @@ export async function receiveEdrIngest(
       );
     }
     const coding = parsedEncoding.encoding;
+    receiptMeta.content_encoding = coding;
     const zstdFactory = coding === 'zstd' ? resolveZstdFactory(options) : undefined;
     if (coding === 'zstd' && !zstdFactory) {
       return c.json({ message: 'Zstandard compression is not supported by this runtime.' }, 415);
@@ -794,6 +846,7 @@ export async function receiveEdrIngest(
       );
     }
     let sensorKey = querySensorKey?.trim() || undefined;
+    if (sensorKey !== undefined) receiptMeta.sensor_key = sensorKey;
     const queryProducer = c.req.query('producer');
     let producer: EdrProducer | undefined;
     if (queryProducer !== undefined) {
@@ -801,6 +854,7 @@ export async function receiveEdrIngest(
         return c.json({ message: 'Unsupported EDR producer parameter.' }, 400);
       }
       producer = queryProducer as EdrProducer;
+      receiptMeta.producer = producer;
     }
 
     const body = await readBoundedText(
@@ -810,6 +864,8 @@ export async function receiveEdrIngest(
       'Invalid EDR telemetry payload.',
       zstdFactory
     );
+    receiptMeta.compressed_bytes = body.compressedBytes;
+    receiptMeta.decompressed_bytes = body.decompressedBytes;
 
     let events: unknown[];
     if (mime === 'application/json') {
@@ -877,14 +933,18 @@ export async function receiveEdrIngest(
       if (sensorKey.length > 200) {
         return c.json({ message: 'sensor_key must be at most 200 characters.' }, 400);
       }
+      receiptMeta.sensor_key = sensorKey;
     }
+    if (producer !== undefined) receiptMeta.producer = producer;
+    receiptMeta.received = events.length;
 
+    const authenticatedActor = actor;
     const at = now();
     const signal = c.req.raw.signal;
     const output = await db.begin('read write', async (tx) => {
       if (signal.aborted) throw new PanoptesError('internal', 'Request aborted.');
       await tx`select set_config('statement_timeout', ${String(INVOKE_TIMEOUT_MS)}, true)`;
-      await assertLiveTokenGrant(tx, actor, at);
+      await assertLiveTokenGrant(tx, authenticatedActor, at);
       const res = await ingestEdrEvents(
         tx,
         {
@@ -893,14 +953,14 @@ export async function receiveEdrIngest(
           events,
         },
         at,
-        { pinCollector: actor.collector }
+        { pinCollector: authenticatedActor.collector }
       );
       const deduplicatedInBatch = Math.min(
         res.duplicates,
         Math.max(0, res.received - res.accepted - res.rejected)
       );
       await writeAudit(tx, {
-        actor,
+        actor: authenticatedActor,
         capability: 'edr.ingest',
         args: auditArgs(
           redact({
@@ -936,6 +996,7 @@ export async function receiveEdrIngest(
       200
     );
   } catch (error) {
+    await recordTelemetryFailureAudit(db, actor, 'edr.ingest', error, receiptMeta);
     return handleTelemetryError(
       c,
       error,
@@ -955,8 +1016,10 @@ export async function receiveEdrHeartbeat(
   now: () => Date,
   options?: TelemetryIngestOptions
 ) {
+  let actor: Extract<Actor, { kind: 'token' }> | undefined;
+  const receiptMeta: Record<string, unknown> = {};
   try {
-    const actor = await authenticateTelemetryActor(c, access, db, 'edr.heartbeat');
+    actor = await authenticateTelemetryActor(c, access, db, 'edr.heartbeat');
     const rateLimited = enforceTelemetryRateLimit(c, 'edr_heartbeat', actor, now(), options);
     if (rateLimited) return rateLimited;
 
@@ -972,6 +1035,7 @@ export async function receiveEdrHeartbeat(
     ) {
       return c.json({ message: 'Send uncompressed application/json for EDR heartbeats.' }, 415);
     }
+    receiptMeta.content_encoding = 'identity';
 
     const body = await readBoundedText(
       c,
@@ -979,6 +1043,8 @@ export async function receiveEdrHeartbeat(
       'identity',
       'Invalid EDR heartbeat JSON.'
     );
+    receiptMeta.compressed_bytes = body.compressedBytes;
+    receiptMeta.decompressed_bytes = body.decompressedBytes;
 
     let rawJson: unknown;
     try {
@@ -991,16 +1057,22 @@ export async function receiveEdrHeartbeat(
     if (!parsed.success) {
       return c.json({ message: 'Invalid EDR heartbeat fields.' }, 400);
     }
+    receiptMeta.sensor_key = parsed.data.sensor_key;
+    receiptMeta.producer = parsed.data.producer;
+    receiptMeta.status = parsed.data.status;
 
+    const authenticatedActor = actor;
     const at = now();
     const signal = c.req.raw.signal;
     const output = await db.begin('read write', async (tx) => {
       if (signal.aborted) throw new PanoptesError('internal', 'Request aborted.');
       await tx`select set_config('statement_timeout', ${String(INVOKE_TIMEOUT_MS)}, true)`;
-      await assertLiveTokenGrant(tx, actor, at);
-      const res = await recordEdrHeartbeat(tx, parsed.data, at, { pinCollector: actor.collector });
+      await assertLiveTokenGrant(tx, authenticatedActor, at);
+      const res = await recordEdrHeartbeat(tx, parsed.data, at, {
+        pinCollector: authenticatedActor.collector,
+      });
       await writeAudit(tx, {
-        actor,
+        actor: authenticatedActor,
         capability: 'edr.heartbeat',
         args: auditArgs(
           redact({
@@ -1019,6 +1091,7 @@ export async function receiveEdrHeartbeat(
 
     return c.json(output, 200);
   } catch (error) {
+    await recordTelemetryFailureAudit(db, actor, 'edr.heartbeat', error, receiptMeta);
     return handleTelemetryError(c, error, 'Limit EDR heartbeat payloads to 64 KiB.');
   }
 }

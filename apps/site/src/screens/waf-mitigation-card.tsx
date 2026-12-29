@@ -1104,11 +1104,20 @@ export function WafMitigationSimulationPanel({
   );
 }
 
+/** Returns a shallow copy of record with key omitted (used to clear stale per-mitigation telemetry). */
+export function omitRecordKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next: Record<string, T> = { ...record };
+  delete next[key];
+  return next;
+}
+
 export interface WafMitigationSuggestionPanelProps {
   readonly suggestion: WafSuggestClient;
   readonly selectedProvider: NativeWafProvider;
   readonly previewMode: PreviewRuleMode;
   readonly canWrite: boolean;
+  readonly recordBusy?: boolean | undefined;
   readonly copyNotice: { readonly text: string; readonly failed: boolean } | null;
   readonly simulation?: WafSimulateClient | null | undefined;
   readonly simulationClientFallback?: boolean | undefined;
@@ -1128,6 +1137,7 @@ export function WafMitigationSuggestionPanel({
   selectedProvider,
   previewMode,
   canWrite,
+  recordBusy = false,
   copyNotice,
   simulation = null,
   simulationClientFallback = false,
@@ -1256,7 +1266,7 @@ export function WafMitigationSuggestionPanel({
             </Button>
           ) : null}
           {canWrite ? (
-            <Button variant="primary" onClick={onOpenRecordForm}>
+            <Button variant="primary" disabled={recordBusy} onClick={onOpenRecordForm}>
               <Plus size={15} aria-hidden="true" />
               Record temporary mitigation
             </Button>
@@ -2054,6 +2064,7 @@ export function FindingWafMitigationCard({
   const [telemetryById, setTelemetryById] = useState<Record<string, MitigationTelemetryClient>>({});
   const [telemetryLoadingId, setTelemetryLoadingId] = useState<string | null>(null);
   const [telemetryErrorById, setTelemetryErrorById] = useState<Record<string, string>>({});
+  const telemetryGenRef = useRef<Record<string, number>>({});
 
   const [simulationByProvider, setSimulationByProvider] = useState<
     Partial<Record<NativeWafProvider, { result: WafSimulateClient; clientFallback: boolean }>>
@@ -2120,7 +2131,14 @@ export function FindingWafMitigationCard({
     }
   }
 
+  function invalidateMitigationTelemetry(mitigationId: string): void {
+    telemetryGenRef.current[mitigationId] = (telemetryGenRef.current[mitigationId] ?? 0) + 1;
+    setTelemetryById((prev) => omitRecordKey(prev, mitigationId));
+    setTelemetryErrorById((prev) => omitRecordKey(prev, mitigationId));
+  }
+
   function handleOpenRecordForm(): void {
+    if (createAction.busy || showRecordForm) return;
     const suggestion = suggestLoad.data;
     if (!suggestion) return;
     const rule =
@@ -2216,6 +2234,7 @@ export function FindingWafMitigationCard({
       );
       setActiveMitigationId(null);
       if (result.warning) setModeWarning(result.warning);
+      invalidateMitigationTelemetry(mitigationId);
       listLoad.reload();
       onMutated?.();
       return `Mitigation mode updated to ${mitigationModeLabel(nextMode)}.`;
@@ -2244,6 +2263,7 @@ export function FindingWafMitigationCard({
       setRetireTarget(null);
       setActiveMitigationId(null);
       if (result.warning) setModeWarning(result.warning);
+      invalidateMitigationTelemetry(target.id);
       listLoad.reload();
       onMutated?.();
       return 'Temporary WAF mitigation retired.';
@@ -2252,20 +2272,20 @@ export function FindingWafMitigationCard({
 
   async function handleCheckTelemetry(mitigationId: string, windowHours = 24): Promise<void> {
     if (telemetryLoadingId === mitigationId) return;
+    const reqGen = (telemetryGenRef.current[mitigationId] ?? 0) + 1;
+    telemetryGenRef.current[mitigationId] = reqGen;
     setTelemetryLoadingId(mitigationId);
-    setTelemetryErrorById((prev) => {
-      const next = { ...prev };
-      delete next[mitigationId];
-      return next;
-    });
+    setTelemetryErrorById((prev) => omitRecordKey(prev, mitigationId));
     try {
       const report = await api.call(
         'mitigations.telemetry',
         { id: mitigationId, window_hours: windowHours },
         mitigationTelemetryClientSchema
       );
+      if (telemetryGenRef.current[mitigationId] !== reqGen) return;
       setTelemetryById((prev) => ({ ...prev, [mitigationId]: report }));
     } catch (error) {
+      if (telemetryGenRef.current[mitigationId] !== reqGen) return;
       const code =
         error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
           ? error.code
@@ -2337,6 +2357,7 @@ export function FindingWafMitigationCard({
           selectedProvider={selectedProvider}
           previewMode={previewMode}
           canWrite={canWrite}
+          recordBusy={createAction.busy}
           copyNotice={copyNotice}
           simulation={simulationByProvider[selectedProvider]?.result ?? null}
           simulationClientFallback={simulationByProvider[selectedProvider]?.clientFallback ?? false}

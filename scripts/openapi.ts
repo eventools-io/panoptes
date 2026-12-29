@@ -1,6 +1,12 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { mcpTools, registry, scopesForRole } from '@panoptes/capabilities';
-import { ACCOUNT_ROLES, ERROR_CODES, scopeAllows, serviceScopes } from '@panoptes/core';
+import {
+  ACCOUNT_ROLES,
+  ERROR_CODES,
+  SIEM_PARSER_FORMATS,
+  scopeAllows,
+  serviceScopes,
+} from '@panoptes/core';
 import { format, resolveConfig } from 'prettier';
 import { inputJsonSchema } from '../apps/api/src/request.js';
 import { PANOPTES_VERSION } from '../apps/api/src/version.js';
@@ -233,8 +239,13 @@ function buildComponentSchemas(): Record<string, JsonObject> {
       additionalProperties: false,
       properties: {
         accepted: { minimum: 0, type: 'integer' },
+        compressed_bytes: { minimum: 0, type: 'integer' },
+        content_encoding: { enum: ['identity', 'gzip', 'zstd'], type: 'string' },
+        decompressed_bytes: { minimum: 0, type: 'integer' },
+        deduplicated_in_batch: { minimum: 0, type: 'integer' },
         detections_upserted: { minimum: 0, type: 'integer' },
         duplicates: { minimum: 0, type: 'integer' },
+        elapsed_ms: { minimum: 0, type: 'integer' },
         inserted: { minimum: 0, type: 'integer' },
         received: { minimum: 0, type: 'integer' },
         rejected: { minimum: 0, type: 'integer' },
@@ -248,6 +259,11 @@ function buildComponentSchemas(): Record<string, JsonObject> {
         'rejected',
         'detections_upserted',
         'runtime_finding_links',
+        'elapsed_ms',
+        'content_encoding',
+        'compressed_bytes',
+        'decompressed_bytes',
+        'deduplicated_in_batch',
       ],
       type: 'object',
     },
@@ -431,7 +447,12 @@ function buildComponentSchemas(): Record<string, JsonObject> {
       additionalProperties: false,
       properties: {
         accepted: { minimum: 0, type: 'integer' },
+        compressed_bytes: { minimum: 0, type: 'integer' },
+        content_encoding: { enum: ['identity', 'gzip', 'zstd'], type: 'string' },
+        decompressed_bytes: { minimum: 0, type: 'integer' },
+        deduplicated_in_batch: { minimum: 0, type: 'integer' },
         duplicates: { minimum: 0, type: 'integer' },
+        elapsed_ms: { minimum: 0, type: 'integer' },
         inserted: { minimum: 0, type: 'integer' },
         ioc_hits: { minimum: 0, type: 'integer' },
         received: { minimum: 0, type: 'integer' },
@@ -446,6 +467,11 @@ function buildComponentSchemas(): Record<string, JsonObject> {
         'rejected',
         'ioc_hits',
         'rule_hits',
+        'elapsed_ms',
+        'content_encoding',
+        'compressed_bytes',
+        'decompressed_bytes',
+        'deduplicated_in_batch',
       ],
       type: 'object',
     },
@@ -1450,15 +1476,16 @@ function buildCorePaths(mcpToolCount: number): Record<string, Record<string, Jso
     '/v1/siem/ingest': {
       post: {
         description:
-          'Ingests up to 10,000 OCSF, CEF, Syslog, Cloud Audit, WAF/HTTP, or Kubernetes Audit telemetry records (uncompressed or gzip, max 10 MiB before and after decompression) into daily-partitioned PostgreSQL 17 SIEM storage, updates hourly rollups atomically, matches active IOCs, and evaluates declarative zero-regex correlation rules. Requires a collector or run-scoped non-CI Bearer token.',
+          'Ingests up to 10,000 OCSF, CEF, Syslog, Cloud Audit, WAF/HTTP, Kubernetes Audit, DNS Query, or SCM Audit telemetry records (uncompressed, gzip, or zstd, max 10 MiB before and after decompression; runtimes without Zstandard support return HTTP 415) into daily-partitioned PostgreSQL 17 SIEM storage, updates hourly rollups atomically, matches active IOCs, and evaluates declarative zero-regex correlation rules. Requires a collector or run-scoped non-CI Bearer token.',
         operationId: 'siemIngest',
         parameters: [
           {
-            description: 'Payload transfer compression (identity or gzip).',
+            description:
+              'Payload transfer compression (identity, gzip, or zstd; stacked encodings are rejected and runtimes without Zstandard support return HTTP 415).',
             in: 'header',
             name: 'Content-Encoding',
             required: false,
-            schema: { default: 'identity', enum: ['identity', 'gzip'], type: 'string' },
+            schema: { default: 'identity', enum: ['identity', 'gzip', 'zstd'], type: 'string' },
           },
           {
             description: 'Optional SIEM parser format override (defaults to auto-detection).',
@@ -1467,7 +1494,7 @@ function buildCorePaths(mcpToolCount: number): Record<string, Record<string, Jso
             required: false,
             schema: {
               default: 'auto',
-              enum: ['auto', 'ocsf', 'cef', 'syslog', 'cloud_audit', 'waf_http', 'k8s_audit'],
+              enum: ['auto', ...SIEM_PARSER_FORMATS],
               type: 'string',
             },
           },
@@ -1488,15 +1515,7 @@ function buildCorePaths(mcpToolCount: number): Record<string, Record<string, Jso
                     additionalProperties: true,
                     properties: {
                       format: {
-                        enum: [
-                          'auto',
-                          'ocsf',
-                          'cef',
-                          'syslog',
-                          'cloud_audit',
-                          'waf_http',
-                          'k8s_audit',
-                        ],
+                        enum: ['auto', ...SIEM_PARSER_FORMATS],
                         type: 'string',
                       },
                       records: {
@@ -1580,7 +1599,8 @@ function buildCorePaths(mcpToolCount: number): Record<string, Record<string, Jso
           },
           '415': {
             content: jsonContent(ref('#/components/schemas/TelemetryErrorResponse')),
-            description: 'Unsupported Content-Type or Content-Encoding.',
+            description:
+              'Unsupported Content-Type, unsupported or stacked Content-Encoding, or Zstandard compression requested on a runtime without Zstandard support.',
           },
           '429': {
             content: jsonContent(ref('#/components/schemas/TelemetryErrorResponse')),
@@ -1599,15 +1619,16 @@ function buildCorePaths(mcpToolCount: number): Record<string, Record<string, Jso
     '/v1/edr/ingest': {
       post: {
         description:
-          'Ingests up to 5,000 kernel and container runtime telemetry events from Panoptes eBPF CO-RE, Cilium Tetragon, Falco, Linux auditd, or osquery sensors (uncompressed or gzip, max 5 MiB before and after decompression), stores deduplicated rows in daily-partitioned PostgreSQL 17 tables, evaluates 16 deterministic kernel rules with process lineage reconstruction, and correlates hits with open findings. Requires a collector or run-scoped non-CI Bearer token.',
+          'Ingests up to 5,000 kernel and container runtime telemetry events from Panoptes eBPF CO-RE, Cilium Tetragon, Falco, Linux auditd, or osquery sensors (uncompressed, gzip, or zstd, max 5 MiB before and after decompression; runtimes without Zstandard support return HTTP 415), stores deduplicated rows in daily-partitioned PostgreSQL 17 tables, evaluates 16 deterministic kernel rules with process lineage reconstruction, and correlates hits with open findings. Requires a collector or run-scoped non-CI Bearer token.',
         operationId: 'edrIngest',
         parameters: [
           {
-            description: 'Payload transfer compression (identity or gzip).',
+            description:
+              'Payload transfer compression (identity, gzip, or zstd; stacked encodings are rejected and runtimes without Zstandard support return HTTP 415).',
             in: 'header',
             name: 'Content-Encoding',
             required: false,
-            schema: { default: 'identity', enum: ['identity', 'gzip'], type: 'string' },
+            schema: { default: 'identity', enum: ['identity', 'gzip', 'zstd'], type: 'string' },
           },
           {
             description: 'Optional sensor identifier override (at most 200 characters).',
@@ -1705,7 +1726,8 @@ function buildCorePaths(mcpToolCount: number): Record<string, Record<string, Jso
           },
           '415': {
             content: jsonContent(ref('#/components/schemas/TelemetryErrorResponse')),
-            description: 'Unsupported Content-Type or Content-Encoding.',
+            description:
+              'Unsupported Content-Type, unsupported or stacked Content-Encoding, or Zstandard compression requested on a runtime without Zstandard support.',
           },
           '429': {
             content: jsonContent(ref('#/components/schemas/TelemetryErrorResponse')),

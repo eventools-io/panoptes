@@ -497,6 +497,301 @@ describe('mitigations.create, mitigations.list, and mitigations.update_mode', ()
         waf_retired_at: daysFromNow(4),
       });
     }));
+
+  it('persists shared follow-up selection cleanly across multiple mitigations even when additional newer follow-ups exist', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin, member, viewer, call, sqliId } = await setupFixture(db);
+
+      // Mitigation 1 creates follow-up RF1 (RF1.mitigation_id = M1.id).
+      const m1 = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: sqliId,
+            provider: 'cloudflare',
+            rule_name: 'cf_shared_fu_m1',
+            rule_expression: '(http.request.uri.path eq "/api/v1/user_orders")',
+            rule_mode: 'audit_only',
+            target_scope: 'GET /api/v1/user_orders',
+            ttl_days: 14,
+          },
+          member,
+          NOW
+        )
+      );
+
+      // Create a newer standalone follow-up RF2 on the same finding (RF2.updated_at > RF1.updated_at).
+      const rf2 = z.object({ followup: z.object({ id: z.guid() }) }).parse(
+        await call(
+          'followups.create',
+          {
+            finding_id: sqliId,
+            title: 'Secondary refactor follow-up on orders service',
+            root_cause_summary: 'Additional legacy query path.',
+            fix_plan: 'Migrate remaining raw queries to parameterized builder.',
+            verification_criteria: 'Integration tests pass.',
+            remediation_kind: 'code_fix',
+          },
+          admin,
+          hoursFromNow(1)
+        )
+      );
+
+      // Mitigation 2 explicitly pairs with RF1 even though RF1 is already linked to M1 and RF2 is newer.
+      const m2 = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: sqliId,
+            provider: 'aws_waf',
+            rule_name: 'aws_shared_fu_m2',
+            rule_expression: '{"Name":"aws_shared_fu_m2"}',
+            rule_mode: 'audit_only',
+            target_scope: 'GET /api/v1/user_orders',
+            coverage_gaps: ['Edge rule does not inspect internal east-west calls.'],
+            ttl_days: 14,
+            existing_followup_id: m1.followup_id,
+          },
+          admin,
+          hoursFromNow(2)
+        )
+      );
+
+      expect(m2.followup_created).toBe(false);
+      expect(m2.followup_id).toBe(m1.followup_id);
+      expect(m2.mitigation.paired_followup_id).toBe(m1.followup_id);
+      expect(m2.mitigation.coverage_gaps).toEqual([
+        { text: 'Edge rule does not inspect internal east-west calls.', untrusted: true },
+      ]);
+
+      // RF1.mitigation_id was NOT silently reassigned away from M1.
+      const [rf1Row] = await db<{ mitigation_id: string | null }[]>`
+        select mitigation_id from remediation_followups where id = ${m1.followup_id}::uuid`;
+      expect(rf1Row?.mitigation_id).toBe(m1.mitigation.id);
+
+      // mitigations.list reports RF1 for BOTH M1 and M2 (never dropping back to newer RF2).
+      const listedBefore = mitigationsList.output.parse(
+        await call('mitigations.list', { finding_id: sqliId }, viewer, hoursFromNow(3))
+      );
+      expect(listedBefore.items).toHaveLength(2);
+      for (const item of listedBefore.items) {
+        expect(item.paired_followup_id).toBe(m1.followup_id);
+        expect(item.paired_followup_id).not.toBe(rf2.followup.id);
+      }
+
+      // Mark RF1 verified_fixed while RF2 stays open: BOTH M1 and M2 must see RF1 verified_fixed
+      // and require WAF cleanup (including mitigations.telemetry on M2).
+      await call(
+        'followups.update',
+        {
+          id: m1.followup_id,
+          status: 'verified_fixed',
+          verification_evidence: { pr_url: 'https://github.com/northwind/ledger-api/pull/99' },
+        },
+        member,
+        hoursFromNow(4)
+      );
+
+      const listedAfter = mitigationsList.output.parse(
+        await call('mitigations.list', { finding_id: sqliId }, viewer, hoursFromNow(5))
+      );
+      expect(listedAfter.cleanup_needed_count).toBe(2);
+      for (const item of listedAfter.items) {
+        expect(item.paired_followup_id).toBe(m1.followup_id);
+        expect(item.paired_followup_status).toBe('verified_fixed');
+        expect(item.waf_cleanup_needed).toBe(true);
+      }
+
+      const m2Telemetry = mitigationsTelemetry.output.parse(
+        await call(
+          'mitigations.telemetry',
+          { id: m2.mitigation.id, window_hours: 24 },
+          viewer,
+          hoursFromNow(5)
+        )
+      );
+      expect(m2Telemetry.promotion_readiness).toBe('ready_for_retirement_after_fix');
+    }));
+
+  it('locks the parent finding FOR UPDATE before counting remaining active mitigations so concurrent mode updates cannot race', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin, call, sqliId, criticalSqliId } = await setupFixture(db);
+
+      // Part A: deterministic verification that mitigations.update_mode waits on findings FOR UPDATE
+      // before counting remaining active mitigations.
+      const m1 = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: sqliId,
+            provider: 'cloudflare',
+            rule_name: 'cf_lock_m1',
+            rule_expression: '(http.request.uri.path eq "/api/v1/user_orders")',
+            rule_mode: 'enforcing',
+            target_scope: 'GET /api/v1/user_orders',
+            ttl_days: 14,
+          },
+          admin,
+          NOW
+        )
+      );
+      const m2 = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: sqliId,
+            provider: 'aws_waf',
+            rule_name: 'aws_lock_m2',
+            rule_expression: '{"Name":"aws_lock_m2"}',
+            rule_mode: 'audit_only',
+            target_scope: 'GET /api/v1/user_orders',
+            ttl_days: 14,
+            existing_followup_id: m1.followup_id,
+          },
+          admin,
+          NOW
+        )
+      );
+      await call(
+        'findings.triage',
+        { id: sqliId, status: 'fixed', reason: 'Fix merged' },
+        admin,
+        hoursFromNow(1)
+      );
+
+      let releaseFindingLock!: () => void;
+      const findingLockHeld = new Promise<void>((resolve) => {
+        releaseFindingLock = resolve;
+      });
+      let notifyLocked!: () => void;
+      const lockedReady = new Promise<void>((resolve) => {
+        notifyLocked = resolve;
+      });
+
+      const holderTx = db.begin(async (tx) => {
+        await tx`select id from findings where id = ${sqliId}::uuid for update`;
+        notifyLocked();
+        await findingLockHeld;
+        // Retire m2 inside the lock-holding transaction right before committing.
+        await tx`
+          update finding_mitigations
+          set rule_mode = 'retired',
+              retired_at = ${hoursFromNow(2)}::timestamptz,
+              retirement_reason = 'Retired m2 before releasing finding lock',
+              updated_at = ${hoursFromNow(2)}::timestamptz
+          where id = ${m2.mitigation.id}::uuid`;
+      });
+
+      await lockedReady;
+
+      // Start retiring m1 while the parent finding is locked: it must block until holderTx commits!
+      let m1Resolved = false;
+      const retireM1Promise = call(
+        'mitigations.update_mode',
+        {
+          id: m1.mitigation.id,
+          rule_mode: 'retired',
+          retirement_reason: 'Retired m1 after lock release',
+        },
+        admin,
+        hoursFromNow(2)
+      ).then((res) => {
+        m1Resolved = true;
+        return res;
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(m1Resolved).toBe(false);
+
+      releaseFindingLock();
+      await Promise.all([holderTx, retireM1Promise]);
+      expect(m1Resolved).toBe(true);
+
+      const [rfAfterLock] = await db<
+        { waf_cleanup_required: boolean; waf_retired_at: Date | null }[]
+      >`
+        select waf_cleanup_required, waf_retired_at
+        from remediation_followups where id = ${m1.followup_id}::uuid`;
+      expect(rfAfterLock).toEqual({
+        waf_cleanup_required: false,
+        waf_retired_at: hoursFromNow(2),
+      });
+
+      // Part B: true concurrent dual-retire via Promise.all serializes cleanly with zero deadlocks
+      // and clears waf_cleanup_required once both active mitigations retire.
+      const m3 = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: criticalSqliId,
+            provider: 'cloudflare',
+            rule_name: 'cf_race_m3',
+            rule_expression: '(http.request.uri.path eq "/api/v1/checkout")',
+            rule_mode: 'enforcing',
+            target_scope: 'POST /api/v1/checkout',
+            ttl_days: 14,
+          },
+          admin,
+          NOW
+        )
+      );
+      const m4 = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: criticalSqliId,
+            provider: 'nginx',
+            rule_name: 'nginx_race_m4',
+            rule_expression: 'if ($args ~* "union") { return 403; }',
+            rule_mode: 'audit_only',
+            target_scope: 'POST /api/v1/checkout',
+            ttl_days: 14,
+            existing_followup_id: m3.followup_id,
+          },
+          admin,
+          NOW
+        )
+      );
+      await call(
+        'findings.triage',
+        { id: criticalSqliId, status: 'fixed', reason: 'Checkout fix shipped' },
+        admin,
+        hoursFromNow(1)
+      );
+
+      await Promise.all([
+        call(
+          'mitigations.update_mode',
+          {
+            id: m3.mitigation.id,
+            rule_mode: 'retired',
+            retirement_reason: 'Concurrent retire m3',
+          },
+          admin,
+          hoursFromNow(3)
+        ),
+        call(
+          'mitigations.update_mode',
+          {
+            id: m4.mitigation.id,
+            rule_mode: 'retired',
+            retirement_reason: 'Concurrent retire m4',
+          },
+          admin,
+          hoursFromNow(3)
+        ),
+      ]);
+
+      const [rfAfterConcurrent] = await db<
+        { waf_cleanup_required: boolean; waf_retired_at: Date | null }[]
+      >`
+        select waf_cleanup_required, waf_retired_at
+        from remediation_followups where id = ${m3.followup_id}::uuid`;
+      expect(rfAfterConcurrent).toEqual({
+        waf_cleanup_required: false,
+        waf_retired_at: hoursFromNow(3),
+      });
+    }));
 });
 
 describe('mitigations.telemetry', () => {
@@ -631,6 +926,88 @@ describe('mitigations.telemetry', () => {
         )
       );
       expect(retire.promotion_readiness).toBe('ready_for_retirement_after_fix');
+    }));
+
+  it('applies target_scope hostname filtering in SQL before LIMIT 5000 so other hosts cannot displace matching rows', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin, viewer, call, sqliId } = await setupFixture(db);
+      const created = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: sqliId,
+            provider: 'cloudflare',
+            rule_name: 'cf_host_scoped_orders',
+            rule_expression:
+              '(http.host eq "a.example.com" and http.request.uri.path eq "/api/orders")',
+            rule_mode: 'audit_only',
+            target_scope: 'host=a.example.com path=/api/orders',
+            deployed_reference: 'cf-host-a-only',
+            ttl_days: 14,
+          },
+          admin,
+          NOW
+        )
+      );
+
+      const at30h = hoursFromNow(30);
+
+      // Seed 5,005 newer waf_http events for a different host (b.example.com) on the same path.
+      await db`
+        insert into siem_events (
+          observed_at, source_type, source_name, category, action, outcome, severity,
+          host, http_method, http_path, http_status, waf_action, src_ip, tags, raw_digest
+        )
+        select
+          ${at30h}::timestamptz - (gs * interval '1 second'),
+          'waf_http', 'cloudflare-edge', 'http', 'request', 'success', 'info',
+          'b.example.com', 'GET', '/api/orders?other=1', 200, 'allow', '198.51.100.99'::inet,
+          array['benign']::text[], lpad(to_hex(gs), 64, '0')
+        from generate_series(1, 5005) as gs`;
+
+      // Seed 25 benign + 5 attack events for target host (mixed case A.Example.Com) at older timestamps
+      // that would be completely displaced by LIMIT 5000 if hostname filtering ran only in JS.
+      const hostABase = new Date(at30h.getTime() - 4 * MS_PER_HOUR);
+      for (let i = 0; i < 25; i += 1) {
+        await db`
+          insert into siem_events (
+            observed_at, source_type, source_name, category, action, outcome, severity,
+            host, http_method, http_path, http_status, waf_action, src_ip, tags, raw_digest
+          )
+          values (
+            ${new Date(hostABase.getTime() - i * 30_000)}::timestamptz,
+            'waf_http', 'cloudflare-edge', 'http', 'request', 'success', 'info',
+            'A.Example.Com', 'GET', '/api/orders?id=42', 200, 'allow', '198.51.100.10'::inet,
+            array['benign']::text[], ${String(i + 1).padStart(64, 'd')}
+          )`;
+      }
+      for (let i = 0; i < 5; i += 1) {
+        await db`
+          insert into siem_events (
+            observed_at, source_type, source_name, category, action, outcome, severity,
+            host, http_method, http_path, http_status, waf_action, waf_rule_id, src_ip, tags, raw_digest
+          )
+          values (
+            ${new Date(hostABase.getTime() - (30 + i) * 30_000)}::timestamptz,
+            'waf_http', 'cloudflare-edge', 'http', 'waf_match', 'logged', 'high',
+            'a.example.com', 'GET', '/api/orders?id=1%20UNION%20SELECT%201', 200, 'log',
+            'cf-host-a-only', '203.0.113.88'::inet, array['sqli']::text[],
+            ${String(i + 1).padStart(64, 'e')}
+          )`;
+      }
+
+      const telemetry = mitigationsTelemetry.output.parse(
+        await call(
+          'mitigations.telemetry',
+          { id: created.mitigation.id, window_hours: 48 },
+          viewer,
+          at30h
+        )
+      );
+      expect(telemetry.total_scope_requests).toBe(30);
+      expect(telemetry.rule_matched_hits).toBe(5);
+      expect(telemetry.attack_hits).toBe(5);
+      expect(telemetry.promotion_readiness).toBe('ready_for_enforcing');
     }));
 });
 
@@ -772,6 +1149,67 @@ describe('findings.waf_simulate and mitigations.consolidate_preview', () => {
       expect(criticalOnly.total_findings_analyzed).toBe(2);
       expect(criticalOnly.waf_applicable_count).toBe(1);
       expect(criticalOnly.non_applicable_count).toBe(1);
+    }));
+
+  it('preserves exact consolidated_group_key on remediation_sprint_plan items (and null for non-applicable findings)', () =>
+    withRuntimeTestDb(async (db) => {
+      const { viewer, call } = await setupFixture(db);
+
+      // File a second SQLi finding on the exact same route prefix but a distinct hostname so two
+      // consolidated groups share attack_class + route_prefix and must be matched by group_key.
+      await call(
+        'findings.file',
+        {
+          source: 'scanner',
+          asset_key: 'repo:northwind/ledger-api',
+          rule_id: 'opengrep:sql-injection',
+          anchor: 'orders-partner-host',
+          severity: 'high',
+          title: 'Unsanitized SQL query in partner order lookup endpoint',
+          location: {
+            path: 'apps/api/src/routes/partner-orders.ts',
+            route: '/api/v1/user_orders',
+            method: 'GET',
+            parameter: 'order_id',
+          },
+          evidence: {
+            hostname: 'partner.northwind.example.com',
+            http_method: 'GET',
+            route_path: '/api/v1/user_orders',
+            parameter: 'order_id',
+          },
+        },
+        SYSTEM
+      );
+
+      const preview = mitigationsConsolidatePreview.output.parse(
+        await call('mitigations.consolidate_preview', { provider: 'cloudflare', limit: 50 }, viewer)
+      );
+      const groupKeys = new Set(preview.consolidated_groups.map((g) => g.group_key));
+
+      const applicableSprintItems = preview.remediation_sprint_plan.filter(
+        (item) => item.consolidated_group_key !== null
+      );
+      const nonApplicableSprintItems = preview.remediation_sprint_plan.filter(
+        (item) => item.consolidated_group_key === null
+      );
+
+      expect(applicableSprintItems).toHaveLength(preview.consolidated_groups.length);
+      expect(nonApplicableSprintItems).toHaveLength(1);
+      for (const item of applicableSprintItems) {
+        expect(groupKeys.has(item.consolidated_group_key!)).toBe(true);
+      }
+
+      // Two groups sharing sql_injection + /api/v1/user_orders on different hosts receive distinct keys.
+      const orderKeys = applicableSprintItems
+        .filter(
+          (item) =>
+            item.attack_class === 'sql_injection' &&
+            item.route_prefix.text === '/api/v1/user_orders'
+        )
+        .map((item) => item.consolidated_group_key);
+      expect(orderKeys).toHaveLength(2);
+      expect(new Set(orderKeys).size).toBe(2);
     }));
 });
 

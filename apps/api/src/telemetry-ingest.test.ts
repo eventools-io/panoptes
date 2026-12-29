@@ -1,18 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { Hono } from 'hono';
 import { mintToken, type Actor } from '@panoptes/capabilities';
 import { SIEM_PARSER_FORMATS } from '@panoptes/core';
 import { withRuntimeTestDb, type Sql } from '@panoptes/db';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Access } from './auth.js';
+import { Access } from './auth.js';
 import { createApp, type RequestLogLine } from './app.js';
+import { cookieName } from './session.js';
 import { startServer } from './server.js';
 import {
   DEFAULT_TELEMETRY_RATE_LIMITS,
   TELEMETRY_RATE_LIMIT_MAX_KEYS,
   TelemetryRateLimiter,
   configureTelemetryRateLimiter,
+  receiveEdrHeartbeat,
   receiveEdrIngest,
   receiveSiemIngest,
   resetTelemetryRateLimiter,
@@ -68,9 +70,10 @@ async function seedTokens(db: Sql, now: Date) {
     values (${adminId}, 'read-tok', ${readTok.hash}, ${readTok.prefix}, array['read']::text[], ${expiresAt})`;
 
   const collectorTok = mintToken();
-  await db`
+  const [collectorRow] = await db<{ id: string }[]>`
     insert into api_tokens (owner_account_id, name, token_hash, prefix, scopes, expires_at, collector)
-    values (${adminId}, 'collector-tok', ${collectorTok.hash}, ${collectorTok.prefix}, array['run']::text[], ${expiresAt}, 'northwind-edge')`;
+    values (${adminId}, 'collector-tok', ${collectorTok.hash}, ${collectorTok.prefix}, array['run']::text[], ${expiresAt}, 'northwind-edge')
+    returning id::text as id`;
 
   const ciTok = mintToken();
   await db`
@@ -85,7 +88,15 @@ async function seedTokens(db: Sql, now: Date) {
       ${db.json({ purpose: 'report', repository: 'demo/api-service', workspace: 'default', branch: 'main' })}
     )`;
 
+  const sessionToken = randomBytes(32).toString('base64url');
+  const sessionHash = createHash('sha256').update(sessionToken).digest('hex');
+  await db`
+    insert into sessions (account_id, token_hash, created_at, expires_at, last_seen_at)
+    values (${adminId}, ${sessionHash}, ${now}, ${expiresAt}, ${now})`;
+
   return {
+    adminId,
+    adminCookie: `${cookieName}=${sessionToken}`,
     run: `Bearer ${runTok.token}`,
     runRaw: runTok.token,
     runPrefix: runTok.prefix,
@@ -93,6 +104,7 @@ async function seedTokens(db: Sql, now: Date) {
     runId: runRow!.id,
     read: `Bearer ${readTok.token}`,
     collector: `Bearer ${collectorTok.token}`,
+    collectorId: collectorRow!.id,
     ci: `Bearer ${ciTok.token}`,
   };
 }
@@ -1049,6 +1061,622 @@ describe('HTTP telemetry ingest endpoints', () => {
           })
         );
         expect(res.status).toBe(403);
+      }
+    }));
+
+  it('writes separate failure audit rows outside rolled-back transactions for all three telemetry ingest endpoints without leaking raw payloads', () =>
+    withRuntimeTestDb(async (db) => {
+      const baseNow = new Date('2026-12-20T12:00:00.000Z');
+      const tokens = await seedTokens(db, baseNow);
+      const rawSiemSentinel = 'RAW_SIEM_PAYLOAD_DO_NOT_AUDIT_918273';
+      const rawEdrSentinel = 'RAW_EDR_CMDLINE_DO_NOT_AUDIT_465738';
+      const rawHbSentinel = 'RAW_HB_LABEL_DO_NOT_AUDIT_102938';
+
+      // A. Roll back real PG17 transactions after ingest helpers run (simulating DB commit/helper failure)
+      //    and verify data + inside-tx ok audit rolled back while outside-tx failure audit persisted.
+      const rollbackDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === 'begin') {
+            return (mode: string, fn: (tx: unknown) => Promise<unknown>) =>
+              target.begin(mode, async (tx) => {
+                await fn(tx);
+                throw new Error('simulated post-ingest transaction failure');
+              });
+          }
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      });
+
+      const access = new Access({
+        db,
+        now: () => baseNow,
+        publicOrigin: 'http://127.0.0.1:8787',
+      });
+      const rollbackApp = new Hono();
+      rollbackApp.post('/v1/siem/ingest', (c) =>
+        receiveSiemIngest(c, access, rollbackDb, () => baseNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+      rollbackApp.post('/v1/edr/ingest', (c) =>
+        receiveEdrIngest(c, access, rollbackDb, () => baseNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+      rollbackApp.post('/v1/edr/heartbeat', (c) =>
+        receiveEdrHeartbeat(c, access, rollbackDb, () => baseNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+
+      const siemFailRes = await rollbackApp.fetch(
+        new Request('http://127.0.0.1:8787/v1/siem/ingest?format=cef&source_name=rollback-waf', {
+          method: 'POST',
+          headers: {
+            authorization: tokens.run,
+            'content-type': 'application/x-ndjson',
+          },
+          body: `CEF:0|Northwind|EdgeWAF|1.0|999|${rawSiemSentinel}|8|src=203.0.113.88 act=blocked`,
+        })
+      );
+      expect(siemFailRes.status).toBe(503);
+
+      const edrFailRes = await rollbackApp.fetch(
+        new Request(
+          'http://127.0.0.1:8787/v1/edr/ingest?sensor_key=rb-node-01&producer=panoptes_ebpf',
+          {
+            method: 'POST',
+            headers: {
+              authorization: tokens.run,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              events: [
+                {
+                  producer: 'panoptes_ebpf',
+                  event_kind: 'process_exec',
+                  host: 'rb-host.example.com',
+                  observed_at: baseNow.toISOString(),
+                  pid: 700,
+                  ppid: 1,
+                  uid: 0,
+                  gid: 0,
+                  comm: 'sh',
+                  cmdline: rawEdrSentinel,
+                },
+              ],
+            }),
+          }
+        )
+      );
+      expect(edrFailRes.status).toBe(503);
+
+      const hbFailRes = await rollbackApp.fetch(
+        new Request('http://127.0.0.1:8787/v1/edr/heartbeat', {
+          method: 'POST',
+          headers: {
+            authorization: tokens.run,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            sensor_key: 'rb-hb-node-01',
+            producer: 'panoptes_ebpf',
+            hostname: 'rb-hb.example.com',
+            sensor_version: '1.4.0',
+            labels: { secret_note: rawHbSentinel },
+          }),
+        })
+      );
+      expect(hbFailRes.status).toBe(503);
+
+      // Rolled-back transactions MUST NOT have committed telemetry rows or 'ok' audit rows.
+      expect(await db`select id from public.siem_events`).toHaveLength(0);
+      expect(await db`select id from public.edr_events`).toHaveLength(0);
+      expect(await db`select id from public.edr_sensors`).toHaveLength(0);
+
+      const failAudits = await db<
+        {
+          capability: string;
+          actor_kind: string;
+          actor_id: string | null;
+          outcome: string;
+          error_code: string | null;
+          args: Record<string, unknown>;
+        }[]
+      >`
+        select capability, actor_kind, actor_id::text as actor_id, outcome, error_code, args
+        from audit_log
+        where capability in ('siem.ingest', 'edr.ingest', 'edr.heartbeat')
+        order by id`;
+
+      expect(failAudits).toHaveLength(3);
+      expect(failAudits.map((row) => [row.capability, row.outcome, row.error_code])).toEqual([
+        ['siem.ingest', 'error', 'internal'],
+        ['edr.ingest', 'error', 'internal'],
+        ['edr.heartbeat', 'error', 'internal'],
+      ]);
+      for (const row of failAudits) {
+        expect(row.actor_kind).toBe('token');
+        expect(row.actor_id).toBe(tokens.runId);
+        expect((row.args.input as Record<string, unknown>).transport).toBe('http');
+      }
+      expect(failAudits[0]?.args.input).toMatchObject({
+        transport: 'http',
+        format: 'cef',
+        source_name: 'rollback-waf',
+        content_encoding: 'identity',
+        received: 1,
+      });
+      expect(failAudits[1]?.args.input).toMatchObject({
+        transport: 'http',
+        sensor_key: 'rb-node-01',
+        producer: 'panoptes_ebpf',
+        content_encoding: 'identity',
+        received: 1,
+      });
+      expect(failAudits[2]?.args.input).toMatchObject({
+        transport: 'http',
+        sensor_key: 'rb-hb-node-01',
+        producer: 'panoptes_ebpf',
+        status: 'online',
+      });
+
+      const serializedArgs = JSON.stringify(failAudits);
+      expect(serializedArgs).not.toContain(rawSiemSentinel);
+      expect(serializedArgs).not.toContain(rawEdrSentinel);
+      expect(serializedArgs).not.toContain(rawHbSentinel);
+
+      // B. Mid-flight assertLiveTokenGrant failure (collector token expires between auth and tx)
+      //    returns 403 and writes a separate 'denied'/'forbidden' audit row outside the transaction
+      //    for all three handlers.
+      const expiredNow = new Date(baseNow.getTime() + 7_200_000);
+      const grantAccess = new Access({
+        db,
+        now: () => baseNow,
+        publicOrigin: 'http://127.0.0.1:8787',
+      });
+      const grantApp = new Hono();
+      grantApp.post('/v1/siem/ingest', (c) =>
+        receiveSiemIngest(c, grantAccess, db, () => expiredNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+      grantApp.post('/v1/edr/ingest', (c) =>
+        receiveEdrIngest(c, grantAccess, db, () => expiredNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+      grantApp.post('/v1/edr/heartbeat', (c) =>
+        receiveEdrHeartbeat(c, grantAccess, db, () => expiredNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+
+      expect(
+        (
+          await grantApp.fetch(
+            new Request('http://127.0.0.1:8787/v1/siem/ingest?source_name=revoked-waf', {
+              method: 'POST',
+              headers: {
+                authorization: tokens.collector,
+                'content-type': 'application/x-ndjson',
+              },
+              body: `CEF:0|Northwind|EdgeWAF|1.0|998|${rawSiemSentinel}|8|src=203.0.113.89 act=blocked`,
+            })
+          )
+        ).status
+      ).toBe(403);
+
+      expect(
+        (
+          await grantApp.fetch(
+            new Request('http://127.0.0.1:8787/v1/edr/ingest?sensor_key=revoked-node', {
+              method: 'POST',
+              headers: {
+                authorization: tokens.collector,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                events: [
+                  {
+                    producer: 'panoptes_ebpf',
+                    event_kind: 'process_exec',
+                    host: 'revoked.example.com',
+                    observed_at: baseNow.toISOString(),
+                    pid: 701,
+                    ppid: 1,
+                    uid: 0,
+                    gid: 0,
+                    comm: 'sh',
+                    cmdline: rawEdrSentinel,
+                  },
+                ],
+              }),
+            })
+          )
+        ).status
+      ).toBe(403);
+
+      expect(
+        (
+          await grantApp.fetch(
+            new Request('http://127.0.0.1:8787/v1/edr/heartbeat', {
+              method: 'POST',
+              headers: {
+                authorization: tokens.collector,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                sensor_key: 'revoked-hb-node',
+                producer: 'panoptes_ebpf',
+                hostname: 'revoked.example.com',
+                sensor_version: '1.4.0',
+                labels: { secret_note: rawHbSentinel },
+              }),
+            })
+          )
+        ).status
+      ).toBe(403);
+
+      const deniedAudits = await db<
+        {
+          capability: string;
+          actor_id: string | null;
+          outcome: string;
+          error_code: string | null;
+          args: Record<string, unknown>;
+        }[]
+      >`
+        select capability, actor_id::text as actor_id, outcome, error_code, args
+        from audit_log
+        where actor_id = ${tokens.collectorId}::uuid
+        order by id`;
+      expect(deniedAudits.map((row) => [row.capability, row.outcome, row.error_code])).toEqual([
+        ['siem.ingest', 'denied', 'forbidden'],
+        ['edr.ingest', 'denied', 'forbidden'],
+        ['edr.heartbeat', 'denied', 'forbidden'],
+      ]);
+      const deniedSerialized = JSON.stringify(deniedAudits);
+      expect(deniedSerialized).not.toContain(rawSiemSentinel);
+      expect(deniedSerialized).not.toContain(rawEdrSentinel);
+      expect(deniedSerialized).not.toContain(rawHbSentinel);
+
+      // C. If the failure audit write itself fails, the original HTTP error status is never masked.
+      const brokenAuditDb = Object.assign(
+        () => Promise.reject(new Error('audit_log unavailable')),
+        {
+          begin: () => Promise.reject(new Error('primary tx failed')),
+          json: (val: unknown) => val,
+        }
+      ) as unknown as Sql;
+      const fakeAccess = {
+        actor: () =>
+          Promise.resolve({
+            kind: 'token',
+            id: tokens.runId,
+            ownerAccountId: tokens.adminId,
+            prefix: tokens.runPrefix,
+            scopes: ['run'],
+          } satisfies Actor),
+      } as unknown as Access;
+      const maskedApp = new Hono();
+      maskedApp.post('/v1/siem/ingest', (c) =>
+        receiveSiemIngest(c, fakeAccess, brokenAuditDb, () => baseNow, {
+          rateLimiter: new TelemetryRateLimiter(),
+        })
+      );
+      const maskedRes = await maskedApp.fetch(
+        new Request('http://127.0.0.1:8787/v1/siem/ingest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-ndjson' },
+          body: 'CEF:0|Northwind|EdgeWAF|1.0|100|SQLi|8|src=203.0.113.56 act=blocked',
+        })
+      );
+      expect(maskedRes.status).toBe(503);
+    }));
+
+  it('enforces telemetry intake restrictions on generic /api/v1/capabilities/{siem.ingest,edr.ingest,edr.heartbeat} with zero bypass', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T12:00:00.000Z');
+      const tokens = await seedTokens(db, now);
+      const service = await startServer({
+        db,
+        log: () => {},
+        hostname: '127.0.0.1',
+        port: 0,
+        now: () => now,
+      });
+      const origin = `http://127.0.0.1:${service.port}`;
+
+      const siemPayload = {
+        format: 'cef',
+        source_name: 'cap-waf',
+        records: ['CEF:0|Northwind|EdgeWAF|1.0|301|SQLi Blocked|8|src=203.0.113.71 act=blocked'],
+      };
+      const edrPayload = {
+        sensor_key: 'cap-node-01',
+        producer: 'panoptes_ebpf',
+        events: [
+          {
+            producer: 'panoptes_ebpf',
+            event_kind: 'process_exec',
+            host: 'cap-host.example.com',
+            observed_at: now.toISOString(),
+            pid: 901,
+            ppid: 1,
+            uid: 1000,
+            gid: 1000,
+            comm: 'node',
+          },
+        ],
+      };
+      const hbPayload = {
+        sensor_key: 'cap-node-01',
+        producer: 'panoptes_ebpf',
+        hostname: 'cap-host.example.com',
+        sensor_version: '1.4.0',
+      };
+
+      const capCases: Array<[string, Record<string, unknown>]> = [
+        ['siem.ingest', siemPayload],
+        ['edr.ingest', edrPayload],
+        ['edr.heartbeat', hbPayload],
+      ];
+
+      try {
+        // 1. Browser session discovery hides telemetry ingest capabilities; collector still gets [].
+        const browserCapsRes = await fetch(`${origin}/api/v1/capabilities`, {
+          headers: { cookie: tokens.adminCookie },
+        });
+        expect(browserCapsRes.status).toBe(200);
+        const browserCaps = (await browserCapsRes.json()) as {
+          capabilities: Array<{ name: string }>;
+        };
+        const browserCapNames = browserCaps.capabilities.map((cap) => cap.name);
+        expect(browserCapNames).not.toContain('siem.ingest');
+        expect(browserCapNames).not.toContain('edr.ingest');
+        expect(browserCapNames).not.toContain('edr.heartbeat');
+
+        const collectorCapsRes = await fetch(`${origin}/api/v1/capabilities`, {
+          headers: { authorization: tokens.collector },
+        });
+        expect(collectorCapsRes.status).toBe(200);
+        expect(await collectorCapsRes.json()).toEqual({ capabilities: [] });
+
+        // 2. Standalone /api/v1/capabilities/{siem.ingest,edr.ingest,edr.heartbeat} rejects:
+        //    - unauthenticated (401)
+        //    - browser admin session cookie (401, service Bearer required)
+        //    - read-scoped service token (403)
+        //    - CI token with run scope (403)
+        for (const [capName, payload] of capCases) {
+          expect(
+            (
+              await fetch(`${origin}/api/v1/capabilities/${capName}`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(payload),
+              })
+            ).status,
+            `${capName} unauth`
+          ).toBe(401);
+
+          expect(
+            (
+              await fetch(`${origin}/api/v1/capabilities/${capName}`, {
+                method: 'POST',
+                headers: {
+                  cookie: tokens.adminCookie,
+                  origin,
+                  'content-type': 'application/json',
+                },
+                body: JSON.stringify(payload),
+              })
+            ).status,
+            `${capName} browser cookie`
+          ).toBe(401);
+
+          expect(
+            (
+              await fetch(`${origin}/api/v1/capabilities/${capName}`, {
+                method: 'POST',
+                headers: {
+                  authorization: tokens.read,
+                  'content-type': 'application/json',
+                },
+                body: JSON.stringify(payload),
+              })
+            ).status,
+            `${capName} read token`
+          ).toBe(403);
+
+          expect(
+            (
+              await fetch(`${origin}/api/v1/capabilities/${capName}`, {
+                method: 'POST',
+                headers: {
+                  authorization: tokens.ci,
+                  'content-type': 'application/json',
+                },
+                body: JSON.stringify(payload),
+              })
+            ).status,
+            `${capName} ci token`
+          ).toBe(403);
+        }
+
+        // 3. Collector token succeeds with namespace pinning; run-scoped non-CI token succeeds too.
+        const colHbRes = await fetch(`${origin}/api/v1/capabilities/edr.heartbeat`, {
+          method: 'POST',
+          headers: { authorization: tokens.collector, 'content-type': 'application/json' },
+          body: JSON.stringify(hbPayload),
+        });
+        expect(colHbRes.status).toBe(200);
+        const colHbJson = (await colHbRes.json()) as { result: { sensor_key: string } };
+        expect(colHbJson.result.sensor_key).toBe('northwind-edge:cap-node-01');
+
+        const colSiemRes = await fetch(`${origin}/api/v1/capabilities/siem.ingest`, {
+          method: 'POST',
+          headers: { authorization: tokens.collector, 'content-type': 'application/json' },
+          body: JSON.stringify(siemPayload),
+        });
+        expect(colSiemRes.status).toBe(200);
+        const colSiemJson = (await colSiemRes.json()) as { result: { inserted: number } };
+        expect(colSiemJson.result.inserted).toBe(1);
+        const [pinnedRow] = await db<{ source_name: string }[]>`
+          select source_name from public.siem_events order by id desc limit 1`;
+        expect(pinnedRow?.source_name.startsWith('northwind-edge:')).toBe(true);
+
+        const runEdrRes = await fetch(`${origin}/api/v1/capabilities/edr.ingest`, {
+          method: 'POST',
+          headers: { authorization: tokens.run, 'content-type': 'application/json' },
+          body: JSON.stringify(edrPayload),
+        });
+        expect(runEdrRes.status).toBe(200);
+        const runEdrJson = (await runEdrRes.json()) as { result: { inserted: number } };
+        expect(runEdrJson.result.inserted).toBe(1);
+
+        // 4. Rate limiter is shared across /v1/* and /api/v1/capabilities/* (no rate-limit bypass).
+        configureTelemetryRateLimiter({
+          siemIngest: { capacity: 1, refillPerMinute: 1 },
+          edrIngest: { capacity: 1, refillPerMinute: 1 },
+          edrHeartbeat: { capacity: 1, refillPerMinute: 1 },
+        });
+        expect(
+          (
+            await fetch(`${origin}/api/v1/capabilities/edr.heartbeat`, {
+              method: 'POST',
+              headers: { authorization: tokens.run, 'content-type': 'application/json' },
+              body: JSON.stringify(hbPayload),
+            })
+          ).status
+        ).toBe(200);
+        const cap429 = await fetch(`${origin}/api/v1/capabilities/edr.heartbeat`, {
+          method: 'POST',
+          headers: { authorization: tokens.run, 'content-type': 'application/json' },
+          body: JSON.stringify(hbPayload),
+        });
+        expect(cap429.status).toBe(429);
+        expect(cap429.headers.get('retry-after')).toMatch(/^[1-9][0-9]*$/);
+        resetTelemetryRateLimiter();
+
+        // 5. Separated listener guards block /api/v1/capabilities/{siem.ingest,edr.ingest,edr.heartbeat}
+        //    (including percent-encoded dot variants) on public gateway and OIDC browser listeners,
+        //    while allowing them on the private clientsOnly listener with valid Bearer auth.
+        const baseMcp = {
+          publicUrl: new URL('https://desk.example.com'),
+          allowedOrigins: [] as readonly string[],
+          port: () => 8787,
+        };
+
+        const gatewayApp = createApp({
+          db,
+          now: () => now,
+          log: () => {},
+          mcp: baseMcp,
+          cloudflare: {
+            verify: () =>
+              Promise.resolve({
+                email: 'admin@example.com',
+                subject: 'sub-1',
+                issuedAt: new Date(now.getTime() - 10_000),
+                expiresAt: new Date(now.getTime() + 60_000),
+              }),
+          },
+        });
+
+        const oidcApp = createApp({
+          db,
+          now: () => now,
+          log: () => {},
+          mcp: baseMcp,
+          clientPort: 8788,
+          oidc: {
+            label: 'Example IdP',
+            issuer: 'https://idp.example.com',
+            startAuthorization: () =>
+              Promise.resolve({
+                authorizeUrl: 'https://idp.example.com/auth',
+                cookieValue: 'sealed-state',
+              }),
+            completeCallback: () => Promise.resolve({ refused: 'missing_state' }),
+          },
+        });
+
+        const blockedPaths = [
+          '/api/v1/capabilities/siem.ingest',
+          '/api/v1/capabilities/edr.ingest',
+          '/api/v1/capabilities/edr.heartbeat',
+          '/api/v1/capabilities/siem%2Eingest',
+          '/api/v1/capabilities/edr%2Eingest',
+          '/api/v1/capabilities/edr%2Eheartbeat',
+        ];
+
+        for (const path of blockedPaths) {
+          const gwRes = await gatewayApp.fetch(
+            new Request(`https://desk.example.com${path}`, {
+              method: 'POST',
+              headers: {
+                host: 'desk.example.com',
+                cookie: tokens.adminCookie,
+                origin: 'https://desk.example.com',
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify(hbPayload),
+            })
+          );
+          expect(gwRes.status, `gateway ${path}`).toBe(403);
+
+          const oidcRes = await oidcApp.fetch(
+            new Request(`https://desk.example.com${path}`, {
+              method: 'POST',
+              headers: {
+                host: 'desk.example.com',
+                cookie: tokens.adminCookie,
+                origin: 'https://desk.example.com',
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify(hbPayload),
+            })
+          );
+          expect(oidcRes.status, `oidc ${path}`).toBe(403);
+        }
+
+        // Private clientsOnly listener accepts collector/run Bearer tokens and rejects CI/read tokens.
+        const clientApp = createApp({
+          db,
+          now: () => now,
+          log: () => {},
+          mcp: { ...baseMcp, publicUrl: new URL('http://127.0.0.1:8787') },
+          clientsOnly: { browserOrigin: 'https://desk.example.com' },
+        });
+        const privOk = await clientApp.fetch(
+          new Request('http://127.0.0.1:8787/api/v1/capabilities/edr.heartbeat', {
+            method: 'POST',
+            headers: {
+              host: '127.0.0.1:8787',
+              authorization: tokens.collector,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(hbPayload),
+          })
+        );
+        expect(privOk.status).toBe(200);
+
+        const privCiDenied = await clientApp.fetch(
+          new Request('http://127.0.0.1:8787/api/v1/capabilities/siem.ingest', {
+            method: 'POST',
+            headers: {
+              host: '127.0.0.1:8787',
+              authorization: tokens.ci,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(siemPayload),
+          })
+        );
+        expect(privCiDenied.status).toBe(403);
+      } finally {
+        resetTelemetryRateLimiter();
+        await service.stop(500);
       }
     }));
 });

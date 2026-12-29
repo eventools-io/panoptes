@@ -17,6 +17,7 @@ import {
   correlateCrossLayerAttackStory,
   deriveNetworkPrefix,
   evaluateSiemRules,
+  ipMatchesCidr,
   matchSiemIocs,
   normalizeIpAddress,
   parseCidr,
@@ -57,6 +58,12 @@ import { type Capability, defineCapability, storedTextSchema } from './define.js
 export const SIEM_INGEST_BATCH_MAX = 10_000;
 const SIEM_INSERT_CHUNK_SIZE = 400;
 const DEFAULT_SEARCH_WINDOW_MS = 24 * 3_600_000;
+const ROLLING_RULE_HITS_WINDOW_MS = 24 * 3_600_000;
+const RULE_HIT_BUCKET_MS = 60_000;
+const SIEM_CORRELATION_HISTORY_LIMIT = 5_000;
+const TIMESTAMP_FALLBACK_SENTINEL_ISO = '1970-01-01T00:00:00.001Z';
+const TIMESTAMP_FREE_DEDUPE_LOOKBACK_MS = 24 * 3_600_000;
+const TIMESTAMP_FREE_DEDUPE_LOOKAHEAD_MS = 5 * 60_000;
 const RULE_KEY_PATTERN = /^[a-z][a-z0-9_:-]{1,99}$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const JA3_HEX_PATTERN = /^[0-9a-f]{32}$/;
@@ -331,8 +338,291 @@ interface StoredRuleRow {
   mitre_techniques: string[];
   last_run_at: Date | null;
   hits_24h: number;
+  hit_buckets: Record<string, unknown>;
   created_at: Date;
   updated_at: Date;
+}
+
+function minuteBucketIso(ms: number): string {
+  return new Date(Math.floor(ms / RULE_HIT_BUCKET_MS) * RULE_HIT_BUCKET_MS).toISOString();
+}
+
+function computeRollingHits24h(
+  hitBuckets: Record<string, unknown> | null | undefined,
+  storedHits24h: number,
+  lastRunAt: Date | null,
+  now: Date
+): number {
+  const cutoffMs = now.getTime() - ROLLING_RULE_HITS_WINDOW_MS;
+  if (hitBuckets && Object.keys(hitBuckets).length > 0) {
+    let sum = 0;
+    for (const [bucketKey, rawCount] of Object.entries(hitBuckets)) {
+      const bucketMs = Date.parse(bucketKey);
+      if (Number.isNaN(bucketMs) || bucketMs < cutoffMs) continue;
+      if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0) {
+        sum += Math.trunc(rawCount);
+      }
+    }
+    return sum;
+  }
+  if (lastRunAt === null || lastRunAt.getTime() < cutoffMs) {
+    return 0;
+  }
+  return Math.max(0, storedHits24h);
+}
+
+function mergeRollingHitBuckets(
+  existingBuckets: Record<string, unknown> | null | undefined,
+  legacyHits24h: number,
+  legacyLastRunAt: Date | null,
+  additions: ReadonlyMap<string, number>,
+  now: Date
+): { readonly buckets: Record<string, number>; readonly hits24h: number } {
+  const cutoffMs = now.getTime() - ROLLING_RULE_HITS_WINDOW_MS;
+  const merged = new Map<string, number>();
+
+  const hasExistingBuckets = existingBuckets && Object.keys(existingBuckets).length > 0;
+  if (hasExistingBuckets) {
+    for (const [bucketKey, rawCount] of Object.entries(existingBuckets)) {
+      const bucketMs = Date.parse(bucketKey);
+      if (Number.isNaN(bucketMs) || bucketMs < cutoffMs) continue;
+      if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount > 0) {
+        const count = Math.trunc(rawCount);
+        merged.set(bucketKey, (merged.get(bucketKey) ?? 0) + count);
+      }
+    }
+  } else if (
+    legacyHits24h > 0 &&
+    legacyLastRunAt !== null &&
+    legacyLastRunAt.getTime() >= cutoffMs
+  ) {
+    const legacyBucket = minuteBucketIso(legacyLastRunAt.getTime());
+    merged.set(legacyBucket, (merged.get(legacyBucket) ?? 0) + Math.trunc(legacyHits24h));
+  }
+
+  for (const [bucketKey, count] of additions) {
+    const bucketMs = Date.parse(bucketKey);
+    if (Number.isNaN(bucketMs) || bucketMs < cutoffMs || count <= 0) continue;
+    merged.set(bucketKey, (merged.get(bucketKey) ?? 0) + Math.trunc(count));
+  }
+
+  const buckets: Record<string, number> = {};
+  let hits24h = 0;
+  const sortedKeys = [...merged.keys()].sort();
+  for (const key of sortedKeys) {
+    const val = merged.get(key) ?? 0;
+    if (val > 0) {
+      buckets[key] = val;
+      hits24h += val;
+    }
+  }
+  return { buckets, hits24h };
+}
+
+function getCorrelationEventFieldValue(event: NormalizedSiemEvent, field: string): unknown {
+  if (field.startsWith('attrs.')) {
+    const key = field.slice('attrs.'.length);
+    if (FORBIDDEN_JSON_KEYS.has(key)) return undefined;
+    return Object.hasOwn(event.attrs, key) ? event.attrs[key] : undefined;
+  }
+  switch (field) {
+    case 'source_type':
+      return event.source_type;
+    case 'source_name':
+      return event.source_name;
+    case 'category':
+      return event.category;
+    case 'action':
+      return event.action;
+    case 'outcome':
+      return event.outcome;
+    case 'severity':
+      return event.severity;
+    case 'host':
+      return event.host;
+    case 'actor':
+      return event.actor;
+    case 'target':
+      return event.target;
+    case 'src_ip':
+      return event.src_ip;
+    case 'dest_ip':
+      return event.dest_ip;
+    case 'src_country':
+      return event.src_country;
+    case 'http_method':
+      return event.http_method;
+    case 'http_path':
+      return event.http_path;
+    case 'http_status':
+      return event.http_status;
+    case 'waf_action':
+      return event.waf_action;
+    case 'waf_rule_id':
+      return event.waf_rule_id;
+    case 'user_agent':
+      return event.user_agent;
+    case 'message':
+      return event.message;
+    case 'tags':
+      return event.tags;
+    case 'indicators':
+      return event.indicators;
+    case 'mitre_techniques':
+      return event.mitre_techniques;
+    default:
+      return undefined;
+  }
+}
+
+function computeRuleGroupKey(event: NormalizedSiemEvent, fields: readonly string[]): string | null {
+  const parts: string[] = [];
+  for (const field of fields) {
+    const val = getCorrelationEventFieldValue(event, field);
+    if (val === undefined || val === null || val === '') return null;
+    if (typeof val === 'string') {
+      parts.push(`${field}=${val.toLowerCase()}`);
+    } else if (typeof val === 'number' || typeof val === 'boolean') {
+      parts.push(`${field}=${String(val).toLowerCase()}`);
+    } else if (Array.isArray(val)) {
+      const joined = val
+        .map((item) =>
+          typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean'
+            ? String(item)
+            : ''
+        )
+        .filter((s) => s.length > 0)
+        .join(',');
+      if (joined.length === 0) return null;
+      parts.push(`${field}=${joined.toLowerCase()}`);
+    } else {
+      return null;
+    }
+  }
+  return parts.join('|');
+}
+
+const FAST_GROUP_COLUMNS = new Set(['host', 'actor', 'src_ip', 'dest_ip', 'target', 'source_name']);
+
+async function loadHistoricalCorrelationEvents(
+  db: TransactionSql,
+  newlyInsertedEvents: readonly NormalizedSiemEvent[],
+  statefulRules: readonly CompiledSiemRule[],
+  excludedIds: readonly string[]
+): Promise<NormalizedSiemEvent[]> {
+  if (newlyInsertedEvents.length === 0 || statefulRules.length === 0) return [];
+
+  let maxWindowSeconds = 0;
+  let allRulesHaveFastColumn = true;
+  const usedFastColumns = new Set<string>();
+
+  for (const compiled of statefulRules) {
+    const def = compiled.rule.definition;
+    if (def.mode === 'single') continue;
+    if (def.window_seconds > maxWindowSeconds) maxWindowSeconds = def.window_seconds;
+    let hasFast = false;
+    for (const field of def.group_by) {
+      if (FAST_GROUP_COLUMNS.has(field)) {
+        hasFast = true;
+        usedFastColumns.add(field);
+      }
+    }
+    if (!hasFast) allRulesHaveFastColumn = false;
+  }
+  if (maxWindowSeconds <= 0) return [];
+
+  let minMs = Number.POSITIVE_INFINITY;
+  let maxMs = Number.NEGATIVE_INFINITY;
+  const hosts = new Set<string>();
+  const actors = new Set<string>();
+  const srcIps = new Set<string>();
+  const destIps = new Set<string>();
+  const targets = new Set<string>();
+  const sourceNames = new Set<string>();
+
+  for (const ev of newlyInsertedEvents) {
+    const ms = Date.parse(ev.observed_at);
+    if (!Number.isNaN(ms)) {
+      if (ms < minMs) minMs = ms;
+      if (ms > maxMs) maxMs = ms;
+    }
+    if (usedFastColumns.has('host') && ev.host) hosts.add(ev.host.toLowerCase());
+    if (usedFastColumns.has('actor') && ev.actor) actors.add(ev.actor.toLowerCase());
+    if (usedFastColumns.has('src_ip') && ev.src_ip) {
+      const norm = normalizeIpAddress(ev.src_ip);
+      if (norm) srcIps.add(norm);
+    }
+    if (usedFastColumns.has('dest_ip') && ev.dest_ip) {
+      const norm = normalizeIpAddress(ev.dest_ip);
+      if (norm) destIps.add(norm);
+    }
+    if (usedFastColumns.has('target') && ev.target) targets.add(ev.target.toLowerCase());
+    if (usedFastColumns.has('source_name') && ev.source_name) {
+      sourceNames.add(ev.source_name.toLowerCase());
+    }
+  }
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return [];
+
+  let keyFilterSql: SqlFragment = db``;
+  if (allRulesHaveFastColumn) {
+    const clauses: SqlFragment[] = [];
+    if (hosts.size > 0) clauses.push(db`lower(host) = any(${[...hosts]}::text[])`);
+    if (actors.size > 0) clauses.push(db`lower(actor) = any(${[...actors]}::text[])`);
+    if (srcIps.size > 0) clauses.push(db`src_ip = any(${[...srcIps]}::inet[])`);
+    if (destIps.size > 0) clauses.push(db`dest_ip = any(${[...destIps]}::inet[])`);
+    if (targets.size > 0) clauses.push(db`lower(target) = any(${[...targets]}::text[])`);
+    if (sourceNames.size > 0) {
+      clauses.push(db`lower(source_name) = any(${[...sourceNames]}::text[])`);
+    }
+    if (clauses.length === 0) return [];
+    const combined = clauses.reduce((acc, frag) => db`${acc} or ${frag}`);
+    keyFilterSql = db`and (${combined})`;
+  }
+
+  const windowMs = Math.min(maxWindowSeconds, 86_400) * 1000;
+  const since = new Date(minMs - windowMs);
+  const until = new Date(maxMs + windowMs);
+
+  const rows = await db<RawSiemStoryRow[]>`
+    select observed_at, source_type, source_name, category, action, outcome, severity,
+           host, actor, target, host(src_ip) as src_ip, host(dest_ip) as dest_ip,
+           src_country, http_method, http_path, http_status, waf_action, waf_rule_id,
+           user_agent, message, tags, indicators, mitre_techniques, attrs, raw_digest
+    from public.siem_events
+    where observed_at >= ${since}
+      and observed_at <= ${until}
+      ${excludedIds.length > 0 ? db`and not (id = any(${[...excludedIds]}::bigint[]))` : db``}
+      ${keyFilterSql}
+    order by observed_at desc, id desc
+    limit ${SIEM_CORRELATION_HISTORY_LIMIT}`;
+
+  return rows.map((row) => ({
+    observed_at: row.observed_at.toISOString(),
+    source_type: row.source_type,
+    source_name: row.source_name,
+    category: row.category,
+    action: row.action,
+    outcome: row.outcome,
+    severity: row.severity,
+    ...(row.host !== null ? { host: row.host } : {}),
+    ...(row.actor !== null ? { actor: row.actor } : {}),
+    ...(row.target !== null ? { target: row.target } : {}),
+    ...(row.src_ip !== null ? { src_ip: row.src_ip } : {}),
+    ...(row.dest_ip !== null ? { dest_ip: row.dest_ip } : {}),
+    ...(row.src_country !== null ? { src_country: row.src_country } : {}),
+    ...(row.http_method !== null ? { http_method: row.http_method } : {}),
+    ...(row.http_path !== null ? { http_path: row.http_path } : {}),
+    ...(row.http_status !== null ? { http_status: row.http_status } : {}),
+    ...(row.waf_action !== null ? { waf_action: row.waf_action } : {}),
+    ...(row.waf_rule_id !== null ? { waf_rule_id: row.waf_rule_id } : {}),
+    ...(row.user_agent !== null ? { user_agent: row.user_agent } : {}),
+    ...(row.message !== null ? { message: row.message } : {}),
+    tags: row.tags,
+    indicators: row.indicators,
+    mitre_techniques: row.mitre_techniques,
+    attrs: row.attrs,
+    raw_digest: row.raw_digest,
+  }));
 }
 
 async function loadActiveCompiledRules(db: TransactionSql): Promise<{
@@ -341,7 +631,7 @@ async function loadActiveCompiledRules(db: TransactionSql): Promise<{
 }> {
   const storedRows = await db<StoredRuleRow[]>`
     select id, rule_key, title, description, severity, enabled, builtin, definition,
-           mitre_techniques, last_run_at, hits_24h, created_at, updated_at
+           mitre_techniques, last_run_at, hits_24h, hit_buckets, created_at, updated_at
     from public.siem_correlation_rules`;
 
   const merged = new Map<string, SiemCorrelationRule>();
@@ -399,7 +689,7 @@ export async function ingestSiemRecords(
   const parsed = parseSiemBatch(lines, {
     ...(formatHint !== undefined ? { formatHint } : {}),
     ...(defaultSourceName !== undefined ? { defaultSourceName } : {}),
-    defaultTimestamp: now.toISOString(),
+    defaultTimestamp: TIMESTAMP_FALLBACK_SENTINEL_ISO,
     defaultYear: now.getUTCFullYear(),
     maxLines: SIEM_INGEST_BATCH_MAX,
   });
@@ -420,18 +710,65 @@ export async function ingestSiemRecords(
     };
   }
 
-  const normalizedEvents: NormalizedSiemEvent[] = options?.pinCollector
-    ? parsed.events.map((ev) => ({
-        ...ev,
-        source_name: pinSourceName(options.pinCollector!, ev.source_name),
-      }))
-    : parsed.events;
+  const nowIso = now.toISOString();
+  const timestampFreeFlags: boolean[] = [];
+  const normalizedEvents: NormalizedSiemEvent[] = parsed.events.map((ev) => {
+    const isTimestampFree = ev.observed_at === TIMESTAMP_FALLBACK_SENTINEL_ISO;
+    timestampFreeFlags.push(isTimestampFree);
+    const sourceName = options?.pinCollector
+      ? pinSourceName(options.pinCollector, ev.source_name)
+      : ev.source_name;
+    return {
+      ...ev,
+      ...(isTimestampFree ? { observed_at: nowIso } : {}),
+      source_name: sourceName,
+    };
+  });
 
   await ensureDailyPartitionForDate(db, now);
 
+  // Deduplicate timestamp-free retries against recently committed rows so retrying a committed
+  // batch without explicit timestamps never inserts duplicate rows with shifted fallback timestamps.
+  let eventsToInsert = normalizedEvents;
+  const tsFreeDigests = new Set<string>();
+  const tsFreeSources = new Set<string>();
+  for (let i = 0; i < normalizedEvents.length; i += 1) {
+    if (!timestampFreeFlags[i]) continue;
+    const ev = normalizedEvents[i]!;
+    tsFreeDigests.add(ev.raw_digest);
+    tsFreeSources.add(stripControlChars(ev.source_name, 120) || 'siem');
+  }
+  if (tsFreeDigests.size > 0) {
+    const sortedSources = [...tsFreeSources].sort();
+    for (const srcName of sortedSources) {
+      await db`
+        select pg_catalog.pg_advisory_xact_lock(
+          pg_catalog.hashtextextended(${`siem.tsfree:${srcName}`}, 0)
+        )`;
+    }
+    const existingRows = await db<{ source_name: string; raw_digest: string }[]>`
+      select distinct source_name, raw_digest
+      from public.siem_events
+      where observed_at >= ${new Date(now.getTime() - TIMESTAMP_FREE_DEDUPE_LOOKBACK_MS)}
+        and observed_at <= ${new Date(now.getTime() + TIMESTAMP_FREE_DEDUPE_LOOKAHEAD_MS)}
+        and raw_digest = any(${[...tsFreeDigests]}::text[])
+        and source_name = any(${sortedSources}::text[])`;
+    if (existingRows.length > 0) {
+      const existingKeys = new Set(
+        existingRows.map((r) => `${r.source_name}\u0000${r.raw_digest}`)
+      );
+      eventsToInsert = normalizedEvents.filter((ev, idx) => {
+        if (!timestampFreeFlags[idx]) return true;
+        const srcName = stripControlChars(ev.source_name, 120) || 'siem';
+        return !existingKeys.has(`${srcName}\u0000${ev.raw_digest}`);
+      });
+    }
+  }
+
   const insertedKeys = new Set<string>();
-  for (let offset = 0; offset < normalizedEvents.length; offset += SIEM_INSERT_CHUNK_SIZE) {
-    const chunk = normalizedEvents.slice(offset, offset + SIEM_INSERT_CHUNK_SIZE);
+  const insertedIds: string[] = [];
+  for (let offset = 0; offset < eventsToInsert.length; offset += SIEM_INSERT_CHUNK_SIZE) {
+    const chunk = eventsToInsert.slice(offset, offset + SIEM_INSERT_CHUNK_SIZE);
     const rows = chunk.map((ev) => ({
       observed_at: new Date(ev.observed_at),
       source_type: ev.source_type,
@@ -460,22 +797,24 @@ export async function ingestSiemRecords(
       raw_digest: ev.raw_digest,
     }));
 
-    const insertedRows = await db<{ observed_at: Date; raw_digest: string }[]>`
+    const insertedRows = await db<{ id: string; observed_at: Date; raw_digest: string }[]>`
       insert into public.siem_events ${db(rows, SIEM_EVENT_INSERT_COLUMNS)}
       on conflict (observed_at, raw_digest) do nothing
-      returning observed_at, raw_digest`;
+      returning id::text as id, observed_at, raw_digest`;
     for (const row of insertedRows) {
+      insertedIds.push(row.id);
       insertedKeys.add(`${row.observed_at.toISOString()}:${row.raw_digest}`);
     }
   }
 
-  const newlyInsertedEvents = normalizedEvents.filter((ev) =>
+  const newlyInsertedEvents = eventsToInsert.filter((ev) =>
     insertedKeys.has(`${new Date(ev.observed_at).toISOString()}:${ev.raw_digest}`)
   );
   const inserted = newlyInsertedEvents.length;
   const duplicates = parsed.stats.duplicate_count + (accepted - inserted);
 
-  // Atomically update hourly rollups only for newly inserted events so retries are idempotent.
+  // Atomically update hourly rollups only for newly inserted events and recompute true
+  // distinct cardinalities from siem_events inside the same transaction.
   if (newlyInsertedEvents.length > 0) {
     interface RollupBucket {
       bucketStart: Date;
@@ -530,7 +869,15 @@ export async function ingestSiemRecords(
       if (ev.src_ip) bucket.srcIps.add(ev.src_ip);
     }
 
-    const rollupRows = [...buckets.values()].map((b) => ({
+    const sortedBuckets = [...buckets.values()].sort((a, b) => {
+      const timeDiff = a.bucketStart.getTime() - b.bucketStart.getTime();
+      if (timeDiff !== 0) return timeDiff;
+      const typeDiff = a.sourceType.localeCompare(b.sourceType);
+      if (typeDiff !== 0) return typeDiff;
+      return a.sourceName.localeCompare(b.sourceName);
+    });
+
+    const rollupRows = sortedBuckets.map((b) => ({
       bucket_start: b.bucketStart,
       source_type: b.sourceType,
       source_name: b.sourceName,
@@ -551,10 +898,52 @@ export async function ingestSiemRecords(
         error_count = public.siem_rollups_hourly.error_count + excluded.error_count,
         blocked_count = public.siem_rollups_hourly.blocked_count + excluded.blocked_count,
         high_crit_count = public.siem_rollups_hourly.high_crit_count + excluded.high_crit_count,
-        distinct_hosts = greatest(public.siem_rollups_hourly.distinct_hosts, excluded.distinct_hosts),
-        distinct_actors = greatest(public.siem_rollups_hourly.distinct_actors, excluded.distinct_actors),
-        distinct_src_ips = greatest(public.siem_rollups_hourly.distinct_src_ips, excluded.distinct_src_ips),
         updated_at = excluded.updated_at`;
+
+    const minBucketStart = new Date(Math.min(...sortedBuckets.map((b) => b.bucketStart.getTime())));
+    const maxBucketEnd = new Date(
+      Math.max(...sortedBuckets.map((b) => b.bucketStart.getTime())) + 3_600_000
+    );
+    const bucketStarts = sortedBuckets.map((b) => b.bucketStart);
+    const sourceTypes = sortedBuckets.map((b) => b.sourceType);
+    const sourceNames = sortedBuckets.map((b) => b.sourceName);
+
+    await db`
+      with touched as (
+        select *
+        from unnest(
+          ${bucketStarts}::timestamptz[],
+          ${sourceTypes}::text[],
+          ${sourceNames}::text[]
+        ) as t(bucket_start, source_type, source_name)
+      ),
+      recomputed as (
+        select
+          t.bucket_start,
+          t.source_type,
+          t.source_name,
+          count(distinct lower(e.host)) filter (where e.host is not null)::int as distinct_hosts,
+          count(distinct lower(e.actor)) filter (where e.actor is not null)::int as distinct_actors,
+          count(distinct e.src_ip) filter (where e.src_ip is not null)::int as distinct_src_ips
+        from touched t
+        left join public.siem_events e
+          on e.observed_at >= ${minBucketStart}
+         and e.observed_at < ${maxBucketEnd}
+         and e.observed_at >= t.bucket_start
+         and e.observed_at < t.bucket_start + interval '1 hour'
+         and e.source_type = t.source_type
+         and e.source_name = t.source_name
+        group by t.bucket_start, t.source_type, t.source_name
+      )
+      update public.siem_rollups_hourly r
+      set distinct_hosts = rec.distinct_hosts,
+          distinct_actors = rec.distinct_actors,
+          distinct_src_ips = rec.distinct_src_ips,
+          updated_at = ${now}
+      from recomputed rec
+      where r.bucket_start = rec.bucket_start
+        and r.source_type = rec.source_type
+        and r.source_name = rec.source_name`;
   }
 
   let iocHits = 0;
@@ -598,42 +987,109 @@ export async function ingestSiemRecords(
 
     const { compiled, dbRuleKeys } = await loadActiveCompiledRules(db);
     if (compiled.length > 0) {
-      const ruleMatches = evaluateSiemRules(evalEvents, compiled);
+      const singleRules = compiled.filter((c) => c.rule.definition.mode === 'single');
+      const statefulRules = compiled.filter((c) => c.rule.definition.mode !== 'single');
+      const singleMatches =
+        singleRules.length > 0 ? evaluateSiemRules(evalEvents, singleRules) : [];
+
+      let statefulMatches = [] as ReturnType<typeof evaluateSiemRules>;
+      if (statefulRules.length > 0) {
+        const historicalEvents = await loadHistoricalCorrelationEvents(
+          db,
+          evalEvents,
+          statefulRules,
+          insertedIds
+        );
+        const combinedEvents =
+          historicalEvents.length > 0 ? [...historicalEvents, ...evalEvents] : evalEvents;
+        const combinedMatches = evaluateSiemRules(combinedEvents, statefulRules);
+        if (combinedMatches.length > 0) {
+          const historicalMatches =
+            historicalEvents.length > 0 ? evaluateSiemRules(historicalEvents, statefulRules) : [];
+          const historicalFingerprints = new Set(historicalMatches.map((m) => m.fingerprint));
+          const newDigests = new Set(evalEvents.map((ev) => ev.raw_digest));
+          const ruleByKey = new Map(statefulRules.map((c) => [c.rule.rule_key, c.rule]));
+
+          statefulMatches = combinedMatches.filter((match) => {
+            if (historicalFingerprints.has(match.fingerprint)) return false;
+            if (match.matched_digests.some((digest) => newDigests.has(digest))) return true;
+            // Fallback when matched_digests is truncated at 25: confirm a newly inserted event
+            // belongs to the matched group inside [first_seen_at, last_seen_at].
+            const rule = ruleByKey.get(match.rule_key);
+            if (!rule) return false;
+            const ruleDef = rule.definition;
+            if (ruleDef.mode === 'single') return false;
+            const firstMs = Date.parse(match.first_seen_at);
+            const lastMs = Date.parse(match.last_seen_at);
+            return evalEvents.some((ev) => {
+              const ms = Date.parse(ev.observed_at);
+              if (Number.isNaN(ms) || ms < firstMs || ms > lastMs) return false;
+              return computeRuleGroupKey(ev, ruleDef.group_by) === match.group_key;
+            });
+          });
+        }
+      }
+
+      const ruleMatches = [...singleMatches, ...statefulMatches];
       ruleHits = ruleMatches.length;
 
       if (ruleMatches.length > 0) {
-        const hitCountsByKey = new Map<string, number>();
+        const bucketAdditionsByKey = new Map<string, Map<string, number>>();
         for (const match of ruleMatches) {
-          hitCountsByKey.set(match.rule_key, (hitCountsByKey.get(match.rule_key) ?? 0) + 1);
-        }
-        for (const [ruleKey, count] of hitCountsByKey) {
-          if (dbRuleKeys.has(ruleKey)) {
-            await db`
-              update public.siem_correlation_rules
-              set hits_24h = hits_24h + ${count},
-                  last_run_at = ${now},
-                  updated_at = ${now}
-              where rule_key = ${ruleKey}`;
-          } else {
-            const builtin = BUILTIN_RULE_MAP.get(ruleKey);
-            if (builtin) {
-              await db`
-                insert into public.siem_correlation_rules (
-                  rule_key, title, description, severity, enabled, builtin,
-                  definition, mitre_techniques, last_run_at, hits_24h, updated_at
-                )
-                values (
-                  ${builtin.rule_key}, ${builtin.title}, ${builtin.description},
-                  ${builtin.severity}, ${builtin.enabled}, true,
-                  ${db.json(builtin.definition)}, ${[...builtin.mitre_techniques]}::text[],
-                  ${now}, ${count}, ${now}
-                )
-                on conflict (rule_key) do update set
-                  hits_24h = public.siem_correlation_rules.hits_24h + excluded.hits_24h,
-                  last_run_at = excluded.last_run_at,
-                  updated_at = excluded.updated_at`;
-            }
+          const parsedLastMs = Date.parse(match.last_seen_at);
+          const bucketMs = Number.isNaN(parsedLastMs) ? now.getTime() : parsedLastMs;
+          const bucketKey = minuteBucketIso(bucketMs);
+          let additions = bucketAdditionsByKey.get(match.rule_key);
+          if (!additions) {
+            additions = new Map<string, number>();
+            bucketAdditionsByKey.set(match.rule_key, additions);
           }
+          additions.set(bucketKey, (additions.get(bucketKey) ?? 0) + 1);
+        }
+
+        const sortedRuleKeys = [...bucketAdditionsByKey.keys()].sort();
+        for (const ruleKey of sortedRuleKeys) {
+          const additions = bucketAdditionsByKey.get(ruleKey)!;
+          if (!dbRuleKeys.has(ruleKey)) {
+            const builtin = BUILTIN_RULE_MAP.get(ruleKey);
+            if (!builtin) continue;
+            await db`
+              insert into public.siem_correlation_rules (
+                rule_key, title, description, severity, enabled, builtin,
+                definition, mitre_techniques, last_run_at, hits_24h, hit_buckets, updated_at
+              )
+              values (
+                ${builtin.rule_key}, ${builtin.title}, ${builtin.description},
+                ${builtin.severity}, ${builtin.enabled}, true,
+                ${db.json(builtin.definition)}, ${[...builtin.mitre_techniques]}::text[],
+                ${now}, 0, ${db.json({})}, ${now}
+              )
+              on conflict (rule_key) do nothing`;
+          }
+
+          const [lockedRule] = await db<
+            { hit_buckets: Record<string, unknown>; hits_24h: number; last_run_at: Date | null }[]
+          >`
+            select hit_buckets, hits_24h, last_run_at
+            from public.siem_correlation_rules
+            where rule_key = ${ruleKey}
+            for update`;
+          if (!lockedRule) continue;
+
+          const { buckets, hits24h } = mergeRollingHitBuckets(
+            lockedRule.hit_buckets,
+            lockedRule.hits_24h,
+            lockedRule.last_run_at,
+            additions,
+            now
+          );
+          await db`
+            update public.siem_correlation_rules
+            set hit_buckets = ${db.json(buckets)},
+                hits_24h = ${hits24h},
+                last_run_at = greatest(coalesce(last_run_at, ${now}), ${now}),
+                updated_at = ${now}
+            where rule_key = ${ruleKey}`;
         }
       }
     }
@@ -1288,9 +1744,10 @@ export const siemRulesList = defineCapability({
     enabled_count: z.int().min(0),
   }),
   async handler(ctx, input) {
+    const now = ctx.now();
     const storedRows = await ctx.db<StoredRuleRow[]>`
       select id, rule_key, title, description, severity, enabled, builtin, definition,
-             mitre_techniques, last_run_at, hits_24h, created_at, updated_at
+             mitre_techniques, last_run_at, hits_24h, hit_buckets, created_at, updated_at
       from public.siem_correlation_rules
       order by builtin desc, rule_key asc`;
 
@@ -1313,7 +1770,12 @@ export const siemRulesList = defineCapability({
           definition: untrustedJson(override.definition),
           mitre_techniques: override.mitre_techniques,
           last_run_at: override.last_run_at,
-          hits_24h: override.hits_24h,
+          hits_24h: computeRollingHits24h(
+            override.hit_buckets,
+            override.hits_24h,
+            override.last_run_at,
+            now
+          ),
         });
       } else {
         allItems.push({
@@ -1345,7 +1807,7 @@ export const siemRulesList = defineCapability({
         definition: untrustedJson(row.definition),
         mitre_techniques: row.mitre_techniques,
         last_run_at: row.last_run_at,
-        hits_24h: row.hits_24h,
+        hits_24h: computeRollingHits24h(row.hit_buckets, row.hits_24h, row.last_run_at, now),
       });
     }
 
@@ -1362,6 +1824,8 @@ export const siemRulesList = defineCapability({
     };
   },
 });
+
+const siemRuleSaveOutputSchema = siemCorrelationRuleRecordSchema.omit({ hit_buckets: true });
 
 export const siemRuleSave = defineCapability({
   name: 'siem.rule_save',
@@ -1384,7 +1848,7 @@ export const siemRuleSave = defineCapability({
     mitre_techniques: z.array(dbSingleLineTextSchema(1, 32)).max(16).default([]),
     definition: siemRuleDefinitionSchema,
   }),
-  output: siemCorrelationRuleRecordSchema,
+  output: siemRuleSaveOutputSchema,
   async handler(ctx, input) {
     const isBuiltin = BUILTIN_RULE_MAP.has(input.rule_key);
     try {
@@ -1425,10 +1889,34 @@ export const siemRuleSave = defineCapability({
         mitre_techniques = excluded.mitre_techniques,
         updated_at = excluded.updated_at
       returning id, rule_key, title, description, severity, enabled, builtin, definition,
-                mitre_techniques, last_run_at, hits_24h, created_at, updated_at`;
+                mitre_techniques, last_run_at, hits_24h, hit_buckets, created_at, updated_at`;
 
     if (!row) throw new Error('Failed to save SIEM correlation rule.');
-    return siemCorrelationRuleFromRow(row);
+    const typedRow = row as unknown as StoredRuleRow;
+    const record = siemCorrelationRuleFromRow({
+      id: typedRow.id,
+      rule_key: typedRow.rule_key,
+      title: typedRow.title,
+      description: typedRow.description,
+      severity: typedRow.severity,
+      enabled: typedRow.enabled,
+      builtin: typedRow.builtin,
+      definition: typedRow.definition,
+      mitre_techniques: typedRow.mitre_techniques,
+      last_run_at: typedRow.last_run_at,
+      hits_24h: computeRollingHits24h(
+        typedRow.hit_buckets,
+        typedRow.hits_24h,
+        typedRow.last_run_at,
+        now
+      ),
+      hit_buckets: typedRow.hit_buckets,
+      created_at: typedRow.created_at,
+      updated_at: typedRow.updated_at,
+    });
+    const { hit_buckets: _internalHitBuckets, ...publicRecord } = record;
+    void _internalHitBuckets;
+    return publicRecord;
   },
 });
 
@@ -1625,6 +2113,9 @@ async function loadCorrelatedAttackStories(
         ? (ev.waf_mitigation_hint as Record<string, unknown>)
         : undefined;
     const routeHint = pickStr(wafHintRaw, ['route_hint']) ?? pickStr(ev, ['route']);
+    // Anchor recurring EDR detections by last_seen_at so older detections that recur inside the
+    // active story window correlate cleanly and appear at their latest occurrence in the timeline.
+    const anchorIso = row.last_seen_at.toISOString();
     return {
       fingerprint: row.fingerprint,
       rule_id: row.rule_id,
@@ -1661,30 +2152,74 @@ async function loadCorrelatedAttackStories(
         raw_digests: [],
         event_count: row.event_count,
         first_seen_at: row.first_seen_at.toISOString(),
-        last_seen_at: row.last_seen_at.toISOString(),
+        last_seen_at: anchorIso,
       },
       event_count: row.event_count,
-      first_seen_at: row.first_seen_at.toISOString(),
-      last_seen_at: row.last_seen_at.toISOString(),
+      first_seen_at: anchorIso,
+      last_seen_at: anchorIso,
     };
   });
 
-  const behavioralInsights: BehavioralInsightSignal[] = insightRows.map((row) => ({
-    id: row.id,
-    subject_kind: row.subject_kind,
-    subject_id: row.subject_id,
-    pattern_class: row.pattern_class,
-    anomaly_score: row.anomaly_score,
-    severity: row.severity,
-    title: row.title,
-    summary: row.summary,
-    observed_at: row.last_seen_at.toISOString(),
-    mitre_techniques: row.mitre_techniques,
-    host: pickStr(row.evidence, ['host', 'hostname']),
-    src_ip: pickStr(row.evidence, ['src_ip', 'ip']),
-    container_id: pickStr(row.evidence, ['container_id']),
-    route: pickStr(row.evidence, ['route', 'http_path']),
-  }));
+  // Collect normalized runtime IPs from SIEM and EDR signals so behavioral network insights
+  // whose subject_id is a CIDR block (e.g. 203.0.113.0/24 or 2001:db8:abcd::/48) correlate
+  // cleanly with events whose IP lies inside that CIDR.
+  const candidateIps = new Set<string>();
+  for (const ev of siemEvents) {
+    if (ev.src_ip) {
+      const norm = normalizeIpAddress(ev.src_ip);
+      if (norm) candidateIps.add(norm);
+    }
+  }
+  for (const det of edrDetections) {
+    if (det.runtime_evidence.dest_ip) {
+      const norm = normalizeIpAddress(det.runtime_evidence.dest_ip);
+      if (norm) candidateIps.add(norm);
+    }
+  }
+  const sortedCandidateIps = [...candidateIps].sort();
+
+  const behavioralInsights: BehavioralInsightSignal[] = [];
+  for (const row of insightRows) {
+    const explicitHost = pickStr(row.evidence, ['host', 'hostname']);
+    const explicitSrcIp = pickStr(row.evidence, ['src_ip', 'ip']);
+    const explicitContainerId = pickStr(row.evidence, ['container_id']);
+    const explicitRoute = pickStr(row.evidence, ['route', 'http_path']);
+    const baseSignal: BehavioralInsightSignal = {
+      id: row.id,
+      subject_kind: row.subject_kind,
+      subject_id: row.subject_id,
+      pattern_class: row.pattern_class,
+      anomaly_score: row.anomaly_score,
+      severity: row.severity,
+      title: row.title,
+      summary: row.summary,
+      observed_at: row.last_seen_at.toISOString(),
+      mitre_techniques: row.mitre_techniques,
+      host: explicitHost,
+      src_ip: explicitSrcIp,
+      container_id: explicitContainerId,
+      route: explicitRoute,
+    };
+
+    if (row.subject_kind === 'network' && explicitSrcIp === undefined) {
+      const parsedCidr = parseCidr(row.subject_id);
+      if (parsedCidr !== null) {
+        const matchedIps = sortedCandidateIps
+          .filter((ip) => ipMatchesCidr(ip, parsedCidr))
+          .slice(0, 16);
+        if (matchedIps.length > 0) {
+          for (const matchedIp of matchedIps) {
+            behavioralInsights.push({
+              ...baseSignal,
+              src_ip: matchedIp,
+            });
+          }
+          continue;
+        }
+      }
+    }
+    behavioralInsights.push(baseSignal);
+  }
 
   const openFindings: RuntimeCorrelatableFinding[] = findingRows.map((row) => ({
     id: row.id,
@@ -1710,12 +2245,29 @@ async function loadCorrelatedAttackStories(
     file_path: pickStr(row.location, ['path', 'file', 'file_path']),
   }));
 
-  return correlateCrossLayerAttackStory({
+  const stories = correlateCrossLayerAttackStory({
     siem_events: siemEvents,
     edr_detections: edrDetections,
     behavioral_insights: behavioralInsights,
     open_findings: openFindings,
     window_seconds: hours * 3600,
+  });
+
+  // Deduplicate repeated behavioral_ml timeline entries when a single CIDR network insight
+  // matched multiple candidate IPs that merged into the same story component.
+  return stories.map((story) => {
+    const seenBehavioralRefs = new Set<string>();
+    let hadDup = false;
+    const dedupTimeline = story.timeline.filter((entry) => {
+      if (entry.layer !== 'behavioral_ml') return true;
+      if (seenBehavioralRefs.has(entry.ref_id)) {
+        hadDup = true;
+        return false;
+      }
+      seenBehavioralRefs.add(entry.ref_id);
+      return true;
+    });
+    return hadDup ? { ...story, timeline: dedupTimeline } : story;
   });
 }
 
@@ -1846,105 +2398,135 @@ export const siemStoryPromote = defineCapability({
       throw new PanoptesError('not_found', 'no matching cross-layer attack story in this window');
     }
 
-    const rawTitle = buildStoryTitle(story);
-    const caseTitle =
-      stripControlChars(`[Attack Story] ${rawTitle}`, 300) ||
-      'Cross-layer attack story investigation';
-    const actorKind = actor.kind;
-    const actorId = actor.kind === 'system' ? null : actor.id;
-
-    const identityKeys: string[] = [];
-    const networkKeys: string[] = [];
-    for (const pivot of story.shared_pivots) {
-      if (pivot.startsWith('actor:')) {
-        const actorVal = pivot.slice('actor:'.length).trim();
-        if (actorVal.length > 0) {
-          identityKeys.push(actorVal.includes(':') ? actorVal : `user:${actorVal}`);
-        }
-      } else if (pivot.startsWith('src_ip:')) {
-        const ipVal = pivot.slice('src_ip:'.length).trim();
-        const prefix = deriveNetworkPrefix(ipVal);
-        if (prefix) networkKeys.push(prefix);
-      }
-    }
-    const dedupIdentityKeys = [...new Set(identityKeys)];
-    const dedupNetworkKeys = [...new Set(networkKeys)];
-
-    const parsedLastSeen = new Date(story.last_seen_at);
-    const lastAlertAt = Number.isNaN(parsedLastSeen.getTime()) ? now : parsedLastSeen;
-
-    const caseEvidence = [
-      {
-        kind: 'cross_layer_attack_story',
-        story_key: story.story_key,
-        pivot_key: pivotKey,
-        layers: [...story.layers_involved],
-        shared_pivots: [...story.shared_pivots],
-        kill_chain_stages: [...story.kill_chain_stages],
-        mitre_techniques: [...story.mitre_techniques],
-      },
-    ];
-    const caseTimeline = story.timeline.slice(0, 50).map((entry) => ({
-      at: entry.timestamp,
-      kind: entry.layer,
-      title: entry.title,
-      summary: entry.summary,
-    }));
-
-    const [createdCase] = await db<{ id: string }[]>`
-      insert into public.cases (
-        title, severity, status, verdict, opened_at, updated_at, last_alert_at,
-        written_by_kind, written_by_id, identity_keys, network_keys, evidence, timeline
-      )
-      values (
-        ${caseTitle}, ${story.severity}, 'open', 'undetermined', ${now}, ${now},
-        ${lastAlertAt}, ${actorKind}, ${actorId}::uuid,
-        ${dedupIdentityKeys}::text[], ${dedupNetworkKeys}::text[],
-        ${db.json(caseEvidence)}, ${db.json(caseTimeline)}
-      )
-      returning id`;
-    if (!createdCase) throw new Error('Failed to create investigation case for attack story.');
-    const caseId = createdCase.id;
-
-    const noteLines = [
-      `Promoted from cross-layer attack story ${story.story_key} (pivot: ${pivotKey}, window: ${input.hours}h).`,
-      `Severity: ${story.severity} | Layers: ${story.layers_involved.join(', ')} | Confidence: ${Math.round(computeStoryConfidence(story) * 100)}%`,
-    ];
-    if (story.shared_pivots.length > 0) {
-      noteLines.push(`Shared pivots: ${story.shared_pivots.join(', ')}`);
-    }
-    if (story.kill_chain_stages.length > 0) {
-      noteLines.push(`Kill-chain stages: ${story.kill_chain_stages.join(' -> ')}`);
-    }
-    if (story.mitre_techniques.length > 0) {
-      noteLines.push(`MITRE ATT&CK techniques: ${story.mitre_techniques.join(', ')}`);
-    }
-    noteLines.push(`Executive summary: ${story.executive_summary}`);
-    if (story.timeline.length > 0) {
-      const timelinePreview = story.timeline
-        .slice(0, 12)
-        .map((e) => `- [${e.timestamp}] (${e.layer}/${e.severity}) ${e.title}`)
-        .join('\n');
-      noteLines.push(`Timeline:\n${timelinePreview}`);
-    }
-    noteLines.push(
-      'Temporary mitigation reminder: Any WAF or edge rule applied from this story is a temporary perimeter control only -- it never remediates root cause and never closes findings or pauses SLA clocks.'
-    );
-    if (story.root_cause_remediation.actions.length > 0) {
-      noteLines.push(
-        `Root-cause remediation actions: ${story.root_cause_remediation.actions.join(' ')}`
-      );
-    }
-    if (input.note !== undefined) {
-      noteLines.push(`Operator note: ${input.note.trim()}`);
-    }
-    const noteBody = noteLines.join('\n').slice(0, 20_000);
-
+    // Serialize promotions for the same story_key so repeated or concurrent calls are idempotent.
     await db`
-      insert into public.case_notes (case_id, author_kind, author_id, body, created_at)
-      values (${caseId}::uuid, ${actorKind}, ${actorId}::uuid, ${noteBody}, ${now})`;
+      select pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended(${`siem.story_promote:${story.story_key}`}, 0)
+      )`;
 
-    // Link matching unassigned open/investigating eBPF EDR detections from this story.
+    const [existingCase] = await db<{ id: string; title: string; severity: Severity }[]>`
+      select id, title, severity
+      from public.cases
+      where evidence @> ${db.json([{ kind: 'cross_layer_attack_story', story_key: story.story_key }])}
+      order by opened_at asc, id asc
+      limit 1`;
+
+    let caseId: string;
+    let caseTitle: string;
+    let caseSeverity: Severity;
+
+    if (existingCase) {
+      caseId = existingCase.id;
+      caseTitle = existingCase.title;
+      caseSeverity = existingCase.severity;
+    } else {
+      const rawTitle = buildStoryTitle(story);
+      caseTitle =
+        stripControlChars(`[Attack Story] ${rawTitle}`, 300) ||
+        'Cross-layer attack story investigation';
+      caseSeverity = story.severity;
+      const actorKind = actor.kind;
+      const actorId = actor.kind === 'system' ? null : actor.id;
+
+      const identityKeys: string[] = [];
+      const networkKeys: string[] = [];
+      for (const pivot of story.shared_pivots) {
+        if (pivot.startsWith('actor:')) {
+          const actorVal = pivot.slice('actor:'.length).trim();
+          if (actorVal.length > 0) {
+            identityKeys.push(actorVal.includes(':') ? actorVal : `user:${actorVal}`);
+          }
+        } else if (pivot.startsWith('src_ip:')) {
+          const ipVal = pivot.slice('src_ip:'.length).trim();
+          const prefix = deriveNetworkPrefix(ipVal);
+          if (prefix) networkKeys.push(prefix);
+        }
+      }
+      const dedupIdentityKeys = [...new Set(identityKeys)];
+      const dedupNetworkKeys = [...new Set(networkKeys)];
+
+      const parsedLastSeen = new Date(story.last_seen_at);
+      const lastAlertAt = Number.isNaN(parsedLastSeen.getTime()) ? now : parsedLastSeen;
+
+      const caseEvidence = [
+        {
+          kind: 'cross_layer_attack_story',
+          story_key: story.story_key,
+          pivot_key: pivotKey,
+          layers: [...story.layers_involved],
+          shared_pivots: [...story.shared_pivots],
+          kill_chain_stages: [...story.kill_chain_stages],
+          mitre_techniques: [...story.mitre_techniques],
+        },
+      ];
+      const caseTimeline = story.timeline.slice(0, 50).map((entry) => ({
+        at: entry.timestamp,
+        kind: entry.layer,
+        title: entry.title,
+        summary: entry.summary,
+      }));
+
+      const [createdCase] = await db<{ id: string }[]>`
+        insert into public.cases (
+          title, severity, status, verdict, opened_at, updated_at, last_alert_at,
+          written_by_kind, written_by_id, identity_keys, network_keys, evidence, timeline
+        )
+        values (
+          ${caseTitle}, ${caseSeverity}, 'open', 'undetermined', ${now}, ${now},
+          ${lastAlertAt}, ${actorKind}, ${actorId}::uuid,
+          ${dedupIdentityKeys}::text[], ${dedupNetworkKeys}::text[],
+          ${db.json(caseEvidence)}, ${db.json(caseTimeline)}
+        )
+        returning id`;
+      if (!createdCase) throw new Error('Failed to create investigation case for attack story.');
+      caseId = createdCase.id;
+
+      const noteLines = [
+        `Promoted from cross-layer attack story ${story.story_key} (pivot: ${pivotKey}, window: ${input.hours}h).`,
+        `Severity: ${story.severity} | Layers: ${story.layers_involved.join(', ')} | Confidence: ${Math.round(computeStoryConfidence(story) * 100)}%`,
+      ];
+      if (story.shared_pivots.length > 0) {
+        noteLines.push(`Shared pivots: ${story.shared_pivots.join(', ')}`);
+      }
+      if (story.kill_chain_stages.length > 0) {
+        noteLines.push(`Kill-chain stages: ${story.kill_chain_stages.join(' -> ')}`);
+      }
+      if (story.mitre_techniques.length > 0) {
+        noteLines.push(`MITRE ATT&CK techniques: ${story.mitre_techniques.join(', ')}`);
+      }
+      noteLines.push(`Executive summary: ${story.executive_summary}`);
+      if (story.timeline.length > 0) {
+        const timelinePreview = story.timeline
+          .slice(0, 12)
+          .map((e) => `- [${e.timestamp}] (${e.layer}/${e.severity}) ${e.title}`)
+          .join('\n');
+        noteLines.push(`Timeline:\n${timelinePreview}`);
+      }
+      noteLines.push(
+        'Temporary mitigation reminder: Any WAF or edge rule applied from this story is a temporary perimeter control only -- it never remediates root cause and never closes findings or pauses SLA clocks.'
+      );
+      if (story.root_cause_remediation.actions.length > 0) {
+        noteLines.push(
+          `Root-cause remediation actions: ${story.root_cause_remediation.actions.join(' ')}`
+        );
+      }
+      if (input.note !== undefined) {
+        noteLines.push(`Operator note: ${input.note.trim()}`);
+      }
+      const noteBody = noteLines.join('\n').slice(0, 20_000);
+
+      await db`
+        insert into public.case_notes (case_id, author_kind, author_id, body, created_at)
+        values (${caseId}::uuid, ${actorKind}, ${actorId}::uuid, ${noteBody}, ${now})`;
+
+      await db`
+        insert into public.analysis_items (kind, subject_id, priority, created_at)
+        values ('case', ${caseId}::uuid, ${SEVERITIES.indexOf(caseSeverity)}, ${now})
+        on conflict (kind, subject_id) where state in ('queued', 'claimed') do nothing`;
+    }
+
+    // Link matching unassigned open/investigating eBPF EDR detections from this story
+    // (never overwriting case_id on already-linked detections).
     const edrFingerprints = [
       ...new Set(
         story.timeline
@@ -1965,7 +2547,8 @@ export const siemStoryPromote = defineCapability({
       linkedEdrCount = linkedEdr.length;
     }
 
-    // Link matching unassigned open/acknowledged behavioral insights from this story.
+    // Link matching unassigned open/acknowledged behavioral insights from this story
+    // (never overwriting case_id on already-linked insights).
     const insightIds = [
       ...new Set(
         story.timeline
@@ -1988,16 +2571,11 @@ export const siemStoryPromote = defineCapability({
       linkedInsightCount = linkedInsights.length;
     }
 
-    await db`
-      insert into public.analysis_items (kind, subject_id, priority, created_at)
-      values ('case', ${caseId}::uuid, ${SEVERITIES.indexOf(story.severity)}, ${now})
-      on conflict (kind, subject_id) where state in ('queued', 'claimed') do nothing`;
-
     return {
       case_id: caseId,
       pivot_key: pivotKey,
       title: untrusted(caseTitle),
-      severity: story.severity,
+      severity: caseSeverity,
       linked_edr_count: linkedEdrCount,
       linked_insight_count: linkedInsightCount,
     };

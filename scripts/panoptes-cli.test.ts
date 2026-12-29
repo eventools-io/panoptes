@@ -2220,6 +2220,303 @@ describe('panoptes waf-suggest (offline deterministic temporary WAF mitigations)
     expect(ticketReport.provider).toBe('fastly');
     expect(ticketReport.items[0]?.ticket_markdown).toContain('# [Security Remediation]');
   });
+
+  it('normalizes SARIF numeric security-severity scores, standard SARIF levels, and named severities in both waf-suggest and waf-simulate', async () => {
+    const dir = makeTempDir('panoptes-waf-sarif-severity-');
+    const sarifPath = join(dir, 'severity-matrix.sarif');
+    const sarifDoc = {
+      $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+      version: '2.1.0',
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: 'CodeQL',
+              version: '2.18.0',
+              rules: [
+                {
+                  id: 'rule-score-9.8',
+                  shortDescription: { text: 'SQLi numeric 9.8' },
+                  properties: { 'security-severity': '9.8' },
+                },
+                {
+                  id: 'rule-score-7.0',
+                  shortDescription: { text: 'SQLi numeric 7.0' },
+                  properties: { 'security-severity': '7.0' },
+                },
+                {
+                  id: 'rule-score-4.0',
+                  shortDescription: { text: 'XSS numeric 4.0' },
+                  properties: { 'security-severity': '4.0' },
+                },
+                {
+                  id: 'rule-score-2.5',
+                  shortDescription: { text: 'Open redirect numeric 2.5' },
+                  properties: { 'security-severity': '2.5' },
+                },
+                {
+                  id: 'rule-score-0',
+                  shortDescription: { text: 'Info numeric 0.0' },
+                  properties: { 'security-severity': '0.0' },
+                },
+                {
+                  id: 'rule-num-prop',
+                  shortDescription: { text: 'SQLi numeric number prop' },
+                },
+                {
+                  id: 'rule-level-error',
+                  shortDescription: { text: 'SQLi SARIF error level' },
+                },
+                {
+                  id: 'rule-level-warning',
+                  shortDescription: { text: 'SQLi SARIF warning level' },
+                },
+                {
+                  id: 'rule-level-note',
+                  shortDescription: { text: 'SQLi SARIF note level' },
+                },
+                {
+                  id: 'rule-level-none',
+                  shortDescription: { text: 'SQLi SARIF none level' },
+                },
+                {
+                  id: 'rule-named-critical',
+                  shortDescription: { text: 'SQLi explicit critical' },
+                },
+                {
+                  id: 'rule-named-info',
+                  shortDescription: { text: 'SQLi explicit info' },
+                },
+              ],
+            },
+          },
+          results: [
+            {
+              ruleId: 'rule-score-9.8',
+              level: 'warning',
+              message: {
+                text: 'SQL injection on POST /api/v1/orders at api.acme.example via order_id',
+              },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/orders.ts' },
+                    region: { startLine: 10 },
+                  },
+                },
+              ],
+              properties: {
+                hostname: 'api.acme.example',
+                route: '/api/v1/orders',
+                method: 'POST',
+                parameter: 'order_id',
+              },
+            },
+            {
+              ruleId: 'rule-score-7.0',
+              level: 'note',
+              message: {
+                text: 'SQL injection on POST /api/v1/invoices at api.acme.example via inv_id',
+              },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/invoices.ts' },
+                    region: { startLine: 20 },
+                  },
+                },
+              ],
+              properties: {
+                hostname: 'api.acme.example',
+                route: '/api/v1/invoices',
+                method: 'POST',
+                parameter: 'inv_id',
+              },
+            },
+            {
+              ruleId: 'rule-score-4.0',
+              level: 'error',
+              message: {
+                text: 'Reflected XSS on GET /api/v1/search at api.acme.example via q',
+              },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/search.ts' },
+                    region: { startLine: 30 },
+                  },
+                },
+              ],
+              properties: {
+                hostname: 'api.acme.example',
+                route: '/api/v1/search',
+                method: 'GET',
+                parameter: 'q',
+              },
+            },
+            {
+              ruleId: 'rule-score-2.5',
+              level: 'error',
+              message: { text: 'Low numeric severity finding' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/redirect.ts' },
+                    region: { startLine: 40 },
+                  },
+                },
+              ],
+            },
+            {
+              ruleId: 'rule-score-0',
+              level: 'warning',
+              message: { text: 'Zero numeric severity finding' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/info.ts' },
+                    region: { startLine: 50 },
+                  },
+                },
+              ],
+            },
+            {
+              ruleId: 'rule-num-prop',
+              level: 'warning',
+              message: { text: 'Numeric JSON number security-severity 9.5' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/num.ts' },
+                    region: { startLine: 55 },
+                  },
+                },
+              ],
+              properties: { 'security-severity': 9.5 },
+            },
+            {
+              ruleId: 'rule-level-error',
+              level: 'error',
+              message: { text: 'SQL injection with SARIF error level only' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/err.ts' },
+                    region: { startLine: 60 },
+                  },
+                },
+              ],
+              properties: {
+                hostname: 'api.acme.example',
+                route: '/api/v1/err',
+                method: 'POST',
+                parameter: 'id',
+              },
+            },
+            {
+              ruleId: 'rule-level-warning',
+              level: 'warning',
+              message: { text: 'Finding with SARIF warning level only' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/warn.ts' },
+                    region: { startLine: 70 },
+                  },
+                },
+              ],
+            },
+            {
+              ruleId: 'rule-level-note',
+              level: 'note',
+              message: { text: 'Finding with SARIF note level only' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/note.ts' },
+                    region: { startLine: 80 },
+                  },
+                },
+              ],
+            },
+            {
+              ruleId: 'rule-level-none',
+              level: 'none',
+              message: { text: 'Finding with SARIF none level only' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/none.ts' },
+                    region: { startLine: 90 },
+                  },
+                },
+              ],
+            },
+            {
+              ruleId: 'rule-named-critical',
+              level: 'warning',
+              message: { text: 'Finding with explicit named critical severity' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/crit.ts' },
+                    region: { startLine: 100 },
+                  },
+                },
+              ],
+              properties: { severity: 'CRITICAL' },
+            },
+            {
+              ruleId: 'rule-named-info',
+              level: 'error',
+              message: { text: 'Finding with explicit named info severity' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/routes/named-info.ts' },
+                    region: { startLine: 110 },
+                  },
+                },
+              ],
+              properties: { severity: 'info' },
+            },
+          ],
+        },
+      ],
+    };
+    writeFileSync(sarifPath, JSON.stringify(sarifDoc, null, 2), 'utf8');
+
+    const expectedByRule: Record<string, string> = {
+      'rule-score-9.8': 'critical',
+      'rule-score-7.0': 'high',
+      'rule-score-4.0': 'medium',
+      'rule-score-2.5': 'low',
+      'rule-score-0': 'info',
+      'rule-num-prop': 'critical',
+      'rule-level-error': 'high',
+      'rule-level-warning': 'medium',
+      'rule-level-note': 'low',
+      'rule-level-none': 'info',
+      'rule-named-critical': 'critical',
+      'rule-named-info': 'info',
+    };
+
+    const suggestReport = await runWafSuggest({ sarif: sarifPath, provider: 'cloudflare' });
+    expect(suggestReport.items).toHaveLength(Object.keys(expectedByRule).length);
+    for (const [ruleId, expectedSeverity] of Object.entries(expectedByRule)) {
+      const item = suggestReport.items.find((entry) => entry.finding.rule_id === ruleId);
+      expect(item?.finding.severity, `waf-suggest finding ${ruleId}`).toBe(expectedSeverity);
+      expect(item?.suggestion.severity, `waf-suggest suggestion ${ruleId}`).toBe(expectedSeverity);
+    }
+
+    const simulateReport = await runWafSimulate({ sarif: sarifPath, provider: 'cloudflare' });
+    expect(simulateReport.items).toHaveLength(Object.keys(expectedByRule).length);
+    for (const [ruleId, expectedSeverity] of Object.entries(expectedByRule)) {
+      const item = simulateReport.items.find((entry) => entry.finding.rule_id === ruleId);
+      expect(item?.finding.severity, `waf-simulate finding ${ruleId}`).toBe(expectedSeverity);
+      expect(item?.suggestion.severity, `waf-simulate suggestion ${ruleId}`).toBe(expectedSeverity);
+    }
+  });
 });
 
 describe('panoptes waf-simulate (offline WAF rule dry-run simulation & consolidation)', () => {

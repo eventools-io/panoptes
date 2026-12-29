@@ -9,6 +9,7 @@ import {
 import { withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { behaviorCapabilities } from './behavior.js';
 import { edrCapabilities } from './edr.js';
 import { exposedOverMcp } from './define.js';
 import { mcpTools, registry } from './index.js';
@@ -606,4 +607,662 @@ describe('SIEM capabilities', () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(({} as Record<string, unknown>).deep).toBeUndefined();
   });
+
+  it('recomputes exact distinct_hosts, distinct_actors, and distinct_src_ips across overlapping multi-batch rollups', () =>
+    withRuntimeTestDb(async (db) => {
+      const runCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000061', ['run']), NOW);
+      const baseHour = new Date(Math.floor(NOW.getTime() / 3_600_000) * 3_600_000);
+      const t = (sec: number) => new Date(baseHour.getTime() + sec * 1000).toISOString();
+
+      const mkWaf = (sec: number, host: string, actor: string, ip: string, ray: string) => ({
+        RayID: ray,
+        EdgeStartTimestamp: t(sec),
+        ClientIP: ip,
+        ClientRequestHost: host,
+        ClientRequestMethod: 'GET',
+        ClientRequestURI: '/api/v1/items',
+        EdgeResponseStatus: 200,
+        ClientRequestUserAgent: 'NorthwindClient/1.0',
+        ClientRequestUser: actor,
+      });
+
+      const mkScm = (sec: number, host: string, actor: string, ip: string, action: string) => ({
+        '@timestamp': t(sec),
+        action,
+        actor,
+        org: host,
+        repo: `${host}/repo`,
+        actor_ip: ip,
+      });
+
+      // Batch 1: 2 hosts, 1 actor, 2 src_ips
+      await invokeWith(siemCapabilities, runCtx, 'siem.ingest', {
+        format: 'scm_audit',
+        source_name: 'overlap-rollup-src',
+        records: [
+          mkScm(10, 'host-1', 'alice', '203.0.113.1', 'repo.access'),
+          mkScm(20, 'host-2', 'alice', '203.0.113.2', 'repo.access'),
+        ],
+      });
+
+      // Batch 2 (same hour & source): overlaps host-2, adds actor bob and src_ip .3
+      await invokeWith(siemCapabilities, runCtx, 'siem.ingest', {
+        format: 'scm_audit',
+        source_name: 'overlap-rollup-src',
+        records: [mkScm(30, 'host-2', 'bob', '203.0.113.3', 'repo.access')],
+      });
+
+      // Batch 3: overlaps HOST-1 (different case) and BOB, adds src_ip .4
+      await invokeWith(siemCapabilities, runCtx, 'siem.ingest', {
+        format: 'scm_audit',
+        source_name: 'overlap-rollup-src',
+        records: [mkScm(40, 'HOST-1', 'BOB', '203.0.113.4', 'repo.access')],
+      });
+
+      // Sanity check WAF ingestion in same hour stays isolated by source_type
+      await invokeWith(siemCapabilities, runCtx, 'siem.ingest', {
+        format: 'waf_http',
+        source_name: 'overlap-rollup-src',
+        records: [mkWaf(50, 'edge-1.example.com', 'carol', '198.51.100.1', 'ray-overlap-1')],
+      });
+
+      const [scmRollup] = await db<
+        {
+          event_count: string;
+          distinct_hosts: number;
+          distinct_actors: number;
+          distinct_src_ips: number;
+        }[]
+      >`
+        select event_count::text as event_count, distinct_hosts, distinct_actors, distinct_src_ips
+        from public.siem_rollups_hourly
+        where bucket_start = ${baseHour}
+          and source_type = 'scm_audit'
+          and source_name = 'overlap-rollup-src'`;
+      expect(scmRollup).toEqual({
+        event_count: '4',
+        distinct_hosts: 2,
+        distinct_actors: 2,
+        distinct_src_ips: 4,
+      });
+    }));
+
+  it('evaluates SIEM threshold and sequence rules across split ingestion batches without double-counting retries', () =>
+    withRuntimeTestDb(async (db) => {
+      const accountId = await insertAccount(db, { role: 'admin' });
+      const adminCtx = ctxFor(
+        db,
+        { kind: 'account', id: accountId, scopes: ['read', 'triage', 'run', 'admin'] },
+        NOW
+      );
+      const readCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000062', ['read']), NOW);
+
+      // Save a custom split-batch threshold rule (threshold = 3 within 300s per src_ip).
+      await invokeWith(siemCapabilities, adminCtx, 'siem.rule_save', {
+        rule_key: 'custom:split_waf_burst',
+        title: 'Split-batch WAF burst per source IP',
+        description: 'Fires when 3 WAF blocks occur for the same src_ip within 5 minutes.',
+        severity: 'high',
+        enabled: true,
+        mitre_techniques: ['T1190'],
+        definition: {
+          mode: 'threshold',
+          group_by: ['src_ip'],
+          window_seconds: 300,
+          threshold: 3,
+          where: [
+            { field: 'source_type', equals: 'waf_http' },
+            { field: 'waf_rule_id', equals: 'waf-split-burst' },
+          ],
+        },
+      });
+
+      const makeWafBlock = (offsetSec: number, rayId: string) => ({
+        RayID: rayId,
+        EdgeStartTimestamp: new Date(NOW.getTime() - offsetSec * 1000).toISOString(),
+        ClientIP: '198.51.100.77',
+        ClientRequestHost: 'burst-edge.example.com',
+        ClientRequestMethod: 'GET',
+        ClientRequestURI: '/api/v1/login',
+        EdgeResponseStatus: 403,
+        FirewallMatchesActions: ['block'],
+        FirewallMatchesRuleIDs: ['waf-split-burst'],
+      });
+
+      // Threshold Batch 1: 2 events (below threshold 3) -> 0 rule hits.
+      const th1 = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'waf_http',
+          source_name: 'split-waf',
+          records: [makeWafBlock(120, 'ray-th-1'), makeWafBlock(90, 'ray-th-2')],
+        })
+      );
+      expect(th1.inserted).toBe(2);
+      expect(th1.rule_hits).toBe(0);
+
+      // Threshold Batch 2: 3rd event arrives separately -> crosses threshold across batches!
+      const th2Event = makeWafBlock(60, 'ray-th-3');
+      const th2 = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'waf_http',
+          source_name: 'split-waf',
+          records: [th2Event],
+        })
+      );
+      expect(th2.inserted).toBe(1);
+      expect(th2.rule_hits).toBe(1);
+
+      // Replaying Batch 2 reports duplicate and MUST NOT re-fire or double-count.
+      const th2Replay = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'waf_http',
+          source_name: 'split-waf',
+          records: [th2Event],
+        })
+      );
+      expect(th2Replay.inserted).toBe(0);
+      expect(th2Replay.duplicates).toBe(1);
+      expect(th2Replay.rule_hits).toBe(0);
+
+      // A 4th event in the exact same already-fired threshold window MUST NOT double-count.
+      const th4 = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'waf_http',
+          source_name: 'split-waf',
+          records: [makeWafBlock(45, 'ray-th-4')],
+        })
+      );
+      expect(th4.inserted).toBe(1);
+      expect(th4.rule_hits).toBe(0);
+
+      // Built-in sequence rule (siem:cloudtrail_iam_escalation_and_trail_stop) split across 2 batches:
+      const actorArn = 'arn:aws:iam::111122223333:user/split-seq-actor';
+      const seqStep1 = {
+        eventTime: new Date(NOW.getTime() - 180_000).toISOString(),
+        eventSource: 'iam.amazonaws.com',
+        eventName: 'CreateAccessKey',
+        awsRegion: 'us-east-1',
+        sourceIPAddress: '203.0.113.81',
+        userIdentity: { arn: actorArn },
+      };
+      const seqStep2 = {
+        eventTime: new Date(NOW.getTime() - 60_000).toISOString(),
+        eventSource: 'cloudtrail.amazonaws.com',
+        eventName: 'StopLogging',
+        awsRegion: 'us-east-1',
+        sourceIPAddress: '203.0.113.81',
+        userIdentity: { arn: actorArn },
+      };
+
+      const seqRes1 = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'cloud_audit',
+          records: [seqStep1],
+        })
+      );
+      expect(seqRes1.inserted).toBe(1);
+      expect(seqRes1.rule_hits).toBe(0);
+
+      const seqRes2 = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'cloud_audit',
+          records: [seqStep2],
+        })
+      );
+      expect(seqRes2.inserted).toBe(1);
+      expect(seqRes2.rule_hits).toBeGreaterThanOrEqual(1);
+
+      // Replaying Step 2 alongside an unrelated event MUST NOT re-fire the sequence rule.
+      const seqReplay = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+          format: 'cloud_audit',
+          records: [
+            seqStep2,
+            {
+              eventTime: new Date(NOW.getTime() - 30_000).toISOString(),
+              eventSource: 's3.amazonaws.com',
+              eventName: 'ListBuckets',
+              awsRegion: 'us-east-1',
+              sourceIPAddress: '203.0.113.82',
+              userIdentity: { arn: 'arn:aws:iam::111122223333:user/unrelated-reader' },
+            },
+          ],
+        })
+      );
+      expect(seqReplay.inserted).toBe(1);
+      expect(seqReplay.duplicates).toBe(1);
+      expect(seqReplay.rule_hits).toBe(0);
+
+      const rulesList = z
+        .object({
+          items: z.array(siemRuleViewSchema),
+          builtin_count: z.int(),
+          custom_count: z.int(),
+          enabled_count: z.int(),
+        })
+        .parse(await invokeWith(siemCapabilities, readCtx, 'siem.rules_list', {}));
+      expect(rulesList.items.find((r) => r.rule_key === 'custom:split_waf_burst')?.hits_24h).toBe(
+        1
+      );
+      expect(
+        rulesList.items.find((r) => r.rule_key === 'siem:cloudtrail_iam_escalation_and_trail_stop')
+          ?.hits_24h
+      ).toBe(1);
+    }));
+
+  it('tracks rolling 24h hits_24h in siem.rules_list and excludes matches older than 24 hours for custom and built-in rules', () =>
+    withRuntimeTestDb(async (db) => {
+      const accountId = await insertAccount(db, { role: 'admin' });
+      const adminActor = {
+        kind: 'account' as const,
+        id: accountId,
+        scopes: ['read', 'triage', 'run', 'admin'] as ('read' | 'triage' | 'run' | 'admin')[],
+      };
+      const readActor = tokenActor('00000000-0000-4000-8000-000000000063', ['read']);
+
+      const tOld = new Date(NOW.getTime() - 25 * 3_600_000); // 25 hours before NOW
+      const tRecent = new Date(NOW.getTime() - 2 * 3_600_000); // 2 hours before NOW
+      const tLater = new Date(NOW.getTime() + 23 * 3_600_000); // 25 hours after tRecent
+
+      await invokeWith(siemCapabilities, ctxFor(db, adminActor, tOld), 'siem.rule_save', {
+        rule_key: 'custom:rolling_24h_probe',
+        title: 'Rolling 24h probe',
+        description: 'Tracks probes to /rolling-admin.',
+        severity: 'high',
+        enabled: true,
+        mitre_techniques: ['T1595'],
+        definition: {
+          mode: 'single',
+          where: [{ field: 'http_path', prefix: '/rolling-admin' }],
+        },
+      });
+
+      const mkCustomWaf = (at: Date, ray: string) => ({
+        RayID: ray,
+        EdgeStartTimestamp: at.toISOString(),
+        ClientIP: '203.0.113.20',
+        ClientRequestHost: 'rolling.example.com',
+        ClientRequestMethod: 'GET',
+        ClientRequestURI: '/rolling-admin/config',
+        EdgeResponseStatus: 403,
+        FirewallMatchesActions: ['block'],
+      });
+      const mkRootCloudTrail = (at: Date, id: string) => ({
+        eventID: id,
+        eventTime: at.toISOString(),
+        eventSource: 'signin.amazonaws.com',
+        eventName: 'ConsoleLogin',
+        awsRegion: 'us-east-1',
+        sourceIPAddress: '203.0.113.21',
+        userIdentity: { type: 'Root', arn: 'arn:aws:iam::111122223333:root' },
+      });
+
+      // Ingest at T - 25h: both custom and built-in rules hit once.
+      await invokeWith(siemCapabilities, ctxFor(db, adminActor, tOld), 'siem.ingest', {
+        format: 'auto',
+        records: [mkCustomWaf(tOld, 'ray-old-1'), mkRootCloudTrail(tOld, 'ct-old-1')],
+      });
+
+      // Ingest at T - 2h: both custom and built-in rules hit again (at T - 2h, tOld is 23h old).
+      await invokeWith(siemCapabilities, ctxFor(db, adminActor, tRecent), 'siem.ingest', {
+        format: 'auto',
+        records: [mkCustomWaf(tRecent, 'ray-rec-1'), mkRootCloudTrail(tRecent, 'ct-rec-1')],
+      });
+
+      const rulesSchema = z.object({
+        items: z.array(siemRuleViewSchema),
+        builtin_count: z.int(),
+        custom_count: z.int(),
+        enabled_count: z.int(),
+      });
+
+      // At T - 2h, both hits (T - 25h and T - 2h) are within 24h -> hits_24h === 2.
+      const atRecent = rulesSchema.parse(
+        await invokeWith(siemCapabilities, ctxFor(db, readActor, tRecent), 'siem.rules_list', {})
+      );
+      expect(atRecent.items.find((r) => r.rule_key === 'custom:rolling_24h_probe')?.hits_24h).toBe(
+        2
+      );
+      expect(
+        atRecent.items.find((r) => r.rule_key === 'siem:cloudtrail_root_console_login')?.hits_24h
+      ).toBe(2);
+
+      // At NOW, tOld (25h ago) has aged out -> ONLY the tRecent hit counts (hits_24h === 1).
+      const atNow = rulesSchema.parse(
+        await invokeWith(siemCapabilities, ctxFor(db, readActor, NOW), 'siem.rules_list', {})
+      );
+      expect(atNow.items.find((r) => r.rule_key === 'custom:rolling_24h_probe')?.hits_24h).toBe(1);
+      expect(
+        atNow.items.find((r) => r.rule_key === 'siem:cloudtrail_root_console_login')?.hits_24h
+      ).toBe(1);
+
+      // At NOW + 23h (with no new ingest), tRecent has also aged out -> hits_24h === 0.
+      const atLater = rulesSchema.parse(
+        await invokeWith(siemCapabilities, ctxFor(db, readActor, tLater), 'siem.rules_list', {})
+      );
+      expect(atLater.items.find((r) => r.rule_key === 'custom:rolling_24h_probe')?.hits_24h).toBe(
+        0
+      );
+      expect(
+        atLater.items.find((r) => r.rule_key === 'siem:cloudtrail_root_console_login')?.hits_24h
+      ).toBe(0);
+    }));
+
+  it('deduplicates retried timestamp-free SIEM batches without inserting duplicate rows or double-counting rollups', () =>
+    withRuntimeTestDb(async (db) => {
+      const runActor = tokenActor('00000000-0000-4000-8000-000000000064', ['run']);
+      const t1 = NOW;
+      const t2 = new Date(NOW.getTime() + 15_000);
+      const t3 = new Date(NOW.getTime() + 3_600_000);
+
+      const timestampFreeBatch = [
+        'CEF:0|Northwind|EdgeWAF|1.0|WAF-100|SQLi Blocked|8|src=203.0.113.66 dst=198.51.100.10 act=block msg=No timestamp CEF',
+        {
+          RayID: 'ray-no-ts-001',
+          ClientIP: '203.0.113.66',
+          ClientRequestHost: 'nots.example.com',
+          ClientRequestMethod: 'POST',
+          ClientRequestURI: '/api/v1/submit',
+          EdgeResponseStatus: 403,
+          FirewallMatchesActions: ['block'],
+        },
+      ];
+
+      const first = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, ctxFor(db, runActor, t1), 'siem.ingest', {
+          format: 'auto',
+          source_name: 'ts-free-edge',
+          records: timestampFreeBatch,
+        })
+      );
+      expect(first.accepted).toBe(2);
+      expect(first.inserted).toBe(2);
+      expect(first.duplicates).toBe(0);
+
+      // Retrying 15 seconds later and 1 hour later MUST report duplicates and insert 0 rows.
+      for (const retryAt of [t2, t3]) {
+        const retry = siemIngestOutputSchema.parse(
+          await invokeWith(siemCapabilities, ctxFor(db, runActor, retryAt), 'siem.ingest', {
+            format: 'auto',
+            source_name: 'ts-free-edge',
+            records: timestampFreeBatch,
+          })
+        );
+        expect(retry.accepted).toBe(2);
+        expect(retry.inserted).toBe(0);
+        expect(retry.duplicates).toBe(2);
+      }
+
+      const [countRow] = await db<{ n: number }[]>`
+        select count(*)::int as n from public.siem_events`;
+      expect(countRow?.n).toBe(2);
+    }));
+
+  it('correlates real generated behavioral CIDR-subject network insights (IPv4 and IPv6) with SIEM events in attack stories', () =>
+    withRuntimeTestDb(async (db) => {
+      const accountId = await insertAccount(db, { role: 'admin' });
+      const adminCtx = ctxFor(
+        db,
+        { kind: 'account', id: accountId, scopes: ['read', 'triage', 'run', 'admin'] },
+        NOW
+      );
+      const readCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000065', ['read']), NOW);
+
+      // Seed anonymous credential-spray activity from both an IPv4 /24 and an IPv6 /48 network
+      // so behavior.analyze generates REAL network insights with CIDR subjects and no host/src_ip in evidence.
+      for (let i = 0; i < 14; i += 1) {
+        const at = new Date(NOW.getTime() - (20 - i) * 30_000);
+        await db`
+          insert into events (
+            source, actor_kind, actor_id, target_kind, target_id, at, action, outcome,
+            ip, asn, country, user_agent, address_lists, ingest_key
+          )
+          values
+            (
+              'edge-auth', 'anonymous', null, 'user', ${'v4-victim-' + String(i)},
+              ${at}, 'sign_in_failed', 'failure',
+              '203.0.113.55', 65501, 'CN', 'SprayTool/1.0', array['feodo']::text[],
+              ${'cidr-v4-' + String(i)}
+            ),
+            (
+              'edge-auth', 'anonymous', null, 'user', ${'v6-victim-' + String(i)},
+              ${at}, 'sign_in_failed', 'failure',
+              '2001:db8:abcd:1::55', 65502, 'CN', 'SprayTool/1.0', array['feodo']::text[],
+              ${'cidr-v6-' + String(i)}
+            )`;
+      }
+
+      await invokeWith(behaviorCapabilities, adminCtx, 'behavior.analyze', { window: '24h' });
+
+      const generatedInsights = await db<
+        { subject_kind: string; subject_id: string; evidence: Record<string, unknown> }[]
+      >`
+        select subject_kind, subject_id, evidence
+        from public.behavioral_insights
+        where subject_kind = 'network'
+        order by subject_id asc`;
+      expect(generatedInsights.map((r) => r.subject_id)).toEqual([
+        '2001:db8:abcd::/48',
+        '203.0.113.0/24',
+      ]);
+      for (const row of generatedInsights) {
+        expect(row.evidence.host).toBeUndefined();
+        expect(row.evidence.hostname).toBeUndefined();
+        expect(row.evidence.src_ip).toBeUndefined();
+        expect(row.evidence.ip).toBeUndefined();
+      }
+
+      // Ingest SIEM WAF events from DIFFERENT IPs inside those exact IPv4 /24 and IPv6 /48 CIDRs.
+      await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+        format: 'waf_http',
+        source_name: 'cidr-story-waf',
+        records: [
+          {
+            RayID: 'ray-cidr-v4',
+            EdgeStartTimestamp: new Date(NOW.getTime() - 120_000).toISOString(),
+            ClientIP: '203.0.113.99',
+            ClientRequestHost: 'v4-app.example.com',
+            ClientRequestMethod: 'POST',
+            ClientRequestURI: '/api/v1/auth',
+            EdgeResponseStatus: 403,
+            FirewallMatchesActions: ['block'],
+            FirewallMatchesRuleIDs: ['waf-v4-spray'],
+          },
+          {
+            RayID: 'ray-cidr-v6',
+            EdgeStartTimestamp: new Date(NOW.getTime() - 90_000).toISOString(),
+            ClientIP: '2001:db8:abcd:2::42',
+            ClientRequestHost: 'v6-app.example.com',
+            ClientRequestMethod: 'POST',
+            ClientRequestURI: '/api/v1/auth',
+            EdgeResponseStatus: 403,
+            FirewallMatchesActions: ['block'],
+            FirewallMatchesRuleIDs: ['waf-v6-spray'],
+          },
+        ],
+      });
+
+      const storiesRes = z
+        .object({
+          stories: z.array(
+            z.object({
+              story_id: z.string(),
+              layers: z.array(z.string()),
+              shared_entities: z.array(untrustedTextSchema),
+            })
+          ),
+        })
+        .parse(await invokeWith(siemCapabilities, readCtx, 'siem.attack_stories', { hours: 24 }));
+
+      const v4Story = storiesRes.stories.find(
+        (s) =>
+          s.layers.includes('waf_siem') &&
+          s.layers.includes('behavioral_ml') &&
+          s.shared_entities.some((e) => e.text === 'src_ip:203.0.113.99')
+      );
+      const v6Story = storiesRes.stories.find(
+        (s) =>
+          s.layers.includes('waf_siem') &&
+          s.layers.includes('behavioral_ml') &&
+          s.shared_entities.some((e) => e.text === 'src_ip:2001:db8:abcd:2::42')
+      );
+      expect(v4Story).toBeDefined();
+      expect(v6Story).toBeDefined();
+    }));
+
+  it('anchors recurring EDR detections by last_seen_at in attack stories and promotes stories idempotently without overwriting existing case links', () =>
+    withRuntimeTestDb(async (db) => {
+      const accountId = await insertAccount(db, { role: 'admin' });
+      const adminCtx = ctxFor(
+        db,
+        { kind: 'account', id: accountId, scopes: ['read', 'triage', 'run', 'admin'] },
+        NOW
+      );
+      const readCtx = ctxFor(db, tokenActor('00000000-0000-4000-8000-000000000066', ['read']), NOW);
+
+      // Seed an older EDR detection (first_seen_at = NOW - 72h) that recurred at NOW - 5m.
+      const firstSeenOld = new Date(NOW.getTime() - 72 * 3_600_000);
+      const wafEventAt = new Date(NOW.getTime() - 10 * 60_000);
+      const edrRecurredAt = new Date(NOW.getTime() - 5 * 60_000);
+
+      await db`
+        insert into public.edr_detections (
+          fingerprint, rule_id, hostname, severity, status, title, summary,
+          mitre_techniques, process_chain, runtime_evidence, event_count,
+          first_seen_at, last_seen_at
+        )
+        values (
+          ${'e'.repeat(64)},
+          'edr:web_or_db_spawns_shell',
+          'recur-api.example.com',
+          'critical',
+          'open',
+          'Service process nginx spawned bash',
+          'Recurring web shell spawn on recur-api.example.com.',
+          array['T1190', 'T1059.004']::text[],
+          '[]'::jsonb,
+          ${db.json({ event_kind: 'process_exec', comm: 'bash', pid: 510, ppid: 500, uid: 1000 })},
+          4,
+          ${firstSeenOld},
+          ${edrRecurredAt}
+        )`;
+
+      // Seed a second detection on the same host ALREADY linked to a separate pre-existing case.
+      const [otherCase] = await db<{ id: string }[]>`
+        insert into public.cases (title, severity, written_by_kind)
+        values ('Pre-existing unrelated investigation', 'high', 'system')
+        returning id`;
+      await db`
+        insert into public.edr_detections (
+          fingerprint, rule_id, hostname, severity, status, title, summary,
+          mitre_techniques, process_chain, runtime_evidence, event_count,
+          case_id, first_seen_at, last_seen_at
+        )
+        values (
+          ${'f'.repeat(64)},
+          'edr:credential_file_access',
+          'recur-api.example.com',
+          'high',
+          'investigating',
+          'Sensitive credential file accessed',
+          'Already tracked under pre-existing case.',
+          array['T1552.001']::text[],
+          '[]'::jsonb,
+          ${db.json({ event_kind: 'file_access', comm: 'cat', pid: 520, ppid: 510, uid: 1000 })},
+          1,
+          ${otherCase!.id}::uuid,
+          ${wafEventAt},
+          ${edrRecurredAt}
+        )`;
+
+      // Ingest a SIEM WAF event at NOW - 10m on the same host.
+      await invokeWith(siemCapabilities, adminCtx, 'siem.ingest', {
+        format: 'waf_http',
+        source_name: 'recur-waf',
+        records: [
+          {
+            RayID: 'ray-recur-001',
+            EdgeStartTimestamp: wafEventAt.toISOString(),
+            ClientIP: '203.0.113.144',
+            ClientRequestHost: 'recur-api.example.com',
+            ClientRequestMethod: 'POST',
+            ClientRequestURI: '/api/v1/export',
+            EdgeResponseStatus: 403,
+            FirewallMatchesActions: ['block'],
+            FirewallMatchesRuleIDs: ['waf-rce-001'],
+          },
+        ],
+      });
+
+      const storiesRes = z
+        .object({
+          stories: z.array(
+            z.object({
+              story_id: z.string(),
+              layers: z.array(z.string()),
+              timeline: z.array(
+                z.object({
+                  at: z.string(),
+                  layer: z.string(),
+                  title: untrustedTextSchema,
+                })
+              ),
+            })
+          ),
+        })
+        .parse(await invokeWith(siemCapabilities, readCtx, 'siem.attack_stories', { hours: 24 }));
+
+      const story = storiesRes.stories.find(
+        (s) => s.layers.includes('waf_siem') && s.layers.includes('ebpf_edr')
+      );
+      expect(story).toBeDefined();
+      const wafIdx = story!.timeline.findIndex((e) => e.layer === 'waf_siem');
+      const edrIdx = story!.timeline.findIndex(
+        (e) => e.layer === 'ebpf_edr' && e.title.text.includes('nginx spawned bash')
+      );
+      expect(wafIdx).toBeGreaterThanOrEqual(0);
+      expect(edrIdx).toBeGreaterThan(wafIdx);
+      expect(story!.timeline[edrIdx]?.at).toBe(edrRecurredAt.toISOString());
+
+      // Promote once by pivot_key, then repeatedly by pivot_key and by story_id -> 100% idempotent!
+      const p1 = siemStoryPromote.output.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.story_promote', {
+          pivot_key: 'host:recur-api.example.com',
+          hours: 24,
+        })
+      );
+      expect(p1.linked_edr_count).toBe(1);
+
+      const p2 = siemStoryPromote.output.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.story_promote', {
+          pivot_key: 'host:recur-api.example.com',
+          hours: 24,
+        })
+      );
+      const p3 = siemStoryPromote.output.parse(
+        await invokeWith(siemCapabilities, adminCtx, 'siem.story_promote', {
+          pivot_key: story!.story_id,
+          hours: 24,
+        })
+      );
+
+      expect(p2.case_id).toBe(p1.case_id);
+      expect(p3.case_id).toBe(p1.case_id);
+      expect(p2.linked_edr_count).toBe(0);
+      expect(p3.linked_edr_count).toBe(0);
+
+      // Verify only ONE attack-story case and ONE promotion note were created.
+      const storyCases = await db<{ id: string }[]>`
+        select id from public.cases
+        where evidence @> ${db.json([{ kind: 'cross_layer_attack_story', story_key: story!.story_id }])}`;
+      expect(storyCases).toHaveLength(1);
+      const notes = await db<{ id: string }[]>`
+        select id from public.case_notes where case_id = ${p1.case_id}::uuid`;
+      expect(notes).toHaveLength(1);
+
+      // Verify the pre-linked EDR detection retained its original unrelated case_id.
+      const [preLinked] = await db<{ case_id: string | null }[]>`
+        select case_id from public.edr_detections where fingerprint = ${'f'.repeat(64)}`;
+      expect(preLinked?.case_id).toBe(otherCase!.id);
+    }));
 });

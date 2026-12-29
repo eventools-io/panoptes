@@ -473,7 +473,10 @@ export function edrFleetSummaryState(sensors: EdrSensorsList | null): {
   label: string;
   tone: Tone;
 } {
-  if (!sensors || sensors.items.length === 0) {
+  const totalReporting = sensors
+    ? sensors.online_count + sensors.degraded_count + sensors.offline_count
+    : 0;
+  if (!sensors || totalReporting === 0) {
     return { label: 'No sensors reporting', tone: 'neutral' };
   }
   if (sensors.online_count === 0) {
@@ -959,14 +962,7 @@ export function EdrWorkspaceView(props: EdrWorkspaceViewProps): ReactNode {
     props.evWindow !== '24h'
   );
 
-  const onlineKpiTone: Tone =
-    !props.sensors || props.sensors.items.length === 0
-      ? 'neutral'
-      : props.sensors.online_count === 0
-        ? 'stop'
-        : props.sensors.degraded_count > 0 || props.sensors.offline_count > 0
-          ? 'warn'
-          : 'go';
+  const onlineKpiTone: Tone = fleetState.tone;
 
   return (
     <section
@@ -1954,6 +1950,18 @@ export function EdrWorkspace(): ReactNode {
   const notWired =
     isCapabilityNotWired(sensorsLoad.error) && isCapabilityNotWired(detectionsLoad.error);
 
+  function handleSubTabChange(next: EdrSubTab): void {
+    if (next === 'events' && subTab !== 'events') {
+      setEvAnchorMs(Date.now());
+    }
+    setSubTab(next);
+  }
+
+  function handleEvWindowChange(next: string): void {
+    setEvWindow(next);
+    setEvAnchorMs(Date.now());
+  }
+
   function refreshAll(): void {
     sensorsLoad.reload();
     detectionsLoad.reload();
@@ -2011,7 +2019,7 @@ export function EdrWorkspace(): ReactNode {
   return (
     <EdrWorkspaceView
       subTab={subTab}
-      onSubTabChange={setSubTab}
+      onSubTabChange={handleSubTabChange}
       canTriage={canTriage}
       notWired={notWired}
       sensors={sensorsLoad.data}
@@ -2054,12 +2062,13 @@ export function EdrWorkspace(): ReactNode {
       evSeverity={evSeverity}
       onEvSeverityChange={setEvSeverity}
       evWindow={evWindow}
-      onEvWindowChange={setEvWindow}
+      onEvWindowChange={handleEvWindowChange}
       onClearEvFilters={() => {
         setEvHost('');
         setEvKind('');
         setEvSeverity('');
         setEvWindow('24h');
+        setEvAnchorMs(Date.now());
       }}
       onRefreshAll={refreshAll}
       onCopySummary={copySummary}

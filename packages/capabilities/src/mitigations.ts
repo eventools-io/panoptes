@@ -41,6 +41,7 @@ const uuid = z.guid();
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
 const TELEMETRY_MAX_EVENTS = 5_000;
+const PAIRED_FOLLOWUP_META_KEY = '__panoptes_paired_followup_id';
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -89,14 +90,116 @@ function actorMeta(actor: Actor): { kind: Actor['kind']; id: string | null } {
     : { kind: actor.kind, id: actor.id };
 }
 
+function normalizeScopeHost(raw: string): string | null {
+  let s = raw.trim().toLowerCase();
+  if (s.endsWith('.')) s = s.slice(0, -1);
+  const colonIdx = s.lastIndexOf(':');
+  if (colonIdx > 0 && s.indexOf(':') === colonIdx && /^[0-9]{1,5}$/.test(s.slice(colonIdx + 1))) {
+    s = s.slice(0, colonIdx);
+  }
+  if (s.length === 0 || s.length > 253) return null;
+  if (s === 'localhost') return s;
+  if (s.includes('.') && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(s)) {
+    return s;
+  }
+  return null;
+}
+
+function cleanScopePathPrefix(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/')) return null;
+  const end = trimmed.search(/[\s,*?]/);
+  const prefix = (end > 0 ? trimmed.slice(0, end) : trimmed).toLowerCase();
+  return prefix.length > 0 ? prefix : null;
+}
+
 function extractScopePathPrefix(scope: string): string | null {
   const trimmed = scope.trim();
   const slashIdx = trimmed.indexOf('/');
   if (slashIdx < 0) return null;
-  const sub = trimmed.slice(slashIdx);
-  const end = sub.search(/[\s,*?]/);
-  const prefix = (end > 0 ? sub.slice(0, end) : sub).toLowerCase();
-  return prefix.length > 0 ? prefix : null;
+  return cleanScopePathPrefix(trimmed.slice(slashIdx));
+}
+
+function parseWafTargetScope(scope: string): {
+  readonly host: string | null;
+  readonly pathPrefix: string | null;
+} {
+  const trimmed = scope.trim();
+  if (trimmed.length === 0) return { host: null, pathPrefix: null };
+
+  const tokens = trimmed.split(/\s+/);
+  let kvHost: string | null = null;
+  let kvPath: string | null = null;
+  let sawKv = false;
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    if (lower.startsWith('host=') || lower.startsWith('host:')) {
+      sawKv = true;
+      kvHost = normalizeScopeHost(tok.slice(5));
+    } else if (lower.startsWith('path=') || lower.startsWith('path:')) {
+      sawKv = true;
+      kvPath = cleanScopePathPrefix(tok.slice(5));
+    }
+  }
+  if (sawKv) {
+    return {
+      host: kvHost,
+      pathPrefix: kvPath ?? extractScopePathPrefix(trimmed),
+    };
+  }
+
+  const lowerTrimmed = trimmed.toLowerCase();
+  let remainder = trimmed;
+  if (lowerTrimmed.startsWith('https://')) remainder = trimmed.slice(8);
+  else if (lowerTrimmed.startsWith('http://')) remainder = trimmed.slice(7);
+
+  const slashIdx = remainder.indexOf('/');
+  if (slashIdx === 0) {
+    return { host: null, pathPrefix: cleanScopePathPrefix(remainder) };
+  }
+  if (slashIdx > 0) {
+    const beforeSlash = remainder.slice(0, slashIdx).trim();
+    const afterSlash = remainder.slice(slashIdx);
+    const host = beforeSlash.includes(' ') ? null : normalizeScopeHost(beforeSlash);
+    return { host, pathPrefix: cleanScopePathPrefix(afterSlash) };
+  }
+  return {
+    host: remainder.includes(' ') ? null : normalizeScopeHost(remainder),
+    pathPrefix: null,
+  };
+}
+
+function extractStoredPairedFollowupId(coverageGaps: readonly unknown[]): string | null {
+  for (const entry of coverageGaps) {
+    if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+      const val = (entry as Record<string, unknown>)[PAIRED_FOLLOWUP_META_KEY];
+      if (typeof val === 'string' && uuid.safeParse(val).success) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function pairedFollowupLateralSql(db: TransactionSql) {
+  return db`
+    left join lateral (
+      select rf.id, rf.status
+      from remediation_followups rf
+      where rf.finding_id = m.finding_id
+      order by
+        case
+          when rf.mitigation_id = m.id then 0
+          when m.coverage_gaps @> jsonb_build_array(
+            jsonb_build_object(${PAIRED_FOLLOWUP_META_KEY}::text, rf.id::text)
+          ) then 1
+          else 2
+        end asc,
+        case when rf.status not in ('verified_fixed', 'cancelled') then 0 else 1 end asc,
+        rf.updated_at desc,
+        rf.id desc
+      limit 1
+    ) pf on true`;
 }
 
 function escapeLikePrefix(prefix: string): string {
@@ -259,17 +362,7 @@ async function loadMitigationViewById(
       m.updated_at
     from finding_mitigations m
     join findings f on f.id = m.finding_id
-    left join lateral (
-      select rf.id, rf.status
-      from remediation_followups rf
-      where rf.finding_id = m.finding_id
-      order by
-        case when rf.mitigation_id = m.id then 0 else 1 end asc,
-        case when rf.status not in ('verified_fixed', 'cancelled') then 0 else 1 end asc,
-        rf.updated_at desc,
-        rf.id desc
-      limit 1
-    ) pf on true
+    ${pairedFollowupLateralSql(db)}
     where m.id = ${id}::uuid`;
   if (!row) throw new PanoptesError('not_found', 'no matching mitigation');
   return toMitigationView(row, at);
@@ -504,17 +597,7 @@ export const mitigationsList = defineCapability({
           m.updated_at
         from finding_mitigations m
         join findings f on f.id = m.finding_id
-        left join lateral (
-          select rf.id, rf.status
-          from remediation_followups rf
-          where rf.finding_id = m.finding_id
-          order by
-            case when rf.mitigation_id = m.id then 0 else 1 end asc,
-            case when rf.status not in ('verified_fixed', 'cancelled') then 0 else 1 end asc,
-            rf.updated_at desc,
-            rf.id desc
-          limit 1
-        ) pf on true
+        ${pairedFollowupLateralSql(db)}
         ${baseWhere}
         ${q.rule_mode !== undefined ? db`and m.rule_mode = ${q.rule_mode}` : db``}
         ${q.active_only === true ? db`and m.rule_mode in ('audit_only', 'enforcing')` : db``}
@@ -548,17 +631,7 @@ export const mitigationsList = defineCapability({
           )::int as cleanup_needed_count
         from finding_mitigations m
         join findings f on f.id = m.finding_id
-        left join lateral (
-          select rf.status
-          from remediation_followups rf
-          where rf.finding_id = m.finding_id
-          order by
-            case when rf.mitigation_id = m.id then 0 else 1 end asc,
-            case when rf.status not in ('verified_fixed', 'cancelled') then 0 else 1 end asc,
-            rf.updated_at desc,
-            rf.id desc
-          limit 1
-        ) pf on true
+        ${pairedFollowupLateralSql(db)}
         ${baseWhere}`,
     ]);
 
@@ -720,6 +793,10 @@ export const mitigationsCreate = defineCapability({
     }
 
     const deployedAt = isActiveMitigationMode(input.rule_mode) ? at : null;
+    const storedCoverageGaps: unknown[] =
+      existingFollowup !== null && existingFollowup.mitigation_id !== null
+        ? [...input.coverage_gaps, { [PAIRED_FOLLOWUP_META_KEY]: existingFollowup.id }]
+        : [...input.coverage_gaps];
     const [insertedMitigation] = await db<{ id: string }[]>`
       insert into finding_mitigations (
         finding_id,
@@ -751,7 +828,7 @@ export const mitigationsCreate = defineCapability({
         ${input.rule_mode},
         ${input.target_scope},
         ${input.false_positive_risk},
-        ${db.json(input.coverage_gaps)}::jsonb,
+        ${db.json(storedCoverageGaps)}::jsonb,
         ${input.rollout_notes ?? null},
         ${input.deployed_reference ?? null},
         ${deployedAt}::timestamptz,
@@ -880,6 +957,20 @@ export const mitigationsUpdateMode = defineCapability({
   }),
   async handler({ db, actor, now }, input) {
     const at = now();
+    const [target] = await db<{ finding_id: string }[]>`
+      select finding_id
+      from finding_mitigations
+      where id = ${input.id}::uuid`;
+    if (!target) throw new PanoptesError('not_found', 'no matching mitigation');
+
+    // Lock the parent finding before locking the mitigation and counting remaining
+    // active mitigations so concurrent mode updates serialize cleanly without races or deadlocks.
+    await db`
+      select id
+      from findings
+      where id = ${target.finding_id}::uuid
+      for update`;
+
     const [current] = await db<
       {
         id: string;
@@ -887,6 +978,7 @@ export const mitigationsUpdateMode = defineCapability({
         provider: string;
         rule_name: string;
         rule_mode: MitigationRuleMode;
+        coverage_gaps: unknown[];
         deployed_at: Date | null;
         deployed_reference: string | null;
         retired_at: Date | null;
@@ -899,6 +991,7 @@ export const mitigationsUpdateMode = defineCapability({
         provider,
         rule_name,
         rule_mode,
+        coverage_gaps,
         deployed_at,
         deployed_reference,
         retired_at,
@@ -952,13 +1045,18 @@ export const mitigationsUpdateMode = defineCapability({
         where finding_id = ${current.finding_id}::uuid
           and rule_mode in ('audit_only', 'enforcing')`;
       if ((remaining?.n ?? 0) === 0) {
+        const storedPairedFollowupId = extractStoredPairedFollowupId(current.coverage_gaps);
         await db`
           update remediation_followups
           set waf_cleanup_required = false,
               waf_retired_at = coalesce(waf_retired_at, ${at}::timestamptz),
               updated_at = ${at}::timestamptz
           where finding_id = ${current.finding_id}::uuid
-            and (mitigation_id = ${current.id}::uuid or waf_cleanup_required = true)`;
+            and (
+              mitigation_id = ${current.id}::uuid
+              or waf_cleanup_required = true
+              ${storedPairedFollowupId !== null ? db`or id = ${storedPairedFollowupId}::uuid` : db``}
+            )`;
       }
     }
 
@@ -1056,17 +1154,7 @@ export const mitigationsTelemetry = defineCapability({
         pf.status as followup_status
       from finding_mitigations m
       join findings f on f.id = m.finding_id
-      left join lateral (
-        select rf.status
-        from remediation_followups rf
-        where rf.finding_id = m.finding_id
-        order by
-          case when rf.mitigation_id = m.id then 0 else 1 end asc,
-          case when rf.status not in ('verified_fixed', 'cancelled') then 0 else 1 end asc,
-          rf.updated_at desc,
-          rf.id desc
-        limit 1
-      ) pf on true
+      ${pairedFollowupLateralSql(db)}
       where m.id = ${id}::uuid`;
     if (!mit) throw new PanoptesError('not_found', 'no matching mitigation');
 
@@ -1084,7 +1172,7 @@ export const mitigationsTelemetry = defineCapability({
           .map((value) => value.trim().toLowerCase())
       ),
     ];
-    const scopePrefix = extractScopePathPrefix(mit.target_scope);
+    const { host: scopeHost, pathPrefix: scopePrefix } = parseWafTargetScope(mit.target_scope);
 
     const siemRows = await db<
       {
@@ -1143,6 +1231,15 @@ export const mitigationsTelemetry = defineCapability({
       where source_type = 'waf_http'
         and observed_at >= ${queryLowerBound}::timestamptz
         and observed_at <= ${at}::timestamptz
+        ${
+          scopeHost !== null
+            ? db`and host is not null and (
+                lower(btrim(host)) = ${scopeHost}
+                or lower(btrim(host)) = ${`${scopeHost}.`}
+                or lower(btrim(host)) like ${`${escapeLikePrefix(scopeHost)}:%`} escape '\\'
+              )`
+            : db``
+        }
         and (
           lower(waf_rule_id) = any(${ruleMatchCandidates}::text[])
           ${
@@ -1453,6 +1550,7 @@ const consolidatePreviewOutputSchema = z.object({
   ),
   remediation_sprint_plan: z.array(
     z.object({
+      consolidated_group_key: z.string().min(1).nullable(),
       priority: z.enum(REMEDIATION_FOLLOWUP_PRIORITIES),
       finding_count: z.int().min(1),
       attack_class: z.string(),
@@ -1566,6 +1664,7 @@ export const mitigationsConsolidatePreview = defineCapability({
         ? (matchedGroup.effective_route_scope ?? matchedGroup.route_prefix_2_segments)
         : 'non-http';
       return {
+        consolidated_group_key: item.consolidated_group_key,
         priority: item.priority,
         finding_count: item.covered_finding_ids.length,
         attack_class: attackClassOrKind,

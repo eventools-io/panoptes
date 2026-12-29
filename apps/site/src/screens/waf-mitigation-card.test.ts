@@ -27,6 +27,7 @@ import {
   mitigationTelemetryClientSchema,
   mitigationUpdateModeResponseSchema,
   mitigationsListClientSchema,
+  omitRecordKey,
   promotionReadinessLabel,
   promotionReadinessTone,
   simulationBudgetTone,
@@ -598,6 +599,17 @@ describe('Smart WAF Mitigation Card schemas, helpers, and rendering', () => {
     expect(
       validateRetireReason('Root-cause SQL parameterization merged; Cloudflare rule removed.')
     ).toBeNull();
+
+    // Telemetry invalidation helper removes only the affected mitigation while preserving others
+    const otherId = '44444444-4444-4444-8444-444444444444';
+    const mapBefore: Record<string, MitigationTelemetryClient> = {
+      [MITIGATION_ID]: SAMPLE_TELEMETRY,
+      [otherId]: { ...SAMPLE_TELEMETRY, mitigation_id: otherId },
+    };
+    const mapAfter = omitRecordKey(mapBefore, MITIGATION_ID);
+    expect(mapAfter[MITIGATION_ID]).toBeUndefined();
+    expect(mapAfter[otherId]?.mitigation_id).toBe(otherId);
+    expect(omitRecordKey(mapAfter, MITIGATION_ID)).toBe(mapAfter);
   });
 
   it('renders applicable 7-provider viewer, dry-run simulation, ticket copy, non-applicable honest card, telemetry, cleanup alerts, and read-only gating', () => {
@@ -714,6 +726,23 @@ describe('Smart WAF Mitigation Card schemas, helpers, and rendering', () => {
     expect(enforceHtml).toContain('Copied Cloudflare enforce rule to clipboard.');
     // Read-only strictly hides record button
     expect(enforceHtml).not.toContain('Record temporary mitigation');
+
+    // Opener button is disabled while create submission is in flight
+    const busyRecordHtml = renderInApp(
+      createElement(WafMitigationSuggestionPanel, {
+        suggestion: SAMPLE_APPLICABLE_SUGGESTION,
+        selectedProvider: 'cloudflare',
+        previewMode: 'audit',
+        canWrite: true,
+        recordBusy: true,
+        copyNotice: null,
+        onSelectProvider: vi.fn(),
+        onSelectPreviewMode: vi.fn(),
+        onCopyText: vi.fn(),
+        onOpenRecordForm: vi.fn(),
+      })
+    );
+    expect(busyRecordHtml).toMatch(/disabled=""[^>]*>.*Record temporary mitigation/);
 
     // 3. Non-applicable WAF renders honest calm card without fake rules
     const nonApplicableHtml = renderInApp(

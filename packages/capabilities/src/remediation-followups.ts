@@ -31,8 +31,13 @@ import { addComment } from './findings.js';
 const uuid = z.guid();
 const MS_PER_DAY = 86_400_000;
 const LIFECYCLE_MITIGATION_LIMIT = 500;
+const LIFECYCLE_MITIGATION_MAX_ROWS = 10_000;
 const LIFECYCLE_FOLLOWUP_LIMIT = 1_000;
+const LIFECYCLE_FOLLOWUP_MAX_ROWS = 20_000;
 const LIFECYCLE_ALERT_NOTIFY_LIMIT = 200;
+const LIFECYCLE_NOTICE_LOOKUP_CHUNK = 1_000;
+
+const ACTIVE_FINDING_STATUSES = new Set<FindingStatus>(['open', 'triaged', 'awaiting_promotion']);
 
 const WAF_CLEANUP_REMINDER_TEXT =
   'Root-cause remediation is verified fixed while one or more temporary WAF mitigations remain active. Retire and remove the temporary edge rule from your WAF provider.';
@@ -98,11 +103,12 @@ function deterministicAlertUuid(seed: string): string {
 }
 
 function alertEventKey(alert: MitigationLifecycleAlert): string {
-  const subject = alert.mitigation_id ?? alert.followup_id ?? alert.finding_id;
   if (alert.kind === 'overdue_remediation_followup') {
+    const subject = alert.followup_id ?? alert.mitigation_id ?? alert.finding_id;
     const dueTag = alert.due_or_expires_at ? alert.due_or_expires_at.toISOString() : 'none';
     return deterministicAlertUuid(`mitigation-lifecycle:${alert.kind}:${subject}:${dueTag}`);
   }
+  const subject = alert.mitigation_id ?? alert.followup_id ?? alert.finding_id;
   return deterministicAlertUuid(`mitigation-lifecycle:${alert.kind}:${subject}`);
 }
 
@@ -728,44 +734,114 @@ export const remediationFollowupsCapabilities = [
   followupsUpdate,
 ] as const;
 
+export interface ProcessMitigationLifecycleOptions {
+  readonly mitigationPageSize?: number;
+  readonly maxMitigations?: number;
+  readonly followupPageSize?: number;
+  readonly maxFollowups?: number;
+  readonly notifyLimit?: number;
+}
+
+function isFollowupVerifiedForCurrentOccurrence(row: {
+  status: RemediationFollowupStatus;
+  verified_at: Date | null;
+  finding_status: FindingStatus;
+  finding_reopened_at: Date | null;
+  finding_last_seen_at: Date;
+}): boolean {
+  if (row.status !== 'verified_fixed' || row.verified_at === null) return false;
+  if (!ACTIVE_FINDING_STATUSES.has(row.finding_status)) return false;
+  const verifiedMs = row.verified_at.getTime();
+  if (row.finding_reopened_at !== null && verifiedMs <= row.finding_reopened_at.getTime()) {
+    return false;
+  }
+  if (verifiedMs < row.finding_last_seen_at.getTime()) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Worker lifecycle sweep invoked inside `processWorkflow(db, now)` under the
  * `work:mitigations` advisory transaction lock.
  *
  * Syncs `waf_cleanup_required` for fixed findings (including findings closed by
  * `panoptes_scanner`), evaluates mitigation expiry, overdue remediation follow-ups,
- * unpaired mitigations, and post-fix WAF cleanup alerts, and emits deduplicated
- * `inbox_notify('workflow', 'finding', ...)` alerts.
+ * unpaired mitigations, and post-fix WAF cleanup alerts using bounded keyset
+ * pagination, and emits deduplicated `inbox_notify('workflow', 'finding', ...)` alerts.
  */
-export async function processMitigationLifecycle(db: TransactionSql, at: Date): Promise<void> {
-  const activeMitigations = await db<
-    {
-      id: string;
-      finding_id: string;
-      provider: (typeof WAF_PROVIDERS)[number];
-      mitigation_kind: 'waf_rule' | 'rate_limit' | 'edge_block' | 'feature_flag' | 'network_acl';
-      rule_mode: MitigationRuleMode;
-      expires_at: Date;
-      retired_at: Date | null;
-      finding_status: FindingStatus;
-      finding_severity: Severity;
-    }[]
-  >`
-    select
-      m.id,
-      m.finding_id,
-      m.provider,
-      m.mitigation_kind,
-      m.rule_mode,
-      m.expires_at,
-      m.retired_at,
-      f.status as finding_status,
-      f.severity as finding_severity
-    from finding_mitigations m
-    join findings f on f.id = m.finding_id
-    where m.rule_mode in ('audit_only', 'enforcing')
-    order by m.expires_at asc, m.id asc
-    limit ${LIFECYCLE_MITIGATION_LIMIT}`;
+export async function processMitigationLifecycle(
+  db: TransactionSql,
+  at: Date,
+  options?: ProcessMitigationLifecycleOptions
+): Promise<void> {
+  const mitigationPageSize = Math.max(
+    1,
+    Math.min(LIFECYCLE_MITIGATION_LIMIT, options?.mitigationPageSize ?? LIFECYCLE_MITIGATION_LIMIT)
+  );
+  const maxMitigations = Math.max(
+    mitigationPageSize,
+    Math.min(
+      LIFECYCLE_MITIGATION_MAX_ROWS,
+      options?.maxMitigations ?? LIFECYCLE_MITIGATION_MAX_ROWS
+    )
+  );
+  const followupPageSize = Math.max(
+    1,
+    Math.min(LIFECYCLE_FOLLOWUP_LIMIT, options?.followupPageSize ?? LIFECYCLE_FOLLOWUP_LIMIT)
+  );
+  const maxFollowups = Math.max(
+    followupPageSize,
+    Math.min(LIFECYCLE_FOLLOWUP_MAX_ROWS, options?.maxFollowups ?? LIFECYCLE_FOLLOWUP_MAX_ROWS)
+  );
+  const notifyLimit = Math.max(
+    1,
+    Math.min(LIFECYCLE_ALERT_NOTIFY_LIMIT, options?.notifyLimit ?? LIFECYCLE_ALERT_NOTIFY_LIMIT)
+  );
+
+  interface LifecycleMitigationRow {
+    id: string;
+    finding_id: string;
+    provider: (typeof WAF_PROVIDERS)[number];
+    mitigation_kind: 'waf_rule' | 'rate_limit' | 'edge_block' | 'feature_flag' | 'network_acl';
+    rule_mode: MitigationRuleMode;
+    expires_at: Date;
+    retired_at: Date | null;
+    finding_status: FindingStatus;
+    finding_severity: Severity;
+  }
+
+  const activeMitigations: LifecycleMitigationRow[] = [];
+  let mitigationCursor: { expires_at: Date; id: string } | null = null;
+  while (activeMitigations.length < maxMitigations) {
+    const batchLimit = Math.min(mitigationPageSize, maxMitigations - activeMitigations.length);
+    const page: LifecycleMitigationRow[] = await db<LifecycleMitigationRow[]>`
+      select
+        m.id,
+        m.finding_id,
+        m.provider,
+        m.mitigation_kind,
+        m.rule_mode,
+        m.expires_at,
+        m.retired_at,
+        f.status as finding_status,
+        f.severity as finding_severity
+      from finding_mitigations m
+      join findings f on f.id = m.finding_id
+      where m.rule_mode in ('audit_only', 'enforcing')
+        ${
+          mitigationCursor !== null
+            ? db`and (m.expires_at, m.id) > (${mitigationCursor.expires_at}::timestamptz, ${mitigationCursor.id}::uuid)`
+            : db``
+        }
+      order by m.expires_at asc, m.id asc
+      limit ${batchLimit}`;
+    if (page.length === 0) break;
+    activeMitigations.push(...page);
+    if (page.length < batchLimit) break;
+    const last = page.at(-1)!;
+    mitigationCursor = { expires_at: last.expires_at, id: last.id };
+  }
 
   const activeFindingIds = [...new Set(activeMitigations.map((m) => m.finding_id))];
   const fixedActiveFindingIds = [
@@ -786,70 +862,142 @@ export async function processMitigationLifecycle(db: TransactionSql, at: Date): 
         and (waf_cleanup_required = false or waf_retired_at is not null)`;
   }
 
-  const followupRows = await db<
-    {
-      id: string;
-      finding_id: string;
-      mitigation_id: string | null;
-      status: RemediationFollowupStatus;
-      priority: RemediationFollowupPriority;
-      due_at: Date;
-      waf_cleanup_required: boolean;
-      waf_retired_at: Date | null;
-      finding_status: FindingStatus;
-    }[]
-  >`
-    select
-      rf.id,
-      rf.finding_id,
-      rf.mitigation_id,
-      rf.status,
-      rf.priority,
-      rf.due_at,
-      rf.waf_cleanup_required,
-      rf.waf_retired_at,
-      f.status as finding_status
-    from remediation_followups rf
-    join findings f on f.id = rf.finding_id
-    where (
-        ${activeFindingIds.length > 0 ? db`rf.finding_id = any(${activeFindingIds}::uuid[])` : db`false`}
-      )
-      or (
-        rf.status not in ('verified_fixed', 'cancelled')
-        and rf.due_at < ${at}::timestamptz
-      )
-      or (
-        rf.status = 'verified_fixed'
-        and rf.waf_cleanup_required = true
-        and rf.waf_retired_at is null
-      )
-    order by rf.due_at asc, rf.id asc
-    limit ${LIFECYCLE_FOLLOWUP_LIMIT}`;
+  interface LifecycleFollowupRow {
+    id: string;
+    finding_id: string;
+    mitigation_id: string | null;
+    status: RemediationFollowupStatus;
+    priority: RemediationFollowupPriority;
+    due_at: Date;
+    waf_cleanup_required: boolean;
+    waf_retired_at: Date | null;
+    verified_at: Date | null;
+    finding_status: FindingStatus;
+    finding_reopened_at: Date | null;
+    finding_last_seen_at: Date;
+  }
 
-  const evaluation = evaluateMitigationLifecycleAlerts(activeMitigations, followupRows, at);
+  const followupRows: LifecycleFollowupRow[] = [];
+  let followupCursor: { due_at: Date; id: string } | null = null;
+  while (followupRows.length < maxFollowups) {
+    const batchLimit = Math.min(followupPageSize, maxFollowups - followupRows.length);
+    const page: LifecycleFollowupRow[] = await db<LifecycleFollowupRow[]>`
+      select
+        rf.id,
+        rf.finding_id,
+        rf.mitigation_id,
+        rf.status,
+        rf.priority,
+        rf.due_at,
+        rf.waf_cleanup_required,
+        rf.waf_retired_at,
+        rf.verified_at,
+        f.status as finding_status,
+        f.reopened_at as finding_reopened_at,
+        f.last_seen_at as finding_last_seen_at
+      from remediation_followups rf
+      join findings f on f.id = rf.finding_id
+      where (
+          (
+            ${activeFindingIds.length > 0 ? db`rf.finding_id = any(${activeFindingIds}::uuid[])` : db`false`}
+          )
+          or (
+            rf.status not in ('verified_fixed', 'cancelled')
+            and rf.due_at < ${at}::timestamptz
+          )
+          or (
+            rf.status = 'verified_fixed'
+            and rf.waf_cleanup_required = true
+            and rf.waf_retired_at is null
+          )
+        )
+        ${
+          followupCursor !== null
+            ? db`and (rf.due_at, rf.id) > (${followupCursor.due_at}::timestamptz, ${followupCursor.id}::uuid)`
+            : db``
+        }
+      order by rf.due_at asc, rf.id asc
+      limit ${batchLimit}`;
+    if (page.length === 0) break;
+    followupRows.push(...page);
+    if (page.length < batchLimit) break;
+    const last = page.at(-1)!;
+    followupCursor = { due_at: last.due_at, id: last.id };
+  }
+
+  // Reconcile follow-ups freshly verified for the current occurrence with the core
+  // finding-status guard: allow cleanup reminders when verified_at is fresh (after any
+  // reopen and not superseded by a newer sighting), while keeping reopened findings
+  // protected from stale pre-reopen verified_fixed rows.
+  const freshlyVerifiedFindingIds = new Set<string>();
+  const freshlyVerifiedFollowupIds = new Set<string>();
+  for (const row of followupRows) {
+    if (isFollowupVerifiedForCurrentOccurrence(row)) {
+      freshlyVerifiedFindingIds.add(row.finding_id);
+      freshlyVerifiedFollowupIds.add(row.id);
+    }
+  }
+
+  const evalMitigations = activeMitigations.map((m) =>
+    freshlyVerifiedFindingIds.has(m.finding_id) ? { ...m, finding_status: null } : m
+  );
+  const evalFollowups = followupRows.map((rf) => {
+    if (freshlyVerifiedFollowupIds.has(rf.id)) {
+      return { ...rf, finding_status: null };
+    }
+    if (freshlyVerifiedFindingIds.has(rf.finding_id)) {
+      return {
+        ...rf,
+        finding_status: null,
+        waf_cleanup_required: rf.status === 'verified_fixed' ? false : rf.waf_cleanup_required,
+      };
+    }
+    return rf;
+  });
+
+  const evaluation = evaluateMitigationLifecycleAlerts(evalMitigations, evalFollowups, at);
   if (evaluation.alerts.length === 0) return;
 
-  const boundedAlerts = evaluation.alerts.slice(0, LIFECYCLE_ALERT_NOTIFY_LIMIT);
-  const keyedAlerts = boundedAlerts.map((alert) => ({
-    alert,
-    eventKey: alertEventKey(alert),
-  }));
-  const eventKeys = [...new Set(keyedAlerts.map((entry) => entry.eventKey))];
+  const dedupedAlerts: Array<{
+    alert: MitigationLifecycleAlert;
+    eventKey: string;
+    normalizedKey: string;
+  }> = [];
+  const seenKeys = new Set<string>();
+  for (const alert of evaluation.alerts) {
+    const eventKey = alertEventKey(alert);
+    const normalizedKey = eventKey.toLowerCase();
+    if (seenKeys.has(normalizedKey)) continue;
+    seenKeys.add(normalizedKey);
+    dedupedAlerts.push({ alert, eventKey, normalizedKey });
+  }
 
-  const existingNotices = await db<{ event_key: string }[]>`
-    select event_key
-    from inbox_notices
-    where kind = 'workflow'
-      and event_key = any(${eventKeys}::uuid[])`;
-  const alreadyNotified = new Set(existingNotices.map((row) => row.event_key.toLowerCase()));
-  const emittedThisSweep = new Set<string>();
+  // Filter out already-notified alerts BEFORE applying LIFECYCLE_ALERT_NOTIFY_LIMIT so
+  // unnotified alerts beyond the first 200 already-notified items are still delivered in order.
+  const pendingAlerts: Array<{ alert: MitigationLifecycleAlert; eventKey: string }> = [];
+  for (
+    let offset = 0;
+    offset < dedupedAlerts.length && pendingAlerts.length < notifyLimit;
+    offset += LIFECYCLE_NOTICE_LOOKUP_CHUNK
+  ) {
+    const chunk = dedupedAlerts.slice(offset, offset + LIFECYCLE_NOTICE_LOOKUP_CHUNK);
+    const chunkKeys = chunk.map((entry) => entry.eventKey);
+    const existingNotices = await db<{ event_key: string }[]>`
+      select event_key
+      from inbox_notices
+      where kind = 'workflow'
+        and event_key = any(${chunkKeys}::uuid[])`;
+    const alreadyNotified = new Set(existingNotices.map((row) => row.event_key.toLowerCase()));
+    for (const entry of chunk) {
+      if (alreadyNotified.has(entry.normalizedKey)) continue;
+      pendingAlerts.push({ alert: entry.alert, eventKey: entry.eventKey });
+      if (pendingAlerts.length >= notifyLimit) break;
+    }
+  }
+
   const systemActor = { kind: 'system' } as const;
 
-  for (const { alert, eventKey } of keyedAlerts) {
-    const normalizedKey = eventKey.toLowerCase();
-    if (alreadyNotified.has(normalizedKey) || emittedThisSweep.has(normalizedKey)) continue;
-    emittedThisSweep.add(normalizedKey);
-
+  for (const { alert, eventKey } of pendingAlerts) {
     await db`
       select inbox_notify(
         'workflow',

@@ -1019,4 +1019,377 @@ describe('behavioral intelligence capabilities', () => {
         select network_keys, identity_keys from cases where id = ${promoted.case_id}`;
       expect(netCase).toEqual({ network_keys: ['203.0.113.0/24'], identity_keys: [] });
     }));
+
+  it('selects the newest 10,000 SIEM rows in ascending block-before-success order without dropping recent enrichment', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T20:00:00Z');
+      // Seed activity events for our target subject inside the 24h window.
+      for (let i = 0; i < 4; i += 1) {
+        await db`
+          insert into events (source, actor_kind, actor_id, at, action, outcome, ip, country, user_agent, ingest_key)
+          values (
+            'northwind-waf', 'user', 'recent-siem-actor',
+            ${new Date(now.getTime() - (10 - i) * 60_000)},
+            'read', 'success', '198.51.100.40', 'US', 'NorthwindWeb/2.0',
+            ${'recent-act-' + String(i)}
+          )`;
+      }
+
+      // Insert 10,005 older noise SIEM rows (exceeding CROSS_LAYER_SIEM_LIMIT = 10,000).
+      const noiseStart = new Date(now.getTime() - 12 * 3_600_000);
+      await db`
+        insert into public.siem_events (
+          observed_at, source_type, source_name, category, action, outcome, severity,
+          host, actor, http_path, http_status, waf_action, raw_digest
+        )
+        select
+          ${noiseStart}::timestamptz + (gs * interval '1 second'),
+          'waf_http', 'edge-gateway', 'http', 'request', 'success', 'info',
+          'noise.example.com', 'noise-actor', '/health', 200, 'allow',
+          lpad(to_hex(gs), 64, '0')
+        from generate_series(1, 10005) as gs`;
+
+      // Insert 2 newest WAF events for recent-siem-actor: block first, then 200 OK bypass.
+      await db`
+        insert into public.siem_events (
+          observed_at, source_type, source_name, category, action, outcome, severity,
+          host, actor, http_path, http_status, waf_action, raw_digest
+        )
+        values
+          (
+            ${new Date(now.getTime() - 120_000)}::timestamptz,
+            'waf_http', 'edge-gateway', 'security', 'waf_block', 'blocked', 'high',
+            'api.example.com', 'user:recent-siem-actor', '/api/orders', 403, 'block',
+            ${'1'.padStart(64, 'a')}
+          ),
+          (
+            ${new Date(now.getTime() - 60_000)}::timestamptz,
+            'waf_http', 'edge-gateway', 'security', 'request', 'success', 'medium',
+            'api.example.com', 'user:recent-siem-actor', '/api/orders', 200, 'allow',
+            ${'2'.padStart(64, 'a')}
+          )`;
+
+      const res = await runBehavioralAnalysis(
+        { db, now: () => now },
+        { window: '24h', source: 'northwind-waf' }
+      );
+      expect(res.cross_layer_enriched).toBe(1);
+
+      const [profile] = await db<{ feature_vector: Record<string, number> }[]>`
+        select feature_vector
+        from behavioral_profiles
+        where source = 'northwind-waf' and subject_id = 'recent-siem-actor' and window_name = '24h'`;
+      expect(profile).toBeDefined();
+      expect(profile!.feature_vector.waf_block_to_bypass_ratio).toBe(1);
+    }));
+
+  it('prevents typed SIEM actors (user:42) from leaking signals onto api_key:42 while preserving non-kind prefix fallback', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T21:00:00Z');
+      const subjects: Array<{ kind: string; id: string; ip: string }> = [
+        { kind: 'user', id: '42', ip: '192.0.2.41' },
+        { kind: 'api_key', id: '42', ip: '192.0.2.42' },
+        { kind: 'api_key', id: '99', ip: '192.0.2.43' },
+        { kind: 'user', id: 'alice-idp', ip: '192.0.2.44' },
+      ];
+      let seq = 0;
+      for (const s of subjects) {
+        for (let i = 0; i < 3; i += 1) {
+          seq += 1;
+          await db`
+            insert into events (source, actor_kind, actor_id, at, action, outcome, ip, country, user_agent, ingest_key)
+            values (
+              'northwind-auth', ${s.kind}, ${s.id},
+              ${new Date(now.getTime() - (10 - i) * 60_000)},
+              'read', 'success', ${s.ip}, 'US', 'NorthwindClient/1.0',
+              ${'typed-actor-' + String(seq)}
+            )`;
+        }
+      }
+
+      // SIEM events:
+      // 1. user:42 has IOC + cloud admin -> must match ONLY user:42, NEVER api_key:42.
+      // 2. user:99 (absent from window) -> must NOT leak onto api_key:99.
+      // 3. okta:alice-idp (external non-kind prefix) -> must fall back and enrich user:alice-idp.
+      await db`
+        insert into public.siem_events (
+          observed_at, source_type, source_name, category, action, outcome, severity,
+          actor, tags, raw_digest
+        )
+        values
+          (
+            ${new Date(now.getTime() - 180_000)}::timestamptz,
+            'cloud_audit', 'iam-audit', 'iam', 'AttachRolePolicy', 'success', 'high',
+            'user:42', array['ioc_hit']::text[], ${'1'.padStart(64, 'b')}
+          ),
+          (
+            ${new Date(now.getTime() - 120_000)}::timestamptz,
+            'cloud_audit', 'iam-audit', 'iam', 'AttachRolePolicy', 'success', 'high',
+            'user:99', array['ioc_hit']::text[], ${'2'.padStart(64, 'b')}
+          ),
+          (
+            ${new Date(now.getTime() - 60_000)}::timestamptz,
+            'cloud_audit', 'idp-audit', 'iam', 'CreateAccessKey', 'success', 'high',
+            'okta:alice-idp', array['ioc_hit']::text[], ${'3'.padStart(64, 'b')}
+          )`;
+
+      await runBehavioralAnalysis(
+        { db, now: () => now },
+        { window: '24h', source: 'northwind-auth' }
+      );
+
+      const rows = await db<
+        { subject_kind: string; subject_id: string; feature_vector: Record<string, number> }[]
+      >`
+        select subject_kind, subject_id, feature_vector
+        from behavioral_profiles
+        where source = 'northwind-auth' and window_name = '24h'`;
+      const byKey = new Map(
+        rows.map((r) => [`${r.subject_kind}:${r.subject_id}`, r.feature_vector])
+      );
+
+      expect(byKey.get('user:42')?.siem_ioc_hit_ratio).toBe(1);
+      expect(byKey.get('user:42')?.siem_k8s_or_cloud_admin_ratio).toBe(1);
+      expect(byKey.get('api_key:42')?.siem_ioc_hit_ratio).toBe(0);
+      expect(byKey.get('api_key:42')?.siem_k8s_or_cloud_admin_ratio).toBe(0);
+      expect(byKey.get('api_key:99')?.siem_ioc_hit_ratio).toBe(0);
+      expect(byKey.get('api_key:99')?.siem_k8s_or_cloud_admin_ratio).toBe(0);
+      expect(byKey.get('user:alice-idp')?.siem_ioc_hit_ratio).toBe(1);
+    }));
+
+  it('computes uncapped peer rates on 30d and 90d windows so identical-volume peers get peer_velocity_ratio 1.0', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T22:00:00Z');
+      let seq = 0;
+      for (const peer of ['peer-long-a', 'peer-long-b', 'peer-long-c']) {
+        for (let i = 0; i < 4; i += 1) {
+          seq += 1;
+          await db`
+            insert into events (source, actor_kind, actor_id, at, action, outcome, ip, country, user_agent, ingest_key)
+            values (
+              'northwind-long', 'user', ${peer},
+              ${new Date(now.getTime() - (i + 1) * 86_400_000)},
+              'read', 'success', '192.0.2.60', 'US', 'NorthwindApp/1.0',
+              ${'long-peer-' + String(seq)}
+            )`;
+        }
+      }
+
+      for (const win of ['30d', '90d'] as const) {
+        await runBehavioralAnalysis(
+          { db, now: () => now },
+          { window: win, source: 'northwind-long' }
+        );
+        const rows = await db<{ subject_id: string; feature_vector: Record<string, number> }[]>`
+          select subject_id, feature_vector
+          from behavioral_profiles
+          where source = 'northwind-long' and window_name = ${win}`;
+        expect(rows).toHaveLength(3);
+        for (const row of rows) {
+          expect(row.feature_vector.peer_velocity_ratio, `${win}:${row.subject_id}`).toBe(1);
+        }
+      }
+    }));
+
+  it('produces zero fingerprint drift for interleaved unchanged SIEM (JA3+UA) and activity (UA-only) records while detecting JA3 rotation', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T22:30:00Z');
+      const stableUa = 'NorthwindDesktop/4.2';
+      const stableJa3 = 'deadbeef000011112222333344445555';
+      let seq = 0;
+
+      // Interleave steady-client activity (at -6m, -4m, -2m) with SIEM (at -5m, -3m, -1m).
+      for (const minsAgo of [6, 4, 2]) {
+        seq += 1;
+        await db`
+          insert into events (source, actor_kind, actor_id, at, action, outcome, ip, country, user_agent, ingest_key)
+          values (
+            'northwind-fp', 'user', 'steady-client',
+            ${new Date(now.getTime() - minsAgo * 60_000)},
+            'read', 'success', '192.0.2.71', 'US', ${stableUa}, ${'fp-steady-' + String(seq)}
+          )`;
+      }
+      for (const [idx, minsAgo] of [5, 3, 1].entries()) {
+        await db`
+          insert into public.siem_events (
+            observed_at, source_type, source_name, category, action, outcome, severity,
+            actor, user_agent, attrs, raw_digest
+          )
+          values (
+            ${new Date(now.getTime() - minsAgo * 60_000)}::timestamptz,
+            'waf_http', 'edge-gateway', 'http', 'request', 'success', 'info',
+            'user:steady-client', ${stableUa}, ${db.json({ ja3: stableJa3 })},
+            ${String(idx + 1).padStart(64, 'c')}
+          )`;
+      }
+
+      // Interleave rotating-ja3-client with constant UA but rotating JA3 hashes across SIEM records.
+      for (const minsAgo of [6, 4, 2]) {
+        seq += 1;
+        await db`
+          insert into events (source, actor_kind, actor_id, at, action, outcome, ip, country, user_agent, ingest_key)
+          values (
+            'northwind-fp', 'user', 'rotating-ja3-client',
+            ${new Date(now.getTime() - minsAgo * 60_000)},
+            'read', 'success', '192.0.2.72', 'US', ${stableUa}, ${'fp-rot-' + String(seq)}
+          )`;
+      }
+      const rotatingJa3s = [
+        '11111111222222223333333344444444',
+        '55555555666666667777777788888888',
+        '99999999aaaaaaaabbbbbbbbcccccccc',
+      ];
+      for (const [idx, minsAgo] of [5, 3, 1].entries()) {
+        await db`
+          insert into public.siem_events (
+            observed_at, source_type, source_name, category, action, outcome, severity,
+            actor, user_agent, attrs, raw_digest
+          )
+          values (
+            ${new Date(now.getTime() - minsAgo * 60_000)}::timestamptz,
+            'waf_http', 'edge-gateway', 'http', 'request', 'success', 'info',
+            'user:rotating-ja3-client', ${stableUa}, ${db.json({ ja3: rotatingJa3s[idx] })},
+            ${String(idx + 1).padStart(64, 'd')}
+          )`;
+      }
+
+      await runBehavioralAnalysis(
+        { db, now: () => now },
+        { window: '24h', source: 'northwind-fp' }
+      );
+
+      const rows = await db<{ subject_id: string; feature_vector: Record<string, number> }[]>`
+        select subject_id, feature_vector
+        from behavioral_profiles
+        where source = 'northwind-fp' and window_name = '24h'`;
+      const byId = new Map(rows.map((r) => [r.subject_id, r.feature_vector]));
+
+      expect(byId.get('steady-client')?.session_ja3_ua_drift).toBe(0);
+      expect(byId.get('rotating-ja3-client')?.session_ja3_ua_drift).toBeGreaterThan(0);
+    }));
+
+  it('updates behavioral_insights.anomaly_score from the same evaluation instead of keeping an older higher score', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T23:00:00Z');
+      // Seed a periodic scraping pattern that produces a deterministic insight strictly below 100.
+      for (let i = 0; i < 10; i += 1) {
+        await db`
+          insert into events (
+            source, actor_kind, actor_id, target_kind, target_id, at, action, outcome,
+            ip, asn, country, user_agent, ingest_key
+          )
+          values (
+            'northwind-upsert', 'user', 'score-sync-actor', 'resource', ${'vault-' + String(i)},
+            ${new Date(now.getTime() - (10 - i) * 60_000)},
+            'read', 'success',
+            '192.0.2.90', 64512, 'US', 'curl/8.7.0', ${'score-sync-' + String(i)}
+          )`;
+      }
+
+      const firstRun = await runBehavioralAnalysis(
+        { db, now: () => now },
+        { window: '24h', source: 'northwind-upsert' }
+      );
+      expect(firstRun.insights_upserted).toBe(1);
+
+      const [initial] = await db<{ id: string; anomaly_score: number; summary: string }[]>`
+        select id, anomaly_score, summary
+        from behavioral_insights
+        where source = 'northwind-upsert' and subject_id = 'score-sync-actor'`;
+      expect(initial).toBeDefined();
+      const expectedScore = initial!.anomaly_score;
+      expect(expectedScore).toBeGreaterThanOrEqual(45);
+      expect(expectedScore).toBeLessThan(100);
+      expect(initial!.summary).toContain(`anomaly score ${expectedScore}/100`);
+
+      // Simulate an earlier evaluation that wrote a higher score on the same fingerprint.
+      await db`
+        update behavioral_insights
+        set anomaly_score = 100
+        where id = ${initial!.id}::uuid`;
+
+      // Re-running analysis must update anomaly_score to match the current evaluation & summary.
+      await runBehavioralAnalysis(
+        { db, now: () => now },
+        { window: '24h', source: 'northwind-upsert' }
+      );
+
+      const [updated] = await db<{ anomaly_score: number; summary: string }[]>`
+        select anomaly_score, summary
+        from behavioral_insights
+        where id = ${initial!.id}::uuid`;
+      expect(updated?.anomaly_score).toBe(expectedScore);
+      expect(updated?.summary).toContain(`anomaly score ${expectedScore}/100`);
+    }));
+
+  it('aborts cleanly before returning from the transaction callback when cancelled during the final profile/insight write', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T23:30:00Z');
+      for (let i = 0; i < 8; i += 1) {
+        await db`
+          insert into events (
+            source, actor_kind, actor_id, target_kind, target_id, at, action, outcome,
+            ip, asn, country, user_agent, ingest_key
+          )
+          values (
+            'northwind-abort', 'user', 'abort-actor', 'resource', ${'target-' + String(i)},
+            ${new Date(now.getTime() - (10 - i) * 60_000)},
+            ${i < 5 ? 'sign_in_failed' : 'export'}, ${i < 5 ? 'failure' : 'success'},
+            '198.51.100.91', 65503, 'RU', 'curl/8.7.0', ${'abort-ev-' + String(i)}
+          )`;
+      }
+
+      // 1) Signal aborted right after the sole Pass-2 iteration's start check (simulating abort
+      //    arriving while the final profile/insight writes are in flight): must throw & rollback.
+      const controller = new AbortController();
+      let assertCalls = 0;
+      await expect(
+        runBehavioralAnalysis(
+          {
+            db,
+            now: () => now,
+            signal: controller.signal,
+            assertActive: () => {
+              assertCalls += 1;
+              if (assertCalls === 5) {
+                controller.abort(new Error('cancelled during final behavioral write'));
+              }
+            },
+          },
+          { window: '24h', source: 'northwind-abort' }
+        )
+      ).rejects.toThrow('cancelled during final behavioral write');
+
+      const [profilesAfterSignal] = await db<{ n: number }[]>`
+        select count(*)::int as n from behavioral_profiles where source = 'northwind-abort'`;
+      const [insightsAfterSignal] = await db<{ n: number }[]>`
+        select count(*)::int as n from behavioral_insights where source = 'northwind-abort'`;
+      expect(profilesAfterSignal?.n).toBe(0);
+      expect(insightsAfterSignal?.n).toBe(0);
+
+      // 2) assertActive failing right before returning from execute: must also throw & rollback.
+      let activeChecks = 0;
+      await expect(
+        runBehavioralAnalysis(
+          {
+            db,
+            now: () => now,
+            assertActive: () => {
+              activeChecks += 1;
+              if (activeChecks === 6) {
+                throw new Error('lease lost before behavioral commit');
+              }
+            },
+          },
+          { window: '24h', source: 'northwind-abort' }
+        )
+      ).rejects.toThrow('lease lost before behavioral commit');
+
+      const [profilesAfterActive] = await db<{ n: number }[]>`
+        select count(*)::int as n from behavioral_profiles where source = 'northwind-abort'`;
+      const [insightsAfterActive] = await db<{ n: number }[]>`
+        select count(*)::int as n from behavioral_insights where source = 'northwind-abort'`;
+      expect(profilesAfterActive?.n).toBe(0);
+      expect(insightsAfterActive?.n).toBe(0);
+    }));
 });

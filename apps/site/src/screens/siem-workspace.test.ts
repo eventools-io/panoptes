@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { parseSiemQuery } from '@panoptes/core/siem';
+import { parseSiemQuery, siemRuleDefinitionSchema } from '@panoptes/core/siem';
 import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,7 @@ import {
   formatEps,
   formatSiemQueryClauseChip,
   isAdminSiemRole,
+  normalizeRuleMatchValue,
   removeSiemQueryClause,
   resolveKillChainStages,
   siemAttackStoriesSchema,
@@ -536,8 +537,55 @@ describe('High-Volume Partitioned SIEM Workspace schemas, validators, and views'
       });
     }
 
+    // http_status converts valid codes to numbers for numeric operators, but stays string for text operators
+    const statusEquals = buildCorrelationRuleDefinition({
+      mode: 'single',
+      field: 'http_status',
+      operator: 'equals',
+      value: '403',
+      groupBy: 'src_ip',
+      windowSeconds: 300,
+      threshold: 5,
+    });
+    expect(statusEquals.ok).toBe(true);
+    if (statusEquals.ok) {
+      expect(statusEquals.definition).toEqual({
+        mode: 'single',
+        where: [{ field: 'http_status', equals: 403 }],
+      });
+      expect(siemRuleDefinitionSchema.safeParse(statusEquals.definition).success).toBe(true);
+    }
+
+    for (const textOp of ['contains', 'prefix', 'suffix'] as const) {
+      const statusText = buildCorrelationRuleDefinition({
+        mode: 'single',
+        field: 'http_status',
+        operator: textOp,
+        value: '403',
+        groupBy: 'src_ip',
+        windowSeconds: 300,
+        threshold: 5,
+      });
+      expect(statusText.ok).toBe(true);
+      if (statusText.ok) {
+        expect(statusText.definition).toEqual({
+          mode: 'single',
+          where: [{ field: 'http_status', [textOp]: '403', case_insensitive: true }],
+        });
+        expect(siemRuleDefinitionSchema.safeParse(statusText.definition).success).toBe(true);
+      }
+    }
+
+    // source_type match value normalizes consistently when switching to equals
+    expect(normalizeRuleMatchValue('source_type', 'equals', 'waf')).toBe('dns_query');
+    expect(normalizeRuleMatchValue('source_type', 'equals', 'waf_http')).toBe('waf_http');
+    expect(normalizeRuleMatchValue('source_type', 'contains', 'waf')).toBe('waf');
+    expect(normalizeRuleMatchValue('http_path', 'equals', '/api/v1')).toBe('/api/v1');
+
     const md = buildSiemSummaryMarkdown(SAMPLE_STATS, SAMPLE_STORIES, '2026-12-28T13:00:00Z');
     expect(md).toContain('482,190');
+    expect(md).toContain('- Blocked: 3,890 | High/Critical: 42');
+    expect(md).not.toContain('Blocked/Denied');
     expect(md).toContain('15 SIEM, 15 EDR');
     expect(md).toContain('Edge SQLi probe linked to container shell execution');
   });
@@ -569,6 +617,22 @@ describe('High-Volume Partitioned SIEM Workspace schemas, validators, and views'
     expect(removeSiemQueryClause(parsedComplex.clauses, 1)).toBe(
       'severity:critical path:/api/v1/*'
     );
+
+    // Backslashes must be escaped before quotes so quoted clauses survive chip removal and reparsing
+    const parsedEscaped = parseSiemQuery(
+      'severity:high path:"C:\\\\temp\\\\my \\"dir\\"\\\\file\\\\" host:api.example.com'
+    );
+    expect(parsedEscaped.errors).toEqual([]);
+    expect(parsedEscaped.clauses[1]?.value).toBe('C:\\temp\\my "dir"\\file\\');
+    const rebuiltAfterRemoval = removeSiemQueryClause(parsedEscaped.clauses, 0);
+    expect(rebuiltAfterRemoval).toBe(
+      'path:"C:\\\\temp\\\\my \\"dir\\"\\\\file\\\\" host:api.example.com'
+    );
+    const reparsed = parseSiemQuery(rebuiltAfterRemoval);
+    expect(reparsed.errors).toEqual([]);
+    expect(reparsed.clauses).toHaveLength(2);
+    expect(reparsed.clauses[0]?.value).toBe('C:\\temp\\my "dir"\\file\\');
+    expect(reparsed.clauses[1]?.value).toBe('api.example.com');
 
     const dnsSignals = detectDnsAnomalySignals(SAMPLE_SEARCH.items[1]!);
     expect(dnsSignals).toEqual({
@@ -630,6 +694,8 @@ describe('High-Volume Partitioned SIEM Workspace schemas, validators, and views'
     expect(explorerHtml).toContain('tabindex="0"');
     expect(explorerHtml).toContain('Events in window');
     expect(explorerHtml).toContain('482,190');
+    expect(explorerHtml).toContain('Blocked');
+    expect(explorerHtml).not.toContain('Blocked/Denied');
     expect(explorerHtml).toContain('Avg EPS');
     expect(explorerHtml).toContain('5.58');
     expect(explorerHtml).toContain('Active DB partitions');
@@ -673,6 +739,10 @@ describe('High-Volume Partitioned SIEM Workspace schemas, validators, and views'
     expect(rollupsHtml).toContain('fill="var(--status-warn)"');
     expect(rollupsHtml).toContain('fill="var(--status-stop)"');
     expect(rollupsHtml).toContain('21,400');
+    expect(rollupsHtml).not.toContain('Blocked/Denied');
+    expect(rollupsHtml).not.toContain('Blocked / Denied');
+    expect(rollupsHtml).not.toContain('blocked or denied');
+    expect(rollupsHtml).not.toContain('blocked/denied');
 
     const emptyChartHtml = renderInApp(
       createElement(SiemHourlyVolumeChart, { hourly: [], windowHours: 24 })

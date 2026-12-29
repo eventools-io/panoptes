@@ -17,12 +17,14 @@ import {
   edrSensorSchema,
   evaluateEdrEvents,
   normalizeEdrBatch,
+  sha256LengthPrefixed,
   stripControlChars,
   untrusted,
   untrustedJson,
   untrustedTextSchema,
   type EdrDetection,
   type EdrEventInput,
+  type EdrEventKind,
   type EdrProducer,
   type EdrSensorStatus,
   type RuntimeCorrelatableFinding,
@@ -33,8 +35,17 @@ import { z } from 'zod';
 import { type Capability, defineCapability, jsonObjectSchema, storedTextSchema } from './define.js';
 
 export const EDR_INGEST_BATCH_MAX = 5_000;
+export const EDR_SENSOR_OFFLINE_AFTER_SECONDS = 180;
 const EDR_INSERT_CHUNK_SIZE = 400;
 const DEFAULT_EVENTS_WINDOW_MS = 24 * 3_600_000;
+const EDR_LINEAGE_LOOKBACK_MS = 15 * 60_000;
+const EDR_LINEAGE_HISTORY_LIMIT = 500;
+const EDR_LINEAGE_EVENT_KINDS: readonly EdrEventKind[] = [
+  'process_exec',
+  'privilege_change',
+  'container_drift',
+  'memfd_exec',
+];
 
 function hasAsciiControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -116,14 +127,35 @@ function nonEmptyOrNull(value: string | undefined, maxLen: number): string | nul
   return cleaned.length > 0 ? cleaned : null;
 }
 
-function pinNamespace(namespace: string, raw: string, maxLen: number): string {
-  const cleanNs = stripControlChars(namespace, 120);
-  const cleanRaw = stripControlChars(raw, maxLen);
-  if (!cleanNs) return cleanRaw.slice(0, maxLen);
-  if (cleanRaw === cleanNs || cleanRaw.startsWith(`${cleanNs}:`)) {
-    return cleanRaw.slice(0, maxLen);
+function sliceWellFormed(value: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (value.length <= maxLen) return value;
+  let end = maxLen;
+  const lastCode = value.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
   }
-  return `${cleanNs}:${cleanRaw}`.slice(0, maxLen);
+  return value.slice(0, end);
+}
+
+export function pinNamespace(namespace: string, raw: string, maxLen: number): string {
+  const cleanNs = stripControlChars(namespace, 120);
+  const cleanRaw = stripControlChars(raw);
+  if (!cleanNs) {
+    if (cleanRaw.length <= maxLen) return cleanRaw;
+    const suffix = `:${sha256LengthPrefixed(['edr_sensor_key', '', cleanRaw]).slice(0, 12)}`;
+    const headLen = Math.max(0, maxLen - suffix.length);
+    return `${sliceWellFormed(cleanRaw, headLen)}${suffix}`.slice(0, maxLen);
+  }
+  const hasPrefix = cleanRaw === cleanNs || cleanRaw.startsWith(`${cleanNs}:`);
+  const combined = hasPrefix ? cleanRaw : `${cleanNs}:${cleanRaw}`;
+  if (combined.length <= maxLen) return combined;
+  const canonicalRaw = cleanRaw.startsWith(`${cleanNs}:`)
+    ? cleanRaw.slice(cleanNs.length + 1)
+    : cleanRaw;
+  const suffix = `:${sha256LengthPrefixed(['edr_sensor_key', cleanNs, canonicalRaw]).slice(0, 12)}`;
+  const headLen = Math.max(0, maxLen - suffix.length);
+  return `${sliceWellFormed(combined, headLen)}${suffix}`.slice(0, maxLen);
 }
 
 async function ensureDailyPartitionForDate(db: TransactionSql, at: Date): Promise<void> {
@@ -472,16 +504,123 @@ async function upsertEdrDetection(
       updated_at = excluded.updated_at`;
 }
 
+interface HistoricalLineageRow {
+  observed_at: Date;
+  sensor_id: string | null;
+  producer: EdrProducer;
+  event_kind: EdrEventKind;
+  severity: Severity;
+  hostname: string;
+  pid: number;
+  ppid: number;
+  uid: number;
+  gid: number;
+  comm: string;
+  exe: string | null;
+  cmdline: string | null;
+  sha256: string | null;
+  cgroup_id: string | null;
+  container_id: string | null;
+  image_digest: string | null;
+  k8s_namespace: string | null;
+  k8s_pod: string | null;
+  target_path: string | null;
+  dest_ip: string | null;
+  dest_port: number | null;
+  syscall: string | null;
+  attrs: Record<string, unknown>;
+  raw_digest: string;
+}
+
+async function loadRecentLineageContextEvents(
+  db: TransactionSql,
+  events: readonly EdrEventInput[],
+  sensorId: string | null,
+  collectorScope: string | undefined,
+  excludedIds: readonly string[]
+): Promise<EdrEventInput[]> {
+  if (events.length === 0) return [];
+  // Collector-scoped ingest without a registered sensor never loads shared sensor_id IS NULL rows
+  // so separate unregistered collectors cannot leak process lineage across tenants.
+  if (sensorId === null && collectorScope !== undefined) return [];
+
+  let minMs = Number.POSITIVE_INFINITY;
+  let maxMs = Number.NEGATIVE_INFINITY;
+  const hostnames = new Set<string>();
+  for (const ev of events) {
+    const ms = Date.parse(ev.observed_at);
+    if (!Number.isNaN(ms)) {
+      if (ms < minMs) minMs = ms;
+      if (ms > maxMs) maxMs = ms;
+    }
+    const cleanHost = (stripControlChars(ev.host, 255) || 'unknown').toLowerCase();
+    hostnames.add(cleanHost);
+  }
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs) || hostnames.size === 0) return [];
+
+  const since = new Date(minMs - EDR_LINEAGE_LOOKBACK_MS);
+  const until = new Date(maxMs);
+  const hostList = [...hostnames];
+  const lineageKinds = [...EDR_LINEAGE_EVENT_KINDS];
+
+  const rows = await db<HistoricalLineageRow[]>`
+    select observed_at, sensor_id, producer, event_kind, severity, hostname,
+           pid, ppid, uid, gid, comm, exe, cmdline, sha256, cgroup_id,
+           container_id, image_digest, k8s_namespace, k8s_pod, target_path,
+           host(dest_ip) as dest_ip, dest_port, syscall, attrs, raw_digest
+    from public.edr_events
+    where observed_at >= ${since}
+      and observed_at <= ${until}
+      and event_kind = any(${lineageKinds}::text[])
+      and lower(hostname) = any(${hostList}::text[])
+      ${sensorId !== null ? db`and sensor_id = ${sensorId}::uuid` : db`and sensor_id is null`}
+      ${excludedIds.length > 0 ? db`and not (id = any(${[...excludedIds]}::bigint[]))` : db``}
+    order by observed_at desc, id desc
+    limit ${EDR_LINEAGE_HISTORY_LIMIT}`;
+
+  return rows.map((row) => ({
+    producer: row.producer,
+    event_kind: row.event_kind,
+    host: row.hostname,
+    ...(row.sensor_id !== null ? { sensor_id: row.sensor_id } : {}),
+    observed_at: row.observed_at.toISOString(),
+    severity: row.severity,
+    pid: row.pid,
+    ppid: row.ppid,
+    uid: row.uid,
+    gid: row.gid,
+    comm: row.comm,
+    ...(row.exe !== null ? { exe: row.exe } : {}),
+    ...(row.cmdline !== null ? { cmdline: row.cmdline } : {}),
+    ...(row.sha256 !== null ? { sha256: row.sha256 } : {}),
+    ...(row.cgroup_id !== null ? { cgroup_id: row.cgroup_id } : {}),
+    ...(row.container_id !== null ? { container_id: row.container_id } : {}),
+    ...(row.image_digest !== null ? { image_digest: row.image_digest } : {}),
+    ...(row.k8s_namespace !== null ? { k8s_namespace: row.k8s_namespace } : {}),
+    ...(row.k8s_pod !== null ? { k8s_pod: row.k8s_pod } : {}),
+    ...(row.target_path !== null ? { target_path: row.target_path } : {}),
+    ...(row.dest_ip !== null ? { dest_ip: row.dest_ip } : {}),
+    ...(row.dest_port !== null ? { dest_port: row.dest_port } : {}),
+    ...(row.syscall !== null ? { syscall: row.syscall } : {}),
+    attrs: row.attrs,
+    raw_digest: row.raw_digest,
+  }));
+}
+
 export async function ingestEdrEvents(
   db: TransactionSql,
   input: EdrIngestInput,
   now: Date,
   options?: { pinCollector?: string | undefined }
 ): Promise<EdrIngestOutput> {
-  const effectiveSensorKey = options?.pinCollector
+  const collectorScope = options?.pinCollector
+    ? stripControlChars(options.pinCollector, 200) || undefined
+    : undefined;
+
+  const effectiveSensorKey = collectorScope
     ? input.sensor_key
-      ? pinNamespace(options.pinCollector, input.sensor_key, 200)
-      : stripControlChars(options.pinCollector, 200)
+      ? pinNamespace(collectorScope, input.sensor_key, 200)
+      : collectorScope
     : input.sensor_key
       ? stripControlChars(input.sensor_key, 200)
       : undefined;
@@ -516,7 +655,8 @@ export async function ingestEdrEvents(
 
   await ensureDailyPartitionForDate(db, now);
 
-  let inserted = 0;
+  const insertedKeys = new Set<string>();
+  const insertedIds: string[] = [];
   for (let offset = 0; offset < normalized.events.length; offset += EDR_INSERT_CHUNK_SIZE) {
     const chunk = normalized.events.slice(offset, offset + EDR_INSERT_CHUNK_SIZE);
     const rows = chunk.map((ev: EdrEventInput) => ({
@@ -547,12 +687,20 @@ export async function ingestEdrEvents(
       attrs: db.json(sanitizeEdrJsonObject(ev.attrs)),
       raw_digest: ev.raw_digest,
     }));
-    const result = await db<{ id: string }[]>`
+    const result = await db<{ id: string; observed_at: Date; raw_digest: string }[]>`
       insert into public.edr_events ${db(rows, EDR_EVENT_INSERT_COLUMNS)}
       on conflict (observed_at, raw_digest) do nothing
-      returning id::text as id`;
-    inserted += result.length;
+      returning id::text as id, observed_at, raw_digest`;
+    for (const row of result) {
+      insertedIds.push(row.id);
+      insertedKeys.add(`${row.observed_at.toISOString()}:${row.raw_digest}`);
+    }
   }
+
+  const newlyInsertedEvents = normalized.events.filter((ev) =>
+    insertedKeys.has(`${new Date(ev.observed_at).toISOString()}:${ev.raw_digest}`)
+  );
+  const inserted = newlyInsertedEvents.length;
 
   if (sensorId !== null && inserted > 0) {
     await db`
@@ -563,35 +711,52 @@ export async function ingestEdrEvents(
       where id = ${sensorId}::uuid`;
   }
 
-  const detections = evaluateEdrEvents(normalized.events);
-  const linkedByFingerprint = new Map<string, string>();
+  let detectionsUpserted = 0;
   let runtimeFindingLinks = 0;
 
-  if (detections.length > 0) {
-    const openFindings = await loadOpenCorrelatableFindings(db);
-    if (openFindings.length > 0) {
-      const correlations = correlateRuntimeWithFindings(
-        detections,
-        openFindings,
-        normalized.events
-      );
-      runtimeFindingLinks = correlations.length;
-      for (const corr of correlations) {
-        for (const fp of corr.detection_fingerprints) {
-          if (!linkedByFingerprint.has(fp)) {
-            linkedByFingerprint.set(fp, corr.finding_id);
+  // Evaluate rules and update detections ONLY for newly inserted events (never replayed rows),
+  // seeding recent process lineage from edr_events so split-batch process chains stay intact.
+  if (newlyInsertedEvents.length > 0) {
+    const lineageContextEvents = await loadRecentLineageContextEvents(
+      db,
+      newlyInsertedEvents,
+      sensorId,
+      collectorScope,
+      insertedIds
+    );
+    const detections = evaluateEdrEvents(newlyInsertedEvents, {
+      collectorScope,
+      lineageContextEvents,
+    });
+    const linkedByFingerprint = new Map<string, string>();
+    detectionsUpserted = detections.length;
+
+    if (detections.length > 0) {
+      const openFindings = await loadOpenCorrelatableFindings(db);
+      if (openFindings.length > 0) {
+        const correlations = correlateRuntimeWithFindings(
+          detections,
+          openFindings,
+          newlyInsertedEvents
+        );
+        runtimeFindingLinks = correlations.length;
+        for (const corr of correlations) {
+          for (const fp of corr.detection_fingerprints) {
+            if (!linkedByFingerprint.has(fp)) {
+              linkedByFingerprint.set(fp, corr.finding_id);
+            }
           }
         }
       }
-    }
-    for (const det of detections) {
-      await upsertEdrDetection(
-        db,
-        det,
-        sensorId,
-        linkedByFingerprint.get(det.fingerprint) ?? null,
-        now
-      );
+      for (const det of detections) {
+        await upsertEdrDetection(
+          db,
+          det,
+          sensorId,
+          linkedByFingerprint.get(det.fingerprint) ?? null,
+          now
+        );
+      }
     }
   }
 
@@ -602,7 +767,7 @@ export async function ingestEdrEvents(
     inserted,
     duplicates,
     rejected,
-    detections_upserted: detections.length,
+    detections_upserted: detectionsUpserted,
     runtime_finding_links: runtimeFindingLinks,
   };
 }
@@ -671,6 +836,7 @@ export const edrSensorsList = defineCapability({
   }),
   async handler(ctx, input) {
     const { db } = ctx;
+    const staleBefore = new Date(ctx.now().getTime() - EDR_SENSOR_OFFLINE_AFTER_SECONDS * 1000);
     const [summary] = await db<
       {
         online_count: number;
@@ -679,19 +845,41 @@ export const edrSensorsList = defineCapability({
         total_events_ingested: string;
       }[]
     >`
+      with sensors_effective as (
+        select
+          case
+            when status in ('online', 'degraded') and last_heartbeat_at < ${staleBefore}
+              then 'offline'
+            else status
+          end as effective_status,
+          events_ingested
+        from public.edr_sensors
+      )
       select
-        count(*) filter (where status = 'online')::int as online_count,
-        count(*) filter (where status = 'degraded')::int as degraded_count,
-        count(*) filter (where status = 'offline')::int as offline_count,
+        count(*) filter (where effective_status = 'online')::int as online_count,
+        count(*) filter (where effective_status = 'degraded')::int as degraded_count,
+        count(*) filter (where effective_status = 'offline')::int as offline_count,
         coalesce(sum(events_ingested), 0)::text as total_events_ingested
-      from public.edr_sensors`;
+      from sensors_effective`;
 
     const rows = await db`
+      with sensors_effective as (
+        select
+          id, sensor_key, producer, hostname, os_kernel, arch, sensor_version,
+          case
+            when status in ('online', 'degraded') and last_heartbeat_at < ${staleBefore}
+              then 'offline'
+            else status
+          end as status,
+          ebpf_programs, events_ingested::text as events_ingested,
+          events_dropped::text as events_dropped, labels,
+          last_heartbeat_at, created_at, updated_at
+        from public.edr_sensors
+      )
       select id, sensor_key, producer, hostname, os_kernel, arch, sensor_version, status,
-             ebpf_programs, events_ingested::text as events_ingested,
-             events_dropped::text as events_dropped, labels,
+             ebpf_programs, events_ingested, events_dropped, labels,
              last_heartbeat_at, created_at, updated_at
-      from public.edr_sensors
+      from sensors_effective
       where true
         ${input.producer === undefined ? db`` : db`and producer = ${input.producer}`}
         ${input.status === undefined ? db`` : db`and status = ${input.status}`}

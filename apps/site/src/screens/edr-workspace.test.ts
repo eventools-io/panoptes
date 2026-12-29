@@ -421,6 +421,44 @@ describe('eBPF Kernel EDR Workspace schemas, helpers, and views', () => {
       tone: 'stop',
     });
 
+    // Global fleet health uses server-wide counts even when the filtered sensor table is empty.
+    expect(
+      edrFleetSummaryState({
+        items: [],
+        online_count: 2,
+        degraded_count: 0,
+        offline_count: 0,
+        total_events_ingested: '1200',
+      })
+    ).toEqual({
+      label: 'Sensors reporting',
+      tone: 'go',
+    });
+    expect(
+      edrFleetSummaryState({
+        items: [],
+        online_count: 1,
+        degraded_count: 1,
+        offline_count: 0,
+        total_events_ingested: '1200',
+      })
+    ).toEqual({
+      label: 'Fleet degraded',
+      tone: 'warn',
+    });
+    expect(
+      edrFleetSummaryState({
+        items: [],
+        online_count: 0,
+        degraded_count: 0,
+        offline_count: 2,
+        total_events_ingested: '1200',
+      })
+    ).toEqual({
+      label: 'Sensors offline',
+      tone: 'stop',
+    });
+
     expect(canTriageEdrRole('admin')).toBe(true);
     expect(canTriageEdrRole('member')).toBe(true);
     expect(canTriageEdrRole('viewer')).toBe(false);
@@ -609,6 +647,28 @@ describe('eBPF Kernel EDR Workspace schemas, helpers, and views', () => {
     expect(emptySensorsHtml).toContain('No sensors reporting');
     expect(emptySensorsHtml).toContain('data-tone="neutral"');
     expect(emptySensorsHtml).not.toContain('Sensors reporting');
+
+    // Filtered empty table still shows fleet-wide health from global counts while keeping table empty state.
+    const filteredEmptySensorsHtml = renderInApp(
+      createElement(
+        EdrWorkspaceView,
+        makeViewProps({
+          subTab: 'sensors',
+          sensorProducer: 'auditd',
+          sensors: {
+            items: [],
+            online_count: 2,
+            degraded_count: 0,
+            offline_count: 0,
+            total_events_ingested: '232060',
+          },
+        })
+      )
+    );
+    expect(filteredEmptySensorsHtml).toContain('Sensors reporting');
+    expect(filteredEmptySensorsHtml).toContain('data-tone="go"');
+    expect(filteredEmptySensorsHtml).toContain('No sensors match these filters.');
+    expect(filteredEmptySensorsHtml).not.toContain('No sensors reporting');
 
     const eventsHtml = renderInApp(
       createElement(EdrWorkspaceView, makeViewProps({ subTab: 'events' }))

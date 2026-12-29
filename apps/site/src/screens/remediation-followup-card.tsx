@@ -137,6 +137,7 @@ export const consolidatedSprintPlanItemClientSchema = z.object({
   attack_class: z.string(),
   route_prefix: safeOutside,
   shared_root_cause_action: safeOutside,
+  consolidated_group_key: z.string().min(1).nullable().optional(),
 });
 export type ConsolidatedSprintPlanItemClient = z.output<
   typeof consolidatedSprintPlanItemClientSchema
@@ -229,6 +230,23 @@ export function formatFollowupTicketMarkdown(item: FollowupViewClient): string {
           }
         : null,
   });
+}
+
+/** Selects the consolidated WAF group backing a sprint workstream, preferring consolidated_group_key. */
+export function findConsolidatedGroupForSprintItem(
+  item: ConsolidatedSprintPlanItemClient,
+  groups: readonly ConsolidatedWafGroupClient[]
+): ConsolidatedWafGroupClient | undefined {
+  if (item.consolidated_group_key === null) {
+    return undefined;
+  }
+  if (item.consolidated_group_key !== undefined) {
+    return groups.find((group) => group.group_key === item.consolidated_group_key);
+  }
+  return groups.find(
+    (group) =>
+      group.attack_class === item.attack_class && group.route_prefix.text === item.route_prefix.text
+  );
 }
 
 /** Builds secret-scrubbed Markdown for a consolidated multi-finding remediation sprint workstream. */
@@ -1336,6 +1354,7 @@ export function FindingRemediationFollowupCard({
   const [activeTransitionId, setActiveTransitionId] = useState<string | null>(null);
   const [verifyTarget, setVerifyTarget] = useState<FollowupViewClient | null>(null);
   const [cleanupReminder, setCleanupReminder] = useState<string | null>(null);
+  const lastHandledOpenSignalRef = useRef(0);
 
   useEffect(() => {
     if (loaded.data && onOpenFollowupsLoaded) {
@@ -1352,16 +1371,14 @@ export function FindingRemediationFollowupCard({
   }, [recommendedFollowup, userEditedDraft]);
 
   useEffect(() => {
-    if (openCreateSignal > 0 && canWrite) {
+    if (openCreateSignal > lastHandledOpenSignalRef.current && canWrite) {
+      lastHandledOpenSignalRef.current = openCreateSignal;
       setShowCreateForm(true);
-      if (recommendedFollowup && !userEditedDraft) {
-        setDraft(buildFollowupCreateDraft(recommendedFollowup));
-      }
       if (typeof document !== 'undefined') {
         document.getElementById('remediation-followups')?.scrollIntoView({ behavior: 'auto' });
       }
     }
-  }, [openCreateSignal, canWrite, recommendedFollowup, userEditedDraft]);
+  }, [openCreateSignal, canWrite]);
 
   function handleDraftChange(patch: Partial<FollowupCreateDraft>): void {
     setUserEditedDraft(true);
@@ -1498,10 +1515,18 @@ export function FindingRemediationFollowupCard({
   );
 }
 
+export interface ConsolidationPreviewSnapshot {
+  readonly data: MitigationsConsolidatePreviewClient;
+  readonly provider: NativeWafProvider;
+  readonly severity: '' | Severity;
+}
+
 export interface WafConsolidationPreviewPanelProps {
   readonly provider: NativeWafProvider;
   readonly severity: '' | Severity;
   readonly data: MitigationsConsolidatePreviewClient | null;
+  readonly dataProvider?: NativeWafProvider | undefined;
+  readonly dataSeverity?: '' | Severity | undefined;
   readonly loading: boolean;
   readonly error: string | null;
   readonly onProviderChange: (next: NativeWafProvider) => void;
@@ -1515,6 +1540,8 @@ export function WafConsolidationPreviewPanel({
   provider,
   severity,
   data,
+  dataProvider,
+  dataSeverity,
   loading,
   error,
   onProviderChange,
@@ -1529,6 +1556,12 @@ export function WafConsolidationPreviewPanel({
     readonly text: string;
     readonly failed: boolean;
   } | null>(null);
+
+  const boundProvider = dataProvider ?? provider;
+  const boundSeverity = dataSeverity ?? severity;
+  const matchesSelection =
+    data !== null && boundProvider === provider && boundSeverity === severity;
+  const activeData = matchesSelection ? data : null;
 
   async function handleCopy(labelText: string, value: string): Promise<void> {
     const outcome = await copyTextSafely(value);
@@ -1646,50 +1679,50 @@ export function WafConsolidationPreviewPanel({
         )
       ) : null}
 
-      {loading && !data ? (
+      {loading && !activeData ? (
         <p role="status" className={hint}>
           Evaluating open findings for consolidated temporary WAF rules and sprint workstreams...
         </p>
       ) : null}
 
-      {data ? (
+      {activeData ? (
         <div className="space-y-4">
           <KpiStrip
             label="WAF rule consolidation savings"
             items={[
               {
                 term: 'Findings analyzed',
-                value: data.total_findings_analyzed,
+                value: activeData.total_findings_analyzed,
               },
               {
                 term: 'WAF applicable',
-                value: `${String(data.waf_applicable_count)} (${String(data.non_applicable_count)} non-WAF)`,
+                value: `${String(activeData.waf_applicable_count)} (${String(activeData.non_applicable_count)} non-WAF)`,
               },
               {
                 term: 'Rules saved',
-                value: data.rules_saved_count,
-                tone: data.rules_saved_count > 0 ? 'go' : 'neutral',
+                value: activeData.rules_saved_count,
+                tone: activeData.rules_saved_count > 0 ? 'go' : 'neutral',
               },
               {
                 term: 'Est. WCU saved',
-                value: data.estimated_wcu_saved,
-                tone: data.estimated_wcu_saved > 0 ? 'go' : 'neutral',
+                value: activeData.estimated_wcu_saved,
+                tone: activeData.estimated_wcu_saved > 0 ? 'go' : 'neutral',
               },
             ]}
           />
 
           <div className="space-y-2">
             <h4 className="font-semibold text-ink">
-              Consolidated temporary WAF rule groups ({data.consolidated_groups.length})
+              Consolidated temporary WAF rule groups ({activeData.consolidated_groups.length})
             </h4>
-            {data.consolidated_groups.length === 0 ? (
+            {activeData.consolidated_groups.length === 0 ? (
               <p className="rounded-[var(--radius-control)] border border-line bg-page p-3 text-muted">
                 No WAF-applicable open findings matched this consolidation scope. Track root-cause
                 fixes directly in the follow-ups list below.
               </p>
             ) : (
               <ul aria-label="Consolidated temporary WAF rule groups" className="space-y-2.5">
-                {data.consolidated_groups.map((group) => (
+                {activeData.consolidated_groups.map((group) => (
                   <li
                     key={group.group_key}
                     className="space-y-2 rounded-[var(--radius-control)] border border-line bg-sunken p-3"
@@ -1730,7 +1763,7 @@ export function WafConsolidationPreviewPanel({
 
                     <details className="rounded-[var(--radius-control)] border border-line bg-page px-2.5 py-2">
                       <summary className="cursor-pointer font-medium text-ink">
-                        Audit and enforce expressions ({providerDisplayLabel(provider)})
+                        Audit and enforce expressions ({providerDisplayLabel(boundProvider)})
                       </summary>
                       <div className="mt-2 space-y-2">
                         <div className={bar + ' justify-between'}>
@@ -1739,7 +1772,7 @@ export function WafConsolidationPreviewPanel({
                             variant="secondary"
                             onClick={() =>
                               void handleCopy(
-                                `consolidated ${providerDisplayLabel(provider)} audit rule`,
+                                `consolidated ${providerDisplayLabel(boundProvider)} audit rule`,
                                 group.audit_expression.text
                               )
                             }
@@ -1757,7 +1790,7 @@ export function WafConsolidationPreviewPanel({
                             variant="secondary"
                             onClick={() =>
                               void handleCopy(
-                                `consolidated ${providerDisplayLabel(provider)} enforce rule`,
+                                `consolidated ${providerDisplayLabel(boundProvider)} enforce rule`,
                                 group.enforce_expression.text
                               )
                             }
@@ -1800,21 +1833,21 @@ export function WafConsolidationPreviewPanel({
 
           <div className="space-y-2 border-t border-line pt-3">
             <h4 className="font-semibold text-ink">
-              Unified root-cause remediation sprint plan ({data.remediation_sprint_plan.length})
+              Unified root-cause remediation sprint plan (
+              {activeData.remediation_sprint_plan.length})
             </h4>
-            {data.remediation_sprint_plan.length === 0 ? (
+            {activeData.remediation_sprint_plan.length === 0 ? (
               <p className="text-muted">No remediation sprint workstreams generated.</p>
             ) : (
               <ol aria-label="Unified root-cause remediation sprint plan" className="space-y-2">
-                {data.remediation_sprint_plan.map((item, idx) => {
-                  const matchingGroup = data.consolidated_groups.find(
-                    (g) =>
-                      g.attack_class === item.attack_class &&
-                      g.route_prefix.text === item.route_prefix.text
+                {activeData.remediation_sprint_plan.map((item, idx) => {
+                  const matchingGroup = findConsolidatedGroupForSprintItem(
+                    item,
+                    activeData.consolidated_groups
                   );
                   return (
                     <li
-                      key={`${item.attack_class}-${item.route_prefix.text}-${String(idx)}`}
+                      key={`${item.consolidated_group_key ?? `${item.attack_class}-${item.route_prefix.text}`}-${String(idx)}`}
                       className="space-y-1.5 rounded-[var(--radius-control)] border border-line bg-page p-2.5"
                     >
                       <div className={bar + ' justify-between'}>
@@ -1839,7 +1872,11 @@ export function WafConsolidationPreviewPanel({
                           onClick={() =>
                             void handleCopy(
                               'sprint remediation ticket (Jira / GitHub / Linear)',
-                              formatSprintWorkstreamTicketMarkdown(item, provider, matchingGroup)
+                              formatSprintWorkstreamTicketMarkdown(
+                                item,
+                                boundProvider,
+                                matchingGroup
+                              )
                             )
                           }
                         >
@@ -1857,7 +1894,7 @@ export function WafConsolidationPreviewPanel({
             )}
           </div>
 
-          <p className="text-muted">{data.mitigation_disclaimer}</p>
+          <p className="text-muted">{activeData.mitigation_disclaimer}</p>
         </div>
       ) : null}
     </section>
@@ -1885,6 +1922,8 @@ export interface WorkFollowupsContentProps {
   readonly consolidationProvider?: NativeWafProvider | undefined;
   readonly consolidationSeverity?: '' | Severity | undefined;
   readonly consolidationData?: MitigationsConsolidatePreviewClient | null | undefined;
+  readonly consolidationDataProvider?: NativeWafProvider | undefined;
+  readonly consolidationDataSeverity?: '' | Severity | undefined;
   readonly consolidationLoading?: boolean | undefined;
   readonly consolidationError?: string | null | undefined;
   readonly onToggleConsolidation?: (() => void) | undefined;
@@ -1913,6 +1952,8 @@ export function WorkFollowupsContent({
   consolidationProvider = 'cloudflare',
   consolidationSeverity = '',
   consolidationData = null,
+  consolidationDataProvider,
+  consolidationDataSeverity,
   consolidationLoading = false,
   consolidationError = null,
   onToggleConsolidation,
@@ -1972,6 +2013,8 @@ export function WorkFollowupsContent({
           provider={consolidationProvider}
           severity={consolidationSeverity}
           data={consolidationData}
+          dataProvider={consolidationDataProvider}
+          dataSeverity={consolidationDataSeverity}
           loading={consolidationLoading}
           error={consolidationError}
           onProviderChange={onConsolidationProviderChange}
@@ -2153,18 +2196,23 @@ export function WorkFollowupsView(): ReactNode {
   const [consolidationProvider, setConsolidationProvider] =
     useState<NativeWafProvider>('cloudflare');
   const [consolidationSeverity, setConsolidationSeverity] = useState<'' | Severity>('');
-  const [consolidationData, setConsolidationData] =
-    useState<MitigationsConsolidatePreviewClient | null>(null);
+  const [consolidationSnapshot, setConsolidationSnapshot] =
+    useState<ConsolidationPreviewSnapshot | null>(null);
   const [consolidationLoading, setConsolidationLoading] = useState(false);
   const [consolidationError, setConsolidationError] = useState<string | null>(null);
+  const consolidationRequestIdRef = useRef(0);
   const updateAction = useAction();
 
   async function runConsolidationPreview(
     nextProvider: NativeWafProvider = consolidationProvider,
     nextSeverity: '' | Severity = consolidationSeverity
   ): Promise<void> {
+    const reqId = ++consolidationRequestIdRef.current;
     setConsolidationLoading(true);
     setConsolidationError(null);
+    setConsolidationSnapshot((prev) =>
+      prev && prev.provider === nextProvider && prev.severity === nextSeverity ? prev : null
+    );
     try {
       const result = await api.call(
         'mitigations.consolidate_preview',
@@ -2175,15 +2223,24 @@ export function WorkFollowupsView(): ReactNode {
         },
         mitigationsConsolidatePreviewClientSchema
       );
-      setConsolidationData(result);
+      if (consolidationRequestIdRef.current !== reqId) return;
+      setConsolidationSnapshot({
+        data: result,
+        provider: nextProvider,
+        severity: nextSeverity,
+      });
     } catch (caught) {
+      if (consolidationRequestIdRef.current !== reqId) return;
       const code =
         caught && typeof caught === 'object' && 'code' in caught && typeof caught.code === 'string'
           ? caught.code
           : 'internal';
+      setConsolidationSnapshot(null);
       setConsolidationError(code);
     } finally {
-      setConsolidationLoading(false);
+      if (consolidationRequestIdRef.current === reqId) {
+        setConsolidationLoading(false);
+      }
     }
   }
 
@@ -2261,28 +2318,40 @@ export function WorkFollowupsView(): ReactNode {
         showConsolidation={showConsolidation}
         consolidationProvider={consolidationProvider}
         consolidationSeverity={consolidationSeverity}
-        consolidationData={consolidationData}
+        consolidationData={consolidationSnapshot?.data ?? null}
+        consolidationDataProvider={consolidationSnapshot?.provider}
+        consolidationDataSeverity={consolidationSnapshot?.severity}
         consolidationLoading={consolidationLoading}
         consolidationError={consolidationError}
         onToggleConsolidation={() => {
           setShowConsolidation((prev) => {
             const next = !prev;
-            if (next && consolidationData === null && !consolidationLoading) {
+            if (next && consolidationSnapshot === null && !consolidationLoading) {
               void runConsolidationPreview(consolidationProvider, consolidationSeverity);
             }
             return next;
           });
         }}
         onConsolidationProviderChange={(next) => {
+          const shouldRefresh = consolidationSnapshot !== null || consolidationLoading;
           setConsolidationProvider(next);
-          if (consolidationData !== null) {
+          setConsolidationSnapshot(null);
+          setConsolidationError(null);
+          if (shouldRefresh) {
             void runConsolidationPreview(next, consolidationSeverity);
+          } else {
+            consolidationRequestIdRef.current += 1;
           }
         }}
         onConsolidationSeverityChange={(next) => {
+          const shouldRefresh = consolidationSnapshot !== null || consolidationLoading;
           setConsolidationSeverity(next);
-          if (consolidationData !== null) {
+          setConsolidationSnapshot(null);
+          setConsolidationError(null);
+          if (shouldRefresh) {
             void runConsolidationPreview(consolidationProvider, next);
+          } else {
+            consolidationRequestIdRef.current += 1;
           }
         }}
         onRunConsolidation={() =>

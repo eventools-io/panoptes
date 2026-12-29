@@ -371,7 +371,7 @@ export const PORTAL_GUIDES = [
     section: 'Incident response',
     group: 'Triage, intake, and incidents',
     summary:
-      'Local zero-egress behavioral ML (panoptes-behavioral-v1.0.0), temporary WAF mitigations with paired root-cause follow-ups, opt-in Linux eBPF CO-RE EDR, and partitioned PostgreSQL 17 SIEM.',
+      'Local zero-egress behavioral ML (panoptes-behavioral-v2.0.0), temporary WAF mitigations with paired root-cause follow-ups, opt-in Linux eBPF CO-RE EDR, and partitioned PostgreSQL 17 SIEM.',
   },
   {
     source: 'docs/timeline.md',

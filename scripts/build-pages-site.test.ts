@@ -442,6 +442,9 @@ describe('Panoptes GitHub Pages documentation portal builder', () => {
       expect(
         PORTAL_GUIDES.find((guide) => guide.source === 'docs/report-intake.md')?.summary
       ).toContain('OpenVEX v0.2.0');
+      expect(
+        PORTAL_GUIDES.find((guide) => guide.source === 'docs/behavioral-edr-siem.md')?.summary
+      ).toContain('panoptes-behavioral-v2.0.0');
       expect(indexHtml).toContain('OpenVEX + CycloneDX VEX');
       expect(indexHtml).toContain('Static Reachability');
       expect(indexHtml).toContain('Risk Exception Register');

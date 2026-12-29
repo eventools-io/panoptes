@@ -500,6 +500,389 @@ describe('processMitigationLifecycle & processWorkflow sweep', () => {
         )
       ).toBe(true);
     }));
+
+  it('assigns distinct overdue alert event keys per followup_id when multiple follow-ups share one mitigation and due_at', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin, call, findingAId } = await setupFixture(db);
+
+      const mit = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: findingAId,
+            provider: 'cloudflare',
+            rule_name: 'cf_shared_mit_overdue',
+            rule_expression: '(http.request.uri.path eq "/api/v1/webhooks/preview")',
+            rule_mode: 'enforcing',
+            target_scope: 'POST /api/v1/webhooks/preview',
+            ttl_days: 20,
+            followup: { due_days: 3 },
+          },
+          admin,
+          NOW
+        )
+      );
+
+      // Second follow-up linked to the exact same mitigation_id and identical due_at (day 3).
+      const secondFollowup = followupsCreate.output.parse(
+        await call(
+          'followups.create',
+          {
+            finding_id: findingAId,
+            mitigation_id: mit.mitigation.id,
+            title: 'Secondary DNS rebinding hardening follow-up',
+            root_cause_summary: 'DNS rebinding window remains on redirect.',
+            fix_plan: 'Pin resolved IP on outbound HTTP connect.',
+            verification_criteria: 'DNS rebinding regression test passes.',
+            remediation_kind: 'code_fix',
+            due_days: 3,
+          },
+          admin,
+          NOW
+        )
+      );
+
+      await db.begin((tx) => processMitigationLifecycle(tx, daysFromNow(4)));
+
+      const overdueAudits = (await auditRows(db)).filter(
+        (row) =>
+          row.capability === 'mitigations.lifecycle_alert' &&
+          (row.args as { alert_kind: string }).alert_kind === 'overdue_remediation_followup'
+      );
+      expect(overdueAudits).toHaveLength(2);
+      const alertedFollowupIds = overdueAudits
+        .map((row) => (row.args as { followup_id: string }).followup_id)
+        .sort();
+      expect(alertedFollowupIds).toEqual([mit.followup_id, secondFollowup.followup.id].sort());
+
+      const notices = await db<{ event_key: string }[]>`
+        select event_key from inbox_notices where kind = 'workflow'`;
+      expect(notices).toHaveLength(2);
+      expect(new Set(notices.map((n) => n.event_key)).size).toBe(2);
+    }));
+
+  it('paginates active mitigations and follow-ups past the first page using bounded keyset pagination', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin, call, findingAId, findingBId } = await setupFixture(db);
+
+      // 1) Seed an open follow-up on findingA so its 500 active mitigations emit ZERO alerts.
+      await call(
+        'followups.create',
+        {
+          finding_id: findingAId,
+          title: 'Baseline open follow-up for findingA',
+          root_cause_summary: 'Root cause in progress.',
+          fix_plan: 'Ship code fix.',
+          verification_criteria: 'Tests pass.',
+          remediation_kind: 'code_fix',
+          due_days: 30,
+        },
+        admin,
+        NOW
+      );
+
+      // Bulk-insert 500 active mitigations on findingA (filling the first 500-row page).
+      await db`
+        insert into finding_mitigations (
+          finding_id, mitigation_kind, provider, rule_name, rule_expression, rule_mode,
+          target_scope, false_positive_risk, deployed_at, expires_at, created_by_kind,
+          created_at, updated_at
+        )
+        select
+          ${findingAId}::uuid, 'waf_rule', 'cloudflare',
+          'cf_page_fill_' || gs::text, '(http.request.uri.path eq "/api/v1/webhooks/preview")',
+          'enforcing', 'POST /api/v1/webhooks/preview', 'low',
+          ${NOW}::timestamptz, ${daysFromNow(20)}::timestamptz + (gs * interval '1 second'),
+          'system', ${NOW}::timestamptz, ${NOW}::timestamptz
+        from generate_series(1, 500) as gs`;
+
+      // Insert active mitigation #501 on findingB with a later expires_at (unpaired -> alert!).
+      const [mit501] = await db<{ id: string }[]>`
+        insert into finding_mitigations (
+          finding_id, mitigation_kind, provider, rule_name, rule_expression, rule_mode,
+          target_scope, false_positive_risk, deployed_at, expires_at, created_by_kind,
+          created_at, updated_at
+        )
+        values (
+          ${findingBId}::uuid, 'waf_rule', 'nginx',
+          'nginx_beyond_500', 'if ($args ~* "<script") { return 403; }',
+          'audit_only', 'GET /invoices/view', 'low',
+          ${NOW}::timestamptz, ${daysFromNow(25)}::timestamptz,
+          'system', ${NOW}::timestamptz, ${NOW}::timestamptz
+        )
+        returning id`;
+
+      // Bulk-insert 1,001 non-overdue open follow-ups on findingA (filling the first 1,000-row page)
+      // plus 1 overdue follow-up #1002 on findingA with a later due_at... Wait: an overdue follow-up
+      // has due_at < at so it sorts early; to place an eligible alerting follow-up strictly AFTER
+      // row 1,000 in (due_at asc, id asc), place a verified_fixed cleanup-required follow-up with
+      // due_at = daysFromNow(29) on a fixed finding (or test small page size on overdue follow-ups)!
+      await db`
+        insert into remediation_followups (
+          finding_id, title, root_cause_summary, fix_plan, verification_criteria,
+          remediation_kind, status, priority, due_at, waf_cleanup_required,
+          created_by_kind, created_at, updated_at
+        )
+        select
+          ${findingAId}::uuid, 'Page filler follow-up ' || gs::text,
+          'Root cause', 'Fix plan', 'Verify',
+          'code_fix', 'open', 'p2_scheduled',
+          ${daysFromNow(10)}::timestamptz + (gs * interval '1 second'),
+          false, 'system', ${NOW}::timestamptz, ${NOW}::timestamptz
+        from generate_series(1, 1001) as gs`;
+
+      // Follow-up #1003 on findingA is verified_fixed with waf_cleanup_required=true and
+      // due_at = daysFromNow(29) (strictly past the first 1,000-row follow-up page!), on a
+      // dedicated fixed findingC so it reliably triggers waf_cleanup_needed on page 2.
+      const findingC = z.object({ id: z.guid() }).parse(
+        await call(
+          'findings.file',
+          {
+            source: 'scanner',
+            asset_key: 'repo:acme/payments-service',
+            rule_id: 'opengrep:path-traversal',
+            severity: 'medium',
+            title: 'Path traversal in archive download',
+            location: { path: 'src/routes/archive.ts', route: '/api/v1/archive' },
+          },
+          SYSTEM
+        )
+      );
+      await db`
+        update findings
+        set status = 'fixed', resolved_at = ${NOW}::timestamptz
+        where id = ${findingC.id}::uuid`;
+      const [followup1003] = await db<{ id: string }[]>`
+        insert into remediation_followups (
+          finding_id, title, root_cause_summary, fix_plan, verification_criteria,
+          remediation_kind, status, priority, due_at, waf_cleanup_required,
+          verified_at, completed_at, created_by_kind, created_at, updated_at
+        )
+        values (
+          ${findingC.id}::uuid, 'Follow-up beyond page 1000',
+          'Root cause', 'Fix plan', 'Verify',
+          'code_fix', 'verified_fixed', 'p2_scheduled',
+          ${daysFromNow(29)}::timestamptz, true,
+          ${NOW}::timestamptz, ${NOW}::timestamptz, 'system', ${NOW}::timestamptz, ${NOW}::timestamptz
+        )
+        returning id`;
+
+      // Run default sweep (page sizes 500 and 1,000): MUST reach both mit501 and followup1003!
+      await db.begin((tx) => processMitigationLifecycle(tx, NOW));
+
+      const audits = (await auditRows(db)).filter(
+        (row) => row.capability === 'mitigations.lifecycle_alert'
+      );
+      expect(
+        audits.some(
+          (row) =>
+            (row.args as { alert_kind: string; mitigation_id: string | null }).alert_kind ===
+              'unpaired_mitigation' &&
+            (row.args as { mitigation_id: string | null }).mitigation_id === mit501!.id
+        )
+      ).toBe(true);
+      expect(
+        audits.some(
+          (row) =>
+            (row.args as { alert_kind: string; followup_id: string | null }).alert_kind ===
+              'waf_cleanup_needed' &&
+            (row.args as { followup_id: string | null }).followup_id === followup1003!.id
+        )
+      ).toBe(true);
+    }));
+
+  it('triggers cleanup alerts for freshly verified follow-ups on unclosed findings while protecting reopened findings from stale reminders', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin, call, findingAId, findingBId } = await setupFixture(db);
+
+      // Case 1: Fresh verification on findingA while findingA is STILL open (reopened_at is null,
+      // verified_at >= last_seen_at): MUST emit waf_cleanup_needed and NOT unpaired_mitigation.
+      const mitA = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: findingAId,
+            provider: 'cloudflare',
+            rule_name: 'cf_fresh_verify_a',
+            rule_expression: '(http.request.uri.path eq "/api/v1/webhooks/preview")',
+            rule_mode: 'enforcing',
+            target_scope: 'POST /api/v1/webhooks/preview',
+            ttl_days: 20,
+            followup: { due_days: 10 },
+          },
+          admin,
+          NOW
+        )
+      );
+      await call(
+        'followups.update',
+        {
+          id: mitA.followup_id,
+          status: 'verified_fixed',
+          verification_evidence: { pr: '#501', suite: 'ssrf-guard passed' },
+        },
+        admin,
+        daysFromNow(2)
+      );
+
+      // Case 2: Finding B verified_fixed at day 2 and marked fixed, THEN reopened at day 4
+      // (reopened_at = day 4 > verified_at = day 2): MUST NOT emit stale waf_cleanup_needed,
+      // and MUST emit unpaired_mitigation instead!
+      const mitB = mitigationsCreate.output.parse(
+        await call(
+          'mitigations.create',
+          {
+            finding_id: findingBId,
+            provider: 'nginx',
+            rule_name: 'nginx_reopened_b',
+            rule_expression: 'if ($args ~* "<script") { return 403; }',
+            rule_mode: 'audit_only',
+            target_scope: 'GET /invoices/view',
+            ttl_days: 20,
+            followup: { due_days: 10 },
+          },
+          admin,
+          NOW
+        )
+      );
+      await call(
+        'followups.update',
+        {
+          id: mitB.followup_id,
+          status: 'verified_fixed',
+          verification_evidence: { pr: '#502', suite: 'xss passed' },
+        },
+        admin,
+        daysFromNow(2)
+      );
+      await call(
+        'findings.triage',
+        { id: findingBId, status: 'fixed', reason: 'Fix deployed at day 2' },
+        admin,
+        daysFromNow(2)
+      );
+      await call(
+        'findings.triage',
+        { id: findingBId, status: 'open', reason: 'Regression detected at day 4' },
+        admin,
+        daysFromNow(4)
+      );
+
+      await db.begin((tx) => processMitigationLifecycle(tx, daysFromNow(5)));
+
+      const auditsAtDay5 = (await auditRows(db)).filter(
+        (row) => row.capability === 'mitigations.lifecycle_alert'
+      );
+      const findingAAlerts = auditsAtDay5
+        .filter((row) => (row.args as { finding_id: string }).finding_id === findingAId)
+        .map((row) => (row.args as { alert_kind: string }).alert_kind);
+      const findingBAlerts = auditsAtDay5
+        .filter((row) => (row.args as { finding_id: string }).finding_id === findingBId)
+        .map((row) => (row.args as { alert_kind: string }).alert_kind);
+
+      expect(findingAAlerts).toEqual(['waf_cleanup_needed']);
+      expect(findingBAlerts).not.toContain('waf_cleanup_needed');
+      expect(findingBAlerts).toContain('unpaired_mitigation');
+
+      // Case 3: Once a NEW follow-up on reopened findingB is verified AFTER reopened_at (day 6 > day 4),
+      // cleanup reminder triggers cleanly for the current occurrence!
+      const freshFollowupB = followupsCreate.output.parse(
+        await call(
+          'followups.create',
+          {
+            finding_id: findingBId,
+            mitigation_id: mitB.mitigation.id,
+            title: 'Fix regression in invoice renderer',
+            root_cause_summary: 'Regression reintroduced unsafe sink.',
+            fix_plan: 'Restore escaped text rendering and add regression test.',
+            verification_criteria: 'XSS suite passes cleanly.',
+            remediation_kind: 'code_fix',
+            due_days: 5,
+          },
+          admin,
+          daysFromNow(5)
+        )
+      );
+      await call(
+        'followups.update',
+        {
+          id: freshFollowupB.followup.id,
+          status: 'verified_fixed',
+          verification_evidence: { pr: '#515', suite: 'xss regression test passed' },
+        },
+        admin,
+        daysFromNow(6)
+      );
+
+      await db.begin((tx) => processMitigationLifecycle(tx, daysFromNow(6)));
+
+      const auditsAtDay6 = (await auditRows(db)).filter(
+        (row) =>
+          row.capability === 'mitigations.lifecycle_alert' &&
+          (row.args as { finding_id: string }).finding_id === findingBId
+      );
+      expect(
+        auditsAtDay6.some(
+          (row) => (row.args as { alert_kind: string }).alert_kind === 'waf_cleanup_needed'
+        )
+      ).toBe(true);
+    }));
+
+  it('filters out already-notified alerts BEFORE slicing with LIFECYCLE_ALERT_NOTIFY_LIMIT so alerts past 200 are delivered in order', () =>
+    withRuntimeTestDb(async (db) => {
+      const { findingAId } = await setupFixture(db);
+
+      // Insert 205 overdue follow-ups with strictly increasing due_at timestamps so alert ordering
+      // is deterministic (index 1..205 -> earliest due_at first).
+      const inserted = await db<{ id: string }[]>`
+        insert into remediation_followups (
+          finding_id, title, root_cause_summary, fix_plan, verification_criteria,
+          remediation_kind, status, priority, due_at, waf_cleanup_required,
+          created_by_kind, created_at, updated_at
+        )
+        select
+          ${findingAId}::uuid, 'Overdue follow-up #' || gs::text,
+          'Root cause', 'Fix plan', 'Verify',
+          'code_fix', 'open', 'p1_urgent',
+          ${NOW}::timestamptz - ((206 - gs) * interval '1 minute'),
+          false, 'system', ${NOW}::timestamptz, ${NOW}::timestamptz
+        from generate_series(1, 205) as gs
+        returning id`;
+      expect(inserted).toHaveLength(205);
+      const expectedFirst200 = inserted.slice(0, 200).map((r) => r.id);
+      const expectedLast5 = inserted.slice(200).map((r) => r.id);
+
+      // Sweep 1 delivers the first 200 alerts in exact due_at order.
+      await db.begin((tx) => processMitigationLifecycle(tx, NOW));
+      const sweep1Audits = (await auditRows(db)).filter(
+        (row) => row.capability === 'mitigations.lifecycle_alert'
+      );
+      expect(sweep1Audits).toHaveLength(200);
+      expect(sweep1Audits.map((row) => (row.args as { followup_id: string }).followup_id)).toEqual(
+        expectedFirst200
+      );
+
+      // Sweep 2 skips the 200 already-notified alerts BEFORE applying the 200-alert slice and
+      // delivers the remaining 5 alerts in exact order!
+      await db.begin((tx) => processMitigationLifecycle(tx, NOW));
+      const sweep2Audits = (await auditRows(db)).filter(
+        (row) => row.capability === 'mitigations.lifecycle_alert'
+      );
+      expect(sweep2Audits).toHaveLength(205);
+      expect(
+        sweep2Audits.slice(200).map((row) => (row.args as { followup_id: string }).followup_id)
+      ).toEqual(expectedLast5);
+
+      const notices = await db<{ id: string }[]>`
+        select id from inbox_notices where kind = 'workflow'`;
+      expect(notices).toHaveLength(205);
+
+      // Sweep 3 is a no-op (zero duplicates).
+      await db.begin((tx) => processMitigationLifecycle(tx, NOW));
+      const noticesAfterSweep3 = await db<{ id: string }[]>`
+        select id from inbox_notices where kind = 'workflow'`;
+      expect(noticesAfterSweep3).toHaveLength(205);
+    }));
 });
 
 describe('followups capability contract & reference hygiene', () => {
