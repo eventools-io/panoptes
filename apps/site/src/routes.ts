@@ -39,6 +39,7 @@ export const areas: Area[] = [
       { name: 'domains', title: 'Domains & hosts' },
       { name: 'images', title: 'Images' },
       { name: 'cloud-posture', title: 'Cloud & K8s posture' },
+      { name: 'fleet', title: 'Fleet inventory' },
       { name: 'attack-paths', title: 'Attack paths' },
       { name: 'identities', title: 'Identities' },
     ],
@@ -53,6 +54,9 @@ export const areas: Area[] = [
       { name: 'releases', title: 'Release checks' },
       { name: 'pulls', title: 'Pull requests' },
       { name: 'advisories', title: 'Advisories & supply' },
+      { name: 'exploitability', title: 'Exploitability' },
+      { name: 'ticketing', title: 'Jira ticketing' },
+      { name: 'licenses', title: 'Licenses' },
       { name: 'deep-audit', title: 'Deep audit' },
       { name: 'pentests', title: 'Pentests & retests' },
     ],
@@ -137,7 +141,10 @@ const aliases: Record<string, string> = {
     'repos git scanner scans launch discovered branches opengrep gitleaks kingfisher trivy syft osv zizmor actionlint nuclei sbom cbom agent-guard intent-drift auth-parity attack-delta hndl hndl-pqc dogfood',
   domains: 'hosts subdomains tls headers csp surface external',
   images: 'containers docker digests oci layers',
-  'cloud-posture': 'cspm cwpp kspm cloud aws gcp azure kubernetes k8s cis host posture resources',
+  'cloud-posture':
+    'cspm cwpp kspm cloud aws gcp azure kubernetes k8s cis host posture resources edr ebpf runtime kernel sensors tetragon falco auditd osquery process lineage',
+  fleet:
+    'fleet inventory vm hosts os build patch status affected blast radius classification trust level rescan ingest',
   'attack-paths':
     'chains graph explorer targets toxic combinations ctem blast radius crown jewel attack-delta pr diff',
   findings:
@@ -146,6 +153,11 @@ const aliases: Record<string, string> = {
   releases: 'deployments policy baseline',
   pulls: 'pr pull requests diff review attack-delta',
   advisories: 'cve kev epss intel supply chain registry sbom export',
+  exploitability:
+    'cve review rating p0 p1 p2 p3 kev lower severity rationale advisory draft approval redaction',
+  ticketing:
+    'jira tickets sync policy field mapping severity squad preview approve live exception duplicate marker',
+  licenses: 'open source license policy spdx copyleft gpl agpl waiver ignore rules compliance',
   'deep-audit': 'cloudflare audit skill budgeted llm code review',
   pentests:
     'ptaas pentest audit findings burp zap nuclei trivy csv markdown sla retest attestation dogfood panoptes-ptaas-dogfood-v1',
@@ -160,16 +172,17 @@ const aliases: Record<string, string> = {
   providers:
     'github stripe netlify supabase cloudflare feeds dependabot dependency alerts aws gcp azure gitlab vercel okta auth0 google workspace sentry datadog sinks discord slack pagerduty linear jira webhook authentik authelia pomerium iap tailscale oauth2-proxy oidc sso gateway',
   models:
-    'openrouter anthropic claude openai gemini ollama llamacpp llama.cpp llama-server ai budget spend auto pinned cap ledger zdr local provider drafts',
+    'openrouter anthropic claude openai gemini ollama llamacpp llama.cpp llama-server litellm gateway ai budget spend auto pinned cap ledger zdr local provider drafts',
   'threat-model':
     'mitre attack detection coverage matrix blind spots stride purple team tabletop ctem blast radius llm mcp guardrails',
   cases: 'incidents timeline',
   investigations:
-    'codex chatgpt claude anthropic openrouter openai gemini ollama llamacpp llama.cpp llama-server drafts usage limits provider',
+    'codex chatgpt claude anthropic openrouter openai gemini ollama llamacpp llama.cpp llama-server litellm gateway drafts usage limits provider',
   tokens: 'credentials permissions',
   people:
     'users accounts sign in authentik authelia pomerium iap tailscale oauth2-proxy oidc sso gateway access',
-  events: 'search filters saved views',
+  events:
+    'search filters saved views siem logs ocsf cef syslog cloudtrail waf k8s_audit iocs threat intel correlation sigma attack stories partitions rollups',
   inbox: 'notifications discord delivery',
   governance: 'access review',
   response: 'approvals proposals',

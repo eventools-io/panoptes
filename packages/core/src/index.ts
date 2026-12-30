@@ -1,13 +1,33 @@
 export * from './activity.js';
 export * from './arch-diff.js';
+export * from './behavioral-patterns.js';
+export type {
+  BehavioralCounterfactual,
+  BehavioralFeatureAttribution,
+  BehavioralFeatureMap,
+  BehavioralFeatureVector,
+  BehavioralMlPrediction,
+  BehavioralModelMetadata,
+  PercentileThresholds,
+  UncertaintyBand,
+} from './behavioral-ml.js';
+export * from './edr.js';
+export * from './siem.js';
+export * from './waf-mitigations.js';
+export * from './remediation-followups.js';
 export * from './corpus.js';
 export * from './enums.js';
 export * from './errors.js';
+export * from './exploitability.js';
+export * from './advisories.js';
 export * from './fingerprint.js';
+export * from './fleet-inventory.js';
+export * from './gateway-address.js';
 export * from './governance.js';
 export * from './graph.js';
 export * from './inbox.js';
 export * from './intake.js';
+export * from './licenses.js';
 export * from './models.js';
 export * from './search.js';
 export * from './parity.js';
@@ -45,6 +65,11 @@ export * from './remediation-recipes.js';
 export * from './sarif-export.js';
 export * from './triage-memory.js';
 export * from './triage-score.js';
+export * from './ticketing-actions.js';
+export * from './ticketing-fields.js';
+export * from './ticketing-plan.js';
+export * from './ticketing-records.js';
+export * from './ticketing-render.js';
 export * from './untrusted.js';
 export * from './vex-import.js';
 export * from './workflow.js';

@@ -1,6 +1,6 @@
 # Operation reference
 
-Find the scope and tool name for each of the 283 operations in this checkout. Check `GET /api/v1/capabilities` or MCP `tools/list` to see which ones your account or token can discover.
+Find the scope and tool name for each of the 359 operations in this checkout. Check `GET /api/v1/capabilities` or MCP `tools/list` to see which ones your account or token can discover.
 
 See [API access and permissions](api.md) for authentication and requests, [the agent guide](agents.md) for tool use and [the JSON reference](operations.json) for descriptions and schemas.
 
@@ -32,7 +32,7 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 
 ## Browse by area
 
-[Accounts](#accounts) | [Alerts](#alerts) | [Architecture](#architecture) | [Assets](#assets) | [Audit](#audit) | [Cases](#cases) | [Chains](#chains) | [Ci gate](#ci-gate) | [Ciem](#ciem) | [Cloudposture](#cloudposture) | [Compliance](#compliance) | [Controls](#controls) | [Ctem](#ctem) | [Deep audit](#deep-audit) | [Dependabot](#dependabot) | [Desktop feeds](#desktop-feeds) | [Detections](#detections) | [Domains](#domains) | [Dspm](#dspm) | [Events](#events) | [Findings](#findings) | [Governance](#governance) | [Graph](#graph) | [Guardrails](#guardrails) | [Health](#health) | [Hosted](#hosted) | [Hosts](#hosts) | [Hunts](#hunts) | [Identities](#identities) | [Images](#images) | [Intake](#intake) | [Intel](#intel) | [Inventory](#inventory) | [Investigator](#investigator) | [Jobs](#jobs) | [Lists](#lists) | [Mitre](#mitre) | [Models](#models) | [Notifications](#notifications) | [Oidc](#oidc) | [Overview](#overview) | [People](#people) | [Playbooks](#playbooks) | [Posture](#posture) | [Pqc](#pqc) | [Providers](#providers) | [Ptaas](#ptaas) | [Pulls](#pulls) | [Releases](#releases) | [Reports](#reports) | [Repos](#repos) | [Response](#response) | [Retention](#retention) | [Rundown](#rundown) | [Sbom](#sbom) | [Scans](#scans) | [Search](#search) | [Services](#services) | [Sharing](#sharing) | [Sinks](#sinks) | [Sources](#sources) | [Supply](#supply) | [Suppressions](#suppressions) | [Threatmodel](#threatmodel) | [Timeline](#timeline) | [Tokens](#tokens) | [Vex](#vex) | [Views](#views) | [Workflow](#workflow) | [Workspaces](#workspaces)
+[Accounts](#accounts) | [Advisories](#advisories) | [Alerts](#alerts) | [Architecture](#architecture) | [Assets](#assets) | [Audit](#audit) | [Behavior](#behavior) | [Cases](#cases) | [Chains](#chains) | [Ci gate](#ci-gate) | [Ciem](#ciem) | [Cloudposture](#cloudposture) | [Compliance](#compliance) | [Controls](#controls) | [Ctem](#ctem) | [Deep audit](#deep-audit) | [Dependabot](#dependabot) | [Desktop feeds](#desktop-feeds) | [Detections](#detections) | [Domains](#domains) | [Dspm](#dspm) | [Edr](#edr) | [Events](#events) | [Exploitability](#exploitability) | [Findings](#findings) | [Followups](#followups) | [Governance](#governance) | [Graph](#graph) | [Guardrails](#guardrails) | [Health](#health) | [Hosted](#hosted) | [Hosts](#hosts) | [Hunts](#hunts) | [Identities](#identities) | [Images](#images) | [Intake](#intake) | [Intel](#intel) | [Inventory](#inventory) | [Investigator](#investigator) | [Jobs](#jobs) | [Licenses](#licenses) | [Lists](#lists) | [Mitigations](#mitigations) | [Mitre](#mitre) | [Models](#models) | [Notifications](#notifications) | [Oidc](#oidc) | [Overview](#overview) | [People](#people) | [Playbooks](#playbooks) | [Posture](#posture) | [Pqc](#pqc) | [Providers](#providers) | [Ptaas](#ptaas) | [Pulls](#pulls) | [Releases](#releases) | [Reports](#reports) | [Repos](#repos) | [Response](#response) | [Retention](#retention) | [Rundown](#rundown) | [Sbom](#sbom) | [Scans](#scans) | [Search](#search) | [Services](#services) | [Sharing](#sharing) | [Siem](#siem) | [Sinks](#sinks) | [Sources](#sources) | [Supply](#supply) | [Suppressions](#suppressions) | [Threatmodel](#threatmodel) | [Ticketing](#ticketing) | [Timeline](#timeline) | [Tokens](#tokens) | [Vex](#vex) | [Views](#views) | [Workflow](#workflow) | [Workspaces](#workspaces)
 
 ## Accounts
 
@@ -41,6 +41,16 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `accounts.create`             | Create an account       | `admin` | Yes    | Yes          | None     |
 | `accounts.create_signin_link` | Create a sign-in link   | `admin` | Yes    | Yes          | None     |
 | `accounts.reset_credentials`  | Reset local credentials | `admin` | Yes    | Yes          | None     |
+
+## Advisories
+
+| Operation                    | Purpose                                         | Scope    | Writes | Account only | MCP tool                  |
+| ---------------------------- | ----------------------------------------------- | -------- | ------ | ------------ | ------------------------- |
+| `advisories.settings_get`    | Read the advisory draft settings                | `triage` | No     | No           | None                      |
+| `advisories.settings_set`    | Change the advisory draft settings              | `admin`  | Yes    | Yes          | None                      |
+| `advisories.tracker_approve` | Approve the wording of a vulnerability advisory | `admin`  | Yes    | Yes          | None                      |
+| `advisories.tracker_draft`   | Draft a private vulnerability advisory          | `triage` | Yes    | No           | None                      |
+| `advisories.tracker_list`    | List vulnerability advisory drafts              | `read`   | No     | No           | `advisories_tracker_list` |
 
 ## Alerts
 
@@ -67,6 +77,20 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | Operation      | Purpose              | Scope   | Writes | Account only | MCP tool       |
 | -------------- | -------------------- | ------- | ------ | ------------ | -------------- |
 | `audit.search` | Search the audit log | `admin` | No     | No           | `audit_search` |
+
+## Behavior
+
+| Operation                  | Purpose                              | Scope    | Writes | Account only | MCP tool                  |
+| -------------------------- | ------------------------------------ | -------- | ------ | ------------ | ------------------------- |
+| `behavior.analyze`         | Run behavioral intelligence analysis | `run`    | Yes    | No           | None                      |
+| `behavior.campaigns_list`  | List behavioral campaigns            | `read`   | No     | No           | `behavior_campaigns_list` |
+| `behavior.insight_get`     | Get a behavioral insight             | `read`   | No     | No           | `behavior_insight_get`    |
+| `behavior.insight_promote` | Promote behavioral insight to case   | `triage` | Yes    | No           | None                      |
+| `behavior.insight_review`  | Review a behavioral insight          | `triage` | Yes    | No           | None                      |
+| `behavior.insights_list`   | List behavioral insights             | `read`   | No     | No           | `behavior_insights_list`  |
+| `behavior.model_info`      | Inspect behavioral ML model metadata | `read`   | No     | No           | `behavior_model_info`     |
+| `behavior.profile_get`     | Get a subject behavioral profile     | `read`   | No     | No           | `behavior_profile_get`    |
+| `behavior.profiles_list`   | List behavioral subject profiles     | `read`   | No     | No           | `behavior_profiles_list`  |
 
 ## Cases
 
@@ -197,6 +221,17 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `dspm.classify` | Classify a data resource       | `admin` | Yes    | Yes          | None        |
 | `dspm.list`     | List DSPM data classifications | `read`  | No     | No           | `dspm_list` |
 
+## Edr
+
+| Operation              | Purpose                                         | Scope    | Writes | Account only | MCP tool              |
+| ---------------------- | ----------------------------------------------- | -------- | ------ | ------------ | --------------------- |
+| `edr.detection_update` | Update eBPF EDR runtime detection triage status | `triage` | Yes    | No           | None                  |
+| `edr.detections_list`  | List eBPF kernel EDR runtime detections         | `read`   | No     | No           | `edr_detections_list` |
+| `edr.events_search`    | Search partition-pruned eBPF kernel telemetry   | `read`   | No     | No           | `edr_events_search`   |
+| `edr.heartbeat`        | Record eBPF EDR sensor heartbeat                | `run`    | Yes    | No           | None                  |
+| `edr.ingest`           | Ingest eBPF kernel EDR telemetry batch          | `run`    | Yes    | No           | None                  |
+| `edr.sensors_list`     | List registered eBPF EDR sensors                | `read`   | No     | No           | `edr_sensors_list`    |
+
 ## Events
 
 | Operation       | Purpose                   | Scope  | Writes | Account only | MCP tool        |
@@ -205,6 +240,17 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `events.ingest` | Ingest activity events    | `run`  | Yes    | No           | `events_ingest` |
 | `events.search` | Search activity events    | `read` | No     | No           | `events_search` |
 | `events.volume` | Event outcomes over time  | `read` | No     | No           | `events_volume` |
+
+## Exploitability
+
+| Operation                       | Purpose                                               | Scope   | Writes | Account only | MCP tool                       |
+| ------------------------------- | ----------------------------------------------------- | ------- | ------ | ------------ | ------------------------------ |
+| `exploitability.analyses_list`  | List stored exploitability analyses                   | `read`  | No     | No           | `exploitability_analyses_list` |
+| `exploitability.cve_review_run` | Review one vulnerability against the stored inventory | `run`   | Yes    | No           | None                           |
+| `exploitability.rating_list`    | List exploitability ratings                           | `read`  | No     | No           | `exploitability_rating_list`   |
+| `exploitability.rating_revoke`  | Revoke an exploitability rating                       | `admin` | Yes    | Yes          | None                           |
+| `exploitability.rating_upsert`  | Record a reviewed exploitability rating               | `admin` | Yes    | Yes          | None                           |
+| `exploitability.review_status`  | Show what the worker still has to review              | `read`  | No     | No           | None                           |
 
 ## Findings
 
@@ -223,6 +269,16 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `findings.remediation_brief_get` | Read cached remediation brief                | `read`   | No     | No           | `findings_remediation_brief_get` |
 | `findings.search`                | List reported findings                       | `read`   | No     | No           | `findings_search`                |
 | `findings.triage`                | Set finding status                           | `triage` | Yes    | No           | `findings_triage`                |
+| `findings.waf_simulate`          | Simulate temporary WAF mitigation rule       | `read`   | No     | No           | `findings_waf_simulate`          |
+| `findings.waf_suggest`           | Suggest temporary WAF mitigations            | `read`   | No     | No           | `findings_waf_suggest`           |
+
+## Followups
+
+| Operation          | Purpose                      | Scope    | Writes | Account only | MCP tool         |
+| ------------------ | ---------------------------- | -------- | ------ | ------------ | ---------------- |
+| `followups.create` | Create remediation follow-up | `triage` | Yes    | No           | None             |
+| `followups.list`   | List remediation follow-ups  | `read`   | No     | No           | `followups_list` |
+| `followups.update` | Update remediation follow-up | `triage` | Yes    | No           | None             |
 
 ## Governance
 
@@ -312,9 +368,22 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 
 ## Inventory
 
-| Operation          | Purpose              | Scope  | Writes | Account only | MCP tool           |
-| ------------------ | -------------------- | ------ | ------ | ------------ | ------------------ |
-| `inventory.search` | Search the inventory | `read` | No     | No           | `inventory_search` |
+| Operation                               | Purpose                                                        | Scope   | Writes | Account only | MCP tool                                |
+| --------------------------------------- | -------------------------------------------------------------- | ------- | ------ | ------------ | --------------------------------------- |
+| `inventory.classification_rule_preview` | Preview what a classification rule matches                     | `read`  | No     | No           | None                                    |
+| `inventory.classification_rule_upsert`  | Create or change a resource classification rule                | `admin` | Yes    | Yes          | None                                    |
+| `inventory.classification_rules_list`   | List resource classification rules                             | `read`  | No     | No           | None                                    |
+| `inventory.cve_blast_radius`            | Query fleet blast radius for a CVE, package, or OS build       | `read`  | No     | No           | `inventory_cve_blast_radius`            |
+| `inventory.fleet_ingest`                | Ingest cloud compute patch and software catalog snapshot       | `run`   | Yes    | No           | None                                    |
+| `inventory.fleet_patch_status`          | Summarize cloud compute and binding patch status               | `read`  | No     | No           | `inventory_fleet_patch_status`          |
+| `inventory.ingest_access_set`           | Set who may write a cloud account inventory                    | `admin` | Yes    | Yes          | None                                    |
+| `inventory.maintenance_window_simulate` | Simulate maintenance window duration against rollout profiles  | `read`  | No     | No           | `inventory_maintenance_window_simulate` |
+| `inventory.rescan_list`                 | List rescan requests                                           | `read`  | No     | No           | `inventory_rescan_list`                 |
+| `inventory.rescan_request`              | Ask for a rescan of a cloud project                            | `run`   | Yes    | No           | None                                    |
+| `inventory.rollout_profile_upsert`      | Upsert service rollout profile for maintenance-window modeling | `admin` | Yes    | Yes          | None                                    |
+| `inventory.search`                      | Search the inventory                                           | `read`  | No     | No           | `inventory_search`                      |
+| `inventory.settings_get`                | Read fleet inventory settings                                  | `read`  | No     | No           | None                                    |
+| `inventory.settings_set`                | Change fleet inventory settings                                | `admin` | Yes    | Yes          | None                                    |
 
 ## Investigator
 
@@ -336,6 +405,17 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | ----------- | -------------------- | ------ | ------ | ------------ | ----------- |
 | `jobs.list` | Read background jobs | `read` | No     | No           | `jobs_list` |
 
+## Licenses
+
+| Operation                | Purpose                                            | Scope   | Writes | Account only | MCP tool                 |
+| ------------------------ | -------------------------------------------------- | ------- | ------ | ------------ | ------------------------ |
+| `licenses.evaluate_sbom` | Evaluate SBOM or components against license policy | `read`  | No     | No           | `licenses_evaluate_sbom` |
+| `licenses.ignore_list`   | List scoped license ignore rules                   | `read`  | No     | No           | `licenses_ignore_list`   |
+| `licenses.ignore_revoke` | Revoke a scoped license ignore rule                | `admin` | Yes    | Yes          | None                     |
+| `licenses.ignore_upsert` | Create a scoped license ignore rule                | `admin` | Yes    | Yes          | None                     |
+| `licenses.policy_list`   | List open-source license policies                  | `read`  | No     | No           | `licenses_policy_list`   |
+| `licenses.policy_upsert` | Create or update an open-source license policy     | `admin` | Yes    | Yes          | None                     |
+
 ## Lists
 
 | Operation              | Purpose                  | Scope   | Writes | Account only | MCP tool               |
@@ -346,6 +426,16 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `lists.remove_entries` | Remove reference entries | `admin` | Yes    | No           | `lists_remove_entries` |
 | `lists.save`           | Save a reference list    | `admin` | Yes    | No           | `lists_save`           |
 
+## Mitigations
+
+| Operation                         | Purpose                                  | Scope    | Writes | Account only | MCP tool                          |
+| --------------------------------- | ---------------------------------------- | -------- | ------ | ------------ | --------------------------------- |
+| `mitigations.consolidate_preview` | Preview consolidated temporary WAF rules | `read`   | No     | No           | `mitigations_consolidate_preview` |
+| `mitigations.create`              | Record temporary mitigation              | `triage` | Yes    | No           | None                              |
+| `mitigations.list`                | List temporary mitigations               | `read`   | No     | No           | `mitigations_list`                |
+| `mitigations.telemetry`           | Inspect WAF mitigation telemetry         | `read`   | No     | No           | `mitigations_telemetry`           |
+| `mitigations.update_mode`         | Update temporary mitigation mode         | `triage` | Yes    | No           | None                              |
+
 ## Mitre
 
 | Operation                | Purpose                                            | Scope  | Writes | Account only | MCP tool                 |
@@ -355,21 +445,22 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 
 ## Models
 
-| Operation                   | Purpose                                  | Scope   | Writes | Account only | MCP tool                |
-| --------------------------- | ---------------------------------------- | ------- | ------ | ------------ | ----------------------- |
-| `models.key_clear`          | Remove UI OpenRouter API key             | `admin` | Yes    | Yes          | None                    |
-| `models.key_set`            | Save OpenRouter API key                  | `admin` | Yes    | Yes          | None                    |
-| `models.provider_key_clear` | Remove encrypted LLM provider credential | `admin` | Yes    | Yes          | None                    |
-| `models.provider_key_set`   | Save encrypted LLM provider credential   | `admin` | Yes    | Yes          | None                    |
-| `models.provider_select`    | Select active LLM provider               | `admin` | Yes    | Yes          | None                    |
-| `models.provider_test`      | Verify LLM provider credential readiness | `admin` | Yes    | Yes          | None                    |
-| `models.providers_list`     | List configured LLM providers            | `read`  | No     | No           | `models_providers_list` |
-| `models.scorecard`          | Model accuracy and cost scorecard        | `read`  | No     | No           | `models_scorecard`      |
-| `models.settings_get`       | Read model settings                      | `read`  | No     | No           | `models_settings_get`   |
-| `models.settings_set`       | Change model settings                    | `admin` | Yes    | Yes          | None                    |
-| `models.status_get`         | Read model provider status               | `read`  | No     | No           | `models_status_get`     |
-| `models.usage_list`         | List model calls                         | `read`  | No     | No           | `models_usage_list`     |
-| `models.usage_summary`      | Summarize model spend                    | `read`  | No     | No           | `models_usage_summary`  |
+| Operation                     | Purpose                                  | Scope   | Writes | Account only | MCP tool                |
+| ----------------------------- | ---------------------------------------- | ------- | ------ | ------------ | ----------------------- |
+| `models.key_clear`            | Remove UI OpenRouter API key             | `admin` | Yes    | Yes          | None                    |
+| `models.key_set`              | Save OpenRouter API key                  | `admin` | Yes    | Yes          | None                    |
+| `models.provider_key_clear`   | Remove encrypted LLM provider credential | `admin` | Yes    | Yes          | None                    |
+| `models.provider_key_set`     | Save encrypted LLM provider credential   | `admin` | Yes    | Yes          | None                    |
+| `models.provider_models_list` | Discover models from LiteLLM gateway     | `admin` | No     | Yes          | None                    |
+| `models.provider_select`      | Select active LLM provider               | `admin` | Yes    | Yes          | None                    |
+| `models.provider_test`        | Verify LLM provider credential readiness | `admin` | Yes    | Yes          | None                    |
+| `models.providers_list`       | List configured LLM providers            | `read`  | No     | No           | `models_providers_list` |
+| `models.scorecard`            | Model accuracy and cost scorecard        | `read`  | No     | No           | `models_scorecard`      |
+| `models.settings_get`         | Read model settings                      | `read`  | No     | No           | `models_settings_get`   |
+| `models.settings_set`         | Change model settings                    | `admin` | Yes    | Yes          | None                    |
+| `models.status_get`           | Read model provider status               | `read`  | No     | No           | `models_status_get`     |
+| `models.usage_list`           | List model calls                         | `read`  | No     | No           | `models_usage_list`     |
+| `models.usage_summary`        | Summarize model spend                    | `read`  | No     | No           | `models_usage_summary`  |
 
 ## Notifications
 
@@ -561,6 +652,21 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `sharing.preview` | Preview a developer handoff        | `read`   | No     | Yes          | None     |
 | `sharing.record`  | Track an existing issue            | `triage` | Yes    | Yes          | None     |
 
+## Siem
+
+| Operation             | Purpose                                         | Scope    | Writes | Account only | MCP tool              |
+| --------------------- | ----------------------------------------------- | -------- | ------ | ------------ | --------------------- |
+| `siem.attack_stories` | Correlate cross-layer attack stories            | `read`   | No     | No           | `siem_attack_stories` |
+| `siem.ingest`         | Ingest high-volume SIEM telemetry batch         | `run`    | Yes    | No           | None                  |
+| `siem.ioc_revoke`     | Revoke a SIEM IOC                               | `triage` | Yes    | No           | None                  |
+| `siem.ioc_upsert`     | Create or update a SIEM IOC                     | `triage` | Yes    | No           | None                  |
+| `siem.iocs_list`      | List SIEM threat-intelligence IOCs              | `read`   | No     | No           | `siem_iocs_list`      |
+| `siem.rule_save`      | Save a SIEM correlation rule                    | `admin`  | Yes    | No           | None                  |
+| `siem.rules_list`     | List SIEM correlation rules                     | `read`   | No     | No           | `siem_rules_list`     |
+| `siem.search`         | Search partitioned SIEM events                  | `read`   | No     | No           | `siem_search`         |
+| `siem.stats`          | Summarize SIEM ingestion rollups and partitions | `read`   | No     | No           | `siem_stats`          |
+| `siem.story_promote`  | Promote cross-layer attack story to case        | `triage` | Yes    | No           | `siem_story_promote`  |
+
 ## Sinks
 
 | Operation          | Purpose                          | Scope   | Writes | Account only | MCP tool           |
@@ -601,6 +707,21 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `threatmodel.generate` | Generate defensive STRIDE threat model and purple-team tabletop brief | `run`  | Yes    | No           | `threatmodel_generate` |
 | `threatmodel.get`      | Read a defensive threat model snapshot                                | `read` | No     | No           | `threatmodel_get`      |
 | `threatmodel.list`     | List defensive threat model snapshots                                 | `read` | No     | No           | `threatmodel_list`     |
+
+## Ticketing
+
+| Operation                      | Purpose                                                                | Scope   | Writes | Account only | MCP tool                 |
+| ------------------------------ | ---------------------------------------------------------------------- | ------- | ------ | ------------ | ------------------------ |
+| `ticketing.items_list`         | List the findings on tracked Jira tickets                              | `read`  | No     | No           | `ticketing_items_list`   |
+| `ticketing.link_exception_set` | Put a Jira ticket under a risk exception, or end it                    | `admin` | Yes    | Yes          | None                     |
+| `ticketing.link_resolve`       | Settle a ticket whose create was never confirmed, or that went missing | `admin` | Yes    | Yes          | None                     |
+| `ticketing.links_list`         | List the Jira tickets ticketing policies track                         | `read`  | No     | No           | `ticketing_links_list`   |
+| `ticketing.plan_preview`       | Preview what a ticketing policy would do now                           | `read`  | No     | No           | `ticketing_plan_preview` |
+| `ticketing.policy_list`        | List Jira ticketing policies                                           | `read`  | No     | No           | `ticketing_policy_list`  |
+| `ticketing.policy_mode_set`    | Approve a ticketing policy for live mode, or put it back in preview    | `admin` | Yes    | Yes          | None                     |
+| `ticketing.policy_upsert`      | Create or update a Jira ticketing policy                               | `admin` | Yes    | Yes          | None                     |
+| `ticketing.run_get`            | Read the writes one ticketing run planned or made                      | `read`  | No     | No           | `ticketing_run_get`      |
+| `ticketing.runs_list`          | List ticketing runs                                                    | `read`  | No     | No           | `ticketing_runs_list`    |
 
 ## Timeline
 

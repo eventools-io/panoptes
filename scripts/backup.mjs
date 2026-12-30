@@ -27,6 +27,10 @@ export const omitted = [
   'model_provider_secrets',
   'alert_sink_secrets',
   'security_searches',
+  'cve_review_marks',
+  'cve_review_resources',
+  'edr_events',
+  'siem_events',
   'schema_migrations',
 ];
 
@@ -151,6 +155,40 @@ export const tables = [
   'vex_statements',
   'ci_gate_policies',
   'architecture_snapshots',
+  'license_policies',
+  'license_ignore_rules',
+  'software_catalog',
+  'software_cves',
+  'cloud_resource_metadata',
+  'cloud_resource_software',
+  'workload_bindings',
+  'inventory_settings',
+  'resource_classification_rules',
+  'rollout_profiles',
+  'rescan_requests',
+  'cve_exploitability_ratings',
+  'cve_exploitability_rating_exposures',
+  'cve_exploitation_reports',
+  'cve_exposed_service_reports',
+  'cve_exploitability_analyses',
+  'cve_review_state',
+  'public_advisory_drafts',
+  'advisory_settings',
+  'ticketing_sync_policies',
+  'ticketing_sync_links',
+  'ticketing_sync_items',
+  'ticketing_sync_runs',
+  'ticketing_sync_run_actions',
+  'behavioral_profiles',
+  'behavioral_campaigns',
+  'behavioral_insights',
+  'finding_mitigations',
+  'remediation_followups',
+  'edr_sensors',
+  'edr_detections',
+  'siem_rollups_hourly',
+  'siem_iocs',
+  'siem_correlation_rules',
 ];
 export const sequences = [
   'audit_log',
@@ -433,6 +471,7 @@ function snapshot({
   sequences: activeSequences = sequences,
 }) {
   const expected = [...activeTables, ...activeOmitted].map((t) => "'" + t + "'").join(',');
+  const omittedSql = activeOmitted.map((t) => "'" + t + "'").join(',');
   return `begin isolation level repeatable read read only;
     set local timezone='UTC';
     do $$
@@ -441,7 +480,16 @@ function snapshot({
          (select count(*) from public.schema_migrations)<> (select count(*) from (values ${ledger}) r) or
          exists(select * from (values ${ledger}) r except select name,sha256 from public.schema_migrations)
          or exists(select tablename from pg_catalog.pg_tables where schemaname='public'
-           and tablename not in (${expected}))
+           and tablename not in (${expected})
+           and not exists(
+             select 1 from pg_catalog.pg_inherits inh
+             join pg_catalog.pg_class child on child.oid=inh.inhrelid
+             join pg_catalog.pg_class parent on parent.oid=inh.inhparent
+             join pg_catalog.pg_namespace ns on ns.oid=child.relnamespace
+             where ns.nspname='public'
+               and child.relname=pg_tables.tablename
+               and parent.relname in (${omittedSql})
+           ))
       then raise exception 'Use the matching installation and migrations'; end if;
     end $$;
     select '${header}';
