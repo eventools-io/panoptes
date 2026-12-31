@@ -844,15 +844,78 @@ test('a screen whose reads fail shows no zero and no green in its summary', asyn
     ['/access-data', 'Access & data'],
     ['/attack-paths', 'Attack paths'],
     ['/domains', 'Domains & hosts'],
+    ['/ai-posture', 'AI posture'],
+    ['/models', 'Models & budget'],
   ] as const) {
     await page.goto(desk.origin + path);
     await expect(heading(page, title)).toBeVisible();
     await expect(page.getByRole('alert').first()).toBeVisible();
     const values = page.locator('dl.parity-kpis dd');
     await expect(values.first()).toHaveText('-');
-    expect(await values.allTextContents(), path).not.toContain('0');
+    expect(
+      (await values.allTextContents()).filter((v) => /\b0\b/.test(v)),
+      path
+    ).toEqual([]);
     await expect(page.locator('dl.parity-kpis dd[data-tone="go"]'), path).toHaveCount(0);
     await fits(page);
   }
   await expectNoAxeViolations(page, 'failed-summary');
+});
+
+test('one failed read is explained on its own screen and never replaced by defaults', async ({
+  page,
+  desk,
+}) => {
+  const failing = new Set<string>();
+  await page.route('**/api/v1/capabilities/**', (route) =>
+    failing.has(new URL(route.request().url()).pathname.split('/').at(-1) ?? '')
+      ? route.fulfill({ status: 500, json: { error: { code: 'internal' } } })
+      : route.continue()
+  );
+  const open = async (capability: string, address: string, title: string) => {
+    failing.clear();
+    failing.add(capability);
+    await page.goto(desk.origin + address);
+    await expect(heading(page, title)).toBeVisible();
+  };
+  const kpi = (term: string) =>
+    page
+      .locator('dl.parity-kpis > div')
+      .filter({ has: page.getByText(term, { exact: true }) })
+      .locator('dd');
+
+  await open('scans.engines_status', '/repositories', 'Repositories & scans');
+  await expect(page.getByText(/Scanner engine status could not be loaded/)).toBeVisible();
+  await expect(kpi('Scanner engines')).toHaveText('-');
+  await expect(kpi('Watched')).toHaveText('0');
+  await button(page, 'Scanner engines (14)').click();
+  const engines = page.getByRole('region', { name: /^Scanner pipeline/ });
+  await expect(engines.getByText('Not loaded', { exact: true })).toBeVisible();
+  await expect(engines.getByText(/of 14 enabled/)).toHaveCount(0);
+  await expect(engines.locator('.v2-card')).toHaveCount(0);
+  await expectNoAxeViolations(page, 'engines-not-loaded');
+  await fits(page);
+
+  await open('ciem.summary', '/access-data', 'Access & data');
+  await expect(page.getByText(/CIEM totals could not be loaded/)).toBeVisible();
+  await expect(kpi('Overly permissive')).toHaveText('-');
+  await expect(kpi('Public sensitive')).toHaveText('0');
+  await fits(page);
+
+  await open('sources.list', '/hosted-drift', 'Hosted drift & sources');
+  await page
+    .getByRole('group', { name: /views$/ })
+    .getByRole('button', { name: /sources/i })
+    .click();
+  await expect(page.getByText('Telemetry sources could not be loaded.')).toBeVisible();
+  await expect(page.getByText(/No OpenTelemetry service activity/)).toHaveCount(0);
+
+  await open('threatmodel.list', '/threat-model', 'MITRE & threat model');
+  await page
+    .getByRole('button', { name: /guardrail/i })
+    .first()
+    .click();
+  await expect(page.getByRole('alert').first()).toBeVisible();
+  await expect(page.getByText(/No OWASP LLM \/ MCP guardrail audit results/)).toHaveCount(0);
+  await fits(page);
 });

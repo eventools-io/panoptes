@@ -567,6 +567,11 @@ export function AttackPathsScreen(): ReactNode {
 
       <AttackPathsVisualGraph
         graph={mode === 'chains' ? chainVisualGraph : neighborVisualGraph}
+        loaded={
+          mode === 'chains'
+            ? chains.data !== null || chainDetail.data !== null
+            : neighbors.data !== null || (graphNodes.data !== null && activeNodeId === null)
+        }
         mode={mode}
         onSelectChain={(chainId) => {
           setSelectedChainId(chainId);

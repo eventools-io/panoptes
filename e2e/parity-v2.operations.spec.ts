@@ -474,4 +474,47 @@ test('Attack paths counts findings that reach a crown jewel from CTEM scores, an
   await expect(page.getByText(/Crown-jewel and SLA counts could not be loaded/)).toBeVisible();
   await expect(kpi('Findings reaching crown jewels').locator('dd')).toHaveText('-');
   await expect(kpi('Findings past SLA').locator('dd')).toHaveText('-');
+
+  // The open path's own scores come from another read, and that failure is shown beside the path.
+  const [entry] = await desk.owner<{ id: string }[]>`
+    insert into graph_nodes(kind, key, label, source, natural_key, repo, branch)
+    values ('entry', 'demo/api-service|main|entry:anonymous', 'An anonymous visitor', 'code',
+            'demo/api-service|entry:anonymous', 'demo/api-service', 'main')
+    returning id`;
+  const [target] = await desk.owner<{ id: string }[]>`
+    insert into graph_nodes(kind, key, label, source, natural_key, repo, branch)
+    values ('table', 'demo/api-service|main|table:public.billing', 'public.billing', 'code',
+            'demo/api-service|table:public.billing', 'demo/api-service', 'main')
+    returning id`;
+  if (!entry || !target) throw new Error('Graph fixture failed');
+  const steps = [
+    {
+      kind: 'may_write',
+      from: 'entry:anonymous',
+      to: 'table:public.billing',
+      from_id: entry.id,
+      to_id: target.id,
+      text: 'An anonymous visitor writes public.billing.',
+      finding_ids: [reaching.id],
+    },
+    { kind: 'target', from: null, to: 'table:public.billing', finding_ids: [] },
+  ];
+  await desk.owner`
+    insert into chains(key, entry_node, target_node, path, score, status, repo, branch, kind, rule, severity,
+                       title, steps, first_seen_at, last_seen_at, live_state)
+    values ('demo/api-service|main|path|billing', ${entry.id}, ${target.id}, '[]'::jsonb, 9.0, 'open',
+            'demo/api-service', 'main', 'combination', 'jwt-off-service-role-target', 'critical',
+            'Anonymous visitor writes public.billing', ${desk.owner.json(steps)}::jsonb, now(), now(),
+            'confirmed')`;
+  const inspector = page.getByRole('complementary', { name: 'Selected attack path details' });
+  await refresh.click();
+  await expect(inspector.getByText('CTEM 91.5')).toBeVisible();
+  await expect(inspector.getByText(/^1 crown jewel/)).toBeVisible();
+
+  await page.route('**/api/v1/capabilities/ctem.priorities_list', (route) =>
+    route.fulfill({ status: 500, json: { error: { code: 'internal' } } })
+  );
+  await refresh.click();
+  await expect(inspector.getByText(/CTEM scores for this path could not be loaded/)).toBeVisible();
+  await expect(inspector.getByText('CTEM 91.5')).toHaveCount(0);
 });

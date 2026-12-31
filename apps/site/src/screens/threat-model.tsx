@@ -1094,7 +1094,16 @@ export function ThreatModelScreen(): ReactNode {
               <TableState
                 columns={4}
                 loading={modelsLoad.loading && guardrailChecks.length === 0}
-                error={null}
+                error={
+                  modelsLoad.error && !notWired && guardrailChecks.length === 0 ? (
+                    <ErrorNotice
+                      code={modelsLoad.error}
+                      surface="page"
+                      capability={PARITY_V2_CAPABILITIES.threatModelList}
+                      analytics={analytics}
+                    />
+                  ) : null
+                }
                 empty={!modelsLoad.loading && guardrailChecks.length === 0}
                 emptyText="No OWASP LLM / MCP guardrail audit results recorded yet. Choose Run guardrail audit to evaluate Panoptes and repository AI surfaces."
               />

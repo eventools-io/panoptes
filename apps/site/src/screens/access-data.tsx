@@ -293,6 +293,16 @@ export function AccessDataScreen(): ReactNode {
         ]}
       />
 
+      {summary.error ? (
+        <ErrorNotice
+          code={summary.error}
+          surface="page"
+          capability="ciem.summary"
+          analytics={analytics}
+          internalMessage="CIEM totals could not be loaded. Select Refresh to try again."
+        />
+      ) : null}
+
       <div className="parity-segments" role="group" aria-label="Access and data views">
         <button type="button" aria-pressed={view === 'ciem'} onClick={() => setView('ciem')}>
           Access graph (CIEM)

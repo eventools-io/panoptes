@@ -15,6 +15,7 @@ import { DeepAuditScreen } from './deep-audit.js';
 import { DomainsScreen } from './domains.js';
 import { HostedDriftScreen } from './hosted-drift.js';
 import { ImagesScreen } from './images.js';
+import { ModelsScreen } from './models.js';
 import * as ui from './parity-ui.js';
 import { PentestsScreen } from './pentests.js';
 import { PullsScreen } from './pulls.js';
@@ -58,6 +59,7 @@ describe('summary strip values', () => {
     ['Domains & hosts', DomainsScreen, 4],
     ['Hosted drift & sources', HostedDriftScreen, 4],
     ['Images', ImagesScreen, 4],
+    ['Models & budget', ModelsScreen, 6],
     ['Pentests & retests', PentestsScreen, 6],
     ['Pull requests', PullsScreen, 4],
     ['Repositories & scans', RepositoriesScreen, 5],

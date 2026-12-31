@@ -804,8 +804,8 @@ export function HostedDriftScreen(): ReactNode {
                 <TableState
                   columns={4}
                   loading={sources.loading && sources.data === null}
-                  error={null}
-                  empty={!sources.loading && (sources.data?.telemetry.length ?? 0) === 0}
+                  error={sources.error ? 'Telemetry sources could not be loaded.' : null}
+                  empty={sources.data?.telemetry.length === 0}
                   emptyText="No OpenTelemetry service activity in the last 24 hours."
                 />
                 {(sources.data?.telemetry ?? []).map((item) => (
