@@ -105,8 +105,6 @@ export interface ComposeServicesOutcome {
   commands: string[];
   services: ComposeServiceState[];
   listing?: string;
-  /** Raw Compose output. Redact it before display. */
-  error?: string;
 }
 
 export function redactDoctorText(input: string): string;
@@ -129,12 +127,14 @@ export function checkHealthEndpoint(
 export function inspectComposeServices(input: {
   exec: DoctorExecFn;
   binary: string;
-  baseArgs: string[];
+  composeArgs: string[];
+  queryArgs?: string[];
   cwd: string;
   profiles?: string;
-  composeFiles?: string[];
+  composeFiles: string[];
+  configured: boolean;
 }): ComposeServicesOutcome;
-export function summarizeComposeServices(outcome: ComposeServicesOutcome, error?: string): string;
+export function summarizeComposeServices(outcome: ComposeServicesOutcome): string;
 export function checkComposeServices(options: DoctorOptions, deps?: DoctorDeps): DoctorCheck;
 export function checkBackupFreshness(
   options: DoctorOptions,

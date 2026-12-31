@@ -935,7 +935,12 @@ describe('panoptes status snapshot', () => {
 describe('Compose service state in status and doctor', () => {
   async function inspect(
     psJson: string,
-    options: { env?: NodeJS.ProcessEnv; wrapExec?: (exec: ExecFn) => ExecFn; dotenv?: string } = {}
+    options: {
+      env?: NodeJS.ProcessEnv;
+      wrapExec?: (exec: ExecFn) => ExecFn;
+      dotenv?: string;
+      extraFiles?: string[];
+    } = {}
   ) {
     const server = await startHealthServer(() => ({
       status: 200,
@@ -944,6 +949,9 @@ describe('Compose service state in status and doctor', () => {
     const dir = createHealthyInstallDir(server.port);
     if (options.dotenv !== undefined) {
       writeFileSync(join(dir, '.env'), options.dotenv, { mode: 0o600 });
+    }
+    for (const file of options.extraFiles ?? []) {
+      writeFileSync(join(dir, file), 'services: {}\n');
     }
     const { exec: baseExec, calls } = createHealthyDockerExec({ psJson });
     const exec = options.wrapExec ? options.wrapExec(baseExec) : baseExec;
@@ -1009,9 +1017,36 @@ describe('Compose service state in status and doctor', () => {
 
     const missing = await inspect(psOutput(psRow('db'), psRow('api')));
     expect(missing.check?.remediation).toContain(
-      'docker compose -f docker-compose.yml -f compose.local.yaml up -d'
+      'docker compose -f docker-compose.yml -f compose.local.yaml up -d --no-deps --no-recreate worker"'
     );
     expect(missing.check?.remediation).not.toContain('logs');
+  });
+
+  it('starts a missing service from the files the installation runs on', async () => {
+    const withoutWorker = psOutput(psRow('db'), psRow('api'));
+    const start = 'up -d --no-deps --no-recreate worker';
+    const pins = 'compose.autoupdate.override.yaml';
+
+    const updated = await inspect(withoutWorker, { extraFiles: [pins] });
+    expect(updated.check?.remediation).toContain(
+      `docker compose -f docker-compose.yml -f compose.local.yaml -f ${pins} ${start}`
+    );
+    expect(updated.status.containers.remediation).toBe(updated.check?.remediation);
+
+    // Without COMPOSE_FILE, Compose starts a source checkout from compose.yaml.
+    const checkout = await inspect(withoutWorker, { extraFiles: ['compose.yaml'], dotenv: '' });
+    expect(checkout.check?.remediation).toContain(`"docker compose ${start}"`);
+  });
+
+  it('leaves out --no-deps for nerdctl, which does not have it', async () => {
+    const { check } = await inspect(psOutput(psRow('db'), psRow('api')), {
+      wrapExec: (exec) => (binary, args, options) => {
+        if (binary === 'docker') return failExec('not found', 127, 'ENOENT');
+        return exec(binary === 'nerdctl' ? 'docker' : binary, args, options);
+      },
+    });
+    expect(check?.remediation).toContain('nerdctl compose');
+    expect(check?.remediation).toContain('up -d --no-recreate worker"');
   });
 
   it('passes with healthy services, a finished migrate task and stopped one-off containers', async () => {
@@ -1153,6 +1188,8 @@ describe('Compose service state in status and doctor', () => {
     const gone = await inspect(psOutput(psRow('db'), psRow('api')), { wrapExec: withoutAll });
     expect(gone.check?.status).toBe('fail');
 
+    const dotenvError =
+      'failed to read /srv/panoptes/.env: line 2: unterminated quoted value "Zq9synthetic7value8example';
     const garbled = await inspect('CONTAINER ID  IMAGE  STATUS\n');
     expect(garbled.check?.status).toBe('warn');
     expect(garbled.check?.summary).toContain('could not be read');
@@ -1160,13 +1197,18 @@ describe('Compose service state in status and doctor', () => {
 
     const broken = await inspect('', {
       wrapExec: (exec) => (binary, args, options) =>
-        args.includes('ps')
-          ? failExec('daemon said Bearer synthetic_secret_bearer_token_value', 1)
+        args.includes('ps') || args.includes('config')
+          ? failExec(dotenvError, 1)
           : exec(binary, args, options),
     });
     expect(broken.check?.status).toBe('warn');
-    expect(broken.check?.summary).toContain('Bearer [REDACTED]');
-    expect(broken.check?.summary).not.toContain('synthetic_secret_bearer_token_value');
+    expect(broken.check?.summary).toContain('Could not query Compose containers');
+    expect(broken.check?.remediation).toContain('compose.local.yaml ps"');
+    // Compose quotes the .env text it could not parse.
+    expect(broken.doctor.checks.find((c) => c.id === 'compose-config')?.summary).toContain(
+      'line 2: unterminated quoted value [REDACTED]'
+    );
+    expect(JSON.stringify([broken.status, broken.doctor])).not.toContain('Zq9synthetic');
   });
 
   it('reports not_run in doctor when no container runtime is reachable', async () => {

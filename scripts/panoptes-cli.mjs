@@ -713,7 +713,7 @@ function discoverComposeFilesFromEntries(dirEntries, configuredComposeFile = '')
           missing.push(name);
         }
       }
-      return { files, missing };
+      return { files, missing, configured: true };
     }
   }
 
@@ -1031,7 +1031,8 @@ function checkComposeConfig(installDir, composeDiscovery, runtime, deps = {}) {
     };
   }
 
-  const detail = scrubBriefDetail(result.stderr || result.stdout);
+  // Compose quotes the .env text it could not parse, and that text can be a password.
+  const detail = scrubBriefDetail(result.stderr || result.stdout).replace(/["'`].*$/, '[REDACTED]');
   return {
     id: 'compose-config',
     label: 'Compose config',
@@ -1301,12 +1302,10 @@ export async function runDoctor(options = {}, deps = {}) {
   const composeCheck = checkComposeConfig(installDir, composeDiscovery, runtime, {
     exec: deps.exec,
   });
-  const { services, ...containers } = inspectContainers(
-    installDir,
-    composeDiscovery.files,
-    runtime,
-    { exec: deps.exec, profiles: env.COMPOSE_PROFILES ?? dotenvInfo?.composeProfiles }
-  );
+  const { services, ...containers } = inspectContainers(installDir, composeDiscovery, runtime, {
+    exec: deps.exec,
+    profiles: env.COMPOSE_PROFILES ?? dotenvInfo?.composeProfiles,
+  });
   const containersCheck = {
     id: 'containers',
     label: 'Compose services',
@@ -1388,7 +1387,8 @@ export function formatDoctorReport(report) {
   return lines.join('\n') + '\n';
 }
 
-function inspectContainers(installDir, composeFiles, runtime, deps = {}) {
+function inspectContainers(installDir, composeDiscovery, runtime, deps = {}) {
+  const composeFiles = composeDiscovery.files;
   if (composeFiles.length === 0 || !runtime.composeBinary) {
     return {
       status: 'not_run',
@@ -1402,14 +1402,16 @@ function inspectContainers(installDir, composeFiles, runtime, deps = {}) {
   const outcome = inspectComposeServices({
     exec: deps.exec ?? defaultExec,
     binary: runtime.composeBinary,
-    baseArgs: [...runtime.composeArgs, ...composeFiles.flatMap((file) => ['-f', file])],
+    composeArgs: runtime.composeArgs,
+    queryArgs: composeFiles.flatMap((file) => ['-f', file]),
     cwd: installDir,
     profiles: deps.profiles,
     composeFiles,
+    configured: composeDiscovery.configured === true,
   });
   return {
     status: outcome.status,
-    summary: summarizeComposeServices(outcome, scrubBriefDetail(outcome.error)),
+    summary: summarizeComposeServices(outcome),
     ...(outcome.commands.length > 0
       ? { remediation: `Run "${outcome.commands.join('" and "')}" inside ${installDir}.` }
       : {}),
@@ -1441,7 +1443,7 @@ export async function runStatus(options = {}, deps = {}) {
 
   const nodeCheck = checkNodeRuntime(deps.nodeVersion ?? process.versions.node);
   const runtime = detectContainerRuntime({ exec: deps.exec });
-  const containers = inspectContainers(installDir, composeDiscovery.files, runtime, {
+  const containers = inspectContainers(installDir, composeDiscovery, runtime, {
     exec: deps.exec,
     profiles: env.COMPOSE_PROFILES ?? dotenvInfo.composeProfiles,
   });

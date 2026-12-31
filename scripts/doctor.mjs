@@ -52,7 +52,8 @@ const COMPOSE_FILE_NAMES = Object.freeze([
   'docker-compose.yml',
   'docker-compose.yaml',
 ]);
-const ONE_OFF_LABEL_RE = /(?:^|,)com\.docker\.compose\.oneoff=true(?:,|$)/i;
+// autoupdate.mjs keeps the image digests it installed here. Compose does not load this file by itself.
+const IMAGE_PINS_FILE = 'compose.autoupdate.override.yaml';
 
 // First and last line of every archive scripts/backup.mjs writes. restore.mjs accepts nothing else.
 const BACKUP_HEADER_RE = /^desk-data-v1 [0-9a-f]{64}\n$/;
@@ -1473,7 +1474,15 @@ export async function checkHealthEndpoint(options, deps = {}) {
   return checks;
 }
 
+// Docker joins labels into one string and leaves commas inside values alone. Podman prints an object.
+function parseContainerLabels(labels) {
+  if (labels && typeof labels === 'object') return labels;
+  const pairs = String(labels ?? '').split(/,(?=[^,=]+=)/);
+  return Object.fromEntries(pairs.map((pair) => pair.split(/=(.*)/s, 2)));
+}
+
 // Older Compose releases and nerdctl print one JSON array, current Compose one object per line.
+// podman-compose passes the request to "podman ps", whose rows name the service only in a label.
 function parseComposeRows(stdout) {
   const text = String(stdout ?? '').trim();
   let entries = [];
@@ -1489,27 +1498,36 @@ function parseComposeRows(stdout) {
     }
     if (text && entries.length === 0) return null;
   }
+  entries = entries.filter((entry) => entry && typeof entry === 'object');
   const rows = [];
   for (const entry of entries) {
-    if (!entry || typeof entry !== 'object') continue;
+    const labels = parseContainerLabels(entry.Labels);
+    const name = String([entry.Name ?? entry.Names ?? ''].flat()[0] ?? '');
+    const service = String(entry.Service ?? labels['com.docker.compose.service'] ?? '').trim();
     // "compose run" containers carry the service name too. They say nothing about the service.
-    if (typeof entry.Labels === 'string' && ONE_OFF_LABEL_RE.test(entry.Labels)) continue;
-    const service = String(entry.Service ?? '').trim();
-    const name = service || String(entry.Name ?? entry.name ?? '').trim();
-    if (!name) continue;
+    // podman-compose marks them only in the container name.
+    const oneOff =
+      /^true$/i.test(labels['com.docker.compose.oneoff']) ||
+      (!entry.Service && /[_-]tmp\d+$/.test(name));
+    if (oneOff) continue;
+    const state = String(entry.State ?? entry.Status ?? 'unknown')
+      .trim()
+      .toLowerCase();
+    const health =
+      entry.Health ?? /\((healthy|unhealthy|starting)\)$/.exec(String(entry.Status ?? ''))?.[1];
     rows.push({
       service,
-      name,
-      state: String(entry.State ?? entry.Status ?? entry.state ?? 'unknown')
-        .trim()
-        .toLowerCase(),
-      health: String(entry.Health ?? '')
+      name: service || name.trim(),
+      // Podman calls a container "stopped" until it has cleaned up after it.
+      state: state === 'stopped' ? 'exited' : state,
+      health: String(health ?? '')
         .trim()
         .toLowerCase(),
       exitCode: Number.isInteger(entry.ExitCode) ? entry.ExitCode : null,
+      configFiles: labels['com.docker.compose.project.config_files'],
     });
   }
-  return rows;
+  return rows.length > 0 && rows.every((row) => !row.service) ? null : rows;
 }
 
 function judgeComposeRow({ state, health, exitCode }) {
@@ -1537,17 +1555,44 @@ function describeComposeRow({ name, state, health, exitCode }) {
 }
 
 /**
+ * Builds the command that addresses the files the running containers came from. Naming one file makes
+ * Compose ignore COMPOSE_FILE, so the updater's image digests can only be added to the full list.
+ */
+function composeCommandFor({ binary, composeArgs, composeFiles, configured, cwd, appRows }) {
+  const present = (name) => existsSync(join(cwd, name));
+  const files = composeFiles.filter((file) => basename(file) !== IMAGE_PINS_FILE);
+  // Without the digests a service would come back on an older release than the running ones.
+  if (
+    present(IMAGE_PINS_FILE) &&
+    appRows.some((row) => row.configFiles?.includes(IMAGE_PINS_FILE) ?? true)
+  ) {
+    files.push(IMAGE_PINS_FILE);
+  } else if (!configured && present('docker-compose.yml') && present('compose.yaml')) {
+    // A source checkout holds both base files. Leave the choice to Compose, as "pnpm start" does.
+    files.length = 0;
+  }
+  return [binary, ...composeArgs, ...files.flatMap((file) => ['-f', file])].join(' ');
+}
+
+/**
  * Lists the Compose containers of one installation and judges its Panoptes services. Also used by
  * panoptes-cli.mjs. Keep it here: install.sh --doctor stages only this file and entrypoint.mjs.
+ *
+ * `composeFiles` lists the files in use, `configured` says whether COMPOSE_FILE named them and
+ * `queryArgs` holds the -f flags for the query, if any. Compose errors can quote .env values, so none
+ * of that text is passed on.
  */
 export function inspectComposeServices({
   exec,
   binary,
-  baseArgs,
+  composeArgs,
+  queryArgs = [],
   cwd,
   profiles = '',
-  composeFiles = [],
+  composeFiles,
+  configured,
 }) {
+  const baseArgs = [...composeArgs, ...queryArgs];
   const list = (...flags) =>
     exec(binary, [...baseArgs, 'ps', ...flags, '--format', 'json'], { cwd, timeoutMs: 10_000 });
   // A stopped container shows up only with --all, which not every Compose tool accepts.
@@ -1555,7 +1600,8 @@ export function inspectComposeServices({
   if (result.status !== 0) result = list();
   const outcome = { status: 'warn', problems: [], commands: [], services: [] };
   if (result.status !== 0) {
-    return { ...outcome, reason: 'query-failed', error: result.stderr || result.stdout };
+    const commands = [[binary, ...baseArgs, 'ps'].join(' ')];
+    return { ...outcome, reason: 'query-failed', commands };
   }
   const rows = parseComposeRows(result.stdout);
   if (!rows) return { ...outcome, reason: 'unreadable' };
@@ -1569,14 +1615,16 @@ export function inspectComposeServices({
   }));
   const listing = `${rows.length} Compose container(s) reported (${rows.map(describeComposeRow).join(', ')})`;
   const rowsOf = (service) => rows.filter((row) => row.service === service);
-  if (rowsOf('api').length === 0 && rowsOf('worker').length === 0) {
+  const appRows = [...rowsOf('api'), ...rowsOf('worker')];
+  if (appRows.length === 0) {
     return { ...outcome, reason: 'no-app-service', listing, services };
   }
 
   // docker-compose.yml puts the scanner behind a profile, which the overlay does not lift.
+  const fileNames = composeFiles.map((file) => basename(file));
   const scannerEnabled =
     profiles.split(/[\s,]+/).some((profile) => profile === 'scanner' || profile === '*') ||
-    (composeFiles.includes('compose.scanner.yaml') && !composeFiles.includes('docker-compose.yml'));
+    (fileNames.includes('compose.scanner.yaml') && !fileNames.includes('docker-compose.yml'));
   const expected = scannerEnabled ? [...CORE_SERVICES, 'scanner'] : CORE_SERVICES;
   const isActive = (row) => row.state !== 'exited' && row.state !== 'created';
   const judged = [
@@ -1592,13 +1640,13 @@ export function inspectComposeServices({
   let status = 'pass';
   const problems = [];
   const withLogs = [];
-  let needsStart = false;
+  const missing = [];
   for (const service of new Set(judged)) {
     const all = rowsOf(service);
     if (all.length === 0) {
       status = 'fail';
       problems.push(`${service} has no container`);
-      needsStart = true;
+      missing.push(service);
       continue;
     }
     const running = all.filter((row) => row.state === 'running');
@@ -1611,18 +1659,29 @@ export function inspectComposeServices({
     problems.push(`${service} ${verdict.problem}`);
     withLogs.push(service);
   }
-  const compose = [binary, ...baseArgs].join(' ');
+  const compose = composeCommandFor({
+    binary,
+    composeArgs,
+    composeFiles,
+    configured,
+    cwd,
+    appRows,
+  });
   const commands = [];
   if (withLogs.length > 0) commands.push(`${compose} logs --tail 60 ${withLogs.join(' ')}`);
-  if (needsStart) commands.push(`${compose} up -d`);
+  if (missing.length > 0) {
+    // Leave the services that run alone. nerdctl has no --no-deps.
+    const flags = binary === 'nerdctl' ? '--no-recreate' : '--no-deps --no-recreate';
+    commands.push(`${compose} up -d ${flags} ${missing.join(' ')}`);
+  }
   return { status, reason: 'judged', problems, commands, listing, services };
 }
 
-/** Turns an inspectComposeServices result into one line. The caller redacts `error`. */
-export function summarizeComposeServices(outcome, error = '') {
+/** Turns an inspectComposeServices result into one line. */
+export function summarizeComposeServices(outcome) {
   switch (outcome.reason) {
     case 'query-failed':
-      return `Could not query Compose containers (${error || 'compose ps failed'}).`;
+      return 'Could not query Compose containers, so the worker was not checked. Run the command to see why.';
     case 'unreadable':
       return 'The Compose container list could not be read, so the worker was not checked.';
     case 'empty':
@@ -1647,10 +1706,8 @@ export function checkComposeServices(options, deps = {}) {
     makeCheck({ id: 'containers', title: 'Compose Services', ...fields });
 
   const composeFile = env.COMPOSE_FILE || parsedEnv.COMPOSE_FILE || '';
-  if (
-    !composeFile &&
-    !COMPOSE_FILE_NAMES.some((name) => existsSync(join(options.installDir, name)))
-  ) {
+  const present = (name) => existsSync(join(options.installDir, name));
+  if (!composeFile && !COMPOSE_FILE_NAMES.some(present)) {
     return makeResult({
       status: 'not_run',
       summary: 'No Compose file in the installation directory; container state was not checked',
@@ -1668,27 +1725,34 @@ export function checkComposeServices(options, deps = {}) {
       summary: 'No reachable container runtime; container state was not checked',
     });
   }
-  const [binary, ...baseArgs] = command;
+  const [binary, ...composeArgs] = command;
   if (options.envFile && resolve(options.envFile) !== resolve(options.installDir, '.env')) {
-    baseArgs.push('--env-file', options.envFile);
+    composeArgs.push('--env-file', options.envFile);
+  }
+
+  let composeFiles = composeFile
+    .split(/[:,;]/)
+    .map((file) => file.trim())
+    .filter(Boolean);
+  if (!composeFile) {
+    // The files autoupdate.mjs finds in this case, in the same order.
+    const base = ['docker-compose.yml', 'compose.yaml'].find(present);
+    composeFiles = base ? [base, ...['compose.local.yaml'].filter(present)] : [];
   }
 
   const outcome = inspectComposeServices({
     exec: deps.exec ?? defaultExec,
     binary,
-    baseArgs,
+    composeArgs,
     cwd: options.installDir,
     profiles: env.COMPOSE_PROFILES ?? parsedEnv.COMPOSE_PROFILES ?? '',
-    composeFiles: composeFile.split(/[:,;]/).map((file) => basename(file.trim())),
+    configured: Boolean(composeFile),
+    composeFiles,
   });
-  const error = redactDoctorText(outcome.error ?? '')
-    .trim()
-    .split(/\r?\n/)[0]
-    .slice(0, 180);
   return makeResult({
     // A native installation keeps the bundled Compose files but starts no containers.
     status: outcome.reason === 'empty' ? 'not_run' : outcome.status,
-    summary: summarizeComposeServices(outcome, error),
+    summary: summarizeComposeServices(outcome),
     remediation: outcome.commands.map((line) => `cd ${options.installDir} && ${line}`),
     meta: { services: outcome.services },
   });
