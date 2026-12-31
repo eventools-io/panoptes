@@ -1209,6 +1209,49 @@ describe('SIEM capabilities', () => {
       expect(await grantAt(95, ['later'])).toEqual([50, 2]);
     }));
 
+  it('opens another case for what no longer fits in an older one, at most hourly', () =>
+    withRuntimeTestDb(async (db) => {
+      const adminId = await insertAccount(db, { role: 'admin' });
+      const grantAt = async (minutes: number, prefix: string, count: number) => {
+        const now = new Date(NOW.getTime() + minutes * 60_000);
+        await invokeWith(
+          siemCapabilities,
+          ctxFor(db, { kind: 'account', id: adminId, scopes: ['read', 'run', 'admin'] }, now),
+          'siem.ingest',
+          {
+            format: 'k8s_audit',
+            records: Array.from({ length: count }, (_, i) => ({
+              apiVersion: 'audit.k8s.io/v1',
+              kind: 'Event',
+              auditID: `${prefix}-${i}`,
+              requestReceivedTimestamp: new Date(now.getTime() - 60_000).toISOString(),
+              verb: 'create',
+              user: { username: `system:serviceaccount:demo:${prefix}-${i}` },
+              sourceIPs: ['192.0.2.50'],
+              objectRef: { resource: 'clusterrolebindings', name: `cluster-admin-${prefix}-${i}` },
+              responseStatus: { code: 201 },
+            })),
+          }
+        );
+        const cases = await db<{ keys: string[] }[]>`
+          select evidence->0->'group_keys' as keys
+          from cases where status = 'open' order by opened_at`;
+        expect(new Set(cases.flatMap((row) => row.keys)).size).toBe(
+          cases.reduce((sum, row) => sum + row.keys.length, 0)
+        );
+        return cases.map((row) => row.keys.length);
+      };
+      expect(await grantAt(0, 'first', 40)).toEqual([40]);
+      expect(await grantAt(90, 'second', 70)).toEqual([50, 50]);
+      const notes = await db<{ body: string }[]>`
+        select n.body from case_notes n join cases c on c.id = n.case_id
+        order by c.opened_at, n.created_at`;
+      expect(notes.map((note) => note.body.split('\n').length - 1)).toEqual([40, 10, 50]);
+      // The second case is still young, so the hourly limit holds.
+      expect(await grantAt(100, 'third', 5)).toEqual([50, 50]);
+      expect(await grantAt(151, 'fourth', 5)).toEqual([50, 50, 5]);
+    }));
+
   describe('a built-in rule that this release narrows', () => {
     const at = (seconds: number) =>
       new Date(NOW.getTime() - 60_000 + seconds * 1_000).toISOString();

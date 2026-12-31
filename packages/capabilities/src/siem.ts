@@ -744,8 +744,8 @@ async function noteRuleMatches(
 /**
  * Puts high and critical matches in front of a person. A rule has no owner or status of its own,
  * so its matches share one open case. Once someone owns that case or it is full, a new group
- * (another host, actor or address) opens the next one, at most hourly. The caller holds the rule's
- * row lock.
+ * (another host, actor or address) opens the next one, at most hourly. Until then, groups that find
+ * no place are not listed. The caller holds the rule's row lock.
  */
 async function openRuleCase(
   db: TransactionSql,
@@ -783,17 +783,23 @@ async function openRuleCase(
     order by c.opened_at desc, c.id
     for update of c`;
   const known = new Set(open.flatMap((entry) => entry.groups));
-  const added = [...latest.keys()]
-    .filter((group) => !known.has(group))
-    .slice(0, RULE_CASE_GROUPS_MAX);
+  const fresh = [...latest.keys()].filter((group) => !known.has(group));
   const home =
-    added.length > 0
+    fresh.length > 0
       ? (open.find((entry) => !entry.owned && entry.groups.length < RULE_CASE_GROUPS_MAX) ??
         open.find((entry) => entry.young))
       : undefined;
+  const joining = home
+    ? fresh.slice(0, Math.max(0, RULE_CASE_GROUPS_MAX - home.groups.length))
+    : [];
+  const added = open.some((entry) => entry.young)
+    ? []
+    : fresh.slice(joining.length, joining.length + RULE_CASE_GROUPS_MAX);
 
   const active = open.flatMap((entry) => {
-    const groups = entry === home ? [...entry.groups, ...added] : entry.groups;
+    // Without a new case, the ones that found no place still count as activity on this one.
+    const groups =
+      entry === home ? [...entry.groups, ...(added.length > 0 ? joining : fresh)] : entry.groups;
     return groups.some((group) => latest.has(group))
       ? [{ id: entry.id, seen: lastSeen(groups) }]
       : [];
@@ -810,10 +816,7 @@ async function openRuleCase(
                   ${active.map((entry) => entry.seen)}::timestamptz[]) as a(id, seen)
       where c.id = a.id`;
   }
-  if (added.length === 0) return;
-  if (home) {
-    const joining = added.slice(0, Math.max(0, RULE_CASE_GROUPS_MAX - home.groups.length));
-    if (joining.length === 0) return;
+  if (home && joining.length > 0) {
     const merged = [...home.groups, ...joining];
     await db`
       update public.cases
@@ -828,8 +831,8 @@ async function openRuleCase(
       matchesOf(joining).map((entry) => entry.match),
       now
     );
-    return;
   }
+  if (added.length === 0) return;
 
   const [opened] = await db<{ id: string }[]>`
     insert into public.cases

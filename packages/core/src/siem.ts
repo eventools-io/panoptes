@@ -1518,6 +1518,8 @@ function parseCloudAuditObject(
     };
     if (cleanText(obj.awsRegion, 40)) attrs.region = cleanText(obj.awsRegion, 40);
     if (identityType) attrs.identity_type = identityType;
+    // How AWS records a request without credentials, such as one to a public bucket.
+    if (userId?.accountId === 'anonymous') attrs.anonymous_caller = true;
     if (errorCode) attrs.error_code = errorCode;
 
     return {
@@ -4444,7 +4446,7 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     rule_key: 'siem:egress_or_dns_ioc_hit',
     title: 'High-confidence IOC match',
     description:
-      'Detects high or critical severity events tagged with threat intelligence hits. A listed client that was blocked or denied or only sent a web request, and a low or medium indicator, do not count.',
+      'Detects high or critical severity events tagged with threat intelligence hits. A listed client that was refused or only sent a web request, and a low or medium indicator, do not count. A denied cloud or Kubernetes API call by a signed-in account does.',
     severity: 'high',
     enabled: true,
     builtin: true,
@@ -5627,10 +5629,24 @@ function isClientIocMatch(match: SiemIocMatch): boolean {
 }
 
 /**
+ * Whether the client got nowhere. A denied cloud or Kubernetes call doesn't count: the caller
+ * usually has valid credentials and only lacks the permission. Kubernetes and AWS say when it has
+ * none. Google Cloud can leave out the name of a signed-in caller, so there it always counts.
+ */
+function wasRefused(event: NormalizedSiemEvent): boolean {
+  if (event.outcome !== 'denied') return event.outcome === 'blocked';
+  if (event.source_type === 'k8s_audit') {
+    const anonymous = !event.actor || event.actor === 'system:anonymous';
+    return event.http_status === 401 || (anonymous && !event.attrs.k8s_impersonator);
+  }
+  return event.source_type !== 'cloud_audit' || event.attrs.anonymous_caller === true;
+}
+
+/**
  * Marks each event that matched the watchlist, before it is stored. `ioc_hit` raises the severity
  * to that of the indicator, and `siem:egress_or_dns_ioc_hit` reads it. A listed client that was
- * blocked or denied, or that only sent a web request, gets `ioc_hit_inbound` instead, which changes
- * nothing else and opens no case. Any public site gets such requests all day.
+ * refused, or that only sent a web request, gets `ioc_hit_inbound` instead, which changes nothing
+ * else and opens no case. Any public site gets such requests all day.
  */
 export function applySiemIocMatches(
   events: readonly NormalizedSiemEvent[],
@@ -5643,9 +5659,13 @@ export function applySiemIocMatches(
   return events.map((event) => {
     const found = byDigest.get(event.raw_digest);
     if (!found) return event;
-    const harmless =
-      event.source_type === 'waf_http' || event.outcome === 'blocked' || event.outcome === 'denied';
-    const hits = found.filter((match) => !(harmless && isClientIocMatch(match)));
+    const harmless = event.source_type === 'waf_http' || wasRefused(event);
+    // OCSF HTTP Activity. A proxy writes it too, and there a listed tool runs on a host here.
+    const webRequest = event.source_type === 'ocsf' && event.attrs.class_uid === 4002;
+    const hits = found.filter(
+      (match) =>
+        !(harmless && isClientIocMatch(match)) && !(webRequest && match.matched_field === 'src_ip')
+    );
     const worst = hits.reduce<Severity>(
       (max, { ioc }) => (SEVERITY_RANK[ioc.severity] > SEVERITY_RANK[max] ? ioc.severity : max),
       'info'

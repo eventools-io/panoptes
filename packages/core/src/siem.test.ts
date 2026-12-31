@@ -590,6 +590,133 @@ describe('sign-in failures', () => {
   });
 });
 
+/** What one listed value does to one event. */
+const iocRuleHits = (
+  event: NormalizedSiemEvent,
+  value: string,
+  type: 'ip' | 'user_agent' = 'ip'
+) => {
+  const marked = applySiemIocMatches(
+    [event],
+    matchSiemIocs(
+      [event],
+      [
+        {
+          ioc_type: type,
+          ioc_value: value,
+          severity: 'high',
+          confidence: 90,
+          source: 'northwind-feed',
+        },
+      ]
+    )
+  );
+  const rule = BUILTIN_SIEM_RULES.filter(
+    ({ rule_key }) => rule_key === 'siem:egress_or_dns_ioc_hit'
+  );
+  return {
+    inbound: marked[0]!.tags.includes('ioc_hit_inbound'),
+    matches: evaluateSiemRules(marked, rule.map(compileSiemRule)).length,
+  };
+};
+
+describe('a call that the cloud or the cluster denied to a listed address', () => {
+  const read = (record: Record<string, unknown>) => {
+    const res = parseSiemLine(JSON.stringify(record));
+    if (!res.ok) throw new Error(res.reason);
+    expect(res.event.outcome).toBe('denied');
+    return iocRuleHits(res.event, '203.0.113.66');
+  };
+  const listSecrets = (extra: Record<string, unknown>, code = 403) => ({
+    kind: 'Event',
+    apiVersion: 'audit.k8s.io/v1',
+    auditID: 'denied-1',
+    requestReceivedTimestamp: '2026-12-28T12:00:00Z',
+    verb: 'list',
+    sourceIPs: ['203.0.113.66'],
+    objectRef: { resource: 'secrets', namespace: 'demo' },
+    responseStatus: { code },
+    ...extra,
+  });
+
+  it.each([
+    [
+      'AWS',
+      {
+        eventTime: '2026-12-28T12:00:00Z',
+        eventSource: 's3.amazonaws.com',
+        eventName: 'ListBuckets',
+        awsRegion: 'us-east-1',
+        sourceIPAddress: '203.0.113.66',
+        userIdentity: {
+          type: 'IAMUser',
+          arn: 'arn:aws:iam::111122223333:user/northwind-deploy',
+        },
+        errorCode: 'AccessDenied',
+      },
+    ],
+    [
+      'Google Cloud',
+      {
+        timestamp: '2026-12-28T12:00:00Z',
+        protoPayload: {
+          serviceName: 'storage.googleapis.com',
+          methodName: 'storage.buckets.list',
+          authenticationInfo: { principalEmail: 'deploy@northwind.example' },
+          requestMetadata: { callerIp: '203.0.113.66' },
+          status: { code: 7 },
+        },
+      },
+    ],
+    [
+      // A missing name can be redaction, so it doesn't mean anonymous.
+      'Google Cloud, without a name',
+      {
+        timestamp: '2026-12-28T12:00:00Z',
+        protoPayload: {
+          serviceName: 'storage.googleapis.com',
+          methodName: 'storage.objects.get',
+          requestMetadata: { callerIp: '203.0.113.66' },
+          status: { code: 7 },
+        },
+      },
+    ],
+    [
+      'Kubernetes',
+      listSecrets({ user: { username: 'system:serviceaccount:demo:northwind-deploy' } }),
+    ],
+    [
+      'Kubernetes, as someone else',
+      listSecrets({
+        user: { username: 'system:serviceaccount:demo:northwind-deploy' },
+        impersonatedUser: { username: 'system:anonymous' },
+      }),
+    ],
+  ])('opens a case, because the caller can be signed in: %s', (_name, record) => {
+    expect(read(record)).toEqual({ inbound: false, matches: 1 });
+  });
+
+  it.each([
+    [
+      'AWS, anonymous',
+      {
+        eventTime: '2026-12-28T12:00:00Z',
+        eventSource: 's3.amazonaws.com',
+        eventName: 'GetObject',
+        awsRegion: 'us-east-1',
+        sourceIPAddress: '203.0.113.66',
+        userIdentity: { type: 'AWSAccount', principalId: '', accountId: 'anonymous' },
+        errorCode: 'AccessDenied',
+        requestParameters: { bucketName: 'northwind-public' },
+      },
+    ],
+    ['Kubernetes, anonymous', listSecrets({ user: { username: 'system:anonymous' } })],
+    ['Kubernetes, without a valid token', listSecrets({ user: {} }, 401)],
+  ])('opens nothing for a caller that is not signed in: %s', (_name, record) => {
+    expect(read(record)).toEqual({ inbound: true, matches: 0 });
+  });
+});
+
 describe('OCSF network records', () => {
   const flow = (extra: Record<string, unknown>) => {
     const res = parseSiemLine(
@@ -647,6 +774,32 @@ describe('OCSF network records', () => {
     expect(evaluateSiemRules(allowed, rules).map((match) => match.rule_key)).toEqual([
       'siem:egress_or_dns_ioc_hit',
     ]);
+  });
+
+  it('opens nothing for a listed address that only sent a web request', () => {
+    const request = {
+      class_uid: 4002,
+      activity_id: 3,
+      status_id: 1,
+      http_request: {
+        http_method: 'GET',
+        url: { path: '/catalog' },
+        user_agent: 'examplescan/1.0',
+      },
+      http_response: { code: 200 },
+    };
+    expect(iocRuleHits(flow(request), '203.0.113.77')).toEqual({ inbound: true, matches: 0 });
+    // Not a client: the web server that a host here contacted.
+    expect(iocRuleHits(flow(request), '198.51.100.20')).toEqual({ inbound: false, matches: 1 });
+    // A forward proxy writes the same class, so a listed tool can run on a host here.
+    expect(iocRuleHits(flow(request), 'examplescan/1.0', 'user_agent')).toEqual({
+      inbound: false,
+      matches: 1,
+    });
+    expect(iocRuleHits(flow({ ...request, class_uid: 4001 }), '203.0.113.77')).toEqual({
+      inbound: false,
+      matches: 1,
+    });
   });
 });
 
