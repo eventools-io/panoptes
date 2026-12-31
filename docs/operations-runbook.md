@@ -132,7 +132,7 @@ pnpm db:upgrade
 pnpm start
 ```
 
-In a folder that `install.sh` made, there is no `package.json`. Run the new `install.sh` again for the same folder first. It keeps your settings, replaces the Compose file and the scripts, and stops before it restarts anything. Then:
+In a folder that `install.sh` made, there is no `package.json`. Run the new `install.sh` again for the same folder first. It asks the setup questions again but keeps your `.env` and `compose.local.yaml`. It replaces the Compose files and the scripts, then stops with a message before it restarts Panoptes. On Linux it can also turn automatic updates on. Then:
 
 ```sh
 node scripts/db-upgrade.mjs
