@@ -132,7 +132,7 @@ pnpm db:upgrade
 pnpm start
 ```
 
-In a folder that `install.sh` made, there is no `package.json`:
+In a folder that `install.sh` made, there is no `package.json`. Run the new `install.sh` again for the same folder first. It keeps your settings, replaces the Compose file and the scripts, and stops before it restarts anything. Then:
 
 ```sh
 node scripts/db-upgrade.mjs
@@ -149,6 +149,8 @@ The PostgreSQL 17 files stay on the volume, so it holds two copies of the data. 
 ```sh
 pnpm db:upgrade --rollback
 ```
+
+In a folder that `install.sh` made, use `node scripts/db-upgrade.mjs --rollback`. A backup there is `node scripts/backup.mjs`.
 
 ### If the upgrade stops
 
