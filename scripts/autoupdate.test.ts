@@ -828,6 +828,101 @@ describe('atomic autoupdate state machine', () => {
   });
 });
 
+/** Serves /healthz on one port only, the way a real desk does, and records every probe. */
+function listenOnlyOn(simulator: ReturnType<typeof createSimulator>, port: string) {
+  const probes: string[] = [];
+  const answer = simulator.deps.fetch;
+  if (!answer) throw new Error('Simulator has no fetch');
+  const deps: AutoupdateDeps = {
+    ...simulator.deps,
+    fetch: (input, init) => {
+      if (init?.method === 'POST') return answer(input, init);
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      probes.push(url);
+      return new URL(url).port === port
+        ? answer(input, init)
+        : Promise.reject(new Error('connect ECONNREFUSED'));
+    },
+  };
+  return { deps, probes };
+}
+
+describe('health check address', () => {
+  /** Parses a real command line for a host fixture, so defaults come from parseArgs. */
+  const parseFor = (fixture: HostFixture, argv: string[] = [], env: NodeJS.ProcessEnv = {}) =>
+    parseArgs(
+      [
+        '--compose-dir',
+        fixture.dir,
+        '--backup-dir',
+        fixture.backupDir,
+        '--state-dir',
+        fixture.stateDir,
+        '--lock-file',
+        fixture.lockFile,
+        '--health-timeout',
+        '5',
+        ...argv,
+      ],
+      env
+    );
+
+  it('probes the PANOPTES_PORT saved in .env and keeps a healthy update', async () => {
+    const fixture = await createHostFixture();
+    await writeFile(join(fixture.dir, '.env'), 'PANOPTES_PORT=8080\n', 'utf8');
+    const sim = createSimulator({ advanceSchemaOnMigrate: true });
+    const { deps, probes } = listenOnlyOn(sim, '8080');
+
+    const result = await runAutoupdate(parseFor(fixture), deps);
+
+    expect(result.status).toBe('updated');
+    expect(result.exitCode).toBe(0);
+    expect(new Set(probes)).toEqual(new Set(['http://127.0.0.1:8080/healthz']));
+    expect(sim.calls.some((call) => call.includes('restore.mjs'))).toBe(false);
+    const state = JSON.parse(
+      await readFile(join(fixture.stateDir, ROLLBACK_STATE_FILENAME), 'utf8')
+    ) as { healthUrl?: string };
+    expect(state.healthUrl).toBe('http://127.0.0.1:8080/healthz');
+  });
+
+  it('shows the resolved health address in --check and --dry-run', async () => {
+    const fixture = await createHostFixture();
+    await writeFile(join(fixture.dir, '.env'), 'PANOPTES_PORT="8080"\n', 'utf8');
+    for (const flag of ['--check', '--dry-run']) {
+      const sim = createSimulator();
+      const result = await runAutoupdate(parseFor(fixture, [flag]), sim.deps);
+      expect(result.healthUrl, flag).toBe('http://127.0.0.1:8080/healthz');
+    }
+  });
+
+  it('prefers an explicit URL or port over .env, and ignores an unusable saved port', async () => {
+    const fixture = await createHostFixture();
+    const check = async (argv: string[], env: NodeJS.ProcessEnv = {}) =>
+      (await runAutoupdate(parseFor(fixture, ['--check', ...argv], env), createSimulator().deps))
+        .healthUrl;
+
+    await writeFile(join(fixture.dir, '.env'), 'PANOPTES_PORT=8080\n', 'utf8');
+    expect(await check(['--health-url', 'http://127.0.0.1:9000/healthz'])).toBe(
+      'http://127.0.0.1:9000/healthz'
+    );
+    expect(
+      await check([], { PANOPTES_AUTOUPDATE_HEALTH_URL: 'https://desk.example.com/healthz' })
+    ).toBe('https://desk.example.com/healthz');
+    expect(await check([], { PANOPTES_PORT: '9100' })).toBe('http://127.0.0.1:9100/healthz');
+    expect(await check([], { PANOPTES_PORT: '99999' })).toBe('http://127.0.0.1:8080/healthz');
+
+    for (const saved of [
+      'PANOPTES_PORT=99999\n',
+      'PANOPTES_PORT=0\n',
+      'PANOPTES_PORT=x@evil\n',
+      '',
+    ]) {
+      await writeFile(join(fixture.dir, '.env'), saved, 'utf8');
+      expect(await check([]), saved).toBe('http://127.0.0.1:58080/healthz');
+    }
+  });
+});
+
 describe('CLI entrypoint behavior', () => {
   it('supports direct and symlinked --help execution', async () => {
     const dir = await makeTempDir('panoptes-autoupdate-link-');

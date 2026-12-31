@@ -449,7 +449,8 @@ export function usageText() {
     '  --backup-dir <path>        Directory for verified pre-update backups',
     '  --state-dir <path>         Directory for rollback-state.json',
     '  --lock-file <path>         Exclusive lockfile path',
-    '  --health-url <url>         Health endpoint URL (default: http://127.0.0.1:58080/healthz)',
+    '  --health-url <url>         Health endpoint URL (default: http://127.0.0.1:<port>/healthz,',
+    '                             with PANOPTES_PORT from the environment or .env, else 58080)',
     '  --health-timeout <sec>     Post-update health timeout in seconds (default: 90)',
     '  --desk-image <repo>        Desk GHCR image repository',
     '  --scanner-image <repo>     Scanner GHCR image repository',
@@ -486,9 +487,22 @@ function splitComposeList(raw) {
     .filter(Boolean);
 }
 
+function isUsablePort(raw) {
+  return /^[1-9][0-9]{0,4}$/.test(raw ?? '') && Number(raw) <= 65535;
+}
+
+function localHealthUrl(port) {
+  return `http://127.0.0.1:${port}/healthz`;
+}
+
+/** Drops credentials and query text, so the address is safe to log and to store. */
+function describeHealthUrl(rawUrl) {
+  const url = new URL(rawUrl);
+  return `${url.origin}${url.pathname}`;
+}
+
 export function parseArgs(argv, env = process.env) {
-  const port =
-    env.PANOPTES_PORT && /^[0-9]{1,5}$/.test(env.PANOPTES_PORT) ? env.PANOPTES_PORT : '58080';
+  const envPort = isUsablePort(env.PANOPTES_PORT) ? env.PANOPTES_PORT : '';
   const options = {
     help: false,
     dryRun: false,
@@ -504,7 +518,9 @@ export function parseArgs(argv, env = process.env) {
       : '',
     stateDir: env.PANOPTES_AUTOUPDATE_STATE_DIR ? resolve(env.PANOPTES_AUTOUPDATE_STATE_DIR) : '',
     lockFile: env.PANOPTES_AUTOUPDATE_LOCK_FILE ? resolve(env.PANOPTES_AUTOUPDATE_LOCK_FILE) : '',
-    healthUrl: env.PANOPTES_AUTOUPDATE_HEALTH_URL || `http://127.0.0.1:${port}/healthz`,
+    healthUrl: env.PANOPTES_AUTOUPDATE_HEALTH_URL || localHealthUrl(envPort || '58080'),
+    // Nobody named an address, so runAutoupdate may use the port saved in .env instead.
+    healthUrlIsDefault: !env.PANOPTES_AUTOUPDATE_HEALTH_URL && !envPort,
     healthTimeoutSec: env.PANOPTES_AUTOUPDATE_HEALTH_TIMEOUT
       ? parsePositiveInt(
           env.PANOPTES_AUTOUPDATE_HEALTH_TIMEOUT,
@@ -607,6 +623,7 @@ export function parseArgs(argv, env = process.env) {
         break;
       case '--health-url':
         options.healthUrl = nextValue();
+        options.healthUrlIsDefault = false;
         break;
       case '--health-timeout':
         options.healthTimeoutSec = parsePositiveInt(nextValue(), '--health-timeout', 1, 600);
@@ -1440,6 +1457,13 @@ export async function runAutoupdate(options, deps = {}) {
         ? dotEnvDbName
         : options.dbName;
 
+    const dotEnvPort = options.healthUrlIsDefault
+      ? await readDotEnvValue(options.composeDir, 'PANOPTES_PORT')
+      : '';
+    const effectiveHealthUrl = isUsablePort(dotEnvPort)
+      ? localHealthUrl(dotEnvPort)
+      : options.healthUrl;
+
     const composeFiles = await discoverComposeFiles(
       options.composeDir,
       options.composeFiles,
@@ -1496,6 +1520,7 @@ export async function runAutoupdate(options, deps = {}) {
         desk: remoteDeskDigest,
         scanner: remoteScannerDigest || null,
       },
+      healthUrl: describeHealthUrl(effectiveHealthUrl),
     };
 
     if (options.checkOnly) {
@@ -1810,6 +1835,7 @@ export async function runAutoupdate(options, deps = {}) {
         desk: remoteDeskDigest,
         scanner: remoteScannerDigest || null,
       },
+      healthUrl: plan.healthUrl,
       schemaHeadBefore,
       backupPath,
       backupSha256: backupMeta.sha256,
@@ -1983,7 +2009,7 @@ export async function runAutoupdate(options, deps = {}) {
       );
 
       const healthResult = await waitForHealthy({
-        healthUrl: options.healthUrl,
+        healthUrl: effectiveHealthUrl,
         healthTimeoutSec: options.healthTimeoutSec,
         pollIntervalMs,
         composeFiles,
@@ -2110,7 +2136,7 @@ export async function runAutoupdate(options, deps = {}) {
       );
 
       const recovery = await waitForHealthy({
-        healthUrl: options.healthUrl,
+        healthUrl: effectiveHealthUrl,
         healthTimeoutSec: options.healthTimeoutSec,
         pollIntervalMs,
         composeFiles,

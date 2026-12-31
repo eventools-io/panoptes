@@ -78,7 +78,6 @@ node scripts/autoupdate.mjs \
   --compose-dir /opt/panoptes \
   --compose-files docker-compose.yml,compose.access.yaml,compose.scanner.yaml \
   --backup-dir /var/lib/panoptes/autoupdate/backups \
-  --health-url http://127.0.0.1:58080/healthz \
   --require-attestation \
   --json
 ```
@@ -98,7 +97,7 @@ node scripts/autoupdate.mjs \
 | `--backup-dir <path>`    | `<compose-dir>/backups/autoupdate`      | Destination for verified `pre-update-*.desk.gz` archives.               |
 | `--state-dir <path>`     | Same as `--backup-dir`                  | Destination for `rollback-state.json`.                                  |
 | `--lock-file <path>`     | `<state-dir>/panoptes-autoupdate.lock`  | Exclusive single-flight lockfile path.                                  |
-| `--health-url <url>`     | `http://127.0.0.1:58080/healthz`        | Loopback health endpoint verified after swap and rollback.              |
+| `--health-url <url>`     | `http://127.0.0.1:<port>/healthz`       | Health endpoint checked after swap and rollback. See the note below.    |
 | `--health-timeout <sec>` | `90`                                    | Seconds to wait for `/healthz` and healthy containers.                  |
 | `--require-attestation`  | `false`                                 | Enforce `gh attestation verify` against `--owner eventools-io`.         |
 | `--retain-backups <n>`   | `5`                                     | Minimum recent backups kept when pruning archives over 14 days.         |
@@ -106,6 +105,8 @@ node scripts/autoupdate.mjs \
 | `--min-disk-pct <pct>`   | `5`                                     | Minimum free disk space percentage required before pull and backup.     |
 | `--webhook-url <url>`    | _(unset)_                               | Optional HTTPS webhook URL for sanitized update/rollback summaries.     |
 | `--json`                 | `false`                                 | Emit structured JSON event lines for journald or log shippers.          |
+
+The default health address uses `PANOPTES_PORT` from the environment, then from `<compose-dir>/.env`, then `58080`. `PANOPTES_AUTOUPDATE_HEALTH_URL` or `--health-url` replaces the whole address. Run `--check` to see the address the next update will use.
 
 ## Install the hardened systemd timer
 

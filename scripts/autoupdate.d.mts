@@ -31,6 +31,7 @@ export interface AutoupdateOptions {
   stateDir: string;
   lockFile: string;
   healthUrl: string;
+  healthUrlIsDefault?: boolean;
   healthTimeoutSec: number;
   deskImage: string;
   scannerImage: string;
@@ -143,6 +144,7 @@ export interface AutoupdateResult {
     desk: string;
     scanner: string | null;
   };
+  healthUrl?: string;
 }
 
 export interface LockResult {
