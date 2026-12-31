@@ -71,7 +71,7 @@ The [README](README.md) also supplies the Pages overview. Keep its [banner](docs
 
 Public workflows run on GitHub-hosted `ubuntu-latest` runners (`.github/workflows/verify.yml`, `buttonmash.yml`, `nightly.yml`, `codeql.yml`, `dependency-review.yml`, `pages.yml`, `scorecard.yml`, `release-ghcr.yml`). See [docs/agents/testing-ci-and-release.md](docs/agents/testing-ci-and-release.md), [Kubernetes Helm chart](docs/kubernetes.md), [GitHub Action and SARIF gate](docs/github-action.md), and [the runner notes](docs/runners.md) for automation details.
 
-Open pull requests against `nightly`. Changes merged there are candidates for the next [weekly release](docs/auto-updates.md#weekly-release).
+Open pull requests against `nightly`. Changes merged there are candidates for the next [weekly release](docs/auto-updates.md#weekly-release). If operators have to do something before they upgrade, commit `.github/release-notes/vX.Y.Z.md` before the release is tagged. The release job puts it above the text it writes itself. A major version must have that file, with a "Before you upgrade" section.
 
 When editing workflows or adding dependencies:
 
@@ -79,7 +79,7 @@ When editing workflows or adding dependencies:
 - Keep `permissions: {}` at workflow root and grant minimal explicit `permissions:` per job.
 - Set `persist-credentials: false` on `actions/checkout` and never use `pull_request_target` for untrusted code.
 - Validate workflows with `actionlint`, shell scripts with `shellcheck`, and quickstart Compose with `docker compose -f docker-compose.yml config -q`.
-- Follow the [MIT License](LICENSE) dependency policy: only MIT, Apache-2.0, BSD, ISC, or unmodified standalone LGPL-2.1 dependencies are permitted (zero AGPL or GPL dependencies). Verify notices with `node scripts/notices.mjs --check`.
+- Follow the [MIT License](LICENSE) dependency policy: only MIT, Apache-2.0, BSD, ISC, or unmodified standalone LGPL-2.1 dependencies are permitted (zero AGPL or GPL dependencies). The one exception is Debian's unmodified `libelf1` in the optional EDR sensor image, linked dynamically under LGPL-3.0-or-later. Verify notices with `node scripts/notices.mjs --check`.
 - Keep all source files, rulepacks, and docs strictly ASCII-only.
 
 ## Where to make a change

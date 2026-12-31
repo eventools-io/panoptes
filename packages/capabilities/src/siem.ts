@@ -4,6 +4,7 @@
 // Sigma-style zero-regex correlation rules, and cross-layer attack-story correlation
 // and case promotion fusing SIEM, eBPF EDR, Behavioral ML, and open findings.
 
+import { isDeepStrictEqual } from 'node:util';
 import {
   BUILTIN_SIEM_RULES,
   EDR_EVENT_KINDS,
@@ -30,6 +31,7 @@ import {
   siemIocFromRow,
   siemIocRecordSchema,
   siemRuleDefinitionSchema,
+  sha256LengthPrefixed,
   stripControlChars,
   untrusted,
   untrustedJson,
@@ -48,12 +50,14 @@ import {
   type SiemOutcome,
   type SiemParserFormat,
   type SiemQueryClause,
+  type SiemRuleMatch,
   type SiemSourceType,
   type SiemWafAction,
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
 import { z } from 'zod';
-import { type Capability, defineCapability, storedTextSchema } from './define.js';
+import { type Capability, defineCapability, jsonObjectUpTo, storedTextSchema } from './define.js';
+import { shippedWithoutBase } from './siem-shipped-rules.js';
 
 export const SIEM_INGEST_BATCH_MAX = 10_000;
 const SIEM_INSERT_CHUNK_SIZE = 400;
@@ -339,8 +343,51 @@ interface StoredRuleRow {
   last_run_at: Date | null;
   hits_24h: number;
   hit_buckets: Record<string, unknown>;
+  builtin_base: Record<string, unknown> | null;
   created_at: Date;
   updated_at: Date;
+}
+
+/** What makes two versions of a rule different. Pausing a rule doesn't make it a new version. */
+function ruleVersion(rule: SiemCorrelationRule | StoredRuleRow) {
+  return {
+    title: rule.title,
+    description: rule.description,
+    severity: rule.severity,
+    mitre_techniques: [...rule.mitre_techniques],
+    definition: rule.definition,
+  };
+}
+
+/** The rule that runs for a stored row. A built-in rule that nobody changed follows the release. */
+function rowInEffect(row: StoredRuleRow): StoredRuleRow {
+  const builtin = BUILTIN_RULE_MAP.get(row.rule_key);
+  if (!builtin) return row;
+  const stored = ruleVersion(row);
+  const unchanged = row.builtin_base
+    ? isDeepStrictEqual(stored, row.builtin_base)
+    : shippedWithoutBase(row.rule_key, stored);
+  return unchanged ? { ...row, ...ruleVersion(builtin) } : row;
+}
+
+/** Gives a built-in rule a row, to count its matches or to lock it. */
+async function storeBuiltinRule(
+  db: TransactionSql,
+  builtin: SiemCorrelationRule,
+  now: Date
+): Promise<void> {
+  await db`
+    insert into public.siem_correlation_rules (
+      rule_key, title, description, severity, enabled, builtin,
+      definition, mitre_techniques, builtin_base, updated_at
+    )
+    values (
+      ${builtin.rule_key}, ${builtin.title}, ${builtin.description},
+      ${builtin.severity}, ${builtin.enabled}, true,
+      ${db.json(builtin.definition)}, ${[...builtin.mitre_techniques]}::text[],
+      ${db.json(ruleVersion(builtin))}, ${now}
+    )
+    on conflict (rule_key) do nothing`;
 }
 
 function minuteBucketIso(ms: number): string {
@@ -631,7 +678,8 @@ async function loadActiveCompiledRules(db: TransactionSql): Promise<{
 }> {
   const storedRows = await db<StoredRuleRow[]>`
     select id, rule_key, title, description, severity, enabled, builtin, definition,
-           mitre_techniques, last_run_at, hits_24h, hit_buckets, created_at, updated_at
+           mitre_techniques, last_run_at, hits_24h, hit_buckets, builtin_base, created_at,
+           updated_at
     from public.siem_correlation_rules`;
 
   const merged = new Map<string, SiemCorrelationRule>();
@@ -639,7 +687,7 @@ async function loadActiveCompiledRules(db: TransactionSql): Promise<{
     merged.set(builtin.rule_key, builtin);
   }
   const dbRuleKeys = new Set<string>();
-  for (const row of storedRows) {
+  for (const row of storedRows.map(rowInEffect)) {
     dbRuleKeys.add(row.rule_key);
     const parsedDef = siemRuleDefinitionSchema.safeParse(row.definition);
     if (!parsedDef.success) continue;
@@ -665,6 +713,144 @@ async function loadActiveCompiledRules(db: TransactionSql): Promise<{
     }
   }
   return { compiled, dbRuleKeys };
+}
+
+const RULE_CASE_GROUPS_MAX = 50;
+
+/** A bounded name for a group. A shortened or cleaned one ends in a hash, so it stays distinct. */
+function ruleCaseGroup(key: string): string {
+  const clean = stripControlChars(key, 300);
+  if (clean === key) return clean;
+  return `${stripControlChars(key, 283)}~${sha256LengthPrefixed([key]).slice(0, 16)}`;
+}
+
+/** The case page shows notes, not `evidence`, so the matches go into one. */
+async function noteRuleMatches(
+  db: TransactionSql,
+  caseId: string,
+  matches: readonly SiemRuleMatch[],
+  now: Date
+): Promise<void> {
+  const lines = matches.map(
+    (match) => `- [${match.last_seen_at}] ${stripControlChars(match.summary, 360)}`
+  );
+  const body = ['Matched by this log rule:', ...lines].join('\n').slice(0, 20_000);
+  await db`
+    insert into public.case_notes (case_id, author_kind, body, created_at)
+    values (${caseId}::uuid, 'system', ${body}, ${now})`;
+}
+
+/**
+ * Puts high and critical matches in front of a person. A rule has no owner or status of its own,
+ * so its matches share one open case. Once someone owns that case, a new group (another host,
+ * actor or address) opens the next one, at most hourly. The caller holds the rule's row lock.
+ */
+async function openRuleCase(
+  db: TransactionSql,
+  matches: readonly SiemRuleMatch[],
+  now: Date
+): Promise<void> {
+  const cutoff = now.getTime() - 24 * 60 * 60_000;
+  const latest = new Map<string, { match: SiemRuleMatch; seen: number }>();
+  for (const match of matches) {
+    const seen = Date.parse(match.last_seen_at);
+    if (!(match.severity === 'high' || match.severity === 'critical') || !(seen >= cutoff))
+      continue;
+    const group = ruleCaseGroup(match.group_key);
+    const known = latest.get(group);
+    if (!known || known.seen < seen) latest.set(group, { match, seen });
+  }
+  const first = latest.values().next().value?.match;
+  if (!first) return;
+  const matchesOf = (groups: readonly string[]) =>
+    groups.flatMap((group) => latest.get(group) ?? []);
+  const lastSeen = (groups: readonly string[]) =>
+    new Date(
+      Math.min(now.getTime(), Math.max(...matchesOf(groups).map((entry) => entry.seen)))
+    ).toISOString();
+
+  const open = await db<{ id: string; owned: boolean; young: boolean; groups: string[] }[]>`
+    select c.id, coalesce(e.item->'group_keys', '[]'::jsonb) as groups,
+           c.opened_at > ${now}::timestamptz - interval '1 hour' as young,
+           exists (select 1 from public.accounts a
+             where a.id = c.assignee_account_id and a.disabled_at is null) as owned
+    from public.cases c
+    cross join lateral jsonb_array_elements(c.evidence) as e(item)
+    where c.status = 'open'
+      and e.item->>'kind' = 'siem_rule' and e.item->>'rule_key' = ${first.rule_key}
+    order by c.opened_at desc, c.id
+    for update of c`;
+  const known = new Set(open.flatMap((entry) => entry.groups));
+  const added = [...latest.keys()]
+    .filter((group) => !known.has(group))
+    .slice(0, RULE_CASE_GROUPS_MAX);
+  const home =
+    added.length > 0
+      ? (open.find((entry) => !entry.owned) ?? open.find((entry) => entry.young))
+      : undefined;
+
+  const active = open.flatMap((entry) => {
+    const groups = entry === home ? [...entry.groups, ...added] : entry.groups;
+    return groups.some((group) => latest.has(group))
+      ? [{ id: entry.id, seen: lastSeen(groups) }]
+      : [];
+  });
+  if (active.length > 0) {
+    await db`
+      update public.cases as c
+      set last_alert_at = greatest(c.last_alert_at, a.seen), updated_at = ${now},
+          severity = case
+            when array_position(${[...SEVERITIES]}::text[], c.severity)
+              < array_position(${[...SEVERITIES]}::text[], ${first.severity})
+            then ${first.severity} else c.severity end
+      from unnest(${active.map((entry) => entry.id)}::uuid[],
+                  ${active.map((entry) => entry.seen)}::timestamptz[]) as a(id, seen)
+      where c.id = a.id`;
+  }
+  if (added.length === 0) return;
+  if (home) {
+    const joining = added.slice(0, Math.max(0, RULE_CASE_GROUPS_MAX - home.groups.length));
+    if (joining.length === 0) return;
+    const merged = [...home.groups, ...joining];
+    await db`
+      update public.cases
+      set evidence = (
+        select jsonb_agg(case when item->>'kind' = 'siem_rule'
+          then jsonb_set(item, '{group_keys}', ${db.json(merged)}) else item end order by n)
+        from jsonb_array_elements(evidence) with ordinality as e(item, n))
+      where id = ${home.id}`;
+    await noteRuleMatches(
+      db,
+      home.id,
+      matchesOf(joining).map((entry) => entry.match),
+      now
+    );
+    return;
+  }
+
+  const [opened] = await db<{ id: string }[]>`
+    insert into public.cases
+      (title, severity, written_by_kind, opened_at, updated_at, last_alert_at, evidence)
+    values (
+      ${stripControlChars(`[Log rule] ${first.title}`, 300)}, ${first.severity}, 'system',
+      ${now}, ${now}, ${lastSeen(added)},
+      ${db.json([
+        {
+          kind: 'siem_rule',
+          rule_key: first.rule_key,
+          group_keys: added,
+          mitre_techniques: [...first.mitre_techniques],
+        },
+      ])}
+    )
+    returning id`;
+  if (!opened) throw new Error('Failed to open a case for the log rule.');
+  await noteRuleMatches(
+    db,
+    opened.id,
+    matchesOf(added).map((entry) => entry.match),
+    now
+  );
 }
 
 export async function ingestSiemRecords(
@@ -1053,18 +1239,7 @@ export async function ingestSiemRecords(
           if (!dbRuleKeys.has(ruleKey)) {
             const builtin = BUILTIN_RULE_MAP.get(ruleKey);
             if (!builtin) continue;
-            await db`
-              insert into public.siem_correlation_rules (
-                rule_key, title, description, severity, enabled, builtin,
-                definition, mitre_techniques, last_run_at, hits_24h, hit_buckets, updated_at
-              )
-              values (
-                ${builtin.rule_key}, ${builtin.title}, ${builtin.description},
-                ${builtin.severity}, ${builtin.enabled}, true,
-                ${db.json(builtin.definition)}, ${[...builtin.mitre_techniques]}::text[],
-                ${now}, 0, ${db.json({})}, ${now}
-              )
-              on conflict (rule_key) do nothing`;
+            await storeBuiltinRule(db, builtin, now);
           }
 
           const [lockedRule] = await db<
@@ -1090,6 +1265,11 @@ export async function ingestSiemRecords(
                 last_run_at = greatest(coalesce(last_run_at, ${now}), ${now}),
                 updated_at = ${now}
             where rule_key = ${ruleKey}`;
+          await openRuleCase(
+            db,
+            ruleMatches.filter((match) => match.rule_key === ruleKey),
+            now
+          );
         }
       }
     }
@@ -1747,12 +1927,13 @@ export const siemRulesList = defineCapability({
     const now = ctx.now();
     const storedRows = await ctx.db<StoredRuleRow[]>`
       select id, rule_key, title, description, severity, enabled, builtin, definition,
-             mitre_techniques, last_run_at, hits_24h, hit_buckets, created_at, updated_at
+             mitre_techniques, last_run_at, hits_24h, hit_buckets, builtin_base, created_at,
+             updated_at
       from public.siem_correlation_rules
       order by builtin desc, rule_key asc`;
 
     const storedByKey = new Map<string, StoredRuleRow>(
-      storedRows.map((row) => [row.rule_key, row])
+      storedRows.map((row) => [row.rule_key, rowInEffect(row)])
     );
 
     const allItems: SiemRuleView[] = [];
@@ -1825,14 +2006,18 @@ export const siemRulesList = defineCapability({
   },
 });
 
-const siemRuleSaveOutputSchema = siemCorrelationRuleRecordSchema.omit({ hit_buckets: true });
+const siemRuleSaveOutputSchema = siemCorrelationRuleRecordSchema.omit({
+  hit_buckets: true,
+  builtin_base: true,
+});
 
 export const siemRuleSave = defineCapability({
   name: 'siem.rule_save',
   title: 'Save a SIEM correlation rule',
   description:
     'Validates, compiles, and saves a declarative zero-regex SIEM correlation rule or updates ' +
-    'an existing rule configuration. Admin only.',
+    'an existing rule configuration. Pass expected_rule, the rule as you last read it, to reject ' +
+    'the save if someone changed it since. Admin only.',
   scope: 'admin',
   write: true,
   mcp: false,
@@ -1847,10 +2032,22 @@ export const siemRuleSave = defineCapability({
     enabled: z.boolean().default(true),
     mitre_techniques: z.array(dbSingleLineTextSchema(1, 32)).max(16).default([]),
     definition: siemRuleDefinitionSchema,
+    expected_rule: z
+      .strictObject({
+        title: z.string(),
+        description: z.string(),
+        severity: z.enum(SEVERITIES),
+        enabled: z.boolean(),
+        mitre_techniques: z.array(z.string()),
+        // Rule definitions have no length limit of their own. A request holds at most 1 MiB.
+        definition: jsonObjectUpTo(1_048_576),
+      })
+      .optional(),
   }),
   output: siemRuleSaveOutputSchema,
   async handler(ctx, input) {
-    const isBuiltin = BUILTIN_RULE_MAP.has(input.rule_key);
+    const builtin = BUILTIN_RULE_MAP.get(input.rule_key);
+    const isBuiltin = builtin !== undefined;
     try {
       compileSiemRule({
         rule_key: input.rule_key,
@@ -1870,15 +2067,36 @@ export const siemRuleSave = defineCapability({
     }
 
     const now = ctx.now();
+    const expected = input.expected_rule;
+    if (expected) {
+      // Two people can save a rule that has no row yet, and only a row can be locked.
+      if (builtin) await storeBuiltinRule(ctx.db, builtin, now);
+      const [stored] = await ctx.db<StoredRuleRow[]>`
+        select id, rule_key, title, description, severity, enabled, builtin, definition,
+               mitre_techniques, last_run_at, hits_24h, hit_buckets, builtin_base, created_at,
+               updated_at
+        from public.siem_correlation_rules
+        where rule_key = ${input.rule_key}
+        for update`;
+      // Every match moves updated_at, so it can't tell whether a person changed the rule.
+      const current = stored && rowInEffect(stored);
+      if (
+        !current ||
+        !isDeepStrictEqual(expected, { ...ruleVersion(current), enabled: current.enabled })
+      ) {
+        throw new PanoptesError('conflict', 'this rule changed since it was read');
+      }
+    }
     const [row] = await ctx.db`
       insert into public.siem_correlation_rules (
         rule_key, title, description, severity, enabled, builtin,
-        definition, mitre_techniques, updated_at
+        definition, mitre_techniques, builtin_base, updated_at
       )
       values (
         ${input.rule_key}, ${input.title.trim()}, ${input.description.trim()},
         ${input.severity}, ${input.enabled}, ${isBuiltin},
-        ${ctx.db.json(input.definition)}, ${input.mitre_techniques}::text[], ${now}
+        ${ctx.db.json(input.definition)}, ${input.mitre_techniques}::text[],
+        ${builtin ? ctx.db.json(ruleVersion(builtin)) : null}, ${now}
       )
       on conflict (rule_key) do update set
         title = excluded.title,
@@ -1887,9 +2105,11 @@ export const siemRuleSave = defineCapability({
         enabled = excluded.enabled,
         definition = excluded.definition,
         mitre_techniques = excluded.mitre_techniques,
+        builtin_base = excluded.builtin_base,
         updated_at = excluded.updated_at
       returning id, rule_key, title, description, severity, enabled, builtin, definition,
-                mitre_techniques, last_run_at, hits_24h, hit_buckets, created_at, updated_at`;
+                mitre_techniques, last_run_at, hits_24h, hit_buckets, builtin_base, created_at,
+                updated_at`;
 
     if (!row) throw new Error('Failed to save SIEM correlation rule.');
     const typedRow = row as unknown as StoredRuleRow;
@@ -1911,11 +2131,17 @@ export const siemRuleSave = defineCapability({
         now
       ),
       hit_buckets: typedRow.hit_buckets,
+      builtin_base: typedRow.builtin_base,
       created_at: typedRow.created_at,
       updated_at: typedRow.updated_at,
     });
-    const { hit_buckets: _internalHitBuckets, ...publicRecord } = record;
+    const {
+      hit_buckets: _internalHitBuckets,
+      builtin_base: _internalBuiltinBase,
+      ...publicRecord
+    } = record;
     void _internalHitBuckets;
+    void _internalBuiltinBase;
     return publicRecord;
   },
 });

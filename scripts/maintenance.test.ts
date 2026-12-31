@@ -4,6 +4,7 @@ import { posix } from 'node:path';
 import { parse, parseAllDocuments } from 'yaml';
 import { it, expect } from 'vitest';
 import { z } from 'zod';
+import { SOURCE_IMAGE } from './db-upgrade.mjs';
 
 const read = (path: string) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const updates = z
@@ -270,9 +271,19 @@ it('keeps all public GHAS and CI workflows least-privilege and pinned by immutab
   expect(releaseSource).toContain('panoptes-release.sigstore.json');
   expect(releaseSource).toContain('release-assets/SHA256SUMS.txt');
   expect(releaseSource).toContain('oci://ghcr.io/eventools-io/charts');
+  expect(releaseSource).toContain('source/.github/release-notes/$RELEASE_TAG.md');
 
   const pagesSource = read('.github/workflows/pages.yml');
   expect(pagesSource).not.toContain('continue-on-error: true');
+});
+
+it('ships written release notes with a major version', () => {
+  const { version } = z
+    .object({ version: z.string().regex(/^\d+\.\d+\.\d+$/) })
+    .parse(parse(read('charts/panoptes/Chart.yaml')));
+  if (!version.endsWith('.0.0')) return;
+  const notes = read('.github/release-notes/v' + version + '.md');
+  expect(notes).toContain('### Before you upgrade');
 });
 
 it('checks installed package notices before a database or site build is needed', () => {
@@ -326,26 +337,30 @@ it('locks every Node stage and the database to multi-platform image digests', ()
   const database = z.object({
     image: z.string(),
     volumes: z.array(z.string()),
-    environment: z.object({ PGDATA: z.literal('/var/lib/postgresql/data').optional() }),
+    // PostgreSQL only refuses older files on the volume while this keeps the image's default.
+    environment: z.object({ PGDATA: z.never().optional() }),
   });
-  const {
-    services: { db },
-  } = z.object({ services: z.object({ db: database }) }).parse(parse(read('compose.yaml')));
+  const [source, installed] = ['compose.yaml', 'docker-compose.yml'].map(
+    (file) =>
+      z.object({ services: z.object({ db: database }) }).parse(parse(read(file))).services.db
+  );
   expect(
-    db.image,
+    source?.image,
     'A PostgreSQL major change requires a tested data migration. See docs/runners.md.'
-  ).toMatch(/^postgres:17@sha256:[0-9a-f]{64}$/);
-  expect(db.volumes).toEqual(['database:/var/lib/postgresql/data']);
+  ).toMatch(/^postgres:19@sha256:[0-9a-f]{64}$/);
+  expect(source?.volumes).toEqual(['database:/var/lib/postgresql']);
+  expect(installed).toEqual(source);
+  expect(SOURCE_IMAGE).toMatch(/^postgres:17@sha256:[0-9a-f]{64}$/);
 });
 
 it('keeps the browser database on the same major with temporary storage', () => {
   const db = z.object({
     image: z.never().optional(),
-    environment: z.object({ PGDATA: z.literal('/var/lib/postgresql/data/browser') }),
+    environment: z.never().optional(),
     volumes: z.tuple([
       z.object({
         type: z.literal('tmpfs'),
-        target: z.literal('/var/lib/postgresql/data'),
+        target: z.literal('/var/lib/postgresql'),
         tmpfs: z.object({ size: z.literal(3 * 1024 ** 3) }),
       }),
     ]),
