@@ -1611,7 +1611,7 @@ describe('behavioral intelligence capabilities', () => {
           target_kind, target_id, ingest_key
         )
         select 'northwind-ledger', 'user', 'person-' || lpad(person::text, 2, '0'), at,
-               (array['view', 'view', 'update', 'view', 'search'])[1 + (person * 3 + n * 7) % 5],
+               (array['read', 'read', 'account_changed', 'read', 'session_refreshed'])[1 + (person * 3 + n * 7) % 5],
                'success', ('198.51.100.' || (10 + person))::inet, 64500, 'US',
                'Mozilla/5.0 Chrome/140', 'record', 'r' || (person * 131 + n * 37) % 400,
                person || '-' || n
