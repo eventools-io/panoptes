@@ -31,6 +31,8 @@ export const CASE_JOIN_WINDOW_MS = 86_400_000;
 const ANOMALY_BASELINE_HISTORY_MS = 90 * 86_400_000;
 const ANOMALY_BASELINE_HISTORY_LIMIT = 10_000;
 const CONTEXT_LIMIT = 50_000;
+/** How long one job keeps working on a rule in smaller pages. The next job continues from there. */
+const SMALL_PAGES_MS = 30_000;
 
 /** A page needs more context than one query may load. `read` is how many new events it held. */
 class ContextLimitError extends Error {
@@ -476,8 +478,7 @@ async function run(options: DetectionRunOptions, key?: string, range?: Range) {
     skipped_no_history: 0,
   };
   const evaluated = new Set<string>();
-  async function evaluate(rule: DetectionRule, pageSize: number) {
-    let size = pageSize;
+  async function evaluate(rule: DetectionRule, size: number, stopAt = Infinity) {
     let after = '0';
     for (;;) {
       options.signal?.throwIfAborted();
@@ -538,17 +539,16 @@ async function run(options: DetectionRunOptions, key?: string, range?: Range) {
           options.caseOpened?.({ case_id: update.caseId, severity: update.severity });
         } else result.cases_joined++;
       }
-      if (batch.page.done) break;
-      size = Math.min(limit, size * 2);
+      if (batch.page.done || options.now().getTime() >= stopAt) break;
       await options.heartbeat?.();
     }
   }
-  // Returns 0 when the rule has no events left, or the number of new events in a page that needs
-  // too much context. The rule's cursor stays before that page. Any other error stops the run,
-  // and so does a check of stored activity, because its range can be shortened.
-  async function eventsInOversizedPage(rule: DetectionRule, size: number) {
+  // Returns the number of new events in a page that needs too much context, or 0 if no page did.
+  // The rule's cursor stays before that page. Any other error stops the run, and so does a check
+  // of stored activity, because its range can be shortened.
+  async function eventsInOversizedPage(rule: DetectionRule, size: number, stopAt?: number) {
     try {
-      await evaluate(rule, size);
+      await evaluate(rule, size, stopAt);
       return 0;
     } catch (error) {
       if (range || !(error instanceof ContextLimitError)) throw error;
@@ -561,14 +561,20 @@ async function run(options: DetectionRunOptions, key?: string, range?: Range) {
     const read = await eventsInOversizedPage(rule, limit);
     if (read > 0) oversized.push({ rule, read });
   }
-  // Fewer new events need less context but take more pages, so every other rule goes first.
+  await db.begin((tx) => recomputeRisk(tx, options.now()));
+  // Fewer new events need less context but take more pages, so this waits for the other rules and
+  // the risk scores. Pages do not grow again in the same job, because each page that is too large
+  // costs a full query. Time runs out only after a page that fits, so every job makes progress.
+  const alerts = () => result.alerts_opened + result.alerts_updated;
+  const scored = alerts();
   const unfinished: string[] = [];
   for (const { rule, read } of oversized) {
+    const stopAt = options.now().getTime() + SMALL_PAGES_MS;
     let left = read;
-    while (left > 1) left = await eventsInOversizedPage(rule, Math.floor(left / 2));
+    while (left > 1) left = await eventsInOversizedPage(rule, Math.floor(left / 2), stopAt);
     if (left === 1) unfinished.push(rule.key);
   }
-  await db.begin((tx) => recomputeRisk(tx, options.now()));
+  if (alerts() > scored) await db.begin((tx) => recomputeRisk(tx, options.now()));
   // The other rules are done. Fail the job so that it does not look as if every rule finished.
   if (unfinished.length > 0)
     throw new ContextLimitError(

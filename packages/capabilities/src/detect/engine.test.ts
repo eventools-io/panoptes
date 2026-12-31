@@ -644,6 +644,86 @@ describe('application events', () => {
       ).toEqual([{ done: true }]);
     }));
 
+  it('stops retrying an oversized rule after a while and continues in the next run', () =>
+    withRuntimeTestDb(async (db) => {
+      await ensureDetectionRows(db);
+      const start = new Date('2026-12-20T12:00:00.000Z');
+      // Two login checks sign in every four minutes for 72 days. One of them fits in a page, both
+      // together do not, and their events alternate. So only pages of one new event fit.
+      await db`
+        insert into events (source, ingest_key, at, actor_kind, actor_id, action, outcome, country)
+        select 'northwind-prod', 'check-' || a || '-' || g,
+          ${start}::timestamptz - g * interval '4 minutes', 'user', 'login-check-' || a,
+          'sign_in', 'success', case when g = 6 and a = 2 then 'DE' else 'CA' end
+        from generate_series(26000, 1, -1) as g, generate_series(1, 2) as a
+        order by g desc, a`;
+      await db`
+        insert into events (source, ingest_key, at, actor_kind, actor_id, target_kind, target_id, action, outcome)
+        select 'northwind-prod', 'delete-' || g, ${start}::timestamptz - g * interval '10 seconds',
+          'user', 'editor', 'record', 'record-' || g, 'delete', 'success'
+        from generate_series(1, 8) as g`;
+      // A second rule with the same problem. It runs after the first one.
+      const rule = platformRules().find((r) => r.key === 'unfamiliar_region');
+      if (!rule) throw new Error('Missing region rule');
+      await db`
+        with d as (
+          insert into detections (key, title, severity, definition, kind, version, created_by)
+          values ('zz_region_copy', 'Region copy', 'low', '{}', 'rule', 1, 'system') returning id
+        )
+        insert into detection_versions (detection_id, version, document, created_by_kind)
+        select id, 1, ${db.json({ ...rule.document, key: 'zz_region_copy' })}, 'system' from d`;
+      await db`
+        update detections set enabled = true, enabled_at = ${new Date(start.getTime() - 25 * 60_000)}
+        where key in ('rapid_deletions', 'unfamiliar_region', 'zz_region_copy')`;
+      const unread = () => db<{ key: string; events: number }[]>`
+        select d.key, (select count(*)::int from events e where e.id > d.cursor_event_id
+          and e.action = 'sign_in' and e.at > d.enabled_at) as events
+        from detections d where d.enabled and d.key <> 'rapid_deletions' order by d.key`;
+      const scored = () => db`select identity_key from identity_risk order by identity_key`;
+      expect(await unread()).toEqual([
+        { key: 'unfamiliar_region', events: 12 },
+        { key: 'zz_region_copy', events: 12 },
+      ]);
+
+      // A clock that moves three seconds each time it is read.
+      let reads = 0;
+      const now = () => new Date(start.getTime() + reads++ * 3000);
+
+      // The risk scores do not wait for the retries, which the job limit can cut short.
+      const stop = new AbortController();
+      await expect(
+        evaluateNewEvents({
+          db,
+          now,
+          signal: stop.signal,
+          heartbeat: () => {
+            stop.abort(new Error('Stopped.'));
+            return Promise.resolve();
+          },
+        })
+      ).rejects.toThrow('Stopped.');
+      expect(await unread()).toEqual([
+        { key: 'unfamiliar_region', events: 11 },
+        { key: 'zz_region_copy', events: 12 },
+      ]);
+      expect(await scored()).toEqual([{ identity_key: 'user:editor' }]);
+
+      // Each rule gets its own share of time, so the first one does not hold up the second.
+      const result = await evaluateNewEvents({ db, now });
+      expect(result).toMatchObject({ detections: 2, alerts_opened: 2 });
+      const left = await unread();
+      expect(left).toHaveLength(2);
+      for (const { key, events } of left) {
+        expect(events, key).toBeGreaterThan(0);
+        expect(events, key).toBeLessThan(11);
+      }
+      // The retries opened alerts, so the scores include them.
+      expect(await scored()).toEqual([
+        { identity_key: 'user:editor' },
+        { identity_key: 'user:login-check-2' },
+      ]);
+    }));
+
   it('describes refused signups as attempts, not accounts', () => {
     const rule = platformRules().find((r) => r.key === 'signup_bot_burst');
     if (!rule) throw new Error('Missing signup rule');
