@@ -106,6 +106,14 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     busy tenants can therefore still miss some late entries. Entries that arrive on time are not
     affected.
   - An entry whose `user_name` or `user_agent` is not text is stored without that value.
+- Okta has 20 seconds and up to 15 requests for its log, then the usual eight seconds and five
+  requests for the MFA and role settings. Each poll reads up to 2,000 entries after the checkpoint,
+  then up to 1,000 from the ten minutes before it. When more remain, or Okta stops answering, it
+  follows the Auth0 rules above.
+  - One sign-in writes several entries. Policy checks and token grants that Okta allowed are not
+    stored. Refused ones are.
+  - Earlier versions stored these steps as policy, MFA and key changes. Panoptes does not relabel
+    records it already has.
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider
