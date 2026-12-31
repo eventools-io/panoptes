@@ -902,6 +902,9 @@ function parseOcsfObject(
   if (typeof obj.category_uid === 'number') attrs.category_uid = obj.category_uid;
   if (typeof obj.activity_id === 'number') attrs.activity_id = obj.activity_id;
   if (cleanText(meta?.version, 32)) attrs.ocsf_version = cleanText(meta?.version, 32);
+  const connection = isRecord(obj.connection_info) ? obj.connection_info : undefined;
+  if (connection?.direction_id === 1) attrs.connection_direction = 'inbound';
+  if (connection?.direction_id === 2) attrs.connection_direction = 'outbound';
 
   return {
     ok: true,
@@ -1055,7 +1058,10 @@ function parseCefLine(rawLine: string, options: SiemParseOptions): SiemParseLine
   const wafAction = normalizeWafAction(ext.act);
   const actLower = (ext.act ?? '').toLowerCase();
   let outcome: SiemOutcome = 'unknown';
-  if (wafAction === 'block' || actLower.includes('block') || actLower.includes('drop'))
+  if (
+    wafAction === 'block' ||
+    ['block', 'drop', 'reset', 'reject'].some((a) => actLower.includes(a))
+  )
     outcome = 'blocked';
   else if (actLower.includes('deny') || actLower.includes('denied')) outcome = 'denied';
   else if (actLower.includes('fail')) outcome = 'failure';
@@ -1090,6 +1096,8 @@ function parseCefLine(rawLine: string, options: SiemParseOptions): SiemParseLine
   };
   if (ext.cs1) attrs.cs1 = scrubTelemetrySecrets(ext.cs1).slice(0, 256);
   if (ext.cs2) attrs.cs2 = scrubTelemetrySecrets(ext.cs2).slice(0, 256);
+  if (ext.deviceDirection === '0') attrs.connection_direction = 'inbound';
+  if (ext.deviceDirection === '1') attrs.connection_direction = 'outbound';
 
   return {
     ok: true,
@@ -1136,6 +1144,19 @@ function mapSyslogSeverity(code: number): Severity {
   return 'info';
 }
 
+/** What sshd and TCP wrappers write, besides a failed password, about a client that got nowhere. */
+const REFUSED_LOGIN_PHRASES = [
+  'failed publickey',
+  'failed keyboard-interactive',
+  'failed none',
+  'failed hostbased',
+  'failed gssapi',
+  'maximum authentication attempts exceeded',
+  'did not receive identification string',
+  'not allowed because',
+  'refused connect',
+];
+
 function extractSyslogAuthSignals(msg: string): {
   actor?: string | undefined;
   src_ip?: string | undefined;
@@ -1164,7 +1185,13 @@ function extractSyslogAuthSignals(msg: string): {
     action = 'auth_succeeded';
     outcome = 'success';
     tags.push('auth');
-  } else if (lower.includes('denied') || lower.includes('blocked')) {
+  } else if (
+    lower.includes('denied') ||
+    lower.includes('blocked') ||
+    // sshd marks every line about a client that has not signed in yet.
+    lower.trimEnd().endsWith('[preauth]') ||
+    REFUSED_LOGIN_PHRASES.some((phrase) => lower.includes(phrase))
+  ) {
     outcome = 'denied';
   }
 
@@ -4446,7 +4473,7 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     rule_key: 'siem:egress_or_dns_ioc_hit',
     title: 'High-confidence IOC match',
     description:
-      'Detects high or critical severity events tagged with threat intelligence hits. A listed client that was refused or only sent a web request, and a low or medium indicator, do not count. A denied cloud or Kubernetes API call by a signed-in account does.',
+      'Detects high or critical severity events tagged with threat intelligence hits. A web request from outside, a listed client that was refused, and a low or medium indicator do not count. A denied cloud or Kubernetes API call by a signed-in account does.',
     severity: 'high',
     enabled: true,
     builtin: true,
@@ -5628,6 +5655,60 @@ function isClientIocMatch(match: SiemIocMatch): boolean {
   );
 }
 
+/** Private, shared, loopback and link-local addresses: a client here, not one on the internet. */
+const INTERNAL_NETWORKS = [
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '100.64.0.0/10',
+  '127.0.0.0/8',
+  '169.254.0.0/16',
+  'fc00::/7',
+  'fe80::/10',
+  '::1/128',
+];
+
+/** Without a direction or a client address, a record says nothing about an outsider. */
+function isFromOutside(event: NormalizedSiemEvent): boolean {
+  const direction = event.attrs.connection_direction;
+  if (direction !== undefined) return direction === 'inbound';
+  return (
+    event.src_ip !== undefined &&
+    !INTERNAL_NETWORKS.some((network) => matchIpField(event.src_ip, network))
+  );
+}
+
+/** OCSF HTTP Activity, or CEF with a request. A web firewall writes these, and so does a proxy. */
+function isWebRequest(event: NormalizedSiemEvent): boolean {
+  if (event.source_type === 'ocsf') return event.attrs.class_uid === 4002;
+  return event.source_type === 'cef' && Boolean(event.http_method ?? event.http_path);
+}
+
+const PUBLIC_K8S_PAGE = /^\/(?:version|healthz|livez|readyz)(?:[/?]|$)/;
+const PUBLIC_S3_READS = new Set([
+  'GetObject',
+  'HeadObject',
+  'HeadBucket',
+  'ListObjects',
+  'ListObjectsV2',
+  'ListObjectVersions',
+]);
+
+/**
+ * Whether an API call by nobody in particular got nothing that isn't public. Kubernetes serves its
+ * version and health pages and `cluster-info` to everyone, and S3 serves public buckets.
+ */
+function isPublicRead(event: NormalizedSiemEvent): boolean {
+  if (event.source_type === 'cloud_audit') {
+    return event.attrs.anonymous_caller === true && PUBLIC_S3_READS.has(event.action);
+  }
+  if (event.source_type !== 'k8s_audit' || event.actor !== 'system:anonymous') return false;
+  if (event.attrs.k8s_impersonator || event.attrs.k8s_verb !== 'get') return false;
+  const { k8s_resource: resource, k8s_namespace: namespace, k8s_object_name: name } = event.attrs;
+  if (resource === 'configmaps') return namespace === 'kube-public' && name === 'cluster-info';
+  return PUBLIC_K8S_PAGE.test(event.http_path ?? '');
+}
+
 /**
  * Whether the client got nowhere. A denied cloud or Kubernetes call doesn't count: the caller
  * usually has valid credentials and only lacks the permission. Kubernetes and AWS say when it has
@@ -5636,17 +5717,27 @@ function isClientIocMatch(match: SiemIocMatch): boolean {
 function wasRefused(event: NormalizedSiemEvent): boolean {
   if (event.outcome !== 'denied') return event.outcome === 'blocked';
   if (event.source_type === 'k8s_audit') {
-    const anonymous = !event.actor || event.actor === 'system:anonymous';
-    return event.http_status === 401 || (anonymous && !event.attrs.k8s_impersonator);
+    const anonymous = event.actor === 'system:anonymous' && !event.attrs.k8s_impersonator;
+    return anonymous || event.http_status === 401;
   }
   return event.source_type !== 'cloud_audit' || event.attrs.anonymous_caller === true;
 }
 
+/** Whether a match only says who called, or what an outsider wrote into a request. */
+function isInboundIocMatch(event: NormalizedSiemEvent, match: SiemIocMatch): boolean {
+  // Anyone can send any Host header and user agent to a public site.
+  if (event.source_type === 'waf_http') return true;
+  if (isWebRequest(event) && match.matched_field !== 'dest_ip') {
+    if (match.matched_field === 'src_ip' || isFromOutside(event)) return true;
+  }
+  return isClientIocMatch(match) && (wasRefused(event) || isPublicRead(event));
+}
+
 /**
  * Marks each event that matched the watchlist, before it is stored. `ioc_hit` raises the severity
- * to that of the indicator, and `siem:egress_or_dns_ioc_hit` reads it. A listed client that was
- * refused, or that only sent a web request, gets `ioc_hit_inbound` instead, which changes nothing
- * else and opens no case. Any public site gets such requests all day.
+ * to that of the indicator, and `siem:egress_or_dns_ioc_hit` reads it. A match on a web request from
+ * outside, or on a client that was refused or only read a public page, gets `ioc_hit_inbound`
+ * instead, which changes nothing else and opens no case. Any public site gets those all day.
  */
 export function applySiemIocMatches(
   events: readonly NormalizedSiemEvent[],
@@ -5659,13 +5750,7 @@ export function applySiemIocMatches(
   return events.map((event) => {
     const found = byDigest.get(event.raw_digest);
     if (!found) return event;
-    const harmless = event.source_type === 'waf_http' || wasRefused(event);
-    // OCSF HTTP Activity. A proxy writes it too, and there a listed tool runs on a host here.
-    const webRequest = event.source_type === 'ocsf' && event.attrs.class_uid === 4002;
-    const hits = found.filter(
-      (match) =>
-        !(harmless && isClientIocMatch(match)) && !(webRequest && match.matched_field === 'src_ip')
-    );
+    const hits = found.filter((match) => !isInboundIocMatch(event, match));
     const worst = hits.reduce<Severity>(
       (max, { ioc }) => (SEVERITY_RANK[ioc.severity] > SEVERITY_RANK[max] ? ioc.severity : max),
       'info'
@@ -5680,7 +5765,7 @@ export function applySiemIocMatches(
       tags: [...event.tags.slice(0, SIEM_MAX_TAGS - added.length), ...added],
       attrs: {
         ...event.attrs,
-        ...(hits.length > 0 ? { ioc_severity: worst, severity_before_ioc: event.severity } : {}),
+        ...(hits.length > 0 ? { ioc_severity: worst } : {}),
         ioc_matches: found.slice(0, IOC_MATCHES_IN_ATTRS_MAX).map(({ ioc }) => ({
           type: ioc.ioc_type,
           value: ioc.ioc_value,
@@ -5910,14 +5995,12 @@ export function analyzeWafMitigationTelemetry(
       ev.tags.includes('benign') ||
       ev.tags.includes('false_positive') ||
       ev.tags.includes('healthcheck');
-    // An indicator match says who called, not that this rule caught an attack.
-    const ownSeverity = ev.attrs.severity_before_ioc ?? ev.severity;
     const hasAttackSignal =
       !explicitBenign &&
-      (ev.tags.some((t) => t !== 'ioc_hit' && ATTACK_TAG_SET.has(t)) ||
+      (ev.tags.some((t) => ATTACK_TAG_SET.has(t)) ||
         classifyHttpAttackTags(ev.http_path, ev.user_agent).some((t) => ATTACK_TAG_SET.has(t)) ||
-        ownSeverity === 'high' ||
-        ownSeverity === 'critical');
+        ev.severity === 'high' ||
+        ev.severity === 'critical');
 
     if (hasAttackSignal) {
       attackHits += 1;

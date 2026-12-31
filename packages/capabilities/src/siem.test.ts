@@ -1133,7 +1133,14 @@ describe('SIEM capabilities', () => {
           const scanners = Array.from({ length: 60 }, (_, i) =>
             wafRequest(`ray-${i}`, `203.0.113.${i + 1}`, i % 2 ? 404 : 200, 'allow')
           );
-          expect(await desk.ingest(scanners)).toMatchObject({ ioc_hits: 60, rule_hits: 0 });
+          const forged = {
+            ...wafRequest('ray-host', '198.51.100.77', 200, 'allow'),
+            ClientRequestHost: 'c2.example.net',
+          };
+          expect(await desk.ingest([...scanners, forged])).toMatchObject({
+            ioc_hits: 61,
+            rule_hits: 0,
+          });
           expect(await desk.cases()).toHaveLength(0);
 
           expect(await desk.ingest([dnsLine('beacon.c2.example.net')])).toMatchObject({

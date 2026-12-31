@@ -594,7 +594,7 @@ describe('sign-in failures', () => {
 const iocRuleHits = (
   event: NormalizedSiemEvent,
   value: string,
-  type: 'ip' | 'user_agent' = 'ip'
+  type: 'ip' | 'user_agent' | 'domain' = 'ip'
 ) => {
   const marked = applySiemIocMatches(
     [event],
@@ -682,6 +682,19 @@ describe('a call that the cloud or the cluster denied to a listed address', () =
       },
     ],
     [
+      'Google Kubernetes Engine, without a name',
+      {
+        timestamp: '2026-12-28T12:00:00Z',
+        protoPayload: {
+          serviceName: 'k8s.io',
+          methodName: 'io.k8s.core.v1.secrets.list',
+          resourceName: 'core/v1/namespaces/demo/secrets',
+          requestMetadata: { callerIp: '203.0.113.66' },
+          status: { code: 7 },
+        },
+      },
+    ],
+    [
       'Kubernetes',
       listSecrets({ user: { username: 'system:serviceaccount:demo:northwind-deploy' } }),
     ],
@@ -714,6 +727,180 @@ describe('a call that the cloud or the cluster denied to a listed address', () =
     ['Kubernetes, without a valid token', listSecrets({ user: {} }, 401)],
   ])('opens nothing for a caller that is not signed in: %s', (_name, record) => {
     expect(read(record)).toEqual({ inbound: true, matches: 0 });
+  });
+});
+
+describe('a read that needs no sign-in, by a listed address', () => {
+  const read = (record: Record<string, unknown>) => {
+    const res = parseSiemLine(JSON.stringify(record));
+    if (!res.ok) throw new Error(res.reason);
+    expect(res.event.outcome).toBe('success');
+    return iocRuleHits(res.event, '203.0.113.66');
+  };
+  const s3 = (eventName: string, userIdentity: Record<string, unknown>) => ({
+    eventTime: '2026-12-28T12:00:00Z',
+    eventSource: 's3.amazonaws.com',
+    eventName,
+    awsRegion: 'us-east-1',
+    sourceIPAddress: '203.0.113.66',
+    userIdentity,
+    requestParameters: { bucketName: 'northwind-public' },
+  });
+  const k8s = (username: string, extra: Record<string, unknown>) => ({
+    kind: 'Event',
+    apiVersion: 'audit.k8s.io/v1',
+    auditID: 'public-1',
+    requestReceivedTimestamp: '2026-12-28T12:00:00Z',
+    verb: 'get',
+    sourceIPs: ['203.0.113.66'],
+    user: { username },
+    responseStatus: { code: 200 },
+    ...extra,
+  });
+  const anonymous = { type: 'AWSAccount', principalId: '', accountId: 'anonymous' };
+  const clusterInfo = { resource: 'configmaps', namespace: 'kube-public', name: 'cluster-info' };
+
+  it.each([
+    ['a public S3 object', s3('GetObject', anonymous)],
+    ['a public S3 bucket', s3('ListObjects', anonymous)],
+    ['a Kubernetes version page', k8s('system:anonymous', { requestURI: '/version' })],
+    ['the public cluster info', k8s('system:anonymous', { objectRef: clusterInfo })],
+  ])('opens nothing for %s', (_name, record) => {
+    expect(read(record)).toEqual({ inbound: true, matches: 0 });
+  });
+
+  it.each([
+    ['an anonymous S3 upload', s3('PutObject', anonymous)],
+    [
+      'an S3 object read with an account',
+      s3('GetObject', { type: 'IAMUser', arn: 'arn:aws:iam::111122223333:user/northwind-deploy' }),
+    ],
+    [
+      'anonymous access to a secret',
+      k8s('system:anonymous', { objectRef: { resource: 'secrets', namespace: 'demo' } }),
+    ],
+    ['anonymous access to the node logs', k8s('system:anonymous', { requestURI: '/logs/' })],
+    [
+      'the version page read with an account',
+      k8s('system:serviceaccount:demo:northwind-deploy', { requestURI: '/version' }),
+    ],
+  ])('still opens a case for %s', (_name, record) => {
+    expect(read(record)).toEqual({ inbound: false, matches: 1 });
+  });
+});
+
+describe('a web request that names a listed site', () => {
+  const event = (line: string | Record<string, unknown>) => {
+    const res = parseSiemLine(typeof line === 'string' ? line : JSON.stringify(line));
+    if (!res.ok) throw new Error(res.reason);
+    return res.event;
+  };
+  const listed = 'c2.example.net';
+  const inbound = { inbound: true, matches: 0 };
+  const hit = { inbound: false, matches: 1 };
+
+  // Anyone can send any Host header to a public site.
+  it.each([
+    ['allow', 200],
+    ['block', 403],
+  ])('opens nothing in a web firewall log, action %s', (Action, EdgeResponseStatus) => {
+    const request = event({
+      RayID: 'ray-host',
+      EdgeStartTimestamp: '2026-12-28T12:00:00Z',
+      ClientIP: '198.51.100.9',
+      ClientRequestHost: listed,
+      ClientRequestMethod: 'GET',
+      ClientRequestURI: '/',
+      EdgeResponseStatus,
+      Action,
+    });
+    expect(request.host).toBe(listed);
+    expect(iocRuleHits(request, listed, 'domain')).toEqual(inbound);
+  });
+
+  const ocsf = (ip: string, connection_info?: Record<string, unknown>) =>
+    event({
+      class_uid: 4002,
+      category_uid: 4,
+      activity_id: 3,
+      severity_id: 1,
+      status_id: 1,
+      time: '2026-12-28T12:00:00Z',
+      src_endpoint: { ip },
+      dst_endpoint: { hostname: listed },
+      http_request: { http_method: 'GET', url: { path: '/' }, user_agent: 'examplescan/1.0' },
+      connection_info,
+    });
+  const cef = (src: string, extra = '') =>
+    event(
+      `CEF:0|Northwind|Edge|1.0|100|Request|3|rt=1798459200000 src=${src} dhost=${listed} requestMethod=GET request=/ requestClientApplication=examplescan/1.0 act=allow${extra}`
+    );
+
+  it.each([
+    ['OCSF, from outside', ocsf('198.51.100.9'), inbound],
+    ['OCSF, from a host here', ocsf('10.20.0.7'), hit],
+    ['OCSF, from a host here over IPv6', ocsf('fd12:3456::7'), hit],
+    ['OCSF, marked outbound', ocsf('198.51.100.9', { direction_id: 2 }), hit],
+    ['OCSF, marked inbound', ocsf('10.20.0.7', { direction_id: 1 }), inbound],
+    ['CEF, from outside', cef('198.51.100.9'), inbound],
+    ['CEF, from a host here', cef('10.20.0.7'), hit],
+    ['CEF, marked outbound', cef('198.51.100.9', ' deviceDirection=1'), hit],
+    ['CEF, marked inbound', cef('10.20.0.7', ' deviceDirection=0'), inbound],
+  ])('looks at who sent it: %s', (_name, request, expected) => {
+    expect(iocRuleHits(request, listed, 'domain')).toEqual(expected);
+    expect(iocRuleHits(request, 'examplescan/1.0', 'user_agent')).toEqual(expected);
+  });
+
+  it('still opens a case for a CEF connection that is not a web request', () => {
+    const flow = event(
+      `CEF:0|Northwind|Firewall|1.0|100|Flow|3|rt=1798459200000 src=198.51.100.9 dhost=${listed} act=allow`
+    );
+    expect(iocRuleHits(flow, listed, 'domain')).toEqual(hit);
+    expect(iocRuleHits(flow, '198.51.100.9')).toEqual(hit);
+    expect(iocRuleHits(cef('198.51.100.9'), '198.51.100.9')).toEqual(inbound);
+  });
+
+  it.each(['reset', 'reset-both', 'Rejected'])('takes the CEF action %s for blocked', (act) => {
+    const flow = event(
+      `CEF:0|Northwind|Firewall|1.0|100|Flow|3|rt=1798459200000 src=203.0.113.66 act=${act}`
+    );
+    expect(flow.outcome).toBe('blocked');
+    expect(iocRuleHits(flow, '203.0.113.66')).toEqual(inbound);
+  });
+});
+
+describe('sshd lines from a listed address', () => {
+  const read = (message: string) => {
+    const res = parseSiemLine(`<38>Dec 28 12:00:00 app-1 sshd[812]: ${message}`);
+    if (!res.ok) throw new Error(res.reason);
+    expect(res.event.src_ip).toBe('203.0.113.66');
+    return res.event;
+  };
+
+  it.each([
+    'Received disconnect from 203.0.113.66 port 51234:11: Bye Bye [preauth]',
+    'Disconnected from 203.0.113.66 port 51234 [preauth]',
+    'error: maximum authentication attempts exceeded for root from 203.0.113.66 port 51234 ssh2 [preauth]',
+    'Postponed publickey for root from 203.0.113.66 port 51234 ssh2 [preauth]',
+    'Did not receive identification string from 203.0.113.66 port 51234',
+    'User root from 203.0.113.66 not allowed because not listed in AllowUsers',
+    'Failed publickey for root from 203.0.113.66 port 51234 ssh2',
+    'Failed keyboard-interactive/pam for root from 203.0.113.66 port 51234 ssh2',
+    'refused connect from 203.0.113.66 (203.0.113.66)',
+  ])('opens nothing for a refused attempt: %s', (message) => {
+    const event = read(message);
+    expect(event.outcome).toBe('denied');
+    // Only the failed password itself counts towards the brute force rules.
+    expect(event.tags).not.toContain('auth_failure');
+    expect(iocRuleHits(event, '203.0.113.66')).toEqual({ inbound: true, matches: 0 });
+  });
+
+  it.each([
+    'Accepted publickey for deploy from 203.0.113.66 port 51234 ssh2',
+    'Received disconnect from 203.0.113.66 port 51234:11: disconnected by user',
+    'Connection from 203.0.113.66 port 51234 on 198.51.100.20 port 22',
+  ])('still opens a case otherwise: %s', (message) => {
+    expect(iocRuleHits(read(message), '203.0.113.66')).toEqual({ inbound: false, matches: 1 });
   });
 });
 
@@ -791,11 +978,6 @@ describe('OCSF network records', () => {
     expect(iocRuleHits(flow(request), '203.0.113.77')).toEqual({ inbound: true, matches: 0 });
     // Not a client: the web server that a host here contacted.
     expect(iocRuleHits(flow(request), '198.51.100.20')).toEqual({ inbound: false, matches: 1 });
-    // A forward proxy writes the same class, so a listed tool can run on a host here.
-    expect(iocRuleHits(flow(request), 'examplescan/1.0', 'user_agent')).toEqual({
-      inbound: false,
-      matches: 1,
-    });
     expect(iocRuleHits(flow({ ...request, class_uid: 4001 }), '203.0.113.77')).toEqual({
       inbound: false,
       matches: 1,
@@ -1641,9 +1823,9 @@ describe('WAF mitigation live-effectiveness analyzer', () => {
         },
       ])
     );
-    for (const ev of listed) {
-      expect(ev.severity).toBe('critical');
-      expect(ev.tags).toEqual(expect.arrayContaining(['ioc_hit', 'ioc_hit_inbound']));
+    for (const [i, ev] of listed.entries()) {
+      expect(ev.severity).toBe(plain[i]!.severity);
+      expect(ev.tags).toEqual([...plain[i]!.tags, 'ioc_hit_inbound']);
     }
     const report = analyzeWafMitigationTelemetry(mitigation, listed, { now });
     expect(report.promotion_readiness).toBe('needs_tuning');
