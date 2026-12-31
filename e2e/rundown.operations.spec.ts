@@ -37,7 +37,7 @@ test('rank open work, move by keyboard, read the details and take an unassigned 
   await expect(first).toContainText('Next');
   await expect(first).toContainText('Critical severity');
   await expect(first).toHaveAttribute('aria-selected', 'true');
-  await expect(second).toContainText('New alert, not triaged');
+  await expect(second).toContainText('New alert awaiting triage');
   await expect(rows(page).nth(2)).toContainText('Review an access change');
   await expect(rows(page).nth(3)).toContainText('Old preview site');
   for (const [segment, count] of [
