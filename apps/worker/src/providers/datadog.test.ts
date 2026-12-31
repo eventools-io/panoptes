@@ -1,0 +1,132 @@
+import { expect, it } from 'vitest';
+import { collectDatadog } from './datadog.js';
+import { digest, type RemoteFeed } from './settings.js';
+
+const NOW = new Date('2026-12-10T12:00:00.000Z');
+const MINUTE = 60_000;
+const minute = (n: number) => new Date(NOW.getTime() + n * MINUTE);
+const feed: RemoteFeed = {
+  provider: 'datadog',
+  source: 'provider-datadog-0123456789abcdef',
+  label: 'Acme SIEM',
+  configured: true,
+  resource: 'datadoghq.com',
+  credential: 'synthetic-datadog-key-1234567890',
+  options: { appKey: 'synthetic-datadog-app-key-1234567890' },
+};
+interface Row {
+  id: string;
+  at: Date;
+}
+interface Search {
+  filter: { from: string; to: string };
+  sort: string;
+  page: { limit: number; cursor?: string };
+}
+const evenly = (from: Date, to: Date, perMinute: number): Row[] =>
+  Array.from({ length: ((to.getTime() - from.getTime()) / MINUTE) * perMinute }, (_, i) => ({
+    id: `r${i}`,
+    at: new Date(from.getTime() + Math.floor((i * MINUTE) / perMinute)),
+  }));
+
+/** Answers like both search endpoints: sorted, `page.limit` rows and a cursor when more remain. */
+function site(lists: { signals?: readonly Row[]; audit?: readonly Row[] }) {
+  const asked: string[] = [];
+  const fetcher: typeof fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const list = url.pathname.includes('/audit/') ? 'audit' : 'signals';
+    const { filter, sort, page } = JSON.parse(init!.body as string) as Search;
+    asked.push(`${list} ${sort}`);
+    const found = (lists[list] ?? [])
+      .filter((row) => row.at >= new Date(filter.from) && row.at <= new Date(filter.to))
+      .sort((a, b) => a.at.getTime() - b.at.getTime());
+    if (sort === '-timestamp') found.reverse();
+    const skip = Number(page.cursor ?? 0);
+    const next = skip + page.limit;
+    return Promise.resolve(
+      Response.json({
+        data: found.slice(skip, next).map((row) => ({
+          id: row.id,
+          attributes: { timestamp: row.at.toISOString() },
+        })),
+        meta: { page: next < found.length ? { after: String(next) } : {} },
+      })
+    );
+  };
+  return { asked, fetcher };
+}
+it.each([
+  ['12 rows a minute', 12, 7, 24],
+  ['150 rows a minute', 150, 7, 12],
+  ['a three hour outage at 20 a minute', 20, 182, 12],
+])(
+  'never moves the checkpoint past a row it did not read in either list, at %s',
+  async (_name, rate, minutesBehind, polls) => {
+    const first = minute(-minutesBehind);
+    const log = evenly(first, minute(polls * 5), rate);
+    const { asked, fetcher } = site({ signals: log, audit: log });
+    const read = new Set<string>();
+    let cursor = first;
+    let at = NOW;
+    for (let poll = 0; poll < polls; poll += 1) {
+      asked.length = 0;
+      const { events, through } = await collectDatadog(feed, at, cursor, first, fetcher);
+      expect(asked.length).toBeLessThanOrEqual(12);
+      for (const event of events) read.add(event.event_id);
+      expect(through.getTime()).toBeGreaterThan(cursor.getTime());
+      cursor = through;
+      at = new Date(at.getTime() + (at.getTime() - cursor.getTime() > 600_000 ? 1 : 5) * MINUTE);
+    }
+    for (const list of ['signal', 'audit'])
+      expect(
+        log.filter(
+          (row) =>
+            row.at > first &&
+            row.at.getTime() < cursor.getTime() - 10 * MINUTE &&
+            !read.has(digest(`datadog:${list}:${row.id}`))
+        )
+      ).toHaveLength(0);
+  }
+);
+
+it('stops the shared checkpoint where the shorter list ends', async () => {
+  const { fetcher } = site({
+    signals: evenly(minute(-7), minute(-2), 1),
+    audit: evenly(minute(-7), minute(-2), 400),
+  });
+  const { through } = await collectDatadog(feed, NOW, minute(-7), minute(-60), fetcher);
+  expect(through.getTime()).toBeGreaterThan(minute(-5).getTime());
+  expect(through.getTime()).toBeLessThan(minute(-4).getTime());
+});
+
+it('fails closed when one millisecond holds more than a poll can read', async () => {
+  const signals = Array.from({ length: 1_001 }, (_, i) => ({ id: `s${i}`, at: minute(-7) }));
+  await expect(
+    collectDatadog(feed, NOW, minute(-7), minute(-60), site({ signals }).fetcher)
+  ).rejects.toMatchObject({ kind: 'window_full' });
+});
+
+it.each([
+  ['a rate limit', 429, 7, true, 600_000],
+  ['a server error', 503, 7, true, undefined],
+  // Signals must not wait for good.
+  ['a server error for half an hour', 503, 30, false, undefined],
+  // An account without audit logs.
+  ['no access', 403, 7, false, undefined],
+  ['a refused request', 400, 7, false, undefined],
+])(
+  'keeps the signals when audit logs answer with %s',
+  async (_name, status, behind, held, wait) => {
+    const { fetcher } = site({ signals: [{ id: 's1', at: minute(-4) }] });
+    const result = await collectDatadog(feed, NOW, minute(-behind), minute(-60), (input, init) =>
+      (input as URL).pathname.includes('/audit/')
+        ? Promise.resolve(
+            new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} })
+          )
+        : fetcher(input, init)
+    );
+    expect(result.events).toHaveLength(1);
+    expect(result.through).toEqual(minute(held ? -behind : -2));
+    expect(result.retryAfterMs).toBe(wait);
+  }
+);

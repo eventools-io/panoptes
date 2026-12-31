@@ -33,7 +33,7 @@ Panoptes supports **16 read-only worker providers** (15 direct HTTPS collectors 
 | Vercel           | `PANOPTES_PROVIDER_VERCEL_PROJECTS` + `PANOPTES_PROVIDER_VERCEL_TOKEN` (optional `PANOPTES_PROVIDER_VERCEL_TEAM_ID`)                                      | Scoped read-only token collecting deployment events and team audit logs for selected projects.                                                                                                                                                                                                                                                                                                                  |
 | Okta             | `PANOPTES_PROVIDER_OKTA_ORG` + `PANOPTES_PROVIDER_OKTA_TOKEN`                                                                                             | Read-only System Log token (`okta.logs.read`) for authentication, MFA, privilege grant, and API token events.                                                                                                                                                                                                                                                                                                   |
 | Auth0            | `PANOPTES_PROVIDER_AUTH0_DOMAIN` + `PANOPTES_PROVIDER_AUTH0_TOKEN`                                                                                        | Machine-to-machine token with `read:logs` reading paginated tenant auth, signup, password-reset (`scpr`/`fcpr`), token-revocation (`srrt`/`frrt`), leaked-password, and role-change logs with sanitized `user_agent` values, Guardian MFA status, and database connection settings. Advances partially across high-volume bursts and fails closed (`window_full`) on unadvanceable single-millisecond overflow. |
-| Google Workspace | `PANOPTES_PROVIDER_GOOGLE_WORKSPACE_CUSTOMER` + `GOOGLE_WORKSPACE_SA_FILE` (or `TOKEN`, optional `SUBJECT`)                                               | Service Account JSON (`0400`) with `admin.reports.audit.readonly` collecting login, admin, and token audit events.                                                                                                                                                                                                                                                                                              |
+| Google Workspace | `PANOPTES_PROVIDER_GOOGLE_WORKSPACE_CUSTOMER` + `GOOGLE_WORKSPACE_SA_FILE` (or `TOKEN`, optional `SUBJECT`)                                               | Service Account JSON (`0400`) with `admin.reports.audit.readonly` collecting login, admin, app grant and Drive sharing audit events.                                                                                                                                                                                                                                                                            |
 | Sentry           | `PANOPTES_PROVIDER_SENTRY_ORG` + `PANOPTES_PROVIDER_SENTRY_TOKEN` (optional `PANOPTES_PROVIDER_SENTRY_ORIGIN`)                                            | Internal integration or auth token (`event:read`, `project:read`, `org:read`) for security/auth exceptions and org audit events.                                                                                                                                                                                                                                                                                |
 | Datadog          | `PANOPTES_PROVIDER_DATADOG_SITE` + `PANOPTES_PROVIDER_DATADOG_API_KEY` + `PANOPTES_PROVIDER_DATADOG_APP_KEY`                                              | Scoped read-only API + App keys (`security_monitoring_signals_read`) collecting Security Signals from the configured Datadog site.                                                                                                                                                                                                                                                                              |
 
@@ -114,6 +114,20 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     stored. Refused ones are.
   - Earlier versions stored these steps as policy, MFA and key changes. Panoptes does not relabel
     records it already has.
+- Google Workspace has 20 seconds and up to 144 requests. A normal poll makes nine: the login log, the
+  admin log, four kinds of app grant and three kinds of Drive sharing change. Google filters the last
+  two groups, so document views and app API calls (`activity`) are neither read nor stored.
+  - All of them share one checkpoint. When one holds more than 2,000 records, or all of them more
+    than 3,000 events, the worker drops the overlap where needed and reads a shorter range from the
+    checkpoint, down to one minute.
+  - Google can publish a token event a couple of hours late, so app grants are read again for three
+    hours before the checkpoint.
+  - Earlier versions stored sign-outs, disabled accounts and blocked actions as successful sign-ins,
+    and refused app grants as new keys. Panoptes does not relabel records it already has. A Drive
+    change from the ten minutes before the upgrade can appear twice.
+- Datadog reads up to 1,000 new rows from each of its two lists, then up to 500 from the ten minutes
+  before the checkpoint. When more remain, the checkpoint stops just before the last row read. If the
+  audit list stops answering, signals are kept and the checkpoint waits for up to 30 minutes.
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider

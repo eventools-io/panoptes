@@ -2,7 +2,7 @@
 // (https://admin.googleapis.com/admin/reports/v1/activity/users/all/applications/*).
 // Collects login, admin, token (OAuth grants), and Drive external sharing audit logs.
 import { isAddress } from '@panoptes/capabilities';
-import type { EventAction, EventInput } from '@panoptes/core';
+import type { EventInput } from '@panoptes/core';
 import { z } from 'zod';
 import type { ProviderCollectionResult, ProviderHealthResult } from './cloud-types.js';
 import { exchangeGoogleAccessToken } from './gcp.js';
@@ -12,8 +12,34 @@ import { digest, type RemoteFeed } from './settings.js';
 const ADMIN_ORIGIN = 'https://admin.googleapis.com';
 const GWORKSPACE_SCOPES = ['https://www.googleapis.com/auth/admin.reports.audit.readonly'] as const;
 
-const APPLICATIONS = ['login', 'admin', 'token', 'drive'] as const;
-type WorkspaceApplication = (typeof APPLICATIONS)[number];
+const MINUTE = 60_000;
+const PAGE_SIZE = 500;
+const MAX_PAGES = 4;
+const MAX_ATTEMPTS = 4;
+const TIMEOUT_MS = 20_000;
+// A poll is stored in one statement, which holds about 3,400 rows.
+const MAX_EVENTS = 3_000;
+const OVERLAP_MS = 10 * MINUTE;
+// Google can take a couple of hours to publish a token event: https://support.google.com/a/answer/7061566
+const TOKEN_OVERLAP_MS = 180 * MINUTE;
+
+type WorkspaceApplication = 'login' | 'admin' | 'token' | 'drive';
+interface Stream {
+  readonly app: WorkspaceApplication;
+  /** Asks Google for this event only. Views, edits and app API calls would fill every page. */
+  readonly eventName?: string;
+}
+const STREAMS: readonly Stream[] = [
+  { app: 'login' },
+  { app: 'admin' },
+  { app: 'token', eventName: 'authorize' },
+  { app: 'token', eventName: 'deny' },
+  { app: 'token', eventName: 'request' },
+  { app: 'token', eventName: 'revoke' },
+  { app: 'drive', eventName: 'change_user_access' },
+  { app: 'drive', eventName: 'change_document_visibility' },
+  { app: 'drive', eventName: 'change_document_access_scope' },
+];
 
 const reportsActivitySchema = z.object({
   nextPageToken: z.string().max(2048).optional(),
@@ -51,42 +77,70 @@ const reportsActivitySchema = z.object({
           .max(50),
       })
     )
-    .max(100)
+    .max(PAGE_SIZE)
     .optional(),
 });
+type Activity = NonNullable<z.infer<typeof reportsActivitySchema>['items']>[number];
+type ActivityEvent = Activity['events'][number];
 
-function classifyWorkspaceEvent(
-  app: WorkspaceApplication,
-  eventName: string
-): { action: EventAction; outcome: 'success' | 'failure' } {
-  const lower = eventName.toLowerCase();
-  if (app === 'login') {
-    if (lower.includes('failure') || lower.includes('suspicious')) {
-      return { action: 'sign_in_failed', outcome: 'failure' };
-    }
-    if (lower.includes('2sv_disable') || lower.includes('gov_attack')) {
-      return { action: 'idp_mfa_bypassed', outcome: 'failure' };
-    }
-    if (lower.includes('2sv') || lower.includes('mfa')) {
-      return { action: 'mfa_changed', outcome: 'success' };
-    }
-    return { action: 'sign_in', outcome: 'success' };
+type Filed = Pick<EventInput, 'action' | 'outcome'>;
+
+// Names: https://developers.google.com/workspace/admin/reports/v1/appendix/activity/login
+function classifyLogin(name: string, event: ActivityEvent): Filed {
+  if (name === 'login_success') return { action: 'sign_in', outcome: 'success' };
+  if (name === 'login_failure' || name.startsWith('suspicious_'))
+    return { action: 'sign_in_failed', outcome: 'failure' };
+  if (name === 'logout') return { action: 'sign_out', outcome: 'success' };
+  if (name === 'user_signed_out_due_to_suspicious_session_cookie')
+    return { action: 'sign_out', outcome: 'denied' };
+  if (name === 'login_challenge' || name === 'login_verification') {
+    const status = event.parameters?.find((p) => p.name === 'login_challenge_status')?.value;
+    return {
+      action: 'verification_requested',
+      outcome: /fail/i.test(status ?? '') ? 'failure' : 'success',
+    };
   }
+  // Google disabled the account, for example because it was hijacked.
+  if (name.startsWith('account_disabled_')) return { action: 'account_changed', outcome: 'denied' };
+  if (name === 'password_edit') return { action: 'password_changed', outcome: 'success' };
+  if (name === '2sv_disable' || name === 'gov_attack_warning')
+    return { action: 'idp_mfa_bypassed', outcome: 'failure' };
+  if (name.startsWith('2sv_') || name.startsWith('passkey_'))
+    return { action: 'mfa_changed', outcome: 'success' };
+  if (name === 'risky_sensitive_action_blocked')
+    return { action: 'account_changed', outcome: 'denied' };
+  if (/^(recovery_|titanium_|email_forwarding_|risky_sensitive_action_|blocked_sender$)/.test(name))
+    return { action: 'account_changed', outcome: 'success' };
+  return { action: 'provider_change', outcome: 'success' };
+}
+
+function classifyWorkspaceEvent(app: WorkspaceApplication, event: ActivityEvent): Filed {
+  const name = event.name.toLowerCase();
+  if (app === 'login') return classifyLogin(name, event);
   if (app === 'admin') {
-    if (lower.includes('role') || lower.includes('privilege')) {
+    if (name.includes('role') || name.includes('privilege')) {
       return { action: 'role_change', outcome: 'success' };
     }
     return { action: 'admin_action', outcome: 'success' };
   }
   if (app === 'token') {
-    if (lower.includes('revoke')) return { action: 'key_revoked', outcome: 'success' };
-    return { action: 'key_created', outcome: 'success' };
+    if (name === 'authorize') return { action: 'key_created', outcome: 'success' };
+    if (name === 'deny') return { action: 'key_created', outcome: 'denied' };
+    if (name === 'revoke') return { action: 'key_revoked', outcome: 'success' };
+    return { action: 'provider_change', outcome: 'success' };
   }
   // Drive sharing events
-  if (lower.includes('change_user_access') || lower.includes('change_document_visibility')) {
+  if (name === 'change_user_access' || name === 'change_document_visibility') {
     return { action: 'share_created', outcome: 'success' };
   }
   return { action: 'provider_change', outcome: 'success' };
+}
+
+interface StreamRead {
+  readonly stream: Stream;
+  readonly events: EventInput[];
+  /** Set when Google had more than a poll can read: how much time the pages did cover. */
+  readonly full?: { readonly spanMs: number; readonly error: ReadError };
 }
 
 export async function collectGoogleWorkspace(
@@ -113,46 +167,97 @@ export async function collectGoogleWorkspace(
     allowedOrigins: [ADMIN_ORIGIN],
     now,
     fetcher,
+    maxRequests: STREAMS.length * MAX_PAGES * MAX_ATTEMPTS,
+    timeoutMs: TIMEOUT_MS,
     ...(signal ? { signal } : {}),
   });
 
-  const events: EventInput[] = [];
-  for (const app of APPLICATIONS) {
-    const params = new URLSearchParams({
-      startTime: range.from.toISOString(),
-      endTime: range.until.toISOString(),
-      maxResults: '50',
-      ...(feed.resource !== 'my_customer' ? { customerId: feed.resource.toUpperCase() } : {}),
-    });
-    const res = await client.requestJson(
-      `${ADMIN_ORIGIN}/admin/reports/v1/activity/users/all/applications/${app}?${params.toString()}`,
-      { method: 'GET', headers },
-      reportsActivitySchema
+  const start = (cursor ?? range.from).getTime();
+  let until = range.until.getTime();
+  // Streams that also read the time before the checkpoint again, for events that arrived late.
+  const replaying = new Set(cursor === null ? [] : STREAMS);
+
+  // One checkpoint covers every stream, so it only moves over a range that all of them read in
+  // full. When one has too much, read a shorter range from the checkpoint instead.
+  for (let attempt = 1; ; attempt += 1) {
+    const reads = await Promise.all(STREAMS.map(readStream));
+    const events = reads.flatMap((read) => read.events);
+    const full = reads.flatMap((read) =>
+      read.full ? [{ stream: read.stream, ...read.full }] : []
     );
-    for (const item of res.items ?? []) {
-      const actorRaw = item.actor?.profileId ?? item.actor?.email?.toLowerCase();
-      for (const [idx, ev] of item.events.entries()) {
-        if (
-          app === 'drive' &&
-          ![
-            'change_user_access',
-            'change_document_visibility',
-            'change_document_access_scope',
-          ].includes(ev.name)
-        ) {
-          continue;
-        }
-        const classified = classifyWorkspaceEvent(app, ev.name);
-        const visibility = ev.parameters?.find((p) => p.name === 'visibility')?.value;
-        events.push({
+    if (full.length === 0 && events.length <= MAX_EVENTS)
+      return { events, through: new Date(until) };
+
+    const range = until - start;
+    let fits = Math.min(range, ...full.map((read) => read.spanMs * 0.8));
+    let dropped = full.filter((read) => replaying.delete(read.stream)).length;
+    if (events.length > MAX_EVENTS) {
+      const fresh = events.filter((event) => Date.parse(event.at) >= start).length;
+      if (fresh > MAX_EVENTS) fits = Math.min(fits, ((range * MAX_EVENTS) / fresh) * 0.8);
+      dropped += replaying.size;
+      replaying.clear();
+    }
+    if (attempt === MAX_ATTEMPTS || (range <= MINUTE && dropped === 0))
+      throw full[0]?.error ?? new ReadError('window_full');
+    const minutes = attempt === MAX_ATTEMPTS - 1 ? 1 : Math.max(1, Math.floor(fits / MINUTE));
+    until = Math.min(until, start + minutes * MINUTE);
+  }
+
+  async function readStream(stream: Stream): Promise<StreamRead> {
+    const overlap = stream.app === 'token' ? TOKEN_OVERLAP_MS : OVERLAP_MS;
+    const from = replaying.has(stream) ? start - overlap : start;
+    const events: EventInput[] = [];
+    const times: number[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const params = new URLSearchParams({
+        startTime: new Date(from).toISOString(),
+        endTime: new Date(until).toISOString(),
+        maxResults: String(PAGE_SIZE),
+        ...(stream.eventName ? { eventName: stream.eventName } : {}),
+        ...(pageToken ? { pageToken } : {}),
+        ...(feed.resource !== 'my_customer' ? { customerId: feed.resource.toUpperCase() } : {}),
+      });
+      let res: z.infer<typeof reportsActivitySchema>;
+      try {
+        res = await client.requestJson(
+          `${ADMIN_ORIGIN}/admin/reports/v1/activity/users/all/applications/${stream.app}?${params.toString()}`,
+          { method: 'GET', headers },
+          reportsActivitySchema
+        );
+      } catch (error) {
+        if (!(error instanceof ReadError) || error.kind !== 'too_large') throw error;
+        return { stream, events: [], full: { spanMs: (until - start) / 2, error } };
+      }
+      for (const item of res.items ?? []) {
+        times.push(Date.parse(item.id.time));
+        events.push(...toEvents(stream, item));
+      }
+      pageToken = res.nextPageToken;
+      if (!pageToken) return { stream, events };
+    }
+    const spanMs = Math.max(...times) - Math.min(...times);
+    return { stream, events, full: { spanMs, error: new ReadError('window_full') } };
+  }
+
+  function toEvents({ app, eventName }: Stream, item: Activity): EventInput[] {
+    const actorRaw = item.actor?.profileId ?? item.actor?.email?.toLowerCase();
+    let sameName = 0;
+    return item.events.flatMap((ev, idx) => {
+      if (eventName !== undefined && ev.name !== eventName) return [];
+      // One Drive activity can hold several changes. Each name is asked for on its own, so the
+      // place in the list is only stable among events of that name.
+      const part = app === 'drive' ? `${ev.name}:${sameName++}` : idx;
+      const visibility = ev.parameters?.find((p) => p.name === 'visibility')?.value;
+      return [
+        {
           source: feed.source,
-          event_id: digest(`gws:${app}:${item.id.uniqueQualifier}:${idx}`),
+          event_id: digest(`gws:${app}:${item.id.uniqueQualifier}:${part}`),
           at: item.id.time,
-          action: classified.action,
-          outcome: classified.outcome,
+          ...classifyWorkspaceEvent(app, ev),
           actor: actorRaw
-            ? { kind: 'user', id: digest(`${feed.source}:${actorRaw}`) }
-            : { kind: 'system' },
+            ? { kind: 'user' as const, id: digest(`${feed.source}:${actorRaw}`) }
+            : { kind: 'system' as const },
           target: { kind: `workspace_${app}` },
           ...(item.ipAddress && isAddress(item.ipAddress) ? { ip: item.ipAddress } : {}),
           detail: {
@@ -160,12 +265,10 @@ export async function collectGoogleWorkspace(
             event_name: ev.name.slice(0, 80),
             ...(visibility ? { visibility: visibility.slice(0, 48) } : {}),
           },
-        });
-      }
-    }
+        },
+      ];
+    });
   }
-
-  return { events, through: range.until };
 }
 
 export async function checkGoogleWorkspaceHealth(

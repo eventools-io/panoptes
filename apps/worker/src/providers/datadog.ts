@@ -7,7 +7,17 @@ import type { ProviderCollectionResult, ProviderHealthResult } from './cloud-typ
 import { collectionWindow, createProviderHttpClient, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
 
+const PAGE_SIZE = 250;
+// For each of the two lists. Together they fill the 12 requests a poll gets.
+const MAX_NEW_PAGES = 4;
+const MAX_REPLAY_PAGES = 2;
+// How old the checkpoint may get while it waits for the audit list to answer.
+const AUDIT_HOLD_MS = 30 * 60_000;
+
+const pageMeta = z.object({ page: z.object({ after: z.string().max(4096).nullish() }).nullish() });
+
 const datadogSignalsSchema = z.object({
+  meta: pageMeta.nullish(),
   data: z
     .array(
       z.object({
@@ -22,11 +32,12 @@ const datadogSignalsSchema = z.object({
         }),
       })
     )
-    .max(100)
+    .max(PAGE_SIZE)
     .optional(),
 });
 
 const datadogAuditSchema = z.object({
+  meta: pageMeta.nullish(),
   data: z
     .array(
       z.object({
@@ -47,7 +58,7 @@ const datadogAuditSchema = z.object({
         }),
       })
     )
-    .max(100)
+    .max(PAGE_SIZE)
     .optional(),
 });
 
@@ -61,6 +72,9 @@ function datadogHeaders(feed: RemoteFeed): Record<string, string> {
   };
 }
 
+type SignalRow = NonNullable<z.infer<typeof datadogSignalsSchema>['data']>[number];
+type AuditRow = NonNullable<z.infer<typeof datadogAuditSchema>['data']>[number];
+
 function classifyDatadogAudit(name: string): EventAction {
   const lower = name.toLowerCase();
   if (lower.includes('api_key') || lower.includes('application_key') || lower.includes('token')) {
@@ -68,6 +82,28 @@ function classifyDatadogAudit(name: string): EventAction {
   }
   if (lower.includes('role') || lower.includes('permission')) return 'role_change';
   return 'provider_change';
+}
+
+/** An answer that ends a read early without making the pages before it wrong. */
+function isTemporary(error: unknown): error is ReadError {
+  return (
+    error instanceof ReadError &&
+    (error.kind === 'rate_limited' || error.kind === 'unreachable' || (error.status ?? 0) >= 500)
+  );
+}
+
+interface Row {
+  readonly attributes: { readonly timestamp: string };
+}
+type PageSchema<T> = z.ZodType<{
+  data?: T[] | undefined;
+  meta?: z.infer<typeof pageMeta> | null | undefined;
+}>;
+interface ListRead<T> {
+  readonly rows: T[];
+  /** How far this list was read. */
+  readonly through: Date;
+  readonly stopped?: ReadError;
 }
 
 export async function collectDatadog(
@@ -90,24 +126,91 @@ export async function collectDatadog(
     ...(signal ? { signal } : {}),
   });
 
+  const readPages = async <T extends Row>(
+    path: string,
+    query: string | undefined,
+    schema: PageSchema<T>,
+    [from, to]: readonly [Date, Date],
+    sort: 'timestamp' | '-timestamp',
+    maxPages: number
+  ) => {
+    const rows: T[] = [];
+    let after: string | null | undefined;
+    for (let page = 0; page < maxPages; page += 1) {
+      const body = JSON.stringify({
+        filter: {
+          from: from.toISOString(),
+          to: to.toISOString(),
+          ...(query ? { query } : {}),
+        },
+        sort,
+        page: { limit: PAGE_SIZE, ...(after ? { cursor: after } : {}) },
+      });
+      try {
+        const res = await client.requestJson(
+          `${origin}/api/v2/${path}`,
+          { method: 'POST', headers, body },
+          schema
+        );
+        rows.push(...(res.data ?? []));
+        after = res.meta?.page?.after;
+      } catch (error) {
+        if (!isTemporary(error)) throw error;
+        return { rows, complete: false, stopped: error };
+      }
+      if (!after) return { rows, complete: true };
+    }
+    return { rows, complete: false };
+  };
+
+  /** New rows first, then the ten minutes before the checkpoint for rows that arrived late. */
+  const readList = async <T extends Row>(
+    path: string,
+    query: string | undefined,
+    schema: PageSchema<T>
+  ): Promise<ListRead<T>> => {
+    const start = cursor ?? range.from;
+    const fresh = await readPages<T>(
+      path,
+      query,
+      schema,
+      [start, range.until],
+      'timestamp',
+      MAX_NEW_PAGES
+    );
+    let through = range.until;
+    if (!fresh.complete) {
+      const times = fresh.rows.map((row) => Date.parse(row.attributes.timestamp));
+      // Stop 1 ms before the last row, so the next poll reads all of that millisecond.
+      through = new Date(Math.min(Math.max(...times, 0) - 1, range.until.getTime()));
+      if (through <= start) throw fresh.stopped ?? new ReadError('window_full');
+    }
+    if (fresh.stopped || cursor === null)
+      return { rows: fresh.rows, through, ...(fresh.stopped ? { stopped: fresh.stopped } : {}) };
+    const replay = await readPages<T>(
+      path,
+      query,
+      schema,
+      [range.from, cursor],
+      '-timestamp',
+      MAX_REPLAY_PAGES
+    );
+    return {
+      rows: [...fresh.rows, ...replay.rows],
+      through,
+      ...(replay.stopped ? { stopped: replay.stopped } : {}),
+    };
+  };
+
   const events: EventInput[] = [];
 
   // 1. Security Monitoring Signals
-  const signalBody = JSON.stringify({
-    filter: {
-      from: range.from.toISOString(),
-      to: range.until.toISOString(),
-      query: 'status:(high OR critical OR medium)',
-    },
-    sort: 'timestamp',
-    page: { limit: 50 },
-  });
-  const signals = await client.requestJson(
-    `${origin}/api/v2/security_monitoring/signals/search`,
-    { method: 'POST', headers, body: signalBody },
+  const signals = await readList<SignalRow>(
+    'security_monitoring/signals/search',
+    'status:(high OR critical OR medium)',
     datadogSignalsSchema
   );
-  for (const row of signals.data ?? []) {
+  for (const row of signals.rows) {
     const severity = (row.attributes.severity ?? row.attributes.status ?? 'medium')
       .toLowerCase()
       .slice(0, 20);
@@ -127,22 +230,15 @@ export async function collectDatadog(
     });
   }
 
+  let { through, stopped } = signals;
+
   // 2. Audit Logs
   try {
-    const auditBody = JSON.stringify({
-      filter: {
-        from: range.from.toISOString(),
-        to: range.until.toISOString(),
-      },
-      sort: 'timestamp',
-      page: { limit: 50 },
-    });
-    const audits = await client.requestJson(
-      `${origin}/api/v2/audit/events/search`,
-      { method: 'POST', headers, body: auditBody },
-      datadogAuditSchema
-    );
-    for (const row of audits.data ?? []) {
+    const audits = await readList<AuditRow>('audit/events/search', undefined, datadogAuditSchema);
+    // Both lists share the checkpoint, so it stops where the shorter read did.
+    if (audits.through < through) through = audits.through;
+    stopped ??= audits.stopped;
+    for (const row of audits.rows) {
       const inner = row.attributes.attributes;
       const evtName = inner?.evt?.name ?? 'audit';
       const outcome = inner?.evt?.outcome?.toLowerCase() === 'failure' ? 'failure' : 'success';
@@ -165,10 +261,22 @@ export async function collectDatadog(
       });
     }
   } catch (error) {
-    if (error instanceof ReadError && error.kind === 'rate_limited') throw error;
+    if (error instanceof ReadError && ['window_full', 'too_large'].includes(error.kind))
+      throw error;
+    // An account without access to audit logs still gets its signals.
+    if (isTemporary(error)) {
+      if (cursor === null) throw error;
+      // Read the same time range again once the list answers. Signals are not stored twice.
+      if (now.getTime() - cursor.getTime() < AUDIT_HOLD_MS) through = cursor;
+      stopped ??= error;
+    }
   }
 
-  return { events, through: range.until };
+  return {
+    events,
+    through,
+    ...(stopped && stopped.retryMs > 0 ? { retryAfterMs: stopped.retryMs } : {}),
+  };
 }
 
 export async function checkDatadogHealth(
