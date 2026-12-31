@@ -3076,11 +3076,7 @@ export function parseScmAuditLine(
   } else if (isSecretTamper) {
     tags.push('scm_secret_tamper', 'secret_access');
     mitre.push('T1552.001');
-    if (
-      actionLower.includes('disable') ||
-      actionLower.includes('bypass') ||
-      actionLower.includes('push_protection')
-    ) {
+    if (actionLower.includes('disable') || actionLower.includes('bypass')) {
       mitre.push('T1562.001');
       severity = 'critical';
     } else if (SEVERITY_RANK[severity] < SEVERITY_RANK.high) {
@@ -4335,13 +4331,9 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
       where: [
         { field: 'outcome', in: ['denied', 'failure', 'blocked'] },
         { field: 'tags', in: ['auth_endpoint', 'auth', 'auth_failure'] },
-      ],
-      except: [
-        [{ field: 'source_type', equals: 'cloud_audit' }],
-        [
-          { field: 'source_type', equals: 'ocsf' },
-          { field: 'attrs.class_uid', equals: 3002 },
-        ],
+        // Not in `except`: the exclusions editor only opens a rule whose groups are accounts.
+        { field: 'source_type', equals: 'cloud_audit', negate: true },
+        { field: 'attrs.class_uid', equals: 3002, negate: true },
       ],
       group_by: ['host'],
       window_seconds: 600,

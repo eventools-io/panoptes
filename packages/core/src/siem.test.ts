@@ -688,6 +688,7 @@ describe('routine activity', () => {
     ],
     ['repository_secret_scanning_push_protection_bypass_list.add', 'critical', 'scm_secret_tamper'],
     ['secret_scanning_push_protection.bypass', 'critical', 'scm_secret_tamper'],
+    ['org.secret_scanning_push_protection_custom_message_updated', 'high', 'scm_secret_tamper'],
   ])('still raises %s', (action, severity, tag) => {
     const event = audit(action);
     expect(event.severity).toBe(severity);
