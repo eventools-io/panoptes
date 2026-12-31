@@ -1,6 +1,7 @@
 // This is the complete set of managed activity endpoints. Credentials never leave
 // their respective origin. Paging links supplied by a service are not followed.
 import { isIP } from 'node:net';
+import { setTimeout } from 'node:timers/promises';
 import type { ProviderError } from '@panoptes/core';
 import { z } from 'zod';
 import type { RemoteFeed } from './settings.js';
@@ -168,6 +169,76 @@ export function collectionWindow(
   return { from: new Date(from), until: new Date(to), empty: false };
 }
 
+export interface PageClock {
+  now(): number;
+  sleep(ms: number): Promise<unknown>;
+}
+export const systemClock: PageClock = {
+  now: () => performance.now(),
+  sleep: (ms) => setTimeout(ms),
+};
+
+/** Waits as long as needed for no more than `count` calls in any `periodMs`. */
+export function pacer(count: number, periodMs: number, clock: PageClock): () => Promise<void> {
+  const sent: number[] = [];
+  return async () => {
+    const wait = (sent.at(-count) ?? -Infinity) + periodMs - clock.now();
+    if (wait > 0) await clock.sleep(wait);
+    sent.push(clock.now());
+  };
+}
+
+/**
+ * Reads a log that lists its newest rows first. When the pages of one try run out before the
+ * checkpoint, only a shorter window that starts at the checkpoint can be finished, so each further
+ * try asks for less and the last one for a minute. `through` says how far the rows really reach.
+ */
+export async function readNewestFirst<Row>(options: {
+  readonly range: { readonly from: Date; readonly until: Date };
+  readonly cursor: Date | null;
+  /** How many pages each try may read. */
+  readonly tries: readonly number[];
+  readonly page: (
+    range: { readonly from: Date; readonly until: Date },
+    token: string | undefined
+  ) => Promise<{ readonly rows: readonly Row[]; readonly next: string | undefined }>;
+  readonly timeOf: (row: Row) => number;
+}): Promise<{ rows: Row[]; through: Date }> {
+  const { range, tries, page, timeOf } = options;
+  const start = (options.cursor ?? range.from).getTime();
+  let from = range.from;
+  let until = range.until.getTime();
+  let failure = new ReadError('window_full');
+  for (const [index, pages] of tries.entries()) {
+    const rows: Row[] = [];
+    const tokens = new Set<string>();
+    let token: string | undefined;
+    // How much of the window this many pages cover. A guess until they have been read.
+    let covered = (until - start) / 4;
+    try {
+      for (let count = 0; count < pages; count += 1) {
+        const answer = await page({ from, until: new Date(until) }, token);
+        rows.push(...answer.rows);
+        token = answer.next;
+        if (token === undefined) return { rows, through: new Date(until) };
+        if (tokens.has(token)) throw new ReadError('malformed');
+        tokens.add(token);
+      }
+      const oldest = rows.reduce((least, row) => Math.min(least, timeOf(row)), until);
+      // All that is new was read. Only part of the overlap, which was read last time, was not.
+      if (oldest < start) return { rows, through: new Date(until) };
+      covered = until - oldest;
+    } catch (error) {
+      if (!(error instanceof ReadError) || error.kind !== 'too_large') throw error;
+      failure = error;
+    }
+    const share = index === tries.length - 2 ? 0 : Math.min(covered * 0.8, (until - start) / 2);
+    from = new Date(start);
+    until = start + Math.max(1, Math.floor(share / MINUTE)) * MINUTE;
+  }
+  throw failure;
+}
+
 export interface ProviderRequestInit {
   readonly method?: 'GET' | 'POST';
   readonly headers?: Readonly<Record<string, string>>;
@@ -196,6 +267,11 @@ export function createProviderHttpClient(options: {
   readonly timeoutMs?: number;
   /** Reads the body of a 403, which is otherwise dropped, to tell one cause from another. */
   readonly explain?: (body: string) => ReadError | null;
+  /** The same for one other status, where a service uses it for more than one thing. */
+  readonly explainStatus?: {
+    readonly status: number;
+    readonly explain: (body: string) => ReadError | null;
+  };
 }): ProviderHttpClient {
   const allowed = new Set(options.allowedOrigins);
   const timeout = AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS);
@@ -234,9 +310,15 @@ export function createProviderHttpClient(options: {
     }
     if (response.status !== 200) {
       const failure = responseError(response, options.now);
-      if (options.explain && response.status === 403 && failure.kind === 'not_permitted') {
+      const explain =
+        response.status === options.explainStatus?.status
+          ? options.explainStatus.explain
+          : response.status === 403 && failure.kind === 'not_permitted'
+            ? options.explain
+            : undefined;
+      if (explain) {
         const body = await readBoundedText(response, MAX_ERROR_BYTES).catch(() => null);
-        throw (body === null ? null : options.explain(body)) ?? failure;
+        throw (body === null ? null : explain(body)) ?? failure;
       }
       await response.body?.cancel().catch(() => undefined);
       throw failure;

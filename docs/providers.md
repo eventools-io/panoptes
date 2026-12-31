@@ -106,6 +106,29 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     busy tenants can therefore still miss some late entries. Entries that arrive on time are not
     affected.
   - An entry whose `user_name` or `user_agent` is not text is stored without that value.
+- CloudTrail has 20 seconds and up to 20 requests, and starts at most two a second, the most AWS
+  allows for an account and Region. The other AWS reads share eight seconds and twelve requests.
+  - The worker asks for write events only. When there are more than it can page through, it reads a
+    shorter window from the checkpoint, down to one minute.
+  - A call AWS refused is stored as denied, and one that failed as a failure, with the caller's IP
+    address. If the CloudTrail record cannot be read, the event is stored as a failure and marked
+    `record_unreadable`.
+  - Each feed reads one Region. AWS can record console sign-ins in other Regions, depending on the
+    user type and the sign-in address, so add a target for each Region you use.
+- Entra directory audits and sign-ins have 25 seconds and up to ten requests, at most five in ten
+  seconds. A busy tenant gets the same shorter window as CloudTrail.
+  - If the sign-in log fails, the checkpoint stays where it is for both logs and the feed shows
+    **Needs attention**.
+  - If the tenant has no licence or permission for the sign-in log, the audits still move the
+    checkpoint. The check **Entra ID sign-in log can be read** shows as skipped.
+- AWS security groups and Azure network security groups fail their check when any inbound rule lets
+  every address reach SSH, RDP, PostgreSQL, MySQL, Redis, MongoDB, Elasticsearch or SQL Server. A
+  port range or a rule for all traffic counts.
+  - AWS prefix lists are not read. An Azure deny rule with a higher priority is not weighed, so the
+    result means that a rule allows the traffic, not that it gets through.
+  - If the worker cannot read every group, the account shows **Collected in part**.
+- An S3 bucket with no public access block of its own fails its check. The account's own block can
+  still protect the bucket and is not read, so its exposure shows as unknown.
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider
