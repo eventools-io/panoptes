@@ -1703,8 +1703,9 @@ function digestAlgorithm(integrity: string): string {
 }
 
 /**
- * Finds the entry a further copy of a known npm version changed from. That version has one tarball, so a digest that no old entry of it has is a change, and so is a new address without one.
- * A digest of another algorithm cannot be compared.
+ * Finds the entry a further copy of a known npm version changed from. That version has one tarball,
+ * so a digest that no old entry of it has is a change, and so is a new address without one. A digest
+ * of another algorithm cannot be compared.
  */
 function changedCopyOf(
   list: readonly LockedPackage[]
