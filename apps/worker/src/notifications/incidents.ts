@@ -22,6 +22,9 @@ export interface IncidentUpdate {
  * Finds open incidents whose record has closed, and closed ones whose record is open again. Only a
  * closed record resolves an incident: a lower severity does not. Response outcomes and daily
  * summaries have nothing to close, so their incidents stay.
+ *
+ * Resolves come first, then new pages, each with the sinks taking turns. `limit` applies to each
+ * sink and kind, so pages that wait for the hourly cap can't hold back a resolve.
  */
 export async function incidentUpdates(
   db: Sql,
@@ -96,20 +99,25 @@ export async function incidentUpdates(
         order by i.sink_id, i.subject, i.subject_id, i.created_at desc, i.id
       ) reopened
     )
-    select u.*
-    from updates u
-    left join alert_sink_secrets secret on secret.sink_id = u.sink_id
-    cross join lateral (
-      select count(*)::int as failures, max(d.delivered_at) as last_at
-      from alert_sink_deliveries d
-      where d.sink_id = u.sink_id and d.dedup_key = u.ledger_key
-        and d.status in ('failed', 'rate_limited')
-        and d.delivered_at >= coalesce(secret.updated_at, '-infinity')
-    ) tried
-    where tried.failures = 0
-      or tried.last_at + (${RETRY_AFTER}::interval[])[tried.failures] <= ${now}
-    order by u.resolved desc, u.created_at, u.delivery_id
-    limit ${limit}`;
+    select * from (
+      select u.*, row_number() over (partition by u.sink_id, u.resolved
+        order by array_position(${[...SEVERITIES]}::text[],
+          coalesce(u.current_severity, u.severity)) desc nulls last,
+          u.created_at, u.delivery_id) as turn
+      from updates u
+      left join alert_sink_secrets secret on secret.sink_id = u.sink_id
+      cross join lateral (
+        select count(*)::int as failures, max(d.delivered_at) as last_at
+        from alert_sink_deliveries d
+        where d.sink_id = u.sink_id and d.dedup_key = u.ledger_key
+          and d.status in ('failed', 'rate_limited')
+          and d.delivered_at >= coalesce(secret.updated_at, '-infinity')
+      ) tried
+      where tried.failures = 0
+        or tried.last_at + (${RETRY_AFTER}::interval[])[tried.failures] <= ${now}
+    ) ready
+    where turn <= ${limit}
+    order by resolved, turn, created_at, delivery_id`;
   return rows.map((row) => {
     const notice = inboxNoticeSchema.parse(row);
     const reopened = row.resolved === true;

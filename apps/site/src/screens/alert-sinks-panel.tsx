@@ -676,7 +676,7 @@ export function AlertSinksPanel(): ReactNode {
               feeds, or repeated job failures. Completed responses and the daily summary need a
               minimum severity of Info.
               {kind === 'jira' || kind === 'linear'
-                ? ' A case gets one ticket, when it first reaches the minimum severity.'
+                ? ' The topic for new cases and escalations opens one ticket for a case, when it first reaches the minimum severity. A missed deadline opens its own ticket.'
                 : null}
             </p>
           </fieldset>

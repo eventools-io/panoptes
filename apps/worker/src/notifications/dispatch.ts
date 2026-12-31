@@ -1010,6 +1010,8 @@ async function runAlertSinksCycleLocked(
   for (const { sinkId, notice, incidentKey, ledgerKey: key, reopened } of incidents) {
     const message = noticeToSinkMessage(notice, env.PANOPTES_PUBLIC_URL);
     if (!reopened) {
+      // The rest keep their place for the next cycle, so new pages aren't kept waiting.
+      if (resolves.length === MAX_WORK_PER_CYCLE) continue;
       resolves.push({
         sinkId,
         message: { ...message, dedupKey: incidentKey, ledgerKey: key, action: 'resolve' },

@@ -838,23 +838,85 @@ describe('PagerDuty incidents follow the work', () => {
       let code = 202;
       const { run, bodies } = sender(() => code);
       await openCases(db, 2, 'critical', START);
-      await run(db, at(1), { hourlyCap: 2 });
+      await run(db, at(1), { hourlyCap: 3 });
       await db`update cases set status = 'closed'`;
-      await run(db, at(2), { hourlyCap: 2 });
+      await run(db, at(50), { hourlyCap: 3 });
+      // Two pages and two resolves went out this hour, and only the pages count.
+      await openCases(db, 1, 'critical', at(54));
+      await run(db, at(55), { hourlyCap: 3 });
       expect(events(bodies).map(([action]) => action)).toEqual([
         'trigger',
         'trigger',
         'resolve',
         'resolve',
+        'trigger',
       ]);
-      await openCases(db, 1, 'critical', at(62));
-      await run(db, at(63), { hourlyCap: 1 });
-      expect(bodies).toHaveLength(5);
 
       code = 404;
       await db`update cases set status = 'closed'`;
-      for (let i = 64; i < 40 * 60; i += 15) await run(db, at(i));
+      for (let i = 56; i < 40 * 60; i += 15) await run(db, at(i));
       expect((await ledger(db)).filter((row) => row.status === 'failed')).toHaveLength(6);
+    }));
+
+  it('resolves at once while many reopened cases wait for the hourly cap', () =>
+    withRuntimeTestDb(async (db) => {
+      await addSink(db, 'pagerduty', { name: 'Northwind Ledger desk', createdAt: at(-90) });
+      await addSink(db, 'pagerduty', { minSeverity: 'critical' });
+      const { run, bodies } = sender(() => 202);
+      const backlog = await openCases(db, 30, 'high', START);
+      await minutes(1, 3, (now) => run(db, now, { hourlyCap: 500 }));
+      await db`update cases set status = 'closed'`;
+      await minutes(3, 5, (now) => run(db, now, { hourlyCap: 500 }));
+      const [urgent] = await openCases(db, 1, 'critical', at(5));
+      await run(db, at(6), { hourlyCap: 500 });
+      expect(bodies).toHaveLength(62);
+
+      await db`update cases set status = 'open' where id = any(${backlog}::uuid[])`;
+      await db`update cases set status = 'closed' where id = ${urgent!}`;
+      await run(db, at(7), { hourlyCap: 1 });
+      const key = `panoptes:case:${urgent}:case_opened`;
+      expect(events(bodies).slice(62)).toEqual([
+        ['resolve', key],
+        ['resolve', key],
+      ]);
+    }));
+
+  it('takes turns between sinks when many incidents close at once', () =>
+    withRuntimeTestDb(async (db) => {
+      await addSink(db, 'pagerduty', { name: 'Northwind Ledger desk', topics: ['case_opened'] });
+      await addSink(db, 'pagerduty', { topics: ['finding'] });
+      const { run, bodies } = sender(() => 202);
+      await openCases(db, 30, 'high', START);
+      const [finding] = await db<{ id: string }[]>`
+        with a as (insert into assets (kind, key, name)
+          values ('repo', 'demo/api-service', 'demo/api-service') returning id)
+        insert into findings (asset_id, source, fingerprint, rule_id, title, severity)
+        select id, 'scanner', 'fixture', 'fixture-rule', 'Fixture', 'high' from a returning id`;
+      await db`update inbox_notices set created_at = ${at(1)} where subject_id = ${finding!.id}`;
+      await minutes(2, 4, (now) => run(db, now, { hourlyCap: 500 }));
+      expect(bodies).toHaveLength(31);
+      await db`update cases set status = 'closed'`;
+      await db`update findings set status = 'fixed', resolved_at = ${at(4)}`;
+      await run(db, at(5));
+      expect(bodies).toHaveLength(56);
+      expect(events(bodies)).toContainEqual(['resolve', `panoptes:finding:${finding!.id}:finding`]);
+      await run(db, at(6));
+      expect(bodies).toHaveLength(62);
+    }));
+
+  it('pages the most severe reopened case first', () =>
+    withRuntimeTestDb(async (db) => {
+      await addSink(db, 'pagerduty');
+      const { run, bodies } = sender(() => 202);
+      await openCases(db, 30, 'high', START);
+      const [urgent] = await openCases(db, 1, 'critical', at(1));
+      await minutes(2, 4, (now) => run(db, now, { hourlyCap: 500 }));
+      await db`update cases set status = 'closed'`;
+      await minutes(4, 6, (now) => run(db, now, { hourlyCap: 500 }));
+      expect(bodies).toHaveLength(62);
+      await db`update cases set status = 'open'`;
+      await run(db, at(70), { hourlyCap: 4 });
+      expect(events(bodies)[62]).toEqual(['trigger', `panoptes:case:${urgent}:case_opened`]);
     }));
 
   it('sends nothing for a sink that is off, and never resolves on Slack', () =>

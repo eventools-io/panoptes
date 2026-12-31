@@ -63,7 +63,7 @@ All external notification sinks start **off**. The inbox runs without any extern
 
 A sink gets the topics selected for it, at its minimum severity or above. Two rules differ from the inbox:
 
-- **New cases and escalations:** One topic in the sink form covers both. A case that opens as medium and is raised to critical reaches a sink with a high minimum when it is raised. Jira and Linear open one ticket for a case, when it first reaches the minimum. To get a ticket for every escalation, add the `case_raised` topic with `sinks.upsert`.
+- **New cases and escalations:** One topic in the sink form covers both. A case that opens as medium and is raised to critical reaches a sink with a high minimum when it is raised. For this topic, Jira and Linear open one ticket for a case, when it first reaches the minimum. A missed deadline opens its own ticket. To get a ticket for every escalation, add the `case_raised` topic with `sinks.upsert`.
 - **Topics without a severity:** Approval requests, stale provider feeds, repeated job failures, and responses that failed, were refused or had no target are sent whatever the minimum severity is, marked medium. Other response outcomes and the daily summary count as info, so they need a minimum severity of Info.
 
 Each message has a fixed sentence and a summary such as `Case 7d020c4e, severity critical`. Ticket titles end with the same short reference. Webhooks get the two parts as `title` and `summary`. Earlier releases repeated the title in `summary`, so check any receiver that matches on its text.
@@ -78,7 +78,10 @@ The form changes only the settings it shows. Jira issue type and labels, and Lin
 
 The worker resolves an incident at its next check after the work behind it is closed: a case, finding, alert or runtime detection is closed, a deadline moves, an approval is decided, a feed or job recovers, or nothing is left unanswered. Lowering a severity does not resolve it. If a closed record is opened again and still meets the sink's minimum severity, the worker triggers its incident again.
 
-Resolving does not count toward the hourly cap and is retried like any other send. The worker looks back 90 days from the last page. Response outcomes and daily summaries have nothing to close, so resolve those in PagerDuty.
+Resolving does not count toward the hourly cap and is retried like any other send. When many incidents close at once, the worker resolves up to 25 at each check and takes turns between sinks. The worker looks back 90 days from the last page. Resolve these in PagerDuty yourself:
+
+- Response outcomes and daily summaries, because they have nothing to close.
+- An incident whose page is `unreachable` in `sinks.deliveries`, if its work closed before a later page was sent. PagerDuty may have opened it although its answer was lost.
 
 ### When a sink can't deliver right away
 
