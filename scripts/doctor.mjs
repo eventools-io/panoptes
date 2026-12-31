@@ -10,7 +10,9 @@ import { constants as fsConstants, existsSync } from 'node:fs';
 import { lstat, open, readdir, readFile, stat, statfs } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import { isCommand } from './entrypoint.mjs';
 
 export const DEFAULT_HEALTH_PORT = 58080;
@@ -40,6 +42,22 @@ export const SUPPORTED_ACCESS_MODES = Object.freeze([
   'gateway-jwt',
   'vpn-lan',
 ]);
+
+// Every Compose installation runs these. The scanner joins them once a profile or overlay enables it.
+const CORE_SERVICES = Object.freeze(['db', 'api', 'worker']);
+const OPTIONAL_SERVICES = Object.freeze(['scanner', 'edr-sensor']);
+const COMPOSE_FILE_NAMES = Object.freeze([
+  'compose.yaml',
+  'compose.yml',
+  'docker-compose.yml',
+  'docker-compose.yaml',
+]);
+const ONE_OFF_LABEL_RE = /(?:^|,)com\.docker\.compose\.oneoff=true(?:,|$)/i;
+
+// First and last line of every archive scripts/backup.mjs writes. restore.mjs accepts nothing else.
+const BACKUP_HEADER_RE = /^desk-data-v1 [0-9a-f]{64}\n$/;
+const BACKUP_HEADER_BYTES = 'desk-data-v1 '.length + 64 + 1;
+const BACKUP_END = '\nend-desk-data-v1\n';
 
 const URL_SAFE_DB_PASSWORD_RE = /^[a-zA-Z0-9._~-]{16,128}$/;
 const ACCESS_AUD_RE = /^[a-f0-9]{64}$/;
@@ -1455,6 +1473,281 @@ export async function checkHealthEndpoint(options, deps = {}) {
   return checks;
 }
 
+// Older Compose releases and nerdctl print one JSON array, current Compose one object per line.
+function parseComposeRows(stdout) {
+  const text = String(stdout ?? '').trim();
+  let entries = [];
+  try {
+    entries = [JSON.parse(text)].flat();
+  } catch {
+    for (const line of text.split(/\r?\n/)) {
+      try {
+        entries.push(JSON.parse(line));
+      } catch {
+        // Compose can mix warnings into its output.
+      }
+    }
+    if (text && entries.length === 0) return null;
+  }
+  const rows = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    // "compose run" containers carry the service name too. They say nothing about the service.
+    if (typeof entry.Labels === 'string' && ONE_OFF_LABEL_RE.test(entry.Labels)) continue;
+    const service = String(entry.Service ?? '').trim();
+    const name = service || String(entry.Name ?? entry.name ?? '').trim();
+    if (!name) continue;
+    rows.push({
+      service,
+      name,
+      state: String(entry.State ?? entry.Status ?? entry.state ?? 'unknown')
+        .trim()
+        .toLowerCase(),
+      health: String(entry.Health ?? '')
+        .trim()
+        .toLowerCase(),
+      exitCode: Number.isInteger(entry.ExitCode) ? entry.ExitCode : null,
+    });
+  }
+  return rows;
+}
+
+function judgeComposeRow({ state, health, exitCode }) {
+  if (state === 'running') {
+    if (health === 'unhealthy') return { status: 'fail', problem: 'is unhealthy' };
+    if (health === 'starting') return { status: 'warn', problem: 'is still starting' };
+    return { status: 'pass', problem: '' };
+  }
+  if (state === 'exited') {
+    return {
+      status: 'fail',
+      problem: exitCode === null ? 'exited' : `exited with code ${exitCode}`,
+    };
+  }
+  if (state === 'restarting') return { status: 'fail', problem: 'keeps restarting' };
+  if (state === 'dead' || state === 'paused') return { status: 'fail', problem: `is ${state}` };
+  if (state === 'created') return { status: 'warn', problem: 'was created but never started' };
+  return { status: 'warn', problem: `is in state ${state}` };
+}
+
+function describeComposeRow({ name, state, health, exitCode }) {
+  if (state === 'running' && health) return `${name}:${health}`;
+  if (state === 'exited' && exitCode !== null) return `${name}:exited ${exitCode}`;
+  return `${name}:${state}`;
+}
+
+/**
+ * Lists the Compose containers of one installation and judges its Panoptes services. Also used by
+ * panoptes-cli.mjs. Keep it here: install.sh --doctor stages only this file and entrypoint.mjs.
+ */
+export function inspectComposeServices({
+  exec,
+  binary,
+  baseArgs,
+  cwd,
+  profiles = '',
+  composeFiles = [],
+}) {
+  const list = (...flags) =>
+    exec(binary, [...baseArgs, 'ps', ...flags, '--format', 'json'], { cwd, timeoutMs: 10_000 });
+  // A stopped container shows up only with --all, which not every Compose tool accepts.
+  let result = list('--all');
+  if (result.status !== 0) result = list();
+  const outcome = { status: 'warn', problems: [], commands: [], services: [] };
+  if (result.status !== 0) {
+    return { ...outcome, reason: 'query-failed', error: result.stderr || result.stdout };
+  }
+  const rows = parseComposeRows(result.stdout);
+  if (!rows) return { ...outcome, reason: 'unreadable' };
+  if (rows.length === 0) return { ...outcome, reason: 'empty' };
+
+  const services = rows.map(({ name, state, health, exitCode }) => ({
+    name,
+    state,
+    health,
+    exitCode,
+  }));
+  const listing = `${rows.length} Compose container(s) reported (${rows.map(describeComposeRow).join(', ')})`;
+  const rowsOf = (service) => rows.filter((row) => row.service === service);
+  if (rowsOf('api').length === 0 && rowsOf('worker').length === 0) {
+    return { ...outcome, reason: 'no-app-service', listing, services };
+  }
+
+  // docker-compose.yml puts the scanner behind a profile, which the overlay does not lift.
+  const scannerEnabled =
+    profiles.split(/[\s,]+/).some((profile) => profile === 'scanner' || profile === '*') ||
+    (composeFiles.includes('compose.scanner.yaml') && !composeFiles.includes('docker-compose.yml'));
+  const expected = scannerEnabled ? [...CORE_SERVICES, 'scanner'] : CORE_SERVICES;
+  const isActive = (row) => row.state !== 'exited' && row.state !== 'created';
+  const judged = [
+    ...expected,
+    ...rowsOf('migrate')
+      .filter((row) => !(row.state === 'exited' && !row.exitCode))
+      .map((row) => row.service),
+    ...OPTIONAL_SERVICES.filter(
+      (service) => !expected.includes(service) && rowsOf(service).some(isActive)
+    ),
+  ];
+
+  let status = 'pass';
+  const problems = [];
+  const withLogs = [];
+  let needsStart = false;
+  for (const service of new Set(judged)) {
+    const all = rowsOf(service);
+    if (all.length === 0) {
+      status = 'fail';
+      problems.push(`${service} has no container`);
+      needsStart = true;
+      continue;
+    }
+    const running = all.filter((row) => row.state === 'running');
+    const verdicts = (running.length > 0 ? running : all).map(judgeComposeRow);
+    const verdict =
+      verdicts.find((item) => item.status === 'fail') ??
+      verdicts.find((item) => item.status === 'warn');
+    if (!verdict) continue;
+    if (status !== 'fail') status = verdict.status;
+    problems.push(`${service} ${verdict.problem}`);
+    withLogs.push(service);
+  }
+  const compose = [binary, ...baseArgs].join(' ');
+  const commands = [];
+  if (withLogs.length > 0) commands.push(`${compose} logs --tail 60 ${withLogs.join(' ')}`);
+  if (needsStart) commands.push(`${compose} up -d`);
+  return { status, reason: 'judged', problems, commands, listing, services };
+}
+
+/** Turns an inspectComposeServices result into one line. The caller redacts `error`. */
+export function summarizeComposeServices(outcome, error = '') {
+  switch (outcome.reason) {
+    case 'query-failed':
+      return `Could not query Compose containers (${error || 'compose ps failed'}).`;
+    case 'unreadable':
+      return 'The Compose container list could not be read, so the worker was not checked.';
+    case 'empty':
+      return 'No Compose containers exist for this installation, so the worker was not checked.';
+    case 'no-app-service':
+      return `Compose runs neither api nor worker here, so they were not checked. ${outcome.listing}.`;
+    default:
+      return [
+        ...(outcome.problems.length > 0 ? [outcome.problems.join('; ')] : []),
+        outcome.listing,
+      ]
+        .map((part) => `${part}.`)
+        .join(' ');
+  }
+}
+
+export function checkComposeServices(options, deps = {}) {
+  const env = deps.env ?? process.env;
+  const parsedEnv = deps.parsedEnv ?? {};
+  const runtime = (deps.runtime ?? checkRuntime(deps)).meta;
+  const makeResult = (fields) =>
+    makeCheck({ id: 'containers', title: 'Compose Services', ...fields });
+
+  const composeFile = env.COMPOSE_FILE || parsedEnv.COMPOSE_FILE || '';
+  if (
+    !composeFile &&
+    !COMPOSE_FILE_NAMES.some((name) => existsSync(join(options.installDir, name)))
+  ) {
+    return makeResult({
+      status: 'not_run',
+      summary: 'No Compose file in the installation directory; container state was not checked',
+    });
+  }
+  let command = null;
+  if (runtime.detected === 'docker' || runtime.detected === 'colima') {
+    command = ['docker', 'compose'];
+  } else if (runtime.detected === 'podman') {
+    command = runtime.compose === 'podman-compose' ? ['podman-compose'] : ['podman', 'compose'];
+  }
+  if (!command) {
+    return makeResult({
+      status: 'not_run',
+      summary: 'No reachable container runtime; container state was not checked',
+    });
+  }
+  const [binary, ...baseArgs] = command;
+  if (options.envFile && resolve(options.envFile) !== resolve(options.installDir, '.env')) {
+    baseArgs.push('--env-file', options.envFile);
+  }
+
+  const outcome = inspectComposeServices({
+    exec: deps.exec ?? defaultExec,
+    binary,
+    baseArgs,
+    cwd: options.installDir,
+    profiles: env.COMPOSE_PROFILES ?? parsedEnv.COMPOSE_PROFILES ?? '',
+    composeFiles: composeFile.split(/[:,;]/).map((file) => basename(file.trim())),
+  });
+  const error = redactDoctorText(outcome.error ?? '')
+    .trim()
+    .split(/\r?\n/)[0]
+    .slice(0, 180);
+  return makeResult({
+    // A native installation keeps the bundled Compose files but starts no containers.
+    status: outcome.reason === 'empty' ? 'not_run' : outcome.status,
+    summary: summarizeComposeServices(outcome, error),
+    remediation: outcome.commands.map((line) => `cd ${options.installDir} && ${line}`),
+    meta: { services: outcome.services },
+  });
+}
+
+/**
+ * Reads a whole archive once through SHA-256 and gunzip. Keeps only its first and last few bytes,
+ * so neither its size nor a very long row matters. Read-only: autoupdate.mjs has a verifier too,
+ * but that one writes a checksum sidecar and is not staged for install.sh --doctor.
+ */
+async function readBackupArchive(handle) {
+  const hash = createHash('sha256');
+  let magic = Buffer.alloc(0);
+  let head = Buffer.alloc(0);
+  let tail = Buffer.alloc(0);
+  const foreign = new Error('Missing desk-data-v1 header');
+  const isHeader = () => BACKUP_HEADER_RE.test(head.toString('latin1'));
+  try {
+    await pipeline(
+      handle.createReadStream({ autoClose: false }),
+      async function* (source) {
+        for await (const chunk of source) {
+          if (magic.length < 2) magic = Buffer.concat([magic, chunk.subarray(0, 2)]);
+          hash.update(chunk);
+          yield chunk;
+        }
+      },
+      createGunzip(),
+      async (output) => {
+        for await (const chunk of output) {
+          if (head.length < BACKUP_HEADER_BYTES) {
+            head = Buffer.concat([head, chunk.subarray(0, BACKUP_HEADER_BYTES - head.length)]);
+            if (head.length === BACKUP_HEADER_BYTES && !isHeader()) throw foreign;
+          }
+          tail = Buffer.concat([tail, chunk.subarray(-BACKUP_END.length)]).subarray(
+            -BACKUP_END.length
+          );
+        }
+      }
+    );
+  } catch (error) {
+    if (error === foreign) return { problem: 'foreign' };
+    if (magic.length < 2 || magic[0] !== 0x1f || magic[1] !== 0x8b) return { problem: 'not-gzip' };
+    if (error?.code === 'Z_BUF_ERROR') return { problem: 'incomplete' };
+    if (String(error?.code).startsWith('Z_')) return { problem: 'damaged' };
+    throw error;
+  }
+  if (!isHeader()) return { problem: 'foreign' };
+  if (tail.toString('latin1') !== BACKUP_END) return { problem: 'incomplete' };
+  return { problem: null, sha256: hash.digest('hex') };
+}
+
+const BACKUP_PROBLEMS = Object.freeze({
+  'not-gzip': ['is not a valid gzip archive', 'The file does not start with a gzip header'],
+  incomplete: ['is incomplete and cannot be restored', 'The file ends before the archive does'],
+  damaged: ['is damaged and cannot be restored', 'The compressed data failed its gzip check'],
+  foreign: ['is not a Panoptes backup', 'The desk-data-v1 header is missing'],
+});
+
 export async function checkBackupFreshness(options, deps = {}) {
   const readdirFn = deps.readdir ?? readdir;
   const statFn = deps.stat ?? stat;
@@ -1510,11 +1803,10 @@ export async function checkBackupFreshness(options, deps = {}) {
 
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let archiveHandle;
-  let archiveStat;
-  let archiveBytes;
+  let archive;
   try {
     archiveHandle = await openFn(newest.fullPath, openFlags);
-    archiveStat = await archiveHandle.stat();
+    const archiveStat = await archiveHandle.stat();
     if (!archiveStat.isFile() || archiveStat.size === 0) {
       return makeCheck({
         id: 'backup.freshness',
@@ -1526,18 +1818,17 @@ export async function checkBackupFreshness(options, deps = {}) {
         meta: { count: found.length, newest: newest.name, bytes: 0 },
       });
     }
-    archiveBytes = await archiveHandle.readFile();
-    const validGzip =
-      archiveBytes.length >= 2 && archiveBytes[0] === 0x1f && archiveBytes[1] === 0x8b;
-    if (!validGzip) {
+    archive = await readBackupArchive(archiveHandle);
+    if (archive.problem) {
+      const [summary, detail] = BACKUP_PROBLEMS[archive.problem];
       return makeCheck({
         id: 'backup.freshness',
         title: 'Backup Freshness',
         status: 'fail',
-        summary: `Latest backup ${newest.name} is not a valid gzip archive`,
-        detail: `Archive failed gzip magic verification at ${newest.fullPath}.`,
+        summary: `Latest backup ${newest.name} ${summary}`,
+        detail: `${detail}: ${newest.fullPath}.`,
         remediation: [`node ${join(options.installDir, 'scripts', 'backup.mjs')}`],
-        meta: { count: found.length, newest: newest.name, validGzip: false },
+        meta: { count: found.length, newest: newest.name, problem: archive.problem },
       });
     }
   } catch {
@@ -1548,7 +1839,7 @@ export async function checkBackupFreshness(options, deps = {}) {
       summary: `Latest backup ${newest.name} could not be read safely`,
       detail: `Archive path: ${newest.fullPath}.`,
       remediation: [`node ${join(options.installDir, 'scripts', 'backup.mjs')}`],
-      meta: { count: found.length, newest: newest.name, validGzip: false },
+      meta: { count: found.length, newest: newest.name, problem: 'unreadable' },
     });
   } finally {
     await archiveHandle?.close().catch(() => undefined);
@@ -1570,8 +1861,7 @@ export async function checkBackupFreshness(options, deps = {}) {
         meta: { count: found.length, newest: newest.name, sidecarVerified: false },
       });
     }
-    const actualHash = createHash('sha256').update(archiveBytes).digest('hex');
-    if (actualHash !== expectedHash) {
+    if (archive.sha256 !== expectedHash) {
       return makeCheck({
         id: 'backup.freshness',
         title: 'Backup Freshness',
@@ -1594,7 +1884,7 @@ export async function checkBackupFreshness(options, deps = {}) {
   const ageDays = ageHours / 24;
   const warnHours = options.backupWarnHours ?? DEFAULT_BACKUP_WARN_HOURS;
   const staleDays = options.backupStaleDays ?? DEFAULT_BACKUP_STALE_DAYS;
-  const verificationLabel = sidecarVerified ? 'SHA-256 verified' : 'gzip verified';
+  const verificationLabel = sidecarVerified ? 'archive and SHA-256 verified' : 'archive verified';
 
   if (ageDays > staleDays) {
     return makeCheck({
@@ -1837,7 +2127,8 @@ export async function runDoctor(rawOptions, deps = {}) {
   const now = deps.now ?? (() => new Date());
 
   const checks = [];
-  checks.push(checkRuntime(deps));
+  const runtime = checkRuntime(deps);
+  checks.push(runtime);
 
   const envOutcome = await checkEnvFile(options, deps);
   checks.push(...envOutcome.checks);
@@ -1847,6 +2138,8 @@ export async function runDoctor(rawOptions, deps = {}) {
     parsedEnv: envOutcome.parsedEnv,
   });
   checks.push(...healthChecks);
+
+  checks.push(checkComposeServices(options, { ...deps, runtime, parsedEnv: envOutcome.parsedEnv }));
 
   checks.push(await checkBackupFreshness(options, deps));
   checks.push(await checkDiskSpace(options, deps));

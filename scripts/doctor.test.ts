@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -17,6 +18,7 @@ import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   checkBackupFreshness,
+  checkComposeServices,
   checkDiskSpace,
   checkEnvFile,
   checkHealthEndpoint,
@@ -537,6 +539,239 @@ describe('checkBackupFreshness', () => {
     const corrupt = await checkBackupFreshness(makeOptions(dir), { now: () => now });
     expect(corrupt.status).toBe('fail');
     expect(corrupt.summary).toContain('not a valid gzip');
+  });
+
+  // Rows in the shape scripts/backup.mjs writes: table name, tab, hex-encoded JSON.
+  function archiveText(rowCount = 200): string {
+    const rows = Array.from({ length: rowCount }, (_, id) => {
+      const row = JSON.stringify({ id, email: `person${id}@example.com` });
+      return `accounts\t${Buffer.from(row).toString('hex')}`;
+    });
+    return ['desk-data-v1 ' + 'a'.repeat(64), ...rows, 'end-desk-data-v1', ''].join('\n');
+  }
+
+  async function checkNewestBackup(bytes: Buffer, options: { sidecar?: boolean } = {}) {
+    const dir = makeTempDir();
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { mode: 0o700 });
+    const archivePath = join(backupDir, 'desk-2026-12-20.desk.gz');
+    writeFileSync(archivePath, bytes);
+    if (options.sidecar) {
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      writeFileSync(`${archivePath}.sha256`, `${digest}  desk-2026-12-20.desk.gz\n`);
+    }
+    const check = await checkBackupFreshness(makeOptions(dir));
+    return { check, files: readdirSync(backupDir) };
+  }
+
+  it('verifies a complete archive without a sidecar and writes nothing beside it', async () => {
+    const { check, files } = await checkNewestBackup(gzipSync(archiveText()));
+    expect(check.status).toBe('pass');
+    expect(check.summary).toContain('archive verified');
+    expect(files).toEqual(['desk-2026-12-20.desk.gz']);
+
+    const withSidecar = await checkNewestBackup(gzipSync(archiveText()), { sidecar: true });
+    expect(withSidecar.check.status).toBe('pass');
+    expect(withSidecar.check.summary).toContain('SHA-256 verified');
+  });
+
+  it('fails when the newest archive is cut short, even with a matching sidecar', async () => {
+    const complete = gzipSync(archiveText());
+    const endMarkerMissing = gzipSync(archiveText().replace('end-desk-data-v1\n', ''));
+    for (const bytes of [
+      complete.subarray(0, complete.length / 2),
+      complete.subarray(0, complete.length - 1),
+      complete.subarray(0, 2),
+      endMarkerMissing,
+    ]) {
+      for (const sidecar of [false, true]) {
+        const { check } = await checkNewestBackup(bytes, { sidecar });
+        expect(check.status, `${bytes.length} bytes`).toBe('fail');
+        expect(check.summary, `${bytes.length} bytes`).toContain('is incomplete');
+        expect(check.summary).not.toContain('verified');
+      }
+    }
+  });
+
+  it('fails when the newest archive holds something other than a Panoptes backup', async () => {
+    for (const text of [
+      'hello',
+      'x'.repeat(300_000),
+      'desk-data-v1 not-a-digest\nend-desk-data-v1\n',
+    ]) {
+      const { check } = await checkNewestBackup(gzipSync(text));
+      expect(check.status).toBe('fail');
+      expect(check.summary).toContain('is not a Panoptes backup');
+    }
+  });
+
+  it('fails when the archive bytes are damaged', async () => {
+    const damaged = gzipSync(archiveText());
+    // The gzip checksum sits in the last eight bytes.
+    damaged.writeUInt8(damaged.readUInt8(damaged.length - 8) ^ 0xff, damaged.length - 8);
+    const { check } = await checkNewestBackup(damaged);
+    expect(check.status).toBe('fail');
+    expect(check.summary).toContain('is damaged');
+  });
+});
+
+describe('checkComposeServices', () => {
+  const psRow = (service: string, fields: Record<string, unknown> = {}) => ({
+    Name: `panoptes-${service}-1`,
+    Service: service,
+    State: 'running',
+    Health: 'healthy',
+    ExitCode: 0,
+    Labels: `com.docker.compose.oneoff=False,com.docker.compose.service=${service}`,
+    ...fields,
+  });
+  const migrateDone = psRow('migrate', { State: 'exited', Health: '' });
+
+  async function containersCheck(
+    rows: unknown[] | string,
+    options: {
+      runtime?: 'docker' | 'podman-compose' | 'none';
+      composeFile?: boolean;
+      env?: Record<string, string>;
+    } = {}
+  ) {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, '.env'), makeValidEnvText(options.env), { mode: 0o600 });
+    if (options.composeFile !== false) {
+      writeFileSync(join(dir, 'docker-compose.yml'), 'services: {}\n');
+    }
+    const srv = await startEphemeralServer(() => ({
+      status: 200,
+      body: { ok: true, migrations: ['0001_access.sql'] },
+    }));
+    const runtime = options.runtime ?? 'docker';
+    const calls: string[][] = [];
+    const ok = (stdout: string) => ({ status: 0, stdout, stderr: '' });
+    const output =
+      typeof rows === 'string' ? rows : rows.map((row) => JSON.stringify(row)).join('\n');
+    const exec: DoctorExecFn = (file, args) => {
+      calls.push([file, ...args]);
+      if (runtime === 'docker' && file === 'docker') {
+        return ok(args.includes('ps') ? output : 'version 29.0.0');
+      }
+      if (runtime === 'podman-compose') {
+        if (file === 'podman' && args[0] !== 'compose') return ok('podman version 5.3.0');
+        if (file === 'podman-compose') {
+          if (args.includes('--all')) return { status: 2, stdout: '', stderr: 'usage error' };
+          return ok(args.includes('ps') ? output : '1.2.0');
+        }
+      }
+      return { status: 127, stdout: '', stderr: '' };
+    };
+    const report = await runDoctor(makeOptions(dir, { healthUrl: srv.url }), {
+      exec,
+      env: {},
+      platform: 'linux',
+      statfs: () => Promise.resolve({ bsize: 4096, blocks: 25_000_000, bavail: 15_000_000 }),
+    });
+    return { report, check: report.checks.find((c) => c.id === 'containers'), calls, dir };
+  }
+
+  it.each([
+    ['unhealthy', [psRow('worker', { Health: 'unhealthy' })], 'worker is unhealthy'],
+    [
+      'restarting',
+      [psRow('worker', { State: 'restarting', Health: '' })],
+      'worker keeps restarting',
+    ],
+    [
+      'exited',
+      [psRow('worker', { State: 'exited', Health: '', ExitCode: 143 })],
+      'worker exited with code 143',
+    ],
+    ['missing', [], 'worker has no container'],
+  ])('fails when the worker is %s although /healthz passes', async (_name, worker, problem) => {
+    const { report, check, dir } = await containersCheck([
+      psRow('db'),
+      migrateDone,
+      psRow('api'),
+      ...worker,
+    ]);
+    expect(report.checks.find((c) => c.id === 'health.api')?.status).toBe('pass');
+    expect(report.exitCode).toBe(1);
+    expect(check?.status).toBe('fail');
+    expect(check?.summary).toContain(problem);
+    expect(check?.remediation[0]).toContain(`cd ${dir} && docker compose`);
+  });
+
+  it('passes healthy services and expects the scanner only with its profile', async () => {
+    const core = [psRow('db'), migrateDone, psRow('api'), psRow('worker')];
+    const healthy = await containersCheck(core);
+    expect(healthy.check?.status).toBe('pass');
+    expect(healthy.report.exitCode).toBe(0);
+    expect(healthy.calls).toContainEqual(['docker', 'compose', 'ps', '--all', '--format', 'json']);
+
+    const scanner = await containersCheck(core, { env: { COMPOSE_PROFILES: 'scanner' } });
+    expect(scanner.check?.status).toBe('fail');
+    expect(scanner.check?.summary).toContain('scanner has no container');
+  });
+
+  it('expects the scanner from its overlay unless the base file keeps it behind a profile', async () => {
+    const core = [psRow('db'), psRow('api'), psRow('worker')];
+    const source = await containersCheck(core, {
+      env: { COMPOSE_FILE: 'compose.yaml:./compose.scanner.yaml' },
+    });
+    expect(source.check?.summary).toContain('scanner has no container');
+    const turnkey = await containersCheck(core, {
+      env: { COMPOSE_FILE: 'docker-compose.yml:compose.scanner.yaml' },
+    });
+    expect(turnkey.check?.status).toBe('pass');
+  });
+
+  it('passes a custom env file to Compose', () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, 'docker-compose.yml'), 'services: {}\n');
+    const calls: string[][] = [];
+    const check = checkComposeServices(makeOptions(dir, { envFile: '/etc/panoptes/desk.env' }), {
+      env: {},
+      runtime: checkRuntime({
+        exec: (file) => ({ status: file === 'docker' ? 0 : 127, stdout: '', stderr: '' }),
+      }),
+      exec: (file, args) => {
+        calls.push([file, ...args]);
+        return { status: 1, stdout: '', stderr: 'dial postgresql://desk:hunter2-value@db/x' };
+      },
+    });
+    expect(calls[0]).toEqual([
+      'docker',
+      'compose',
+      '--env-file',
+      '/etc/panoptes/desk.env',
+      'ps',
+      '--all',
+      '--format',
+      'json',
+    ]);
+    expect(check.status).toBe('warn');
+    expect(check.summary).not.toContain('hunter2-value');
+  });
+
+  it('uses podman-compose and retries without --all when that flag is refused', async () => {
+    const { check, calls } = await containersCheck([psRow('db'), psRow('api'), psRow('worker')], {
+      runtime: 'podman-compose',
+    });
+    expect(check?.status).toBe('pass');
+    expect(calls).toContainEqual(['podman-compose', 'ps', '--format', 'json']);
+  });
+
+  it('reports not_run without a Compose file, runtime or container, and warns on unreadable output', async () => {
+    const noFile = await containersCheck([], { composeFile: false });
+    expect(noFile.check?.status).toBe('not_run');
+    expect(noFile.calls.some((call) => call.includes('ps'))).toBe(false);
+    expect((await containersCheck([], { runtime: 'none' })).check?.status).toBe('not_run');
+
+    const nativeHost = await containersCheck([]);
+    expect(nativeHost.check?.status).toBe('not_run');
+    expect(nativeHost.report.exitCode).toBe(0);
+
+    const garbled = await containersCheck('NAME  IMAGE  STATUS\n');
+    expect(garbled.check?.status).toBe('warn');
+    expect(garbled.report.exitCode).toBe(0);
   });
 });
 

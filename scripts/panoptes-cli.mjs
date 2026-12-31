@@ -6,6 +6,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } 
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inspectComposeServices, summarizeComposeServices } from './doctor.mjs';
 import { isCommand } from './entrypoint.mjs';
 
 const SCRIPTS_DIR = import.meta.dirname;
@@ -143,6 +144,8 @@ const ENV_BIND_LINE_RE =
 const SAFE_BIND_HOST_RE = /^(\[[0-9A-Fa-f:.]{2,64}\]|[0-9A-Fa-f:.]{2,64}|[A-Za-z0-9.-]{1,253})$/;
 const ENV_COMPOSE_LINE_RE =
   /^(?:export[ \t]+)?COMPOSE_FILE[ \t]*=[ \t]*["']?([A-Za-z0-9._:/,-]+)["']?[ \t]*(?:#[^\r\n]*)?$/;
+const ENV_PROFILES_LINE_RE =
+  /^(?:export[ \t]+)?COMPOSE_PROFILES[ \t]*=[ \t]*["']?([A-Za-z0-9._*,-]+)["']?[ \t]*(?:#[^\r\n]*)?$/;
 const SAFE_COMPOSE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$/;
 
 export class CliUsageError extends Error {
@@ -423,9 +426,20 @@ function extractSafeComposeFilesFromEnv(content) {
 }
 
 /**
+ * Extracts only plain profile names from a COMPOSE_PROFILES assignment in a dotenv document.
+ */
+function extractSafeComposeProfilesFromEnv(content) {
+  let profiles = '';
+  for (const rawLine of String(content ?? '').split(/\r?\n/)) {
+    profiles = ENV_PROFILES_LINE_RE.exec(rawLine.trim())?.[1] ?? profiles;
+  }
+  return profiles;
+}
+
+/**
  * Opens an env file once to inspect its file descriptor mode and extract ONLY
- * key names, optional numeric PANOPTES_PORT, and optional COMPOSE_FILE names,
- * avoiding TOCTOU races and never returning secret values.
+ * key names, optional numeric PANOPTES_PORT, and optional COMPOSE_FILE and
+ * COMPOSE_PROFILES names, avoiding TOCTOU races and never returning secret values.
  */
 function inspectEnvFileSafe(filePath) {
   let fd;
@@ -449,6 +463,7 @@ function inspectEnvFileSafe(filePath) {
       port: extractSafePortFromEnv(content),
       bindHost: extractSafeBindHostFromEnv(content),
       composeFile: extractSafeComposeFilesFromEnv(content),
+      composeProfiles: extractSafeComposeProfilesFromEnv(content),
     };
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
@@ -1286,6 +1301,18 @@ export async function runDoctor(options = {}, deps = {}) {
   const composeCheck = checkComposeConfig(installDir, composeDiscovery, runtime, {
     exec: deps.exec,
   });
+  const { services, ...containers } = inspectContainers(
+    installDir,
+    composeDiscovery.files,
+    runtime,
+    { exec: deps.exec, profiles: env.COMPOSE_PROFILES ?? dotenvInfo?.composeProfiles }
+  );
+  const containersCheck = {
+    id: 'containers',
+    label: 'Compose services',
+    ...containers,
+    details: { services },
+  };
   const healthCheck = await probeHealthEndpoint(healthUrl, {
     fetch: deps.fetch,
     nowMs: deps.nowMs,
@@ -1302,6 +1329,7 @@ export async function runDoctor(options = {}, deps = {}) {
     permissionsCheck,
     secretHygieneCheck,
     composeCheck,
+    containersCheck,
     healthCheck,
     timerCheck,
   ];
@@ -1360,69 +1388,32 @@ export function formatDoctorReport(report) {
   return lines.join('\n') + '\n';
 }
 
-function inspectRunningContainers(installDir, composeFiles, runtime, deps = {}) {
+function inspectContainers(installDir, composeFiles, runtime, deps = {}) {
   if (composeFiles.length === 0 || !runtime.composeBinary) {
     return {
       status: 'not_run',
       summary:
         composeFiles.length === 0
-          ? 'No Compose files found in install directory; container inventory skipped.'
-          : 'No container runtime detected; container inventory skipped.',
+          ? 'No Compose files found in install directory; container state was not checked.'
+          : 'No container runtime detected; container state was not checked.',
       services: [],
     };
   }
-  const exec = deps.exec ?? defaultExec;
-  const args = [
-    ...runtime.composeArgs,
-    ...composeFiles.flatMap((file) => ['-f', file]),
-    'ps',
-    '--format',
-    'json',
-  ];
-  const res = exec(runtime.composeBinary, args, { cwd: installDir, timeoutMs: 10_000 });
-  if (res.status !== 0) {
-    return {
-      status: 'warn',
-      summary: `Could not query running containers (${scrubBriefDetail(res.stderr || res.stdout) || 'compose ps failed'}).`,
-      services: [],
-    };
-  }
-  const services = [];
-  const trimmed = res.stdout.trim();
-  if (trimmed) {
-    const tryParseEntry = (obj) => {
-      if (!obj || typeof obj !== 'object') return;
-      const name = String(obj.Service ?? obj.Name ?? obj.name ?? '').trim();
-      const state = String(obj.State ?? obj.Status ?? obj.state ?? 'unknown').trim();
-      if (name) services.push({ name, state });
-    };
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) parsed.forEach(tryParseEntry);
-      else tryParseEntry(parsed);
-    } catch {
-      for (const line of trimmed.split(/\r?\n/)) {
-        const clean = line.trim();
-        if (!clean) continue;
-        try {
-          tryParseEntry(JSON.parse(clean));
-        } catch {
-          // Ignore non-JSON lines from compose output.
-        }
-      }
-    }
-  }
-  if (services.length === 0) {
-    return {
-      status: 'warn',
-      summary: 'Zero running Compose containers reported.',
-      services,
-    };
-  }
+  const outcome = inspectComposeServices({
+    exec: deps.exec ?? defaultExec,
+    binary: runtime.composeBinary,
+    baseArgs: [...runtime.composeArgs, ...composeFiles.flatMap((file) => ['-f', file])],
+    cwd: installDir,
+    profiles: deps.profiles,
+    composeFiles,
+  });
   return {
-    status: 'pass',
-    summary: `${services.length} Compose container(s) reported (${services.map((s) => `${s.name}:${s.state}`).join(', ')}).`,
-    services,
+    status: outcome.status,
+    summary: summarizeComposeServices(outcome, scrubBriefDetail(outcome.error)),
+    ...(outcome.commands.length > 0
+      ? { remediation: `Run "${outcome.commands.join('" and "')}" inside ${installDir}.` }
+      : {}),
+    services: outcome.services,
   };
 }
 
@@ -1450,15 +1441,18 @@ export async function runStatus(options = {}, deps = {}) {
 
   const nodeCheck = checkNodeRuntime(deps.nodeVersion ?? process.versions.node);
   const runtime = detectContainerRuntime({ exec: deps.exec });
-  const containers = inspectRunningContainers(installDir, composeDiscovery.files, runtime, {
+  const containers = inspectContainers(installDir, composeDiscovery.files, runtime, {
     exec: deps.exec,
+    profiles: env.COMPOSE_PROFILES ?? dotenvInfo.composeProfiles,
   });
   const health = await probeHealthEndpoint(healthUrl, {
     fetch: deps.fetch,
     nowMs: deps.nowMs,
   });
 
-  const ok = nodeCheck.status === 'pass' && health.status === 'pass';
+  // /healthz speaks for the API alone. A stopped worker is visible only in the container state.
+  const ok =
+    nodeCheck.status === 'pass' && health.status === 'pass' && containers.status !== 'fail';
   const status = !ok ? 'fail' : containers.status === 'warn' ? 'warn' : 'pass';
 
   return {
@@ -1489,7 +1483,8 @@ export function formatStatusReport(report) {
     `Checked at:  ${report.checkedAt}`,
     `Node.js:     v${report.runtime.nodeVersion} (${report.runtime.nodeStatus})`,
     `Runtime:     ${report.runtime.mode}${report.runtime.version ? ` (${report.runtime.version})` : ''}`,
-    `Containers:  ${report.containers.summary}`,
+    `Containers:  [${report.containers.status.toUpperCase()}] ${report.containers.summary}`,
+    ...(report.containers.remediation ? [`Action:      ${report.containers.remediation}`] : []),
     `Health:      [${report.health.status.toUpperCase()}] ${report.health.summary}`,
   ];
   if (report.health.remediation) {
