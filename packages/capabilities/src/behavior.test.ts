@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { BEHAVIORAL_MODEL_VERSION } from '@panoptes/core/behavioral-ml';
 import { BEHAVIORAL_PATTERN_CLASSES, validateRuleDocument } from '@panoptes/core';
-import { type Sql, withRuntimeTestDb } from '@panoptes/db';
+import { type Sql, withRuntimeTestDb, withTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
@@ -1494,6 +1494,52 @@ describe('behavioral intelligence capabilities', () => {
         expect(await readInsight(db)).toMatchObject({ status: 'open', severity: scored.severity });
       }));
   });
+
+  it(
+    'lets other work run while it scores and correlates 12,000 users on one browser and operator',
+    () =>
+      withTestDb(async (db) => {
+        const now = new Date('2026-12-20T23:30:00Z');
+        await db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, asn, user_agent, ingest_key
+        )
+        select 'northwind-app', 'user', 'user-' || i, ${now}::timestamptz - i * interval '1 second',
+               'read', 'success', 64512, 'Mozilla/5.0 Chrome/140', 'shared-' || i
+        from generate_series(1, 12000) as x(i)`;
+        // One user stands out, so the group is stored as a campaign.
+        await db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, asn, user_agent, ingest_key
+        )
+        select 'northwind-app', 'user', 'user-1', ${now}::timestamptz - i * interval '1 second',
+               'sign_in_failed', 'failure', 64512, 'Mozilla/5.0 Chrome/140', 'failed-' || i
+        from generate_series(1, 40) as x(i)`;
+        // The first campaign write ends the run. What follows is one statement at a time.
+        await db.unsafe(`
+        create function stop_here() returns trigger language plpgsql as
+          $$ begin raise exception 'correlated % actors', cardinality(new.actor_keys); end $$;
+        create trigger stop_here before insert on behavioral_campaigns
+          for each row execute function stop_here();`);
+
+        let longest = 0;
+        let last = performance.now();
+        const timer = setInterval(() => {
+          const tick = performance.now();
+          longest = Math.max(longest, tick - last);
+          last = tick;
+        }, 5);
+        try {
+          await expect(
+            runBehavioralAnalysis({ db, now: () => now }, { window: '24h' })
+          ).rejects.toThrow('correlated 12000 actors');
+        } finally {
+          clearInterval(timer);
+        }
+        expect(longest).toBeLessThan(1000);
+      }),
+    120_000
+  );
 
   it('aborts cleanly before returning from the transaction callback when cancelled during the final profile/insight write', () =>
     withRuntimeTestDb(async (db) => {

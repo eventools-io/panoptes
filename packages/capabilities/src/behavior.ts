@@ -26,7 +26,7 @@ import {
   PanoptesError,
   SEVERITIES,
   analyzeMarkovKillChain,
-  correlateBehavioralCampaigns,
+  behavioralCampaignSteps,
   deriveNetworkPrefix,
   detectBeaconingCadence,
   detectImpossibleTravel,
@@ -73,6 +73,8 @@ const WINDOW_MS: Readonly<Record<BehavioralWindow, number>> = {
 };
 
 const ANALYSIS_EVENT_LIMIT = 50_000;
+/** How long, in milliseconds, scoring or correlation may hold the process before other work runs. */
+const ANALYSIS_SLICE_MS = 25;
 const CROSS_LAYER_SIEM_LIMIT = 10_000;
 const CROSS_LAYER_EDR_LIMIT = 500;
 const CROSS_LAYER_FINDINGS_LIMIT = 1_000;
@@ -1656,7 +1658,19 @@ export async function runBehavioralAnalysis(
     const campaignInputs: ActorBehavioralSummary[] = [];
     let crossLayerEnrichedCount = 0;
 
+    // Scoring and correlation never wait for I/O, and `behavior.analyze` runs them inside the API
+    // process. After each slice, let other requests run and stop if this call was abandoned.
+    let sliceStart = performance.now();
+    const letOtherWorkRun = async (): Promise<void> => {
+      if (performance.now() - sliceStart < ANALYSIS_SLICE_MS) return;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      ctx.signal?.throwIfAborted();
+      ctx.assertActive?.();
+      sliceStart = performance.now();
+    };
+
     for (const [groupKey, group] of groups) {
+      await letOtherWorkRun();
       const subjectRef = `${group.subject_kind}:${group.subject_id}`;
       const baseline = baselinesBySubject.get(subjectRef) ?? null;
       const cohort = peerMedianByCohort.get(`${group.source}\0${group.subject_kind}`);
@@ -1760,7 +1774,13 @@ export async function runBehavioralAnalysis(
     }
 
     // Correlate cross-actor campaigns within each source and upsert `behavioral_campaigns`.
-    const campaigns = correlateBehavioralCampaigns(campaignInputs);
+    const correlation = behavioralCampaignSteps(campaignInputs);
+    let correlated = correlation.next();
+    while (correlated.done !== true) {
+      await letOtherWorkRun();
+      correlated = correlation.next();
+    }
+    const campaigns = correlated.value;
     const actorCampaignSignal = new Map<string, number>();
     const actorCampaignId = new Map<string, string>();
     let campaignsUpserted = 0;
