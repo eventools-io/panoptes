@@ -14,6 +14,10 @@ it('builds the scanner image with integrity-verified upstream engines, as an unp
   // The 9 scanner engines are fetched by scripts/install-scanner-tools.mjs (verified against
   // live GitHub Release SHA-256 digests) inside a dedicated engines stage before runtime.
   const engineStage = docker.split(' AS engines\n')[1]?.split('\nFROM ')[0] ?? '';
+  // The stage only downloads files for TARGETARCH. Node can crash when it runs under emulation.
+  expect(docker).toMatch(
+    /^FROM --platform=\$BUILDPLATFORM node:\S+@sha256:[0-9a-f]{64} AS engines$/m
+  );
   expect(engineStage).toContain(
     'COPY scripts/install-scanner-tools.mjs /tmp/install-scanner-tools.mjs'
   );
