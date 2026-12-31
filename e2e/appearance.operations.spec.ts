@@ -43,7 +43,8 @@ test('restore table density across reloads, tabs and media changes, and collapse
   await expect(toggle).toBeFocused();
   await expect.poll(() => theme(page)).toBe(ink);
   await toggle.click();
-  await page.getByRole('heading', { level: 1 }).click();
+  // On a phone the open menu can cover the middle of the heading, never its start.
+  await page.getByRole('heading', { level: 1 }).click({ position: { x: 4, y: 4 } });
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await fits(page);
   await other.close();
