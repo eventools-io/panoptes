@@ -3,9 +3,9 @@ import { test, expect, waitForDestination } from './desk.js';
 import type { Page } from '@playwright/test';
 const button = (p: Page, name: string) => p.getByRole('button', { name, exact: true });
 const fits = async (p: Page) =>
-  expect(
-    await p.evaluate(() => document.documentElement.scrollWidth - innerWidth)
-  ).toBeLessThanOrEqual(1);
+  expect
+    .poll(() => p.evaluate(() => document.documentElement.scrollWidth - innerWidth))
+    .toBeLessThanOrEqual(1);
 const theme = async (p: Page) => p.evaluate(() => getComputedStyle(document.body).backgroundColor);
 
 test('restore table density across reloads, tabs and media changes, and collapse the sidebar', async ({
