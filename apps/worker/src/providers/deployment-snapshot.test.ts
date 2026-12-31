@@ -13,7 +13,7 @@ interface Release {
   env: 'production' | 'staging' | 'preview';
   commit: string;
   minutesAgo: number;
-  state?: 'live' | 'failed' | 'building' | 'staged';
+  state?: 'live' | 'failed' | 'building' | 'staged' | 'rolling';
 }
 const urlOf = (input: Parameters<typeof fetch>[0]): URL =>
   new URL(input instanceof Request ? input.url : input);
@@ -23,11 +23,19 @@ const newestFirst = (releases: readonly Release[]) =>
 const vercel = (releases: readonly Release[]): typeof fetch => {
   const rows = newestFirst(releases).map((release) => ({
     uid: `dpl_${release.commit}`,
-    readyState: { live: 'READY', staged: 'READY', failed: 'ERROR', building: 'BUILDING' }[
-      release.state ?? 'live'
-    ],
+    readyState: {
+      live: 'READY',
+      staged: 'READY',
+      rolling: 'READY',
+      failed: 'ERROR',
+      building: 'BUILDING',
+    }[release.state ?? 'live'],
     ...(release.env === 'production' && release.state !== 'failed' && release.state !== 'building'
-      ? { readySubstate: release.state === 'staged' ? 'STAGED' : 'PROMOTED' }
+      ? {
+          readySubstate: { live: 'PROMOTED', staged: 'STAGED', rolling: 'ROLLING' }[
+            release.state ?? 'live'
+          ],
+        }
       : {}),
     target: release.env === 'preview' ? null : release.env,
     created: minutesAgo(release.minutesAgo).getTime(),
@@ -54,9 +62,13 @@ const gitlab = (releases: readonly Release[]): typeof fetch => {
   const rows = newestFirst(releases).map((release, index) => ({
     id: 1_000 - index,
     sha: sha(release.commit),
-    status: { live: 'success', staged: 'blocked', failed: 'failed', building: 'running' }[
-      release.state ?? 'live'
-    ],
+    status: {
+      live: 'success',
+      staged: 'blocked',
+      rolling: 'running',
+      failed: 'failed',
+      building: 'running',
+    }[release.state ?? 'live'],
     created_at: minutesAgo(release.minutesAgo).toISOString(),
     environment: { name: release.env === 'preview' ? `review/${release.commit}` : release.env },
   }));
@@ -148,13 +160,15 @@ describe.each(['vercel', 'gitlab'] as const)('%s deployment snapshot', (provider
     });
   });
 
-  it('finds production behind twelve previews', async () => {
+  it('finds production and staging behind twelve previews', async () => {
     const previews = Array.from({ length: 12 }, (_, i) => ({
       ...preview,
       commit: 'bcdef0123456'[i]!,
       minutesAgo: 5 + i,
     }));
     expect(await current([production, ...previews])).toBe('production a');
+    const staging: Release = { env: 'staging', commit: 'a', minutesAgo: 18 };
+    expect(await current([{ ...production, commit: '9' }, staging, ...previews])).toBe('staging a');
   });
 
   it('shows the preview when nothing is released', async () => {
@@ -178,4 +192,22 @@ it('records at most ten GitLab deployments from before the poll', async () => {
   const { api, collect, feed } = providers.gitlab;
   const { events } = await collect(feed, NOW, null, NOW, api([preview, ...old]));
   expect(events).toHaveLength(10);
+});
+
+it('takes a Vercel release for live as soon as it gets production traffic', async () => {
+  const next: Release = { env: 'production', commit: 'c', minutesAgo: 5, state: 'rolling' };
+  const { api, collect, feed } = providers.vercel;
+  const { deployment } = await collect(feed, NOW, null, NOW, api([production, next]));
+  expect(deployment).toMatchObject({ commit_sha: sha('c'), deployment_state: 'published' });
+});
+
+it('records no old Vercel previews that it only reads to find a staging release', async () => {
+  const old = Array.from({ length: 30 }, (_, i) => ({
+    ...preview,
+    commit: `b${i}`,
+    minutesAgo: 9 + i,
+  }));
+  const { api, collect, feed } = providers.vercel;
+  const { events } = await collect(feed, NOW, null, NOW, api([production, ...old]));
+  expect(events).toHaveLength(11);
 });

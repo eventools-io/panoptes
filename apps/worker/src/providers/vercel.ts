@@ -11,6 +11,7 @@ import { digest, type RemoteFeed } from './settings.js';
 
 const VERCEL_ORIGIN = 'https://api.vercel.com';
 const DEPLOYMENTS = 10;
+const OLDER_DEPLOYMENTS = 100;
 
 const shaSchema = z
   .string()
@@ -42,7 +43,7 @@ const vercelDeploymentsSchema = z.object({
           .optional(),
       })
     )
-    .max(20),
+    .max(OLDER_DEPLOYMENTS),
 });
 
 const vercelDomainsSchema = z.object({
@@ -75,9 +76,9 @@ type VercelDeployment = z.infer<typeof vercelDeploymentsSchema>['deployments'][n
 function mapVercelState(row: VercelDeployment): NonNullable<Deployment['deployment_state']> {
   switch ((row.readyState ?? row.state)?.toUpperCase()) {
     case 'READY':
-      // A production build can be ready long before it is promoted to serve the domain.
+      // A production build can be ready long before it gets any production traffic.
       return row.target?.toLowerCase() === 'production' &&
-        (row.readySubstate ?? 'PROMOTED').toUpperCase() !== 'PROMOTED'
+        row.readySubstate?.toUpperCase() === 'STAGED'
         ? 'pending'
         : 'published';
     case 'ERROR':
@@ -150,17 +151,26 @@ export async function collectVercel(
   );
 
   // 2. Deployments
-  const listDeployments = async (filter = '') =>
+  const listDeployments = async (filter = '', limit = DEPLOYMENTS) =>
     (
       await client.requestJson(
-        `${VERCEL_ORIGIN}/v6/deployments?projectId=${encodeURIComponent(project.id)}&limit=${DEPLOYMENTS}${filter}${teamParam}`,
+        `${VERCEL_ORIGIN}/v6/deployments?projectId=${encodeURIComponent(project.id)}&limit=${limit}${filter}${teamParam}`,
         { method: 'GET', headers },
         vercelDeploymentsSchema
       )
     ).deployments;
   const recent = await listDeployments();
-  // A full page can hold nothing but previews, so ask for production by name as well.
-  const released = recent.length < DEPLOYMENTS ? [] : await listDeployments('&target=production');
+  // A full page can hold nothing but previews, so ask for production by name as well. Vercel does
+  // not document a filter for staging, so look for it in a longer list.
+  const released =
+    recent.length < DEPLOYMENTS
+      ? []
+      : [
+          ...(await listDeployments('&target=production')),
+          ...(await listDeployments('', OLDER_DEPLOYMENTS)).filter(
+            (row) => mapVercelEnv(row.target) === 'staging'
+          ),
+        ];
   const deploys = [...new Map([...recent, ...released].map((row) => [row.uid, row])).values()].sort(
     (a, b) => b.created - a.created
   );

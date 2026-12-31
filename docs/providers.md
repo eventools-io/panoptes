@@ -113,6 +113,8 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   - One sign-in writes several entries. Policy checks and token grants that Okta allowed are not
     stored. Refused ones are. A refused policy check has the action `session_refreshed` and the
     outcome `denied`, so it does not count as a failed sign-in.
+  - Two kinds of allowed grant are stored, with the action `key_used`: a grant that gives an app a
+    vaulted secret or a service account.
   - Earlier versions stored these steps as policy, MFA and key changes. Panoptes does not relabel
     records it already has.
 - Google Workspace has 20 seconds and up to 600 requests. A normal poll makes nine: the login log, the
@@ -124,8 +126,9 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   - Google can publish a token event a couple of hours late, so app grants are read again for three
     hours before the checkpoint.
   - Earlier versions stored sign-outs, disabled accounts and blocked actions as successful sign-ins,
-    and refused app grants as new keys. Panoptes does not relabel records it already has. A Drive
-    change from the ten minutes before the upgrade can appear twice.
+    and refused app grants as successful ones. A refused app grant still has the action `key_created`,
+    but its outcome is now `denied`. Panoptes does not relabel records it already has. A Drive change
+    from the ten minutes before the upgrade can appear twice.
 - Datadog has 20 seconds and up to 28 requests. Each poll reads up to 1,000 new rows from each of its
   two lists, then up to 500 from the ten minutes before the checkpoint. When more remain, the
   checkpoint stops just before the last row read. Signals are kept when the audit list does not
@@ -135,8 +138,11 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     the [stale feed notice](inbox.md) is sent after 30 minutes.
   - After another temporary error it waits until it is 30 minutes old. Then it moves on by up to 30
     minutes per poll and stores a log gap for the audit time that was not read (see below).
-  - When any error cuts short the ten minutes of either list, the checkpoint waits until it is 30
-    minutes old. Then it moves on and stores a log gap for those ten minutes.
+  - When an error cuts short the ten minutes of either list, the checkpoint waits until it is 30
+    minutes old. Then it moves on and stores a log gap for those ten minutes. It does not wait while
+    more new rows are left to read, so that a busy feed does not fall behind.
+  - When Datadog answers an audit request with rows that Panoptes cannot read, the rows from the pages
+    before it are kept. The next poll moves on and stores a log gap for the rest of its time range.
 - CloudTrail has 20 seconds and up to 20 requests, and starts at most two a second, the most AWS
   allows for an account and Region. The other AWS reads share eight seconds and twelve requests.
   - The worker asks for write events only. When there are more than it can page through, it reads a
@@ -204,8 +210,9 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   feed falls behind.
 - Vercel and GitLab show the newest live production or staging deployment, even when previews or
   review apps are newer. A production deployment that failed, is still building or waits for
-  promotion does not replace it. Without a release the feed shows the newest preview. Panoptes looks
-  through the last 10 production deployments on Vercel and the last 100 of any kind on GitLab.
+  promotion does not replace it. A rolling release on Vercel counts as live from its first production
+  traffic. Without a release the feed shows the newest preview. Panoptes looks through the last 100
+  deployments of any kind, and on Vercel also through the last 10 production deployments.
 - The report count matches a complete commit digest across submitted reports. It can include
   multiple uploads for a single workspace. It cannot establish repository coverage or release
   approval. See [report intake](report-intake.md).

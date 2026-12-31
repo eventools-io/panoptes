@@ -260,3 +260,73 @@ it.each([
     expect(result.logUnread).toBe(held || gaps > 0 ? true : undefined);
   }
 );
+
+const AUDIT = 'audit/events/search';
+/** Answers audit searches that `broken` picks with a row that does not pass the schema. */
+const breakAudit =
+  (fetcher: typeof fetch, broken: (search: Search) => boolean): typeof fetch =>
+  (input, init) =>
+    (input as URL).pathname.endsWith(AUDIT) && broken(JSON.parse(init!.body as string) as Search)
+      ? Promise.resolve(Response.json({ data: [{ id: 'broken' }] }))
+      : fetcher(input, init);
+
+it('keeps the audit rows before a malformed page, then records what it could not read', async () => {
+  const { fetcher } = site({
+    signals: [{ id: 's1', at: minute(-4) }],
+    audit: evenly(minute(-7), minute(-3), 100),
+  });
+  const second = breakAudit(fetcher, ({ page }) => page.cursor !== undefined);
+  const first = await collectDatadog(feed, NOW, minute(-7), minute(-60), second);
+  const ids = first.events.map((event) => event.event_id);
+  expect(ids).toContain(digest('datadog:signal:s1'));
+  expect(ids).toContain(digest('datadog:audit:r249'));
+  expect(first.events).toHaveLength(251);
+  // The next poll starts just before the last row that was read.
+  expect(first.through.getTime()).toBe(minute(-7).getTime() + 249 * 600 - 1);
+
+  const all = breakAudit(fetcher, () => true);
+  const next = await collectDatadog(feed, minute(1), first.through, minute(-60), all);
+  expect(next.through).toEqual(minute(-1));
+  expect(next.logUnread).toBe(true);
+  expect(next.events).toMatchObject([
+    { action: 'risk_score_crossed' },
+    {
+      action: 'provider_change',
+      detail: {
+        check: 'log_gap',
+        log: AUDIT,
+        from: first.through.toISOString(),
+        until: minute(-1).toISOString(),
+      },
+    },
+  ]);
+});
+
+it('records a malformed overlap and keeps the new audit rows', async () => {
+  const { fetcher } = site({ audit: [{ id: 'a1', at: minute(-4) }] });
+  const overlap = breakAudit(fetcher, ({ sort }) => sort === '-timestamp');
+  const { events, through } = await collectDatadog(feed, NOW, minute(-7), minute(-60), overlap);
+  expect(through).toEqual(minute(-2));
+  expect(events).toMatchObject([
+    { event_id: digest('datadog:audit:a1') },
+    { detail: { from: minute(-17).toISOString(), until: minute(-7).toISOString() } },
+  ]);
+});
+
+it('waits as long as either list asks', async () => {
+  const { fetcher } = site({ signals: [{ id: 's1', at: minute(-4) }] });
+  const limited = refuseAudit(fetcher, 429);
+  const { retryAfterMs } = await collectDatadog(
+    feed,
+    NOW,
+    minute(-7),
+    minute(-60),
+    (input, init) => {
+      const { sort } = JSON.parse(init!.body as string) as Search;
+      return sort === '-timestamp' && !(input as URL).pathname.endsWith(AUDIT)
+        ? Promise.resolve(new Response(null, { status: 503 }))
+        : limited(input, init);
+    }
+  );
+  expect(retryAfterMs).toBe(600_000);
+});

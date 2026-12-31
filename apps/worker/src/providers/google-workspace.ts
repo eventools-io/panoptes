@@ -207,11 +207,13 @@ export async function collectGoogleWorkspace(
     } else if (range <= SMALLEST_MS) {
       // Waiting here would stop the feed for good, and anybody can make failed sign-ins. Keep what
       // was read, go on after this second and record the gap.
-      const logs = new Set(full.map((read) => read.stream.app));
+      const logs = new Set<string>(full.map((read) => read.stream.app));
+      // The rows that do not fit can be from any log.
+      if (fresh.length > MAX_EVENTS) logs.add('all');
       return {
         events: [
           ...fresh.slice(0, MAX_EVENTS),
-          ...(logs.size > 0 ? [...logs] : ['all']).map((log) => logGap(feed, log, start, until)),
+          ...[...logs].map((log) => logGap(feed, log, start, until)),
         ],
         through: new Date(until),
       };

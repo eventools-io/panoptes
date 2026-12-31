@@ -320,6 +320,16 @@ describe('Google Workspace log reads', () => {
     expect(gaps).toMatchObject([{ detail: { check: 'log_gap', log: 'all' } }]);
   });
 
+  it('names every log of a second in which one is too long and the rest do not fit', async () => {
+    const burst = (['login', 'admin'] as const).flatMap((app) =>
+      Array.from({ length: app === 'login' ? 2_500 : 1_600 }, (_, i) =>
+        entry(app, 'logout', minute(-5), `${app}-${i}`)
+      )
+    );
+    const { gaps } = await drain(burst, minute(-2));
+    expect(gaps.map((gap) => gap.detail!['log'])).toEqual(['login', 'all']);
+  });
+
   /**
    * Polls in which every page of the login log takes `perPage` milliseconds, and the time is up
    * after 20 seconds. Returns the seconds the checkpoint moved, or 0 when the poll failed, and

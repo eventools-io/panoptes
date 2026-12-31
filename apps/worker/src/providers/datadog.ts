@@ -79,6 +79,8 @@ function datadogHeaders(feed: RemoteFeed): Record<string, string> {
   };
 }
 
+const AUDIT_LOG = 'audit/events/search';
+
 type SignalRow = NonNullable<z.infer<typeof datadogSignalsSchema>['data']>[number];
 type AuditRow = NonNullable<z.infer<typeof datadogAuditSchema>['data']>[number];
 
@@ -98,6 +100,9 @@ function isTemporary(error: unknown): error is ReadError {
     (error.kind === 'rate_limited' || error.kind === 'unreachable' || (error.status ?? 0) >= 500)
   );
 }
+
+const isMalformed = (error: unknown): error is ReadError =>
+  error instanceof ReadError && error.kind === 'malformed';
 
 interface Row {
   readonly attributes: { readonly timestamp: string };
@@ -171,7 +176,9 @@ export async function collectDatadog(
           limit = Math.ceil(limit / 4);
           continue;
         }
-        if (!isTemporary(error)) throw error;
+        // A row that never passes the schema must not stop the signals, so the audit list keeps the
+        // pages before it.
+        if (!isTemporary(error) && !(path === AUDIT_LOG && isMalformed(error))) throw error;
         return { rows, complete: false, stopped: error };
       }
       page += 1;
@@ -226,8 +233,14 @@ export async function collectDatadog(
       MAX_REPLAY_PAGES
     );
     if (replay.stopped) {
-      // Keep the checkpoint, so the next poll reads the late rows, but not for long.
-      if (fresh.complete && now.getTime() - cursor.getTime() < HOLD_MS) through = cursor;
+      // Keep the checkpoint, so the next poll reads the late rows, but not for long. Go on when more
+      // new rows are waiting, or a busy feed would fall behind, and when asking again cannot help.
+      if (
+        fresh.complete &&
+        isTemporary(replay.stopped) &&
+        now.getTime() - cursor.getTime() < HOLD_MS
+      )
+        through = cursor;
       else gaps.push(logGap(feed, path, range.from.getTime(), cursor.getTime()));
     }
     return {
@@ -267,15 +280,17 @@ export async function collectDatadog(
   }
 
   const gaps = [...signals.gaps];
-  let { through, stopped } = signals;
+  let { through } = signals;
+  // Wait as long as the list that asks for the longest time.
+  let retryMs = signals.stopped?.retryMs ?? 0;
   let logUnread = false;
 
   // 2. Audit Logs
   try {
-    const audits = await readList<AuditRow>('audit/events/search', undefined, datadogAuditSchema);
+    const audits = await readList<AuditRow>(AUDIT_LOG, undefined, datadogAuditSchema);
     // Both lists share the checkpoint, so it stops where the shorter read did.
     if (audits.through < through) through = audits.through;
-    stopped ??= audits.stopped;
+    retryMs = Math.max(retryMs, audits.stopped?.retryMs ?? 0);
     gaps.push(...audits.gaps);
     for (const row of audits.rows) {
       const inner = row.attributes.attributes;
@@ -313,9 +328,13 @@ export async function collectDatadog(
         // Signals cannot wait for good. Go on in short steps, because this may be a single error
         // while the feed catches up, and record what was not read.
         through = new Date(Math.min(through.getTime(), cursor.getTime() + HOLD_MS));
-        gaps.push(logGap(feed, 'audit/events/search', cursor.getTime(), through.getTime()));
+        gaps.push(logGap(feed, AUDIT_LOG, cursor.getTime(), through.getTime()));
       }
-      stopped ??= error;
+      retryMs = Math.max(retryMs, error.retryMs);
+    } else if (isMalformed(error)) {
+      logUnread = true;
+      const from = cursor ?? range.from;
+      gaps.push(logGap(feed, AUDIT_LOG, from.getTime(), through.getTime()));
     }
   }
 
@@ -323,7 +342,7 @@ export async function collectDatadog(
   return {
     events,
     through,
-    ...(stopped && stopped.retryMs > 0 ? { retryAfterMs: stopped.retryMs } : {}),
+    ...(retryMs > 0 ? { retryAfterMs: retryMs } : {}),
     ...(logUnread ? { logUnread } : {}),
   };
 }
