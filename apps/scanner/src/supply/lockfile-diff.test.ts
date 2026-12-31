@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   type LockedPackage,
   diffLockfiles,
+  diffParsedLockfiles,
   parsePackageLockfile,
   parsePnpmLockfile,
   parseYarnLockfile,
@@ -94,6 +95,73 @@ packages:
 `);
     expect(names(packages)).toEqual(['react-dom@17.0.2']);
     expect(packages[0]?.integrities).toEqual(['sha512-changed==', 'sha512-clean==']);
+  });
+
+  it('calls a package dev only when every one of its peer variants is', () => {
+    const dev = (group: string, first: string, second: string): boolean[] =>
+      [
+        ['/ledger-form/1.0.0_react@16.14.0', '/ledger-form/1.0.0_react@17.0.2'],
+        ['/ledger-form@1.0.0(react@16.14.0)', '/ledger-form@1.0.0(react@17.0.2)'],
+      ].map(([one = '', two = '']) => {
+        const packages = parsePnpmLockfile(`${group}:
+  ledger-form: 1.0.0
+
+packages:
+
+  ${one}:
+    resolution: {integrity: sha512-AAAA}
+${first}
+  ${two}:
+    resolution: {integrity: sha512-AAAA}
+${second}
+  /vitest/0.34.6:
+    resolution: {integrity: sha512-BBBB}
+    dev: true
+`);
+        expect(names(packages)).toEqual(['ledger-form@1.0.0', 'vitest@0.34.6']);
+        return packages[0]?.dev ?? true;
+      });
+    const yes = '    dev: true\n';
+    const no = '    dev: false\n';
+    // pnpm leaves the flag out of a package that both groups install: it is a production one.
+    for (const group of ['dependencies', 'devDependencies']) {
+      for (const [first, second, expected] of [
+        ['', yes, false],
+        [yes, '', false],
+        [no, yes, false],
+        ['', '', false],
+        [yes, yes, true],
+      ] as const) {
+        expect({ group, first, second, dev: dev(group, first, second) }).toEqual({
+          group,
+          first,
+          second,
+          dev: [expected, expected],
+        });
+      }
+    }
+  });
+
+  it('takes the groups of a lockfile that has no dev flags', () => {
+    const packages = parsePnpmLockfile(`lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      react: {specifier: ^18.2.0, version: 18.2.0}
+    devDependencies:
+      vitest: {specifier: ^3.0.0, version: 3.0.0}
+
+packages:
+  react@18.2.0:
+    resolution: {integrity: sha512-AAAA}
+  vitest@3.0.0:
+    resolution: {integrity: sha512-BBBB}
+`);
+    expect(packages.map((pkg) => [pkg.name, pkg.dev])).toEqual([
+      ['react', false],
+      ['vitest', true],
+    ]);
   });
 
   it('reads a bump of a package with peers as one version change', () => {
@@ -230,5 +298,50 @@ describe('npm aliases', () => {
     );
     expect(names(pnpm)).toEqual(['evil@1.0.0', 'evil@_peer', 'evil@1.0.1', '@evil/x@1.0.2']);
     expect(pnpm.every((pkg) => pkg.isGitOrUrl)).toBe(true);
+  });
+});
+
+describe('many entries of one package', () => {
+  // Every alias of one package is compared under that package's name, and the lockfile is text of a
+  // pull request, so the work may not grow with the square of their number.
+  const aliases = (count: number, entry: (index: number) => object): LockedPackage[] =>
+    parsePackageLockfile(
+      JSON.stringify({
+        lockfileVersion: 1,
+        dependencies: Object.fromEntries(
+          Array.from({ length: count }, (_, index) => [`alias-${String(index)}`, entry(index)])
+        ),
+      })
+    );
+  const diff = (before: LockedPackage[], after: LockedPackage[]) =>
+    diffParsedLockfiles('package-lock', before, after, 'package-lock.json');
+  const count = 20_000;
+
+  it('pairs unchanged and changed entries in time that grows with their number', () => {
+    const at = (integrity: string) =>
+      aliases(count, (index) => ({ version: `npm:lodash@4.17.${String(index)}`, integrity }));
+    const started = performance.now();
+    expect(diff(at('sha512-a'), at('sha512-a').reverse())).toEqual([]);
+    const changed = diff(at('sha512-a'), at('sha512-b').reverse());
+    expect(changed).toHaveLength(count);
+    expect(changed.every((delta) => delta.before?.version === delta.after?.version)).toBe(true);
+    expect(changed.every((delta) => delta.kind === 'integrity_changed_same_version')).toBe(true);
+    expect(performance.now() - started).toBeLessThan(10_000);
+  }, 60_000);
+
+  it('pairs entries of one version in the order they are written', () => {
+    const of = (digests: readonly string[]) =>
+      aliases(digests.length, (index) => ({
+        version: 'npm:lodash@4.17.20',
+        integrity: digests[index],
+      }));
+    const deltas = diff(
+      of(['sha512-a', 'sha512-b', 'sha512-c']),
+      of(['sha512-d', 'sha512-b', 'sha512-e'])
+    );
+    expect(deltas.map((delta) => [delta.before?.integrity, delta.after?.integrity])).toEqual([
+      ['sha512-a', 'sha512-d'],
+      ['sha512-c', 'sha512-e'],
+    ]);
   });
 });

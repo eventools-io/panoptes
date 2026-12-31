@@ -574,6 +574,9 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
   const pkgMap = new Map<string, RawPnpmPkg>();
   const snapshotDeps = new Map<string, RawSnapshot>();
   const patchedByKey = new Map<string, Set<string>>();
+  // Lockfiles 5 and 6 flag each package: `dev: true` or `dev: false`, and no flag on one that both
+  // groups install. Lockfile 9 has no flags at all.
+  let hasDevFlags = false;
 
   const ensurePkg = (rawKey: string): RawPnpmPkg | null => {
     const parsed = parsePnpmPackageKey(rawKey);
@@ -660,8 +663,9 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
         pkg.gitUrl = 'git+unknown';
         pkg.urls.add(pkg.gitUrl);
       }
+      if (typeof entry.dev === 'boolean') hasDevFlags = true;
       if (entry.dev === true) pkg.dev = true;
-      else if (entry.dev === false) pkg.sawNonDev = true;
+      else pkg.sawNonDev = true;
       if (entry.optional === true) pkg.optional = true;
       else pkg.sawNonOptional = true;
 
@@ -736,7 +740,10 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
     const isDirectDev = directDev.has(pkg.name);
     const isDirectOpt = directOptional.has(pkg.name);
     const direct = isDirectProd || isDirectDev || isDirectOpt;
-    const dev = (pkg.dev && !pkg.sawNonDev) || (isDirectDev && !isDirectProd && !isDirectOpt);
+    // One entry stands for every peer variant, so it is dev only when each of them is.
+    const dev = hasDevFlags
+      ? pkg.dev && !pkg.sawNonDev
+      : isDirectDev && !isDirectProd && !isDirectOpt;
     const optionalFromSnap = snap !== undefined && snap.sawOptionalTrue && !snap.sawNonOptional;
     const optional =
       (pkg.optional && !pkg.sawNonOptional) || optionalFromSnap || (isDirectOpt && !isDirectProd);
@@ -1859,6 +1866,33 @@ function diffWorkflowPackages(
 }
 
 /**
+ * Takes entries out of `list` by key: each call returns the first entry with the key of `pkg` that
+ * is not in `used`, and adds its index there. The list is indexed once, so a call does not scan it.
+ */
+function lowestUnused(
+  list: readonly LockedPackage[],
+  used: Set<number>,
+  keyOf: (pkg: LockedPackage) => string
+): (pkg: LockedPackage) => LockedPackage | undefined {
+  const byKey = new Map<string, number[]>();
+  // Last to first, so that `pop` gives the lowest index.
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const entry = list[index];
+    if (entry === undefined || used.has(index)) continue;
+    const key = keyOf(entry);
+    const indexes = byKey.get(key);
+    if (indexes === undefined) byKey.set(key, [index]);
+    else indexes.push(index);
+  }
+  return (pkg) => {
+    const index = byKey.get(keyOf(pkg))?.pop();
+    if (index === undefined) return undefined;
+    used.add(index);
+    return list[index];
+  };
+}
+
+/**
  * Computes exact structured `DependencyDelta[]` between two lockfile snapshots of the same kind.
  */
 export function diffParsedLockfiles(
@@ -1897,73 +1931,63 @@ export function diffParsedLockfiles(
     const usedB = new Set<number>();
     const usedA = new Set<number>();
 
+    // One name can have as many entries as a lockfile holds (npm aliases of one package), so passes
+    // 1 and 2 look an entry up by its key and never compare each entry with every other.
     // Pass 1: Remove completely identical entries.
+    const takeSame = lowestUnused(bList, usedB, exactSignature);
     for (let ai = 0; ai < aList.length; ai += 1) {
       const a = aList[ai];
-      if (a === undefined) continue;
-      for (let bi = 0; bi < bList.length; bi += 1) {
-        if (usedB.has(bi)) continue;
-        const b = bList[bi];
-        if (b !== undefined && exactSignature(b) === exactSignature(a)) {
-          usedB.add(bi);
-          usedA.add(ai);
-          break;
-        }
-      }
+      if (a !== undefined && takeSame(a) !== undefined) usedA.add(ai);
     }
 
     // Pass 2: Same-version mutations (CRITICAL: integrity or tarball changed on identical version!).
+    const takeSameVersion = lowestUnused(bList, usedB, (pkg) => pkg.version);
     for (let ai = 0; ai < aList.length; ai += 1) {
       if (usedA.has(ai)) continue;
       const a = aList[ai];
       if (a === undefined) continue;
-      for (let bi = 0; bi < bList.length; bi += 1) {
-        if (usedB.has(bi)) continue;
-        const b = bList[bi];
-        if (b === undefined || b.version !== a.version) continue;
-        usedB.add(bi);
-        usedA.add(ai);
+      const b = takeSameVersion(a);
+      if (b === undefined) continue;
+      usedA.add(ai);
 
-        const integrityChanged =
-          !sameIntegrity(b, a) &&
-          (b.integrity !== null ||
-            a.integrity !== null ||
-            b.integrities.length > 0 ||
-            a.integrities.length > 0);
-        const sourceChanged = b.resolvedUrl !== a.resolvedUrl;
-        const installScriptAddedInLockfile =
-          b.hasInstallScript === false && a.hasInstallScript === true;
-        const peerOrTransitiveChanged = b.peerSignature !== a.peerSignature;
+      const integrityChanged =
+        !sameIntegrity(b, a) &&
+        (b.integrity !== null ||
+          a.integrity !== null ||
+          b.integrities.length > 0 ||
+          a.integrities.length > 0);
+      const sourceChanged = b.resolvedUrl !== a.resolvedUrl;
+      const installScriptAddedInLockfile =
+        b.hasInstallScript === false && a.hasInstallScript === true;
+      const peerOrTransitiveChanged = b.peerSignature !== a.peerSignature;
 
-        // Ignore purely benign metadata flips (e.g. dev/optional only) when nothing security-relevant changed.
-        if (
-          !integrityChanged &&
-          !sourceChanged &&
-          !installScriptAddedInLockfile &&
-          !peerOrTransitiveChanged
-        ) {
-          break;
-        }
-
-        const deltaKind: DeltaKind =
-          integrityChanged || sourceChanged ? 'integrity_changed_same_version' : 'source_changed';
-
-        deltas.push({
-          ecosystem,
-          lockfileKind: kind,
-          file,
-          name,
-          kind: deltaKind,
-          semverJump: 'same_version',
-          before: b,
-          after: a,
-          integrityChanged,
-          sourceChanged,
-          installScriptAddedInLockfile,
-          peerOrTransitiveChanged,
-        });
-        break;
+      // Ignore purely benign metadata flips (e.g. dev/optional only) when nothing security-relevant changed.
+      if (
+        !integrityChanged &&
+        !sourceChanged &&
+        !installScriptAddedInLockfile &&
+        !peerOrTransitiveChanged
+      ) {
+        continue;
       }
+
+      const deltaKind: DeltaKind =
+        integrityChanged || sourceChanged ? 'integrity_changed_same_version' : 'source_changed';
+
+      deltas.push({
+        ecosystem,
+        lockfileKind: kind,
+        file,
+        name,
+        kind: deltaKind,
+        semverJump: 'same_version',
+        before: b,
+        after: a,
+        integrityChanged,
+        sourceChanged,
+        installScriptAddedInLockfile,
+        peerOrTransitiveChanged,
+      });
     }
 
     // Pass 3: Pair remaining version changes greedily by closest semver distance
