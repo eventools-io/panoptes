@@ -8,6 +8,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import { LineCounter, isMap, isPair, isScalar, isSeq, parseAllDocuments } from 'yaml';
+import { PNPM_5_KEY, npmAlias, yarnClassicName } from '../inventory/parse.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -498,14 +499,19 @@ function parsePnpmPackageKey(rawKey: string): {
   isUrlKey: boolean;
 } | null {
   let key = rawKey.trim();
-  if (key.startsWith('/')) key = key.slice(1);
-  if (key === '') return null;
   let peerSuffix: string | null = null;
   const parenIdx = key.indexOf('(');
-  if (parenIdx > 0) {
+  if (parenIdx > 1) {
     peerSuffix = key.slice(parenIdx);
     key = key.slice(0, parenIdx);
   }
+  // Lockfile 5: `/name/1.2.3`, its peers after a `_` (`/react-dom/17.0.2_react@17.0.2`).
+  const five = PNPM_5_KEY.exec(key);
+  if (five?.[1] !== undefined && five[2] !== undefined) {
+    return { name: five[1], version: five[2], peerSuffix: five[3] ?? peerSuffix, isUrlKey: false };
+  }
+  if (key.startsWith('/')) key = key.slice(1);
+  if (key === '') return null;
   const atIdx = key.indexOf('@', 1);
   if (atIdx > 0) {
     const name = key.slice(0, atIdx);
@@ -518,7 +524,7 @@ function parsePnpmPackageKey(rawKey: string): {
       SCP_GIT_URL_RE.test(version);
     return { name, version, peerSuffix, isUrlKey };
   }
-  // Legacy pnpm v5 `/name/1.2.3`
+  // A lockfile 5 key that starts with a registry's host: `npm.example.com/name/1.2.3`.
   const slashIdx = key.lastIndexOf('/');
   if (slashIdx > 0) {
     return {
@@ -928,7 +934,10 @@ export function parsePackageLockfile(text: string, file = 'package-lock.json'): 
     for (const [name, rawEntry] of Object.entries(deps)) {
       if (results.length >= MAX_PACKAGES_PER_LOCKFILE) return;
       if (!isRecord(rawEntry)) continue;
-      const version = typeof rawEntry.version === 'string' ? clampText(rawEntry.version) : null;
+      const written = typeof rawEntry.version === 'string' ? clampText(rawEntry.version) : null;
+      // An alias keeps the package it installs in its version: `npm:lodash@4.17.20`.
+      const alias = written === null ? undefined : npmAlias(written);
+      const version = alias?.version ?? written;
       if (version !== null && version !== '') {
         const rawResolved =
           typeof rawEntry.resolved === 'string' && rawEntry.resolved.trim() !== ''
@@ -943,7 +952,7 @@ export function parsePackageLockfile(text: string, file = 'package-lock.json'): 
         const sourceHost = extractHostFromUrl(resolvedUrl);
         results.push({
           ecosystem: 'npm',
-          name: clampText(name),
+          name: clampText(alias?.name ?? name),
           version,
           integrity,
           integrities: integrity === null ? [] : [integrity],
@@ -1088,7 +1097,7 @@ export function parseYarnLockfile(text: string, file = 'yarn.lock'): LockedPacka
         if (!trimmed.endsWith(':')) continue;
         flushClassic();
         const firstDesc = trimmed.slice(0, -1).split(',')[0] ?? '';
-        curName = descriptorName(firstDesc);
+        curName = yarnClassicName(unquoteScalar(firstDesc));
         continue;
       }
       if (curName === '') continue;
