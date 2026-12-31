@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { computeEdrRawDigest, evaluateEdrEvents, type EdrEventInput } from './edr.js';
@@ -450,6 +450,277 @@ describe('8 zero-ReDoS linear-time SIEM parsers', () => {
       expect(r4.event.target).toBe('northwind/ledger-core');
       expect(r4.event.tags).toContain('scm_secret_tamper');
       expect(r4.event.mitre_techniques).toContain('T1552.001');
+    }
+  });
+});
+
+describe('sign-in failures', () => {
+  const people = Array.from({ length: 12 }, (_, i) => `person-${i + 1}`);
+  const time = (i: number) => new Date(Date.parse('2026-12-28T12:00:00Z') + i * 20_000);
+  const consoleSignIn = (
+    name: string,
+    i: number,
+    ip: string,
+    result: 'Failure' | 'Success' = 'Failure'
+  ) =>
+    JSON.stringify({
+      eventVersion: '1.08',
+      userIdentity: { type: 'IAMUser', accountId: '111122223333', accessKeyId: '', userName: name },
+      eventTime: time(i).toISOString(),
+      eventSource: 'signin.amazonaws.com',
+      eventName: 'ConsoleLogin',
+      awsRegion: 'us-east-1',
+      sourceIPAddress: ip,
+      ...(result === 'Failure' ? { errorMessage: 'Failed authentication' } : {}),
+      requestParameters: null,
+      responseElements: { ConsoleLogin: result },
+      additionalEventData: { MobileVersion: 'No', MFAUsed: 'No' },
+      eventType: 'AwsConsoleSignIn',
+      recipientAccountId: '111122223333',
+    });
+  const ocsfSignIn = (name: string, i: number, ip: string, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      class_uid: 3002,
+      category_uid: 3,
+      activity_id: 1,
+      activity_name: 'Logon',
+      severity_id: 1,
+      status_id: 2,
+      time: time(i).getTime(),
+      metadata: { version: '1.3.0', product: { name: 'Northwind Identity' } },
+      user: { name, uid: `uid-${name}` },
+      src_endpoint: { ip },
+      dst_endpoint: { hostname: 'sign-in.northwind.example' },
+      ...extra,
+    });
+  const firedBy = (lines: string[]) =>
+    evaluateSiemRules(parseSiemBatch(lines).events, BUILTIN_SIEM_RULES.map(compileSiemRule)).map(
+      (match) => match.rule_key
+    );
+
+  it.each([
+    ['AWS console', consoleSignIn],
+    ['OCSF', ocsfSignIn],
+  ])('detects a spray across 12 users from %s sign-in failures', (_source, signIn) => {
+    const lines = people.map((name, i) => signIn(name, i, '203.0.113.90'));
+    const { events } = parseSiemBatch(lines);
+    expect(events.map((ev) => ev.outcome)).toEqual(people.map(() => 'failure'));
+    expect(events.map((ev) => ev.actor)).toEqual(people);
+    for (const ev of events) {
+      expect(ev.tags).toEqual(expect.arrayContaining(['auth', 'auth_failure']));
+    }
+    expect(firedBy(lines)).toEqual(['siem:single_ip_credential_spray']);
+  });
+
+  it('stays quiet when people sign in, or mistype a password on their own machines', () => {
+    expect(
+      firedBy(people.map((name, i) => consoleSignIn(name, i, '203.0.113.90', 'Success')))
+    ).toEqual([]);
+    expect(firedBy(people.map((name, i) => consoleSignIn(name, i, `198.51.100.${i + 1}`)))).toEqual(
+      []
+    );
+    expect(firedBy(people.map((name, i) => ocsfSignIn(name, i, `198.51.100.${i + 1}`)))).toEqual(
+      []
+    );
+  });
+
+  it('reads the result of an MFA check, and leaves a logoff untagged', () => {
+    const [mfa, logoff] = parseSiemBatch([
+      JSON.stringify({
+        eventTime: '2026-12-28T12:00:00Z',
+        eventSource: 'signin.amazonaws.com',
+        eventName: 'CheckMfa',
+        userIdentity: { type: 'IAMUser', userName: 'person-1' },
+        responseElements: { CheckMfa: 'Failure' },
+      }),
+      ocsfSignIn('person-1', 0, '203.0.113.90', { activity_id: 2, activity_name: 'Logoff' }),
+    ]).events;
+    expect(mfa!.outcome).toBe('failure');
+    expect(logoff!.tags).toEqual(['ocsf']);
+  });
+});
+
+describe('syslog timestamps', () => {
+  const failed = 'sshd[812]: Failed password for root from 203.0.113.7 port 51234 ssh2';
+
+  it('parses syslog lines with RFC 3339 timestamps', () => {
+    const line = `2026-12-30T10:00:00.123456+00:00 app-1 ${failed}`;
+    for (const [raw, options] of [
+      [`<38>${line}`, {}],
+      [line, {}],
+      [line, { formatHint: 'syslog' as const }],
+      [line.replace('10:00:00.123456+00:00', '12:00:00.123456+02:00'), {}],
+    ] as const) {
+      const res = parseSiemLine(raw, options);
+      expect(res).toMatchObject({
+        ok: true,
+        event: {
+          source_type: 'syslog',
+          source_name: 'sshd',
+          host: 'app-1',
+          observed_at: '2026-12-30T10:00:00.123Z',
+          src_ip: '203.0.113.7',
+          actor: 'root',
+          message: failed.slice('sshd[812]: '.length),
+        },
+      });
+      if (res.ok) expect(res.event.tags).toContain('auth_failure');
+    }
+    expect(detectSiemFormat('2026-12-30T10:00:00Z 2001:db8::7 sudo: pam_unix(sudo:auth)')).toBe(
+      'syslog'
+    );
+    expect(parseSiemLine(`<38>2026-13-30T10:00:00Z app-1 ${failed}`).ok).toBe(false);
+  });
+
+  it('does not take other lines that start with an RFC 3339 timestamp for syslog', () => {
+    const at = '2026-12-30T10:00:00Z';
+    for (const line of [
+      `${at} INFO server: started`,
+      `${at} warn worker[12]: slow`,
+      `${at} ERROR: could not connect`,
+      `${at} [main] server: started`,
+      `${at} stdout F level=info msg: started`,
+      `${at} app-1 started without a tag`,
+      `${at} app-1`,
+    ]) {
+      expect(detectSiemFormat(line), line).toBe(null);
+    }
+    expect(
+      detectSiemFormat(
+        `${at} [INFO] 198.51.100.53:54321 - 12345 "A IN example.com. udp 80 false 512" NOERROR qr 61 0.0012s`
+      )
+    ).toBe('dns_query');
+    expect(detectSiemFormat(`${at}|10.0.4.12|example.com|A|NOERROR`)).toBe('dns_query');
+    expect(
+      detectSiemFormat(`${at} fw-1 CEF:0|Northwind|WAF|1.0|101|Blocked|7|src=203.0.113.7`)
+    ).toBe('cef');
+  });
+
+  it.each([
+    ['late December, received in January', 'Dec 31 23:59:58', '2027-01-01T00:00:03Z', 2026],
+    ['a host west of UTC', 'Dec 31 18:00:00', '2027-01-01T02:00:00Z', 2026],
+    ['a host east of UTC', 'Jan  1 00:29:00', '2026-12-31T22:30:00Z', 2027],
+    ['an ordinary line', 'Jun 15 08:00:00', '2026-06-15T08:00:01Z', 2026],
+    ['a backlog from ten months ago', 'Feb 20 08:00:00', '2026-12-30T08:00:00Z', 2026],
+    ['a leap day', 'Feb 29 08:00:00', '2029-01-05T08:00:00Z', 2028],
+  ])('works out the year of a line without one: %s', (_name, stamp, receivedAt, year) => {
+    const res = parseSiemLine(`<38>${stamp} app-1 ${failed}`, {
+      defaultYear: new Date(receivedAt).getUTCFullYear(),
+      receivedAt: new Date(receivedAt),
+    });
+    expect(res.ok && res.event.observed_at.slice(0, 4)).toBe(String(year));
+    expect(res.ok && res.event.observed_at.slice(11, 19)).toBe(stamp.slice(7));
+  });
+
+  it('keeps a line whose date does not exist in any nearby year', () => {
+    expect(
+      parseSiemLine(`<38>Feb 29 08:00:00 app-1 ${failed}`, {
+        receivedAt: new Date('2026-03-02T00:00:00Z'),
+      })
+    ).toMatchObject({ ok: true, event: { observed_at: '2026-03-01T08:00:00.000Z' } });
+  });
+});
+
+describe('routine activity', () => {
+  const audit = (action: string) => {
+    const res = parseSiemLine(
+      JSON.stringify({
+        '@timestamp': 1798460000000,
+        action,
+        actor: 'northwind-ci',
+        org: 'northwind',
+        repo: 'northwind/api-service',
+      })
+    );
+    if (!res.ok) throw new Error(res.reason);
+    return res.event;
+  };
+
+  it.each([
+    'workflows.created_workflow_run',
+    'workflows.prepared_workflow_job',
+    'workflows.completed_workflow_run',
+    'workflows.approve_workflow_job',
+    'workflows.reject_workflow_job',
+    'workflows.cancel_workflow_run',
+    'workflows.rerun_workflow_run',
+    'workflows.enable_workflow',
+    'workflows.pin_workflow',
+    'workflows.unpin_workflow',
+    'org.self_hosted_runner_online',
+    'repo.self_hosted_runner_offline',
+    'secret_scanning.enable',
+    'secret_scanning_new_repos.enable',
+    'org.secret_scanning_push_protection_enable',
+    'org.secret_scanning_push_protection_new_repos_enable',
+    'repository_secret_scanning_push_protection.enable',
+    'business_secret_scanning_push_protection.enabled_for_new_repos',
+    'repository_secret_scanning_push_protection_bypass_list.enable',
+    'org_secret_scanning_push_protection_bypass_list.remove',
+  ])('does not call %s tampering', (action) => {
+    const event = audit(action);
+    expect(event.severity).toBe('info');
+    expect(event.mitre_techniques).toEqual([]);
+    expect(event.tags.filter((tag) => /tamper|secret_access/.test(tag))).toEqual([]);
+    expect(event.tags).toHaveLength(3);
+  });
+
+  it.each([
+    ['workflows.disable_workflow', 'high', 'scm_workflow_tamper'],
+    ['workflows.delete_workflow_run', 'high', 'scm_workflow_tamper'],
+    ['workflows.bypass_protection_rules', 'high', 'scm_workflow_tamper'],
+    ['org.set_default_workflow_permissions', 'high', 'scm_workflow_tamper'],
+    ['repo.set_fork_pr_workflows_policy', 'high', 'scm_workflow_tamper'],
+    ['org.register_self_hosted_runner', 'high', 'scm_workflow_tamper'],
+    ['hook.create', 'high', 'scm_workflow_tamper'],
+    ['repo.create_actions_secret', 'high', 'scm_secret_tamper'],
+    ['repository_secret_scanning.disable', 'critical', 'scm_secret_tamper'],
+    ['repository_secret_scanning_push_protection.disable', 'critical', 'scm_secret_tamper'],
+    [
+      'business_secret_scanning_push_protection.disabled_for_new_repos',
+      'critical',
+      'scm_secret_tamper',
+    ],
+    [
+      'repository_secret_scanning_push_protection_bypass_list.disable',
+      'critical',
+      'scm_secret_tamper',
+    ],
+    ['repository_secret_scanning_push_protection_bypass_list.add', 'critical', 'scm_secret_tamper'],
+    ['secret_scanning_push_protection.bypass', 'critical', 'scm_secret_tamper'],
+  ])('still raises %s', (action, severity, tag) => {
+    const event = audit(action);
+    expect(event.severity).toBe(severity);
+    expect(event.tags).toContain(tag);
+  });
+
+  it('ignores IPv6 reverse lookups when scoring DNS tunneling', () => {
+    for (const rcode of ['NOERROR', 'NXDOMAIN']) {
+      const lines = Array.from({ length: 20 }, (_, i) => {
+        const digits = createHash('sha256').update(`host-${i}`).digest('hex').slice(0, 32);
+        const name = `${[...digits].join('.')}.ip6.arpa`;
+        const at = `2026-12-28T12:20:${String(i).padStart(2, '0')}Z`;
+        return `dns_query|${at}|198.51.100.55|${name}|PTR|${rcode}|192.0.2.53`;
+      });
+      const { events } = parseSiemBatch(lines);
+      expect(events).toHaveLength(20);
+      for (const event of events) {
+        expect(event.severity).toBe('info');
+        expect(event.tags).not.toContain('dns_tunneling_suspect');
+        expect(event.tags).not.toContain('dga_suspect');
+      }
+      expect(evaluateSiemRules(events, BUILTIN_SIEM_RULES.map(compileSiemRule))).toEqual([]);
+    }
+
+    // Data can still be carried under the same suffix.
+    const hex = createHash('sha256').update('northwind').digest('hex');
+    for (const name of [
+      `${hex.slice(0, 60)}.1.ip6.arpa`,
+      `${[...hex.slice(0, 31)].join('.')}.${hex.slice(0, 32)}.ip6.arpa`,
+      `${[...hex.slice(0, 40)].join('.')}.ip6.arpa`,
+      `${[...hex.slice(0, 32)].join('.')}.ip6.arpa.evil.example`,
+    ]) {
+      expect(scoreDnsTunnelingAndDga(name).dns_tunneling_suspect, name).toBe(true);
     }
   });
 });

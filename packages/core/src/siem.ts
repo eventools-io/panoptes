@@ -501,11 +501,18 @@ function parseClfTimestamp(raw: string): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/**
+ * How far ahead of the receive time a syslog line without a year can be. Its local time is read as
+ * UTC, so this has to cover time zones and clock drift. Older lines belong to the past.
+ */
+const SYSLOG_MAX_AHEAD_MS = 7 * 86_400_000;
+
 function parseRfc3164Timestamp(
   monStr: string,
   dayStr: string,
   timeStr: string,
-  defaultYear: number
+  defaultYear: number,
+  receivedAt?: Date
 ): string | null {
   const mon = MONTH_INDEX[monStr.toLowerCase()];
   if (mon === undefined) return null;
@@ -517,7 +524,19 @@ function parseRfc3164Timestamp(
   const m = Number.parseInt(parts[1] ?? '', 10);
   const s = Number.parseInt(parts[2] ?? '', 10);
   if (day < 1 || day > 31 || h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 60) return null;
-  const d = new Date(Date.UTC(defaultYear, mon, day, h, m, s));
+  let year = defaultYear;
+  if (receivedAt) {
+    const received = receivedAt.getUTCFullYear();
+    const latest = receivedAt.getTime() + SYSLOG_MAX_AHEAD_MS;
+    year =
+      [received + 1, received, received - 1].find(
+        (y) =>
+          Date.UTC(y, mon, day, h, m, s) <= latest &&
+          // February 29 rolls over to March in most years.
+          new Date(Date.UTC(y, mon, day)).getUTCMonth() === mon
+      ) ?? received;
+  }
+  const d = new Date(Date.UTC(year, mon, day, h, m, s));
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
@@ -541,6 +560,39 @@ function looksLikeRfc3164(line: string): boolean {
   const mon = line.slice(0, 3).toLowerCase();
   if (MONTH_INDEX[mon] === undefined) return false;
   return line[3] === ' ';
+}
+
+const RFC3339_TIMESTAMP_PATTERN =
+  /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$/;
+
+const LOG_LEVEL_WORDS = new Set([
+  'TRACE',
+  'DEBUG',
+  'DBG',
+  'INFO',
+  'INFORMATION',
+  'NOTICE',
+  'WARN',
+  'WARNING',
+  'ERR',
+  'ERROR',
+  'CRIT',
+  'CRITICAL',
+  'ALERT',
+  'EMERG',
+  'FATAL',
+  'PANIC',
+]);
+
+/** Application logs also start with a time and a word, so ask for `<time> <host> tag[pid]:`. */
+function looksLikeRfc3339Syslog(line: string): boolean {
+  const [time = '', host = '', tag = ''] = line.slice(0, 512).split(/\s+/, 3);
+  return (
+    RFC3339_TIMESTAMP_PATTERN.test(time) &&
+    (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(host) || normalizeIpAddress(host) !== null) &&
+    !LOG_LEVEL_WORDS.has(host.toUpperCase()) &&
+    /^[A-Za-z0-9_.@/()-]+(?:\[[0-9]+\])?:$/.test(tag)
+  );
 }
 
 const DNS_QTYPES = new Set([
@@ -716,7 +768,7 @@ export function detectSiemFormat(rawLine: string): SiemParserFormat | null {
 
   if (looksLikeDnsQueryText(trimmed)) return 'dns_query';
   if (looksLikeClfLine(trimmed)) return 'waf_http';
-  if (looksLikeRfc3164(trimmed)) return 'syslog';
+  if (looksLikeRfc3164(trimmed) || looksLikeRfc3339Syslog(trimmed)) return 'syslog';
 
   return null;
 }
@@ -725,7 +777,10 @@ export interface SiemParseOptions {
   readonly formatHint?: SiemParserFormat;
   readonly defaultSourceName?: string;
   readonly defaultTimestamp?: string;
+  /** Year for syslog lines without one. `receivedAt` wins when both are set. */
   readonly defaultYear?: number;
+  /** When the line arrived. Picks the year of a syslog line that has none. */
+  readonly receivedAt?: Date;
 }
 
 export type SiemParseLineResult =
@@ -775,7 +830,15 @@ function parseOcsfObject(
   else if (statusId === 2 || statusStr === 'failure') outcome = 'failure';
 
   const actorObj = isRecord(obj.actor) ? obj.actor : undefined;
-  const actorUser = actorObj && isRecord(actorObj.user) ? actorObj.user : undefined;
+  // Class 3002 is Authentication. There the top-level user is the account that signs in.
+  const isAuthentication = obj.class_uid === 3002;
+  const isLogon = isAuthentication && obj.activity_id === 1;
+  const actorUser =
+    actorObj && isRecord(actorObj.user)
+      ? actorObj.user
+      : isAuthentication && isRecord(obj.user)
+        ? obj.user
+        : undefined;
   const device = isRecord(obj.device) ? obj.device : undefined;
   const srcEnd = isRecord(obj.src_endpoint) ? obj.src_endpoint : undefined;
   const dstEnd = isRecord(obj.dst_endpoint) ? obj.dst_endpoint : undefined;
@@ -841,7 +904,12 @@ function parseOcsfObject(
       user_agent: userAgent,
       message: cleanSecretScrubbed(obj.message, 2000),
       tags: uniqueBounded(
-        ['ocsf', ...classifyHttpAttackTags(httpPath, userAgent)],
+        [
+          'ocsf',
+          isLogon ? 'auth' : undefined,
+          isLogon && outcome === 'failure' ? 'auth_failure' : undefined,
+          ...classifyHttpAttackTags(httpPath, userAgent),
+        ],
         SIEM_MAX_TAGS,
         64
       ),
@@ -1262,21 +1330,32 @@ function parseSyslogLine(rawLine: string, options: SiemParseOptions): SiemParseL
     };
   }
 
-  // RFC 3164: Mmm DD HH:MM:SS HOST TAG[PID]: MSG
+  // RFC 3164: Mmm DD HH:MM:SS HOST TAG[PID]: MSG. rsyslog can write an RFC 3339 time instead.
   const tokens = rest.trimStart().split(/\s+/);
-  if (tokens.length < 5) return { ok: false, reason: 'Malformed RFC 3164 syslog line.' };
-  const year = options.defaultYear ?? new Date().getUTCFullYear();
-  const observedAt = parseRfc3164Timestamp(tokens[0] ?? '', tokens[1] ?? '', tokens[2] ?? '', year);
-  if (!observedAt) return { ok: false, reason: 'Invalid RFC 3164 timestamp.' };
+  const isRfc3339 = RFC3339_TIMESTAMP_PATTERN.test(tokens[0] ?? '');
+  const hostAt = isRfc3339 ? 1 : 3;
+  if (tokens.length < hostAt + 2) return { ok: false, reason: 'Malformed RFC 3164 syslog line.' };
+  const observedAt = isRfc3339
+    ? parseTimestampIso(tokens[0])
+    : parseRfc3164Timestamp(
+        tokens[0] ?? '',
+        tokens[1] ?? '',
+        tokens[2] ?? '',
+        options.defaultYear ?? new Date().getUTCFullYear(),
+        options.receivedAt
+      );
+  if (!observedAt) return { ok: false, reason: 'Invalid syslog timestamp.' };
 
-  const host = cleanText(tokens[3], 255);
+  const host = cleanText(tokens[hostAt], 255);
   // Locate the tag token in original string after host
-  const timeToken = tokens[2] ?? '';
-  const hostToken = tokens[3] ?? '';
+  const timeToken = tokens[hostAt - 1] ?? '';
+  const hostToken = tokens[hostAt] ?? '';
   const timeIdx = rest.indexOf(timeToken);
   const hostIdx = timeIdx >= 0 ? rest.indexOf(hostToken, timeIdx + timeToken.length) : -1;
   const afterHost =
-    hostIdx >= 0 ? rest.slice(hostIdx + hostToken.length).trimStart() : tokens.slice(4).join(' ');
+    hostIdx >= 0
+      ? rest.slice(hostIdx + hostToken.length).trimStart()
+      : tokens.slice(hostAt + 1).join(' ');
   const colonIdx = afterHost.indexOf(':');
   let appName = options.defaultSourceName ?? 'syslog';
   let rawMsg = afterHost;
@@ -1338,6 +1417,10 @@ function parseCloudAuditObject(
       const ecLower = errorCode.toLowerCase();
       outcome =
         ecLower.includes('denied') || ecLower.includes('unauthorized') ? 'denied' : 'failure';
+    } else if (eventName === 'ConsoleLogin' || eventName === 'CheckMfa') {
+      // A failed sign-in has no errorCode. The result is under the event's own name.
+      const result = isRecord(obj.responseElements) ? obj.responseElements[eventName] : undefined;
+      if (result === 'Failure' || errorMessage) outcome = 'failure';
     }
 
     const reqParams = isRecord(obj.requestParameters) ? obj.requestParameters : undefined;
@@ -1415,6 +1498,7 @@ function parseCloudAuditObject(
     }
     if (eventName === 'ConsoleLogin') {
       tags.push('auth');
+      if (outcome === 'failure') tags.push('auth_failure');
     }
 
     const attrs: Record<string, unknown> = {
@@ -2240,6 +2324,9 @@ function analyzeLabelCharStats(label: string): {
   };
 }
 
+/** One hex digit per label, as in a reverse lookup. Any other name under ip6.arpa is scored. */
+const IPV6_REVERSE_NAME_PATTERN = /^(?:[0-9a-f]\.){1,32}ip6\.arpa$/;
+
 /**
  * Pure TypeScript O(n) linear-time Shannon-entropy DNS Tunneling and DGA scorer.
  * Computes subdomain entropy, SLD entropy, max label length, total query length,
@@ -2298,6 +2385,8 @@ export function scoreDnsTunnelingAndDga(rawQname: string): DnsEntropyScore {
   const dgaStats = analyzeLabelCharStats(dgaCandidate);
   const reportedStats = subdomainCompact.length >= 10 ? subStats : dgaStats;
 
+  const isIpv6ReverseName = IPV6_REVERSE_NAME_PATTERN.test(cleaned);
+
   // Deterministic DNS Tunneling score (0..100)
   let tunnelingScore = 0;
   if (subdomainCompact.length >= 20) {
@@ -2315,7 +2404,7 @@ export function scoreDnsTunnelingAndDga(rawQname: string): DnsEntropyScore {
   if (labelCount >= 5 && subdomainCompact.length >= 24) tunnelingScore += 10;
   if (subStats.isHexOrBase32 && subdomainEntropy >= 3.2) tunnelingScore += 15;
   if (subdomainCompact.length >= 20 && subStats.digitRatio >= 0.25) tunnelingScore += 10;
-  tunnelingScore = Math.min(100, tunnelingScore);
+  tunnelingScore = isIpv6ReverseName ? 0 : Math.min(100, tunnelingScore);
 
   // Deterministic DGA score (0..100)
   let dgaScore = 0;
@@ -2334,7 +2423,7 @@ export function scoreDnsTunnelingAndDga(rawQname: string): DnsEntropyScore {
     if (dgaStats.digitRatio >= 0.2 && dgaStats.digitRatio <= 0.65) dgaScore += 20;
     else if (dgaStats.digitRatio >= 0.12 && dgaStats.consonantRatio >= 0.85) dgaScore += 15;
   }
-  dgaScore = Math.min(100, dgaScore);
+  dgaScore = isIpv6ReverseName ? 0 : Math.min(100, dgaScore);
 
   const dnsTunnelingSuspect = tunnelingScore >= 55;
   const dgaSuspect = dgaScore >= 55;
@@ -2798,6 +2887,33 @@ export function parseDnsQueryLine(
   return { ok: false, reason: 'Unrecognized dns_query log format.' };
 }
 
+/** Everyday GitHub Actions events, which weaken nothing. Turning a workflow off isn't one. */
+const ROUTINE_WORKFLOW_ACTIONS = new Set([
+  'workflows.approve_workflow_job',
+  'workflows.cancel_workflow_run',
+  'workflows.completed_workflow_run',
+  'workflows.created_workflow_run',
+  'workflows.enable_workflow',
+  'workflows.pin_workflow',
+  'workflows.prepared_workflow_job',
+  'workflows.reject_workflow_job',
+  'workflows.rerun_workflow_run',
+  'workflows.unpin_workflow',
+]);
+
+/**
+ * True when a GitHub action turns secret scanning or push protection on. The bypass list says who
+ * may skip push protection: `.enable` limits that to the list, and `.remove` shortens it.
+ */
+function tightensSecretProtection(action: string): boolean {
+  if (action.includes('push_protection_bypass_list')) return /\.(?:enable|remove)$/.test(action);
+  return (
+    (action.includes('secret_scanning') || action.includes('push_protection')) &&
+    !action.includes('bypass') &&
+    /[._]enabled?(?:_for_new_repos)?$/.test(action)
+  );
+}
+
 /**
  * Linear-time zero-ReDoS SCM audit parser for GitHub Org/Enterprise Audit JSON and
  * GitLab Audit Event JSON with automatic MITRE mapping for workflow, branch-protection,
@@ -2916,6 +3032,9 @@ export function parseScmAuditLine(
   }
 
   // Workflow / CI / runner / webhook tampering
+  const isRoutineWorkflow =
+    ROUTINE_WORKFLOW_ACTIONS.has(actionLower) ||
+    /\.self_hosted_runner_(?:online|offline|updated)$/.test(actionLower);
   const isWorkflowTamper =
     actionLower.startsWith('workflows.') ||
     actionLower.startsWith('actions.') ||
@@ -2924,7 +3043,9 @@ export function parseScmAuditLine(
     actionLower.includes('self_hosted_runner') ||
     actionLower === 'hook.create' ||
     actionLower === 'webhook_created';
-  if (isWorkflowTamper) {
+  if (isRoutineWorkflow) {
+    tags.push('scm_workflow_activity');
+  } else if (isWorkflowTamper) {
     tags.push('scm_workflow_tamper');
     mitre.push('T1195.002', 'T1059');
     if (SEVERITY_RANK[severity] < SEVERITY_RANK.high) severity = 'high';
@@ -2950,7 +3071,9 @@ export function parseScmAuditLine(
     actionLower.includes('push_protection') ||
     actionLower.includes('secret') ||
     actionLower.includes('ci_variable');
-  if (isSecretTamper) {
+  if (tightensSecretProtection(actionLower)) {
+    tags.push('scm_secret_protection_enabled');
+  } else if (isSecretTamper) {
     tags.push('scm_secret_tamper', 'secret_access');
     mitre.push('T1552.001');
     if (
@@ -4201,7 +4324,8 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     rule_key: 'siem:distributed_waf_idp_brute_force',
     title: 'Distributed brute force across multiple source IPs',
     description:
-      'Detects denied or failed authentication requests targeting the same host from 5 or more distinct source IPs within 10 minutes.',
+      'Detects denied or failed authentication requests targeting the same host from 5 or more distinct source IPs within 10 minutes. ' +
+      'Cloud console and OCSF sign-ins are left out, because everyone in the company shares their host.',
     severity: 'high',
     enabled: true,
     builtin: true,
@@ -4211,6 +4335,13 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
       where: [
         { field: 'outcome', in: ['denied', 'failure', 'blocked'] },
         { field: 'tags', in: ['auth_endpoint', 'auth', 'auth_failure'] },
+      ],
+      except: [
+        [{ field: 'source_type', equals: 'cloud_audit' }],
+        [
+          { field: 'source_type', equals: 'ocsf' },
+          { field: 'attrs.class_uid', equals: 3002 },
+        ],
       ],
       group_by: ['host'],
       window_seconds: 600,

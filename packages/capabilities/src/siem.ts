@@ -884,7 +884,7 @@ export async function ingestSiemRecords(
     ...(formatHint !== undefined ? { formatHint } : {}),
     ...(defaultSourceName !== undefined ? { defaultSourceName } : {}),
     defaultTimestamp: TIMESTAMP_FALLBACK_SENTINEL_ISO,
-    defaultYear: now.getUTCFullYear(),
+    receivedAt: now,
     maxLines: SIEM_INGEST_BATCH_MAX,
   });
 

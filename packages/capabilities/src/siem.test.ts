@@ -1145,6 +1145,33 @@ describe('SIEM capabilities', () => {
       ));
   });
 
+  it('stores a syslog line from late December under the year it was written', () =>
+    withRuntimeTestDb(async (db) => {
+      const adminId = await insertAccount(db, { role: 'admin' });
+      const receivedAt = new Date('2027-01-01T00:02:00.000Z');
+      const ctx = ctxFor(
+        db,
+        { kind: 'account', id: adminId, scopes: ['read', 'run', 'admin'] },
+        receivedAt
+      );
+      const res = siemIngestOutputSchema.parse(
+        await invokeWith(siemCapabilities, ctx, 'siem.ingest', {
+          format: 'auto',
+          records: [
+            '<38>Dec 31 23:59:58 app-1 sshd[812]: Failed password for root from 203.0.113.7 port 51234 ssh2',
+            '2026-12-31T23:59:59.500000+00:00 app-2 sshd[812]: Failed password for root from 203.0.113.7 port 51234 ssh2',
+          ],
+        })
+      );
+      expect(res).toMatchObject({ inserted: 2, rejected: 0 });
+      const rows = await db<{ observed_at: Date }[]>`
+        select observed_at from siem_events order by observed_at`;
+      expect(rows.map((row) => row.observed_at.toISOString())).toEqual([
+        '2026-12-31T23:59:58.000Z',
+        '2026-12-31T23:59:59.500Z',
+      ]);
+    }));
+
   it('strips __proto__, constructor, and prototype keys in sanitizeSiemJsonObject without prototype pollution', () => {
     const hostile = JSON.parse(
       '{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"__pro\\u0000to__":{"Sneaky":1},"nested":{"__proto__":{"deep":true},"ok":"yes"},"safe":"value"}'
