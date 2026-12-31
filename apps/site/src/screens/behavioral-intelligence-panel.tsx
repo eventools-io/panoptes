@@ -1660,13 +1660,13 @@ export function BehavioralIntelligenceView({
             ) : items.length === 0 ? (
               <div className="v2-callout" data-tone="neutral" role="status">
                 <div className={bar}>
-                  <StatusPill tone="neutral">{hasFilters ? 'No matches' : 'Not run'}</StatusPill>
+                  <StatusPill tone="neutral">
+                    {hasFilters ? 'No matches' : 'None recorded'}
+                  </StatusPill>
                   <span>
                     {hasFilters
                       ? 'No behavioral insights match these filters. Clear filters to view all insights.'
-                      : canAnalyze
-                        ? 'No behavioral insights recorded yet. Choose Analyze window above to run an on-demand behavioral analysis.'
-                        : 'No behavioral insights recorded yet. Ask an administrator to run an on-demand behavioral window analysis.'}
+                      : `No behavioral insights recorded yet. Once an hour, the worker analyzes the events of the last 24 hours.${canAnalyze ? ' Choose Analyze window above to run an analysis now.' : ''}`}
                   </span>
                 </div>
                 {hasFilters ? (

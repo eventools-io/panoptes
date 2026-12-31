@@ -976,9 +976,10 @@ describe('behavioral intelligence rendered views', () => {
     expect(unreviewedHtml).toContain('Precision: Not run');
     expect(unreviewedHtml).not.toContain('data-tone="go"');
     expect(unreviewedHtml).toContain(
-      'No behavioral insights recorded yet. Choose Analyze window above to run an on-demand behavioral analysis.'
+      'No behavioral insights recorded yet. Once an hour, the worker analyzes the events of the last 24 hours. Choose Analyze window above to run an analysis now.'
     );
-    expect(unreviewedHtml).not.toContain('scheduled worker');
+    // The console cannot tell whether an analysis found nothing or has not run yet.
+    expect(unreviewedHtml).toContain('None recorded');
 
     const unreviewedReadHtml = renderInApp(
       createElement(BehavioralIntelligenceView, {
@@ -990,9 +991,9 @@ describe('behavioral intelligence rendered views', () => {
       'member'
     );
     expect(unreviewedReadHtml).toContain(
-      'No behavioral insights recorded yet. Ask an administrator to run an on-demand behavioral window analysis.'
+      'No behavioral insights recorded yet. Once an hour, the worker analyzes the events of the last 24 hours.'
     );
-    expect(unreviewedReadHtml).not.toContain('scheduled worker');
+    expect(unreviewedReadHtml).not.toContain('Choose Analyze window');
 
     // Profile view renders v2 uncertainty, Mahalanobis, spectral beacon, and counterfactuals too
     const v2ProfileHtml = renderInApp(
