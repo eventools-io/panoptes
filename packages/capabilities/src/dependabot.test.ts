@@ -782,4 +782,106 @@ describe('saved Dependabot alerts', () => {
         select hit_count from finding_suppressions where id = ${sup!.id}`;
       expect(hitsAfterSecond).toEqual({ hit_count: 1 });
     }));
+
+  describe('accepted risk when the stored severity changes', () => {
+    const later = (
+      severity: DependabotAlert['severity'],
+      state: DependabotAlert['state'] = 'open'
+    ) => ({
+      ...alert(1, state, 2),
+      severity,
+    });
+    async function accept(db: Sql, owner: Sql, how: 'bulk' | 'exception') {
+      const admin = await insertAccount(owner);
+      const actor: Actor = {
+        kind: 'account',
+        id: admin,
+        scopes: ['read', 'triage', 'run', 'admin'],
+      };
+      const [row] = await db<{ id: string }[]>`select id from findings`;
+      const id = row?.id ?? '';
+      if (how === 'bulk')
+        await invoke(ctxFor(db, actor), 'findings.bulk_triage', {
+          items: [{ finding_id: id, status: 'accepted_risk', reason: 'Accepted in review' }],
+        });
+      else
+        await invoke(ctxFor(db, actor), 'workflow.exceptions_accept', {
+          finding_id: id,
+          days: 30,
+          reason: 'Accepted in review',
+        });
+      return async () =>
+        findingsGet.output.parse(await invoke(ctxFor(db, read), 'findings.get', { id }));
+    }
+
+    it('reopens a bulk-accepted alert when GitHub raises its severity', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await save(db, 0, [alert(1)]);
+        const detail = await accept(db, owner, 'bulk');
+        await save(db, 3, [later('critical')]);
+        const found = await detail();
+        expect(found).toMatchObject({
+          status: 'open',
+          severity: 'critical',
+          reopened_at: at(3),
+          suppressed_reason: null,
+          comments_total: 2,
+        });
+        expect(found.comments[0]).toMatchObject({
+          author_kind: 'system',
+          body: untrusted(
+            'open - Risk acceptance ended: severity was medium at the last report and is now critical.'
+          ),
+        });
+      }));
+
+    it('keeps a bulk acceptance when GitHub lowers the severity', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await save(db, 0, [alert(1)]);
+        const detail = await accept(db, owner, 'bulk');
+        await save(db, 3, [later('low')]);
+        expect(await detail()).toMatchObject({
+          status: 'accepted_risk',
+          severity: 'low',
+          comments_total: 1,
+        });
+      }));
+
+    it('says why a formal exception ended', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await save(db, 0, [alert(1)]);
+        const detail = await accept(db, owner, 'exception');
+        await save(db, 3, [later('critical')]);
+        const found = await detail();
+        expect(found).toMatchObject({ status: 'open', request_state: null, comments_total: 2 });
+        expect(found.comments[0]).toMatchObject({
+          author_kind: 'system',
+          body: untrusted(
+            'Risk exception ended: severity was medium at the last report and is now critical.'
+          ),
+        });
+      }));
+
+    it('keeps the acceptance when GitHub fixes an alert that a rule had lowered', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await owner`insert into finding_suppressions
+            (name,repo_name,source,rule_pattern,action,target_severity,reason,expires_at,created_by)
+          values ('Internal tool',${repository},'scanner',${DEPENDABOT_RULE},'lower_severity','low',
+            'Not reachable from outside',${at(60 * 24)},${await insertAccount(owner)})`;
+        await save(db, 0, [{ ...alert(1), severity: 'high' }]);
+        const detail = await accept(db, owner, 'bulk');
+        expect(await detail()).toMatchObject({ status: 'accepted_risk', severity: 'low' });
+        // The rule covers open alerts only, so the raw severity comes back with the fix.
+        await save(db, 3, [later('high', 'fixed')]);
+        expect(await detail()).toMatchObject({
+          status: 'accepted_risk',
+          severity: 'high',
+          comments_total: 1,
+        });
+      }));
+  });
 });

@@ -5,7 +5,9 @@ import {
   PanoptesError,
   FINDING_SOURCES,
   FINDING_STATUSES,
+  type FindingStatus,
   SEVERITIES,
+  type Severity,
   assetSchema,
   deploymentStatusSchema,
   extractFindingReachability,
@@ -203,7 +205,8 @@ export async function fileFinding(
   ${activeOnly ? db`and retired_at is null` : db``} for share`;
   if (!asset) throw new PanoptesError('not_found', 'asset unavailable');
   // Serialize duplicate reports for a stable created flag. Only a new observation of a fixed
-  // finding, or of one a license policy accepted, returns it to the active queue.
+  // finding, of one a license policy accepted, or of an accepted risk whose severity rose returns
+  // it to the active queue.
   await db`select pg_advisory_xact_lock(hashtextextended(${key},1))`;
   const [rawPrior] = await db`select id,status,severity,false_positive_severity,fingerprint,
       first_seen_at,last_seen_at,seen_on,location,evidence,fresh_review_required,fresh_review_reason,
@@ -263,7 +266,39 @@ export async function fileFinding(
       `reopened_at recorded at ${at.toISOString()}.`;
     await addComment(db, filed.id, { kind: 'system' }, reopenNote, at);
   }
+  if (prior?.status === 'accepted_risk' && !waiverEnded)
+    filed.status = await reviewAcceptance(
+      db,
+      { id: filed.id, status: filed.status, before: prior.severity, after: item.severity },
+      at
+    );
   return { filed };
+}
+
+/**
+ * Applies a new severity to a finding that was accepted_risk before a report stored it, and returns
+ * the status the finding now has. An approved exception has already ended in the database
+ * (`workflow_end_review`), whichever way the severity moved, so only the reason is missing. An
+ * acceptance recorded without one has nothing to end it, so a higher severity reopens the finding.
+ * A lower severity stays within the risk that was accepted. The scanner role calls this and cannot
+ * read the exceptions, so `status` must be the one stored after the report.
+ */
+export async function reviewAcceptance(
+  db: TransactionSql,
+  finding: { id: string; status: FindingStatus; before: Severity; after: Severity },
+  at: Date
+): Promise<FindingStatus> {
+  const { id, status, before, after } = finding;
+  if (before === after) return status;
+  const system = { kind: 'system' } as const;
+  const change = `severity was ${before} at the last report and is now ${after}.`;
+  if (status !== 'accepted_risk') {
+    await addComment(db, id, system, `Risk exception ended: ${change}`, at);
+    return status;
+  }
+  if (SEVERITIES.indexOf(after) < SEVERITIES.indexOf(before)) return status;
+  await setStatus(db, [id], 'open', `Risk acceptance ended: ${change}`, system, at);
+  return 'open';
 }
 
 // Only the worker can establish the provenance of a managed alert.

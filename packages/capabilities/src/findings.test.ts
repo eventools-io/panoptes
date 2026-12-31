@@ -9,6 +9,7 @@ import { type Actor, exposedOverMcp } from './define.js';
 import {
   DEEP_AUDIT_RULE_KEPT,
   SCANNER_RULE_KEPT,
+  fileFinding,
   findingsBulkTriage,
   findingsGet,
   findingsSearch,
@@ -749,6 +750,116 @@ describe('findings.bulk_triage reviewed per-record bulk triage', () => {
         }),
         'forbidden'
       );
+    }));
+});
+
+describe('accepted risk and a later report at another severity', () => {
+  const later = new Date(NOW.getTime() + 86_400_000);
+  const rule = 'manual:review';
+
+  async function accepted(db: Sql, admin: Actor, severity: string, how: 'bulk' | 'exception') {
+    const { id } = filed.parse(
+      await invoke(ctxFor(db, SYSTEM), 'findings.file', item(rule, { severity }))
+    );
+    if (how === 'bulk')
+      await invoke(ctxFor(db, admin), 'findings.bulk_triage', {
+        items: [{ finding_id: id, status: 'accepted_risk', reason: 'Accepted in review' }],
+      });
+    else
+      await invoke(ctxFor(db, admin), 'workflow.exceptions_accept', {
+        finding_id: id,
+        days: 30,
+        reason: 'Accepted in review',
+      });
+    return id;
+  }
+  const report = async (db: Sql, severity: string) =>
+    filed.parse(await invoke(ctxFor(db, SYSTEM, later), 'findings.file', item(rule, { severity })));
+  const read = async (db: Sql, admin: Actor, id: string) =>
+    findingsGet.output.parse(await invoke(ctxFor(db, admin, later), 'findings.get', { id }));
+
+  it('reopens a bulk-accepted finding when a later report raises its severity', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin } = await actors(db);
+      const id = await accepted(db, admin, 'low', 'bulk');
+      // The scanner branches on the status that filing returns, so it must be the new one.
+      expect(await report(db, 'critical')).toEqual({ id, created: false, status: 'open' });
+      const found = await read(db, admin, id);
+      expect(found).toMatchObject({
+        status: 'open',
+        severity: 'critical',
+        resolved_at: null,
+        reopened_at: later,
+        suppressed_reason: null,
+        comments_total: 2,
+      });
+      expect(found.due_at).not.toBeNull();
+      expect(found.comments[0]).toMatchObject({ author_kind: 'system' });
+      expect(found.comments[0]?.body.text).toBe(
+        'open - Risk acceptance ended: severity was low at the last report and is now critical.'
+      );
+      const open = findingsSearch.output.parse(
+        await invoke(ctxFor(db, admin, later), 'findings.search', { status: 'open' })
+      );
+      expect(open.items.map((row) => row.id)).toEqual([id]);
+    }));
+
+  it.each(['medium', 'low'])('keeps a bulk acceptance at medium when it is seen at %s', (next) =>
+    withRuntimeTestDb(async (db) => {
+      const { admin } = await actors(db);
+      const id = await accepted(db, admin, 'medium', 'bulk');
+      expect((await report(db, next)).status).toBe('accepted_risk');
+      const found = await read(db, admin, id);
+      expect(found).toMatchObject({ status: 'accepted_risk', severity: next, comments_total: 1 });
+      expect(found.suppressed_reason?.text).toBe('Accepted in review');
+    })
+  );
+
+  it.each(['high', 'low'])('says why a formal exception at medium ended at %s', (next) =>
+    withRuntimeTestDb(async (db) => {
+      const { admin } = await actors(db);
+      const { id } = filed.parse(
+        await invoke(ctxFor(db, SYSTEM), 'findings.file', item(rule, { severity: 'medium' }))
+      );
+      await invoke(ctxFor(db, admin), 'findings.triage', {
+        id,
+        status: 'triaged',
+        reason: 'Working on it',
+      });
+      await accepted(db, admin, 'medium', 'exception');
+      // The database ends the exception and restores the status the finding had before it.
+      expect((await report(db, next)).status).toBe('triaged');
+      const found = await read(db, admin, id);
+      expect(found).toMatchObject({ status: 'triaged', request_state: null, comments_total: 3 });
+      expect(found.comments[0]).toMatchObject({ author_kind: 'system' });
+      expect(found.comments[0]?.body.text).toBe(
+        `Risk exception ended: severity was medium at the last report and is now ${next}.`
+      );
+    })
+  );
+
+  it('leaves the end of a license policy waiver to its own comment', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin } = await actors(db);
+      const { id } = filed.parse(
+        await invoke(ctxFor(db, SYSTEM), 'findings.file', item(rule, { severity: 'low' }))
+      );
+      await db`update findings set status='accepted_risk',resolved_at=${NOW},
+        evidence='{"suppressed_by":"license_policy"}'::jsonb where id=${id}`;
+      expect((await report(db, 'high')).status).toBe('open');
+      const found = await read(db, admin, id);
+      expect(found.comments_total).toBe(1);
+      expect(found.comments[0]?.body.text).not.toContain('Risk');
+    }));
+
+  it('files under the scanner role, which cannot read exceptions or history', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { admin } = await actors(owner);
+      const id = await accepted(owner, admin, 'low', 'bulk');
+      const result = await scanner.begin((tx) =>
+        fileFinding(tx, later, item(rule, { severity: 'critical' }), true)
+      );
+      expect(result.filed).toMatchObject({ id, status: 'open' });
     }));
 });
 

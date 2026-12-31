@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type DependabotAlert,
+  type FindingStatus,
   PanoptesError,
   SEVERITIES,
   type Severity,
@@ -8,7 +9,7 @@ import {
   providerSnapshotSchema,
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
-import { DEPENDABOT_RULE, setStatus } from './findings.js';
+import { DEPENDABOT_RULE, reviewAcceptance, setStatus } from './findings.js';
 import { repositoryAsset } from './intake.js';
 import {
   type ActiveSuppressionRule,
@@ -143,6 +144,8 @@ async function syncFindings(
   }
 
   if (items.length > 0) {
+    const accepted = await db<{ id: string; severity: Severity }[]>`select id,severity from findings
+      where id=any(${items.map((item) => item.id)}::uuid[]) and status='accepted_risk'`;
     const updated = await db`insert into findings as f
         (id,asset_id,fingerprint,source,rule_id,title,severity,location,evidence,first_seen_at,last_seen_at)
       select id,${asset.id},key,'scanner',${DEPENDABOT_RULE},title,severity,location,evidence,${checkedAt},${checkedAt}
@@ -155,6 +158,20 @@ async function syncFindings(
         and f.rule_id=excluded.rule_id and f.source=excluded.source`;
     if (updated.count !== items.length)
       throw new PanoptesError('conflict', 'Dependabot finding identity changed.');
+    for (const { id, severity: before } of accepted) {
+      const [stored] = await db<{ status: FindingStatus; severity: Severity }[]>`
+        select status,severity from findings where id=${id}`;
+      if (!stored) continue;
+      // A lowering rule covers open alerts only, so a fix brings the raw severity back. That is not
+      // a new risk, and the fix must not reopen an acceptance.
+      const open = linked.some((a) => a.finding_id === id && a.state === 'open');
+      if (stored.status === 'accepted_risk' && !open) continue;
+      await reviewAcceptance(
+        db,
+        { id, status: stored.status, before, after: stored.severity },
+        checkedAt
+      );
+    }
   }
   if (autoFalsePositives.length > 0) {
     for (const entry of autoFalsePositives) {
