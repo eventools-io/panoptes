@@ -19,8 +19,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Every other job checks out this one commit. A branch name would let each job start from
+  # whatever was pushed since, so the images could hold code that no job has tested.
+  commit:
+    name: Choose the commit to qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.choose.outputs.sha }}
+    steps:
+      - name: Take the pushed commit, or the current tip of nightly
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSHED: ${{ github.ref == 'refs/heads/nightly' && github.sha || '' }}
+        run: |
+          set -euo pipefail
+          sha="$PUSHED"
+          if [ -z "$sha" ]; then
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq .object.sha)"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Qualifying \`$sha\`." >> "$GITHUB_STEP_SUMMARY"
+
   verify:
     name: Static, build and Postgres 19 tests
+    needs: [commit]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -43,7 +70,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: nightly
+          ref: ${{ needs.commit.outputs.sha }}
           fetch-depth: 2
           persist-credentials: false
 
@@ -106,6 +133,7 @@ jobs:
 
   e2e-and-recovery:
     name: Playwright E2E, WCAG 2.2 AA and recovery (${{ matrix.shard }}/4)
+    needs: [commit]
     runs-on: ubuntu-latest
     # Every spec file runs. The four jobs only divide them.
     strategy:
@@ -133,7 +161,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: nightly
+          ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
       - name: Set up pnpm
@@ -192,6 +220,7 @@ jobs:
 
   buttonmash:
     name: Buttonmash UI chaos crawl
+    needs: [commit]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -215,7 +244,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: nightly
+          ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
       - name: Set up pnpm
@@ -269,6 +298,7 @@ jobs:
 
   scanner-live-compat:
     name: Live 9-binary scanner compatibility (upstream latest)
+    needs: [commit]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -287,7 +317,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: nightly
+          ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -373,9 +403,37 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # A push to nightly starts its own run. Leaving the channel to that run also keeps an old run
+  # that someone starts again from putting an older image back.
+  still-current:
+    name: Check that nightly has not moved on
+    needs: [commit, verify, e2e-and-recovery, buttonmash, scanner-live-compat]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      answer: ${{ steps.compare.outputs.answer }}
+    steps:
+      - name: Compare the qualified commit with the tip of nightly
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUALIFIED_COMMIT: ${{ needs.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq .object.sha)"
+          if [ "$tip" = "$QUALIFIED_COMMIT" ]; then
+            echo "answer=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "answer=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Nothing published::nightly has moved on from $QUALIFIED_COMMIT to $tip. The run for the newer commit publishes its images."
+          fi
+
   publish-nightly:
     name: Publish multi-arch ${{ matrix.name }}:nightly
-    needs: [verify, e2e-and-recovery, buttonmash, scanner-live-compat]
+    needs: [commit, verify, e2e-and-recovery, buttonmash, scanner-live-compat, still-current]
+    if: ${{ needs.still-current.outputs.answer == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -404,7 +462,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: nightly
+          ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
       - name: Compute UTC nightly date tag
@@ -497,7 +555,7 @@ jobs:
 
   promote-pr:
     name: Reconcile nightly -> main Promotion PR
-    needs: [publish-nightly]
+    needs: [commit, publish-nightly]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.open_promo_pr }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -509,7 +567,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: nightly
+          ref: ${{ needs.commit.outputs.sha }}
           persist-credentials: false
 
       - name: Set up Node.js 26
@@ -528,6 +586,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PANOPTES_PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          QUALIFIED_COMMIT: ${{ needs.commit.outputs.sha }}
         run: |
           set -euo pipefail
           DESK_DIGEST="$(cat nightly-artifacts/panoptes-desk.nightly-digest.txt 2>/dev/null || true)"
@@ -536,6 +595,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --base main \
             --head nightly \
+            --commit "$QUALIFIED_COMMIT" \
             --versions-file nightly-artifacts/scanner-versions.json \
             --buttonmash-file nightly-artifacts/results.json \
             --desk-digest "$DESK_DIGEST" \

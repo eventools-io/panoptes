@@ -240,7 +240,6 @@ it('keeps all public GHAS and CI workflows least-privilege and pinned by immutab
   const nightlySource = read('.github/workflows/nightly.yml');
   expect(nightlySource).toContain('group: nightly-qualification');
   expect(nightlySource.match(/uses:\s+actions\/checkout@/g)?.length).toBe(6);
-  expect(nightlySource.match(/^\s+ref:\s+nightly$/gm)?.length).toBe(6);
   expect(nightlySource).toContain(
     'OPENGREP_VERSION=${{ needs.scanner-live-compat.outputs.opengrep }}'
   );
@@ -275,6 +274,44 @@ it('keeps all public GHAS and CI workflows least-privilege and pinned by immutab
 
   const pagesSource = read('.github/workflows/pages.yml');
   expect(pagesSource).not.toContain('continue-on-error: true');
+});
+
+it('tests, publishes and promotes one single commit in a nightly run', () => {
+  const job = z.object({
+    needs: z.union([z.string().transform((name) => [name]), z.array(z.string())]).default([]),
+    if: z.string().optional(),
+    steps: z.array(
+      z.object({
+        uses: z.string().optional(),
+        run: z.string().optional(),
+        with: z.record(z.string(), z.unknown()).optional(),
+      })
+    ),
+  });
+  const { jobs } = z
+    .object({ jobs: z.record(z.string(), job) })
+    .parse(parse(read('.github/workflows/nightly.yml')));
+
+  // A branch name here would let each job start from whatever was pushed in the meantime.
+  for (const [name, { needs, steps }] of Object.entries(jobs)) {
+    const checkouts = steps.filter(({ uses }) => uses?.startsWith('actions/checkout@'));
+    for (const { with: options } of checkouts) {
+      expect(options?.ref, name).toBe('${{ needs.commit.outputs.sha }}');
+      expect(needs, name).toContain('commit');
+    }
+  }
+
+  // Running an old run again must not put an older image back on the channel.
+  const tests = ['verify', 'e2e-and-recovery', 'buttonmash', 'scanner-live-compat'];
+  expect(jobs['still-current']?.needs.sort()).toEqual(['commit', ...tests].sort());
+  expect(jobs['publish-nightly']?.needs).toEqual(
+    expect.arrayContaining(['still-current', ...tests])
+  );
+  expect(jobs['publish-nightly']?.if).toBe("${{ needs.still-current.outputs.answer == 'true' }}");
+  expect(jobs['promote-pr']?.needs).toContain('publish-nightly');
+  expect(jobs['promote-pr']?.steps.map(({ run }) => run).join('\n')).toContain(
+    '--commit "$QUALIFIED_COMMIT"'
+  );
 });
 
 it('ships written release notes with a major version', () => {
