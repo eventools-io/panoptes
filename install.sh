@@ -1437,27 +1437,45 @@ warn_admin_not_created() {
   log_warn "  $(compose_command_text) exec -T api node /opt/desk/api/bin/admin-create.js --email $(shell_quote "${OPT_ADMIN_EMAIL:-owner@example.com}") --name $(shell_quote "${OPT_ADMIN_NAME:-Desk owner}") --password-stdin < $(shell_quote "$ADMIN_PASSWORD_PATH")"
 }
 
+# Prints one value from the .env in the install directory, or nothing.
+saved_env_value() {
+  awk -F= -v key="$1" '$1 == key { gsub(/["\047\r]/, "", $2); print $2; exit }' "${OPT_DIR}/.env" 2>/dev/null || true
+}
+
 # Call this as a plain command. POSIX sh ignores set -e inside an if condition and beside && or ||,
 # so a failed pull or start would look like a finished install.
 host_compose_finish() {
   FINISH_SCANNER="$1"
   FINISH_PORT="$2"
-  # An existing .env is never rewritten, so its port is the one the desk listens on.
-  SAVED_PORT=$(awk -F= '$1 == "PANOPTES_PORT" { gsub(/["\047\r]/, "", $2); print $2; exit }' "${OPT_DIR}/.env" 2>/dev/null || true)
+  # An existing .env is never rewritten, so its settings are the ones the desk uses.
+  SAVED_PORT=$(saved_env_value PANOPTES_PORT)
+  SAVED_FILES=$(saved_env_value COMPOSE_FILE)
+  SAVED_PROFILES=$(saved_env_value COMPOSE_PROFILES)
   FINISH_HEALTH_URL="http://127.0.0.1:${SAVED_PORT:-$FINISH_PORT}/healthz"
   (
     cd "$OPT_DIR"
-    set -- -f docker-compose.yml
-    if grep -q '^COMPOSE_FILE=.*compose\.access\.yaml' .env 2>/dev/null && [ -f compose.access.yaml ]; then
-      set -- "$@" -f compose.access.yaml
-    fi
-    if grep -q '^COMPOSE_FILE=.*compose\.db-loopback\.yaml' .env 2>/dev/null && [ -f compose.db-loopback.yaml ]; then
-      set -- "$@" -f compose.db-loopback.yaml
-    fi
-    set -- "$@" -f compose.local.yaml
-    if [ "$FINISH_SCANNER" -eq 1 ] || grep -q '^COMPOSE_PROFILES=scanner' .env 2>/dev/null; then
-      set -- "$@" --profile scanner
-    fi
+    # Split the saved lists on their own separator only, without expanding any pattern in them.
+    set -f
+    set --
+    SAVED_IFS=$IFS
+    IFS=:
+    for COMPOSE_PART in ${SAVED_FILES:-docker-compose.yml}; do
+      [ -z "$COMPOSE_PART" ] || set -- "$@" -f "$COMPOSE_PART"
+    done
+    case ":${SAVED_FILES}:" in
+      *:compose.local.yaml:*) ;;
+      *) set -- "$@" -f compose.local.yaml ;;
+    esac
+    IFS=,
+    for COMPOSE_PART in $SAVED_PROFILES; do
+      [ -z "$COMPOSE_PART" ] || set -- "$@" --profile "$COMPOSE_PART"
+    done
+    IFS=$SAVED_IFS
+    set +f
+    case ",${SAVED_PROFILES}," in
+      *,scanner,*) ;;
+      *) [ "$FINISH_SCANNER" -eq 0 ] || set -- "$@" --profile scanner ;;
+    esac
     run_compose_cmd "$@" config -q
     if [ "$OPT_DRY_RUN" -eq 1 ]; then
       log_info "[pass] Compose configuration validated (dry-run skipped pull and launch)."

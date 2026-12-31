@@ -2168,6 +2168,359 @@ describe('auto-update, daily backup units (Linux systemd + macOS launchd), and r
   });
 });
 
+describe('re-running setup on an existing installation', () => {
+  /** An install directory whose desk answers on one port only. Every runtime command works. */
+  function deskOn(port: string) {
+    const dir = makeTempDir('panoptes-rerun-');
+    stageComposeFiles(dir);
+    const homeDir = makeTempDir('panoptes-home-');
+    const commands: string[] = [];
+    const probes: string[] = [];
+    const setup = async (args: string[] = [], answers?: string[]) => {
+      let clock = 0;
+      commands.length = 0;
+      probes.length = 0;
+      const out = captureOutput();
+      const result = await runWizard(
+        parseWizardArgs(
+          [...(answers ? [] : ['--non-interactive', '--yes']), '--dir', dir, ...args],
+          {}
+        ),
+        {
+          ...(answers ? { input: scriptedInput(answers) } : {}),
+          output: out.stream,
+          env: { NO_COLOR: '1' },
+          platform: 'linux',
+          homeDir,
+          nodePath: '/usr/bin/node',
+          exec: (file, execArgs) => {
+            commands.push([file, ...execArgs].join(' '));
+            return okExec('27.0.0');
+          },
+          fetch: (input) => {
+            const url = input instanceof Request ? input.url : String(input);
+            probes.push(url);
+            return new URL(url).port === port
+              ? Promise.resolve(Response.json({ ok: true, migrations: ['0001_access.sql'] }))
+              : Promise.reject(new Error('connect ECONNREFUSED'));
+          },
+          sleep: (ms) => {
+            clock += ms;
+            return Promise.resolve();
+          },
+          nowMs: () => clock,
+        }
+      );
+      return { result, text: out.text() };
+    };
+    const unit = () =>
+      readFileSync(
+        join(homeDir, '.config', 'systemd', 'user', 'panoptes-autoupdate.service'),
+        'utf8'
+      );
+    /** Every file under the install directory with its content, to prove nothing was written. */
+    const files = () =>
+      Object.fromEntries(
+        readdirSync(dir, { recursive: true, encoding: 'utf8' })
+          .filter((name) => statSync(join(dir, name)).isFile())
+          .map((name) => [name, readFileSync(join(dir, name), 'utf8')])
+      );
+    const up = () => commands.find((command) => command.includes(' up -d')) ?? '';
+    return { dir, setup, unit, files, up, probes, commands };
+  }
+
+  const cloudflare = [
+    '--mode',
+    'docker',
+    '--port',
+    '9090',
+    '--client-port',
+    '9091',
+    '--access-mode',
+    'cloudflare-access',
+    '--public-url',
+    'https://desk.example.com',
+    '--cf-team',
+    'northwind',
+    '--cf-aud',
+    'a'.repeat(64),
+    '--cf-emails',
+    'owner@example.com',
+  ];
+
+  it('keeps a custom port in the update timer, the MCP config and the health check', async () => {
+    const desk = deskOn('9090');
+    const first = [
+      '--mode',
+      'docker',
+      '--port',
+      '9090',
+      '--client-port',
+      '9091',
+      '--project-name',
+      'northwind',
+      '--db-name',
+      'ledger',
+      '--autoupdate',
+      'latest',
+      '--mcp-config',
+    ];
+    expect((await desk.setup(first)).result.exitCode).toBe(0);
+    expect(desk.unit()).toContain('http://127.0.0.1:9090/healthz');
+
+    const { result, text } = await desk.setup([
+      '--mode',
+      'docker',
+      '--autoupdate',
+      'latest',
+      '--mcp-config',
+    ]);
+    expect(result.doctor?.health, result.doctor?.healthDetail).toBe('pass');
+    expect(result.exitCode).toBe(0);
+    expect(new Set(desk.probes)).toEqual(new Set(['http://127.0.0.1:9090/healthz']));
+    expect(desk.unit()).toContain('http://127.0.0.1:9090/healthz');
+    expect(desk.unit()).not.toContain('8080');
+    expect(readFileSync(join(desk.dir, 'mcp-quickstart.json'), 'utf8')).toContain(
+      'http://127.0.0.1:9090/mcp'
+    );
+    expect(result).toMatchObject({
+      port: 9090,
+      clientPort: 9091,
+      dbName: 'ledger',
+      publicUrl: 'http://127.0.0.1:9090',
+    });
+    expect(text).toContain('http://127.0.0.1:9090');
+
+    // Repeating the first command is not a conflict.
+    expect((await desk.setup(first)).result.exitCode).toBe(0);
+  });
+
+  it('stops before writing anything when a flag contradicts the saved .env', async () => {
+    const desk = deskOn('9090');
+    await desk.setup(['--mode', 'docker', '--port', '9090', '--autoupdate', 'latest']);
+    const before = { files: desk.files(), unit: desk.unit() };
+    const conflicts: Array<[string[], string]> = [
+      [['--port', '9191'], 'PANOPTES_PORT'],
+      [['--client-port', '9192'], 'PANOPTES_CLIENT_PORT'],
+      [['--db-port', '9193'], 'PANOPTES_DB_PORT'],
+      [['--db-name', 'ledger'], 'PANOPTES_DB_NAME'],
+      [['--project-name', 'northwind'], 'COMPOSE_PROJECT_NAME'],
+      [['--public-url', 'https://desk.example.com'], 'PANOPTES_PUBLIC_URL'],
+      [
+        [
+          '--access-mode',
+          'cloudflare-access',
+          '--cf-team',
+          'northwind',
+          '--cf-aud',
+          'a'.repeat(64),
+          '--cf-emails',
+          'owner@example.com',
+        ],
+        'PANOPTES_ACCESS_AUDIENCE',
+      ],
+    ];
+    for (const [flags, key] of conflicts) {
+      const run = desk.setup(['--mode', 'docker', '--autoupdate', 'latest', ...flags]);
+      await expect(run, key).rejects.toThrow(key);
+      await expect(run, key).rejects.toThrow(join(desk.dir, '.env'));
+      expect({ files: desk.files(), unit: desk.unit() }, key).toEqual(before);
+      expect(desk.up(), key).toBe('');
+    }
+  });
+
+  it('offers the saved settings in an interactive re-run and does not ask for access again', async () => {
+    const desk = deskOn('9090');
+    await desk.setup(cloudflare);
+    // Accept all 12 defaults, then decline the first administrator.
+    const accepted = await desk.setup([], [...Array<string>(12).fill(''), 'n']);
+    expect(accepted.result).toMatchObject({
+      exitCode: 0,
+      port: 9090,
+      clientPort: 9091,
+      publicUrl: 'https://desk.example.com',
+      accessMode: 'cloudflare-access',
+    });
+    expect(accepted.text).not.toContain('Access mode [1-7]');
+    expect(desk.unit()).toContain('http://127.0.0.1:9090/healthz');
+    expect(desk.up()).toContain('-f compose.access.yaml');
+
+    const before = desk.files();
+    // Profile, runtime, directory, then a browser port that is not the saved one.
+    await expect(
+      desk.setup([], ['', '', '', '9191', ...Array<string>(40).fill('')])
+    ).rejects.toThrow('PANOPTES_PORT');
+    expect(desk.files()).toEqual(before);
+  });
+
+  it('keeps Cloudflare Access, added overlays and profiles when no flags are repeated', async () => {
+    const desk = deskOn('9090');
+    await desk.setup(cloudflare);
+    const envPath = join(desk.dir, '.env');
+    writeFileSync(
+      envPath,
+      readFileSync(envPath, 'utf8').replace(
+        /^COMPOSE_FILE=.*$/m,
+        'COMPOSE_FILE=docker-compose.yml:compose.access.yaml:compose.local.yaml:compose.models.yaml\nCOMPOSE_PROFILES=scanner,extra'
+      )
+    );
+    const { result, text } = await desk.setup(['--mode', 'docker', '--mcp-config']);
+    expect(desk.up()).toBe(
+      'docker compose -f docker-compose.yml -f compose.access.yaml -f compose.local.yaml -f compose.models.yaml --profile scanner --profile extra up -d --wait'
+    );
+    expect(result).toMatchObject({
+      exitCode: 0,
+      accessMode: 'cloudflare-access',
+      publicUrl: 'https://desk.example.com',
+      mcpUrl: 'http://127.0.0.1:9091/mcp',
+      scannerEnabled: true,
+    });
+    expect(text).toContain('cloudflare-access (kept from .env)');
+  });
+
+  it('recognizes every saved access mode without asking for its settings again', async () => {
+    const secret = join(makeTempDir(), 'oidc-secret');
+    writeFileSync(secret, 'synthetic-oidc-client-secret\n', { mode: 0o600 });
+    const https = ['--public-url', 'https://desk.example.com'];
+    const modes: Array<[string, string[], string]> = [
+      ['localhost', [], '8080'],
+      [
+        'tailscale',
+        ['--public-url', 'https://desk.tail1234.ts.net', '--trusted-proxy-domains', 'example.com'],
+        '8081',
+      ],
+      [
+        'tailscale',
+        ['--public-url', 'https://desk.tail1234.ts.net', '--tailscale-auth', 'builtin'],
+        '8080',
+      ],
+      ['reverse-proxy', https, '8080'],
+      [
+        'reverse-proxy',
+        [...https, '--proxy-auth', 'authelia', '--trusted-proxy-domains', 'example.com'],
+        '8081',
+      ],
+      [
+        'oidc',
+        [
+          ...https,
+          '--oidc-issuer',
+          'https://idp.example.com',
+          '--oidc-client-id',
+          'panoptes',
+          '--oidc-secret-file',
+          secret,
+          '--oidc-allowed-domains',
+          'example.com',
+        ],
+        '8080',
+      ],
+      [
+        'gateway-jwt',
+        [
+          ...https,
+          '--gateway-jwt-provider',
+          'pomerium',
+          '--gateway-jwt-issuer',
+          'https://auth.example.com',
+          '--gateway-jwt-audience',
+          'desk.example.com',
+          '--gateway-jwt-domains',
+          'example.com',
+        ],
+        '8081',
+      ],
+      ['vpn-lan', ['--bind', '10.8.0.1'], '8080'],
+    ];
+    for (const [mode, flags, mcpPort] of modes) {
+      const name = [mode, ...flags].join(' ');
+      const desk = deskOn('8080');
+      const command = ['--mode', 'docker', '--access-mode', mode, ...flags];
+      const first = await desk.setup(command);
+      const again = await desk.setup(['--mode', 'docker']);
+      expect(again.result.accessMode, name).toBe(mode);
+      expect(again.result.publicUrl, name).toBe(first.result.publicUrl);
+      expect(again.result.mcpUrl, name).toBe(`http://127.0.0.1:${mcpPort}/mcp`);
+      expect(again.result.mcpUrl, name).toBe(first.result.mcpUrl);
+      expect(again.result.oidcCallbackUrl, name).toBe(first.result.oidcCallbackUrl);
+      expect((await desk.setup(command)).result.exitCode, name).toBe(0);
+    }
+  });
+
+  it('compares an explicit access mode with .env, and needs the overlay to keep one', async () => {
+    const gateway = [
+      '--mode',
+      'docker',
+      '--access-mode',
+      'gateway-jwt',
+      '--public-url',
+      'https://desk.example.com',
+      '--gateway-jwt-provider',
+      'pomerium',
+      '--gateway-jwt-issuer',
+      'https://auth.example.com',
+      '--gateway-jwt-audience',
+      'desk.example.com',
+      '--gateway-jwt-domains',
+      'example.com',
+    ];
+    const desk = deskOn('8080');
+    await desk.setup(gateway);
+    // An operator may add SSO by hand later. The first command must still work.
+    const envPath = join(desk.dir, '.env');
+    writeFileSync(
+      envPath,
+      `${readFileSync(envPath, 'utf8')}PANOPTES_OIDC_ISSUER=https://idp.example.com\n`
+    );
+    expect((await desk.setup(gateway)).result.exitCode).toBe(0);
+    await expect(
+      desk.setup(['--mode', 'docker', '--access-mode', 'localhost'])
+    ).rejects.toMatchObject({ code: 'saved_setting_conflict' });
+
+    rmSync(join(desk.dir, 'compose.local.yaml'));
+    const before = desk.files();
+    await expect(desk.setup(['--mode', 'docker'])).rejects.toMatchObject({
+      code: 'saved_overlay_missing',
+    });
+    expect(desk.files()).toEqual(before);
+    expect((await desk.setup(gateway)).result.files?.['compose.local.yaml']).toBe('created');
+
+    const proxied = deskOn('8080');
+    const proxy = (auth: string) => [
+      '--mode',
+      'docker',
+      '--access-mode',
+      'reverse-proxy',
+      '--public-url',
+      'https://desk.example.com',
+      '--proxy-auth',
+      auth,
+      '--trusted-proxy-domains',
+      'example.com',
+    ];
+    await proxied.setup(proxy('authelia'));
+    await expect(proxied.setup(proxy('authentik'))).rejects.toThrow(
+      'PANOPTES_TRUSTED_PROXY_PRESET'
+    );
+  });
+
+  it('uses the defaults for saved values it cannot use', async () => {
+    const desk = deskOn('8080');
+    writeFileSync(
+      join(desk.dir, '.env'),
+      'PANOPTES_PORT=80800\nPANOPTES_DB_NAME=postgres\nPANOPTES_PUBLIC_URL=desk\n',
+      { mode: 0o600 }
+    );
+    const { result } = await desk.setup(['--mode', 'docker']);
+    expect(result).toMatchObject({
+      exitCode: 0,
+      port: 8080,
+      dbName: 'panoptes',
+      publicUrl: 'http://127.0.0.1:8080',
+    });
+  });
+});
+
 describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () => {
   it('passes sh -n and strict shellcheck with zero warnings', () => {
     const syntax = spawnSync('sh', ['-n', join(REPO_ROOT, 'install.sh')], { encoding: 'utf8' });
@@ -2327,6 +2680,8 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
       /** Exit code of the HTTP client that asks for /healthz, or null for a host without one. */
       health?: number | null;
       httpClient?: 'curl' | 'wget';
+      /** More lines for the .env that the stubbed wizard writes. */
+      savedEnv?: string;
     }
 
     const shells = ['/bin/sh', '/bin/dash'].filter((shell) => existsSync(shell));
@@ -2358,7 +2713,7 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
         `  pull*) exit ${host.imagePull ?? 0} ;;`,
         // The wizard inside the container writes the saved settings, or fails before it can.
         `  run*) [ ${host.wizard ?? 0} -eq 0 ] || exit ${host.wizard ?? 0}`,
-        `    printf 'PANOPTES_PORT=9090\\n' > '${dir}/.env'; : > '${dir}/compose.local.yaml'; exit 0 ;;`,
+        `    printf 'PANOPTES_PORT=9090\\n${host.savedEnv ?? ''}' > '${dir}/.env'; : > '${dir}/compose.local.yaml'; exit 0 ;;`,
         // Exit 0 from this check means the volume holds PostgreSQL 17 data.
         `  *" run --rm --no-deps -T "*) exit ${host.postgres17Data ? 0 : 1} ;;`,
         `  *" up -d --wait") exit ${host.up ?? 0} ;;`,
@@ -2448,6 +2803,17 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
       expect(unknown.status, unknown.text).toBe(0);
       expect(unknown.text).toContain('Health was not checked');
       expect(unknown.text).not.toContain('is healthy at');
+    });
+
+    it('starts with every Compose file and profile saved in .env', () => {
+      const run = installWithoutNode({
+        savedEnv:
+          'COMPOSE_FILE=docker-compose.yml:compose.access.yaml:compose.local.yaml:compose.models.yaml\\nCOMPOSE_PROFILES=scanner,extra\\n',
+      });
+      expect(run.status, run.text).toBe(0);
+      expect(run.calls).toContain(
+        'docker compose -f docker-compose.yml -f compose.access.yaml -f compose.local.yaml -f compose.models.yaml --profile scanner --profile extra up -d --wait'
+      );
     });
 
     it('uses the POSIX setup only when the wizard image cannot be pulled', () => {

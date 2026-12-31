@@ -261,6 +261,8 @@ export interface WizardResult {
   mcpUrl?: string;
   channel?: string;
   accessMode?: AccessMode;
+  /** True when an existing .env decided the access mode, so setup did not ask for it. */
+  accessKept?: boolean;
   oidcPreset?: OidcPresetChoice | undefined;
   oidcCallbackUrl?: string | undefined;
   oidcNotes?: string[] | undefined;
