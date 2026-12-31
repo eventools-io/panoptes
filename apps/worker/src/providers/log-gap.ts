@@ -2,8 +2,9 @@ import type { EventInput } from '@panoptes/core';
 import { digest, type RemoteFeed } from './settings.js';
 
 /**
- * Records that a log held more between two times than a poll can read. A collector stores this when
- * it moves on, because a feed that waited there would never read anything again.
+ * Records that a log was not read in full between two times, because it held more than a poll can
+ * read or did not answer. A collector stores this when it moves on, because a feed that waited there
+ * for good would never read anything again.
  */
 export function logGap(feed: RemoteFeed, log: string, from: number, until: number): EventInput {
   return {

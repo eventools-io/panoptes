@@ -132,9 +132,10 @@ function classifyOktaEvent(eventType: string, result: string | undefined): Filed
   if (ROLE.test(type)) return { action: 'role_change', outcome };
   if (POLICY.test(type)) {
     if (POLICY_CHANGE.test(type)) return { action: 'iam_policy_changed', outcome };
-    // Okta evaluates policies on every request. Only a refusal is worth a row.
+    // Okta evaluates policies on every request. Only a refusal is worth a row. It is not a failed
+    // sign-in: the person usually has a session, and a few of them would look like a password spray.
     return outcome === 'denied' || DENIED_ACCESS.test(type)
-      ? { action: 'sign_in_failed', outcome: 'denied' }
+      ? { action: 'session_refreshed', outcome: 'denied' }
       : null;
   }
   return { action: 'provider_change', outcome };

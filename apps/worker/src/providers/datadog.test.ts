@@ -133,26 +133,78 @@ it('reads smaller pages when 250 rows are too large for one answer', async () =>
   expect(result.through).toEqual(minute(-2));
 });
 
+it('reads rows that arrived late, from the ten minutes before the checkpoint', async () => {
+  const late = [{ id: 'late', at: minute(-9) }];
+  const { fetcher } = site({ signals: late, audit: late });
+  const { events } = await collectDatadog(feed, NOW, minute(-7), minute(-60), fetcher);
+  expect(events.map((event) => event.event_id)).toEqual(
+    ['signal', 'audit'].map((list) => digest(`datadog:${list}:late`))
+  );
+});
+
+const refuseAudit =
+  (fetcher: typeof fetch, status: number): typeof fetch =>
+  (input, init) =>
+    (input as URL).pathname.includes('/audit/')
+      ? Promise.resolve(
+          new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} })
+        )
+      : fetcher(input, init);
+
+it('reads old audit rows again after a rate limit, however old the checkpoint is', async () => {
+  const { fetcher } = site({
+    signals: [{ id: 's1', at: minute(-80) }],
+    audit: [{ id: 'a1', at: minute(-90) }],
+  });
+  const limited = refuseAudit(fetcher, 429);
+  const first = await collectDatadog(feed, NOW, minute(-120), minute(-600), limited);
+  expect(first.events).toHaveLength(1);
+  expect(first).toMatchObject({ through: minute(-120), retryAfterMs: 600_000 });
+  const second = await collectDatadog(feed, minute(10), first.through, minute(-600), fetcher);
+  expect(second.events.map((event) => event.event_id)).toContain(digest('datadog:audit:a1'));
+  expect(second.through).toEqual(minute(8));
+});
+
+it('gives up half an hour of audit logs at most for one server error, and records it', async () => {
+  const { fetcher } = site({ audit: [{ id: 'a1', at: minute(-80) }] });
+  const failing = refuseAudit(fetcher, 503);
+  const first = await collectDatadog(feed, NOW, minute(-120), minute(-600), failing);
+  expect(first.through).toEqual(minute(-90));
+  expect(first.events).toMatchObject([
+    {
+      action: 'provider_change',
+      outcome: 'failure',
+      target: { kind: 'audit_log' },
+      detail: {
+        check: 'log_gap',
+        log: 'audit/events/search',
+        from: minute(-120).toISOString(),
+        until: minute(-90).toISOString(),
+      },
+    },
+  ]);
+  const second = await collectDatadog(feed, minute(1), first.through, minute(-600), fetcher);
+  expect(second.events.map((event) => event.event_id)).toEqual([digest('datadog:audit:a1')]);
+});
+
 it.each([
-  ['a rate limit', 429, 7, true, 600_000],
-  ['a server error', 503, 7, true, undefined],
+  ['a rate limit', 429, 7, true, 0, 600_000],
+  ['a server error', 503, 7, true, 0, undefined],
   // Signals must not wait for good.
-  ['a server error for half an hour', 503, 30, false, undefined],
+  ['a server error for half an hour', 503, 30, false, 1, undefined],
   // An account without audit logs.
-  ['no access', 403, 7, false, undefined],
-  ['a refused request', 400, 7, false, undefined],
+  ['no access', 403, 7, false, 0, undefined],
+  ['a refused request', 400, 7, false, 0, undefined],
 ])(
   'keeps the signals when audit logs answer with %s',
-  async (_name, status, behind, held, wait) => {
+  async (_name, status, behind, held, gaps, wait) => {
     const { fetcher } = site({ signals: [{ id: 's1', at: minute(-4) }] });
-    const result = await collectDatadog(feed, NOW, minute(-behind), minute(-60), (input, init) =>
-      (input as URL).pathname.includes('/audit/')
-        ? Promise.resolve(
-            new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} })
-          )
-        : fetcher(input, init)
-    );
-    expect(result.events).toHaveLength(1);
+    const refusing = refuseAudit(fetcher, status);
+    const result = await collectDatadog(feed, NOW, minute(-behind), minute(-60), refusing);
+    expect(result.events.map((event) => event.detail?.['check'])).toEqual([
+      undefined,
+      ...Array.from({ length: gaps }, () => 'log_gap'),
+    ]);
     expect(result.through).toEqual(minute(held ? -behind : -2));
     expect(result.retryAfterMs).toBe(wait);
   }

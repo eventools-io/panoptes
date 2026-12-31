@@ -111,7 +111,8 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   then up to 1,000 from the ten minutes before it. When more remain, or Okta stops answering, it
   follows the Auth0 rules above, except that a burst does not stop it (see below).
   - One sign-in writes several entries. Policy checks and token grants that Okta allowed are not
-    stored. Refused ones are.
+    stored. Refused ones are. A refused policy check has the action `session_refreshed` and the
+    outcome `denied`, so it does not count as a failed sign-in.
   - Earlier versions stored these steps as policy, MFA and key changes. Panoptes does not relabel
     records it already has.
 - Google Workspace has 20 seconds and up to 600 requests. A normal poll makes nine: the login log, the
@@ -126,8 +127,12 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     and refused app grants as new keys. Panoptes does not relabel records it already has. A Drive
     change from the ten minutes before the upgrade can appear twice.
 - Datadog reads up to 1,000 new rows from each of its two lists, then up to 500 from the ten minutes
-  before the checkpoint. When more remain, the checkpoint stops just before the last row read. If the
-  audit list stops answering, signals are kept and the checkpoint waits for up to 30 minutes.
+  before the checkpoint. When more remain, the checkpoint stops just before the last row read. Signals
+  are kept when the audit list does not answer:
+  - After a rate limit the checkpoint stays where it is until Datadog answers, and the feed shows
+    `rate_limited`.
+  - After another temporary error it waits until it is 30 minutes old. Then it moves on by up to 30
+    minutes per poll and stores a log gap for the audit time that was not read (see below).
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider

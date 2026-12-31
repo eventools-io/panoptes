@@ -170,6 +170,42 @@ describe('Google Workspace log reads', () => {
     expect(events.map((event) => event.action)).toEqual(['share_created']);
   });
 
+  it('asks for Drive and app grant events by name, so 2,400 others cannot fill the pages', async () => {
+    const { asked, fetcher } = domain([
+      entry('drive', 'change_user_access', minute(-6)),
+      ...evenly('drive', 'view', minute(-5), minute(-2), 800),
+      ...evenly('token', 'activity', minute(-5), minute(-2), 800),
+    ]);
+    const result = await collectGoogleWorkspace(feed, NOW, minute(-7), minute(-60), fetcher);
+    expect(result.events.map((event) => event.action)).toEqual(['share_created']);
+    expect(result.through).toEqual(minute(-2));
+    const named = asked.filter((url) => /\/(drive|token)$/.test(url.pathname));
+    expect(named.map((url) => url.searchParams.get('eventName'))).not.toContain(null);
+    expect(named).toHaveLength(7);
+  });
+
+  it('reads a shorter range when an answer is too large', async () => {
+    const log = evenly('login', 'login_success', minute(-7), minute(-2), 20);
+    const { fetcher } = domain(log);
+    const result = await collectGoogleWorkspace(
+      feed,
+      NOW,
+      minute(-7),
+      minute(-60),
+      (input, init) => {
+        const ask = (input as URL).searchParams;
+        const range = Date.parse(ask.get('endTime')!) - Date.parse(ask.get('startTime')!);
+        return range > 2 * MINUTE && (input as URL).pathname.endsWith('/login')
+          ? Promise.resolve(
+              new Response('{}', { headers: { 'content-length': String(5 * 1024 * 1024) } })
+            )
+          : fetcher(input, init);
+      }
+    );
+    expect(result.through.getTime()).toBeGreaterThan(minute(-7).getTime());
+    expect(result.events).toHaveLength(log.filter((row) => row.at <= result.through).length);
+  });
+
   it('keeps every change of one Drive activity', async () => {
     const { fetcher } = domain([
       {
@@ -212,6 +248,7 @@ describe('Google Workspace log reads', () => {
       fetcher
     );
     expect(events.map((event) => event.action)).toContain('sign_in_failed');
+    expect(events.length).toBeLessThanOrEqual(3_000);
     expect(through).toEqual(minute(-2));
   });
 
@@ -272,6 +309,15 @@ describe('Google Workspace log reads', () => {
     const { from, until } = gaps[0]!.detail as { from: string; until: string };
     expect(new Date(from) <= minute(-5) && new Date(until) >= minute(-5)).toBe(true);
     expect(Date.parse(until) - Date.parse(from)).toBeLessThanOrEqual(1_000);
+  });
+
+  it('records the gap when all logs together hold more in a second than a poll can store', async () => {
+    const burst = (['login', 'admin'] as const).flatMap((app) =>
+      Array.from({ length: 1_600 }, (_, i) => entry(app, 'logout', minute(-5), `${app}-${i}`))
+    );
+    const { gaps, missing } = await drain(burst, minute(-2));
+    expect(missing).toHaveLength(200);
+    expect(gaps).toMatchObject([{ detail: { check: 'log_gap', log: 'all' } }]);
   });
 
   /** One poll in which every page of the login log takes `perPage` milliseconds. */

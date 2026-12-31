@@ -15,7 +15,8 @@ const MAX_REPLAY_PAGES = 2;
 // Asking again with a smaller page, down to one row, when an answer is too large.
 const SMALLER_PAGES = 4;
 const MAX_REQUESTS = 2 * (MAX_NEW_PAGES + MAX_REPLAY_PAGES) + 4 * SMALLER_PAGES;
-// How old the checkpoint may get while it waits for the audit list to answer.
+// How old the checkpoint may get while it waits for the audit list to answer, and how much of that
+// list the worker gives up at a time after that.
 const AUDIT_HOLD_MS = 30 * 60_000;
 
 const pageMeta = z.object({ page: z.object({ after: z.string().max(4096).nullish() }).nullish() });
@@ -295,8 +296,15 @@ export async function collectDatadog(
     // An account without access to audit logs still gets its signals.
     if (isTemporary(error)) {
       if (cursor === null) throw error;
-      // Read the same time range again once the list answers. Signals are not stored twice.
-      if (now.getTime() - cursor.getTime() < AUDIT_HOLD_MS) through = cursor;
+      if (error.kind === 'rate_limited' || now.getTime() - cursor.getTime() < AUDIT_HOLD_MS) {
+        // Read the same time range again once the list answers. Signals are not stored twice.
+        through = cursor;
+      } else {
+        // Signals cannot wait for good. Go on in short steps, because this may be a single error
+        // while the feed catches up, and record what was not read.
+        through = new Date(Math.min(through.getTime(), cursor.getTime() + AUDIT_HOLD_MS));
+        gaps.push(logGap(feed, 'audit/events/search', cursor.getTime(), through.getTime()));
+      }
       stopped ??= error;
     }
   }

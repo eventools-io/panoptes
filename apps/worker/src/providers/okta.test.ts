@@ -1,3 +1,4 @@
+import { ensureDetectionRows, evaluateNewEvents } from '@panoptes/capabilities';
 import { withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { collectProviders } from '../providers.js';
@@ -278,6 +279,13 @@ describe('Okta System Log reads', () => {
     }
   });
 
+  it('still checks the settings after a log read that used every page', async () => {
+    const { asked, fetcher } = tenant(evenly(minute(-17), minute(-2), 500));
+    await collectOkta(feed, NOW, minute(-7), minute(-60), fetcher);
+    expect(asked.filter((path) => path === 'logs' || path === 'replay')).toHaveLength(15);
+    expect(asked.slice(15)).toEqual(['/api/v1/policies', '/api/v1/users']);
+  });
+
   it('keeps the log when a settings check is rate limited', async () => {
     const { fetcher } = tenant([entry('new', minute(-4), 'user.session.start')]);
     const result = await collectOkta(feed, NOW, minute(-7), minute(-60), (input, init) =>
@@ -310,11 +318,11 @@ describe('Okta event types', () => {
     // Changed: these are not policy, MFA or key changes.
     ['policy.evaluate_sign_on', 'ALLOW', 'not stored'],
     ['policy.evaluate_sign_on', 'CHALLENGE', 'not stored'],
-    ['policy.evaluate_sign_on', 'DENY', 'sign_in_failed denied'],
+    ['policy.evaluate_sign_on', 'DENY', 'session_refreshed denied'],
     ['policy.auth_reevaluate.enforce', 'ALLOW', 'not stored'],
-    ['policy.auth_reevaluate.fail', 'FAILURE', 'sign_in_failed denied'],
+    ['policy.auth_reevaluate.fail', 'FAILURE', 'session_refreshed denied'],
     ['policy.execute.user.start', 'SUCCESS', 'not stored'],
-    ['application.policy.sign_on.deny_access', 'FAILURE', 'sign_in_failed denied'],
+    ['application.policy.sign_on.deny_access', 'FAILURE', 'session_refreshed denied'],
     ['user.authentication.auth_via_mfa', 'SUCCESS', 'verification_requested success'],
     ['user.authentication.auth_via_mfa', 'FAILURE', 'verification_requested failure'],
     ['user.authentication.auth_via_AD_agent', 'SUCCESS', 'verification_requested success'],
@@ -362,6 +370,30 @@ describe('Okta event types', () => {
   ])('files %s %s as %s', async (eventType, result, expected) => {
     expect([...(await stored([[eventType, result]])).values()]).toEqual([expected]);
   });
+
+  // Five colleagues behind one office address, for example after an app starts to need a managed
+  // device. Nobody entered a wrong password.
+  it.each([
+    ['user.session.start', 'FAILURE', 1],
+    ['policy.evaluate_sign_on', 'DENY', 0],
+    ['application.policy.sign_on.deny_access', 'FAILURE', 0],
+    ['policy.auth_reevaluate.fail', 'FAILURE', 0],
+  ])('five times %s %s opens %i password spray alerts', (eventType, result, alerts) =>
+    withRuntimeTestDb(async (db) => {
+      await ensureDetectionRows(db);
+      await db`
+        update detections set enabled = true, enabled_at = ${minute(-1_440)}
+        where key = 'credential_stuffing_spray'`;
+      const log = Array.from({ length: 5 }, (_, i) =>
+        entry(`colleague-${i}`, minute(-20 + i), eventType, result)
+      );
+      await collectProviders(db, NOW, env, tenant(log).fetcher);
+      const [stored] = await db`select count(*)::int as rows from events`;
+      expect(stored).toEqual({ rows: 5 });
+      const run = await evaluateNewEvents({ db, now: () => NOW });
+      expect(run.alerts_opened).toBe(alerts);
+    })
+  );
 
   it('records no change for one ordinary sign-in to three apps', async () => {
     const app = [

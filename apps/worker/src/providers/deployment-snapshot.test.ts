@@ -172,3 +172,10 @@ describe.each(['vercel', 'gitlab'] as const)('%s deployment snapshot', (provider
     }
   );
 });
+
+it('records at most ten GitLab deployments from before the poll', async () => {
+  const old = Array.from({ length: 12 }, (_, i) => ({ ...preview, minutesAgo: 90 + i }));
+  const { api, collect, feed } = providers.gitlab;
+  const { events } = await collect(feed, NOW, null, NOW, api([preview, ...old]));
+  expect(events).toHaveLength(10);
+});
