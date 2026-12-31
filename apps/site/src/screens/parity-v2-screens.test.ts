@@ -373,12 +373,18 @@ describe('PQC Readiness screen (/pqc)', () => {
   });
 
   it('reads every page, so older deprecated assets still count', async () => {
-    const { api, calls } = pagedApi({
+    const summary = {
+      total_assets: 250,
+      by_status: { quantum_safe: 200, hybrid_ready: 0, vulnerable_2030: 0, deprecated_now: 50 },
+      tls_endpoints_probed: 0,
+    };
+    const rows = {
       'pqc.inventory_list': [
         ...Array.from({ length: 200 }, (_, i) => cryptoAsset(i)),
         ...Array.from({ length: 50 }, (_, i) => cryptoAsset(200 + i, 'deprecated_now')),
       ],
-    });
+    };
+    const { api, calls } = pagedApi(rows, summary);
     const { items, totals } = await loadPqcInventory(api);
     const metrics = summarizePqcReadiness(items, [], totals);
     expect(metrics).toMatchObject({
@@ -389,10 +395,23 @@ describe('PQC Readiness screen (/pqc)', () => {
       hndlReadinessPct: 80,
     });
     expect(pqcPartialNote(items, metrics)).toBeNull();
-    expect(calls).toEqual(['pqc.inventory_list', 'pqc.inventory_list']);
+    expect(calls).toEqual(['pqc.inventory_list', 'pqc.inventory_list', 'pqc.summary_get']);
     const cbom = JSON.parse(buildCbomExportJson(items, [], totals)) as Record<string, unknown[]>;
     expect(cbom.cryptoAssets).toHaveLength(250);
     expect(cbom).not.toHaveProperty('partial');
+
+    // A scan that commits between two pages moves its rows ahead of the cursor, so page 2 lacks them.
+    const moved = { ...summary, total_assets: 350 };
+    moved.by_status = { ...summary.by_status, deprecated_now: 150 };
+    const during = await loadPqcInventory(pagedApi(rows, moved).api);
+    const partial = summarizePqcReadiness(during.items, [], during.totals);
+    expect(partial).toMatchObject({ totalAssets: 350, deprecatedNow: 150, hndlReadinessPct: null });
+    expect(pqcPartialNote(during.items, partial)).toContain('Showing 250 of 350 crypto assets');
+
+    // One page is one consistent read and needs no second request.
+    const small = pagedApi({ 'pqc.inventory_list': [cryptoAsset(1)] });
+    expect((await loadPqcInventory(small.api)).totals).toBeNull();
+    expect(small.calls).toEqual(['pqc.inventory_list']);
   });
 
   it('says what is left out when the inventory is longer than the list', async () => {
@@ -455,6 +474,7 @@ describe('PQC Readiness screen (/pqc)', () => {
   it('renders /pqc screen with CNSA 2.0 milestones and honest Not run state', () => {
     const html = makeAppWrapper('admin', 'Posture', createElement(PqcReadinessScreen));
     expect(html).toContain('<h1>PQC readiness</h1>');
+    expect(html).toContain('do not apply <code>.panoptes-hndl.json</code>');
     expect(html).toContain('CNSA 2.0');
     expect(html).toContain('2027-01-01');
     expect(html).toContain('2031-12-31');

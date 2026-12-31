@@ -437,13 +437,14 @@ const LIST_PAGE_ROWS = 200;
 /** Most rows a screen reads from one list. */
 export const MAX_LISTED_ROWS = 2_000;
 
-/** Every page of a list, up to `MAX_LISTED_ROWS`. `more` says that rows were left out. */
+/** Every page of a list, up to `MAX_LISTED_ROWS`, and the number of pages that were read. */
 export async function loadAllPages<Row>(
   api: ApiClient,
   operation: string,
   schema: z.ZodType<{ items: Row[]; next_cursor: string | null }>
-): Promise<{ items: Row[]; more: boolean }> {
+): Promise<{ items: Row[]; pages: number }> {
   const items: Row[] = [];
+  let pages = 0;
   let cursor: string | null = null;
   do {
     const page: { items: Row[]; next_cursor: string | null } = await api.call(
@@ -452,9 +453,10 @@ export async function loadAllPages<Row>(
       schema
     );
     items.push(...page.items);
+    pages += 1;
     cursor = page.next_cursor;
   } while (cursor !== null && items.length < MAX_LISTED_ROWS);
-  return { items, more: cursor !== null };
+  return { items, pages };
 }
 
 // ---------------------------------------------------------------------------

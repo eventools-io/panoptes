@@ -199,19 +199,22 @@ export function classifyAssetHndl(asset: PqcAssetItem): AssetHndlAssessment {
   return { urgency: 'plan_transition', shelfLifeYears, migrationLeadYears, marginYears };
 }
 
-/** One list, plus the server's own counts when the list was too long to read in full. */
+/** One list, plus the server's own counts when the list may lack rows. */
 export interface PqcListing<Row> {
   items: Row[];
   totals: PqcSummaryTotals | null;
 }
 
+/**
+ * A list of several pages can lack rows: it stops at a cap, and a scan that commits between two
+ * pages moves its rows ahead of the cursor. The server's counts show either case.
+ */
 async function withTotals<Row>(
   api: ApiClient,
-  { items, more }: { items: Row[]; more: boolean }
+  { items, pages }: { items: Row[]; pages: number }
 ): Promise<PqcListing<Row>> {
-  const totals = more
-    ? await api.call(PARITY_V2_CAPABILITIES.pqcSummaryGet, {}, pqcSummarySchema)
-    : null;
+  const totals =
+    pages > 1 ? await api.call(PARITY_V2_CAPABILITIES.pqcSummaryGet, {}, pqcSummarySchema) : null;
   return { items, totals };
 }
 
@@ -696,12 +699,7 @@ export function PqcReadinessScreen(): ReactNode {
                 : assetsPartial
                   ? `At least ${count(metrics.hndlImmediate)}`
                   : metrics.hndlImmediate,
-            tone:
-              metrics.hndlImmediate > 0
-                ? 'stop'
-                : metrics.totalAssets === 0 || assetsPartial
-                  ? 'neutral'
-                  : 'go',
+            tone: metrics.hndlImmediate > 0 ? 'stop' : 'neutral',
           },
           {
             term: 'HNDL readiness',
@@ -733,6 +731,11 @@ export function PqcReadinessScreen(): ReactNode {
           },
         ]}
       />
+
+      <p className={hint}>
+        HNDL tiers are estimates from the path, type and algorithm of each asset. They do not apply{' '}
+        <code>.panoptes-hndl.json</code> policies.
+      </p>
 
       <section className="parity-panel" aria-label="CNSA 2.0 and NIST FIPS transition milestones">
         <div className="parity-panel-head">
