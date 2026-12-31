@@ -352,7 +352,12 @@ describe('CTEM, MITRE ATT&CK, Defensive STRIDE & OWASP LLM/MCP (Real Postgres)',
         create function log_score_write() returns trigger language plpgsql security definer as
           $$ begin insert into public.score_writes values (1); return null; end $$;
         create trigger log_score_write after insert on ctem_risk_scores
-          for each statement execute function log_score_write();`);
+          for each statement execute function log_score_write();
+        create table score_order (n int generated always as identity, finding_id uuid);
+        create function log_score_order() returns trigger language plpgsql security definer as
+          $$ begin insert into public.score_order (finding_id) values (new.finding_id); return new; end $$;
+        create trigger log_score_order before insert on ctem_risk_scores
+          for each row execute function log_score_order();`);
       return async (db: Sql | TransactionSql) =>
         (await db<{ n: number }[]>`select count(*)::int as n from score_writes`)[0]!.n;
     }
@@ -363,6 +368,11 @@ describe('CTEM, MITRE ATT&CK, Defensive STRIDE & OWASP LLM/MCP (Real Postgres)',
         const writes = await manyFindings(owner);
         expect(await call(db, admin, 'ctem.recompute', {})).toMatchObject({ scored: 2500 });
         expect(await writes(owner)).toBeLessThan(20);
+        // Two recomputes at once cannot block each other if both write in the same order.
+        const written = await owner<{ finding_id: string }[]>`
+          select finding_id from score_order order by n`;
+        const ids = written.map((row) => row.finding_id);
+        expect(ids).toEqual([...ids].sort());
         const stored = await owner`
           select f.severity, count(*)::int as findings, count(distinct s.composite_score)::int as scores,
                  count(s.sla_due_at)::int as due
