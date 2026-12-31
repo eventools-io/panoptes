@@ -6,6 +6,7 @@
 
 import { isDeepStrictEqual } from 'node:util';
 import {
+  applySiemIocMatches,
   BUILTIN_SIEM_RULES,
   EDR_EVENT_KINDS,
   PanoptesError,
@@ -853,6 +854,13 @@ async function openRuleCase(
   );
 }
 
+async function loadActiveIocs(db: TransactionSql, now: Date): Promise<SiemIocEntry[]> {
+  return db<SiemIocEntry[]>`
+    select id, ioc_type, ioc_value, severity, confidence, source, description, tags, active, expires_at
+    from public.siem_iocs
+    where active and (expires_at is null or expires_at > ${now})`;
+}
+
 export async function ingestSiemRecords(
   db: TransactionSql,
   input: SiemIngestInput,
@@ -951,6 +959,10 @@ export async function ingestSiemRecords(
     }
   }
 
+  // siem_events is append-only here, so an indicator match must be on the row before the insert.
+  const iocMatches = matchSiemIocs(eventsToInsert, await loadActiveIocs(db, now), now);
+  eventsToInsert = applySiemIocMatches(eventsToInsert, iocMatches);
+
   const insertedKeys = new Set<string>();
   const insertedIds: string[] = [];
   for (let offset = 0; offset < eventsToInsert.length; offset += SIEM_INSERT_CHUNK_SIZE) {
@@ -997,6 +1009,9 @@ export async function ingestSiemRecords(
     insertedKeys.has(`${new Date(ev.observed_at).toISOString()}:${ev.raw_digest}`)
   );
   const inserted = newlyInsertedEvents.length;
+  const iocHits = iocMatches.filter((match) =>
+    insertedKeys.has(`${new Date(match.observed_at).toISOString()}:${match.event_digest}`)
+  ).length;
   const duplicates = parsed.stats.duplicate_count + (accepted - inserted);
 
   // Atomically update hourly rollups only for newly inserted events and recompute true
@@ -1132,45 +1147,10 @@ export async function ingestSiemRecords(
         and r.source_name = rec.source_name`;
   }
 
-  let iocHits = 0;
   let ruleHits = 0;
   const evalEvents = newlyInsertedEvents;
 
   if (evalEvents.length > 0) {
-    const activeIocRows = await db<
-      {
-        id: string;
-        ioc_type: SiemIocType;
-        ioc_value: string;
-        severity: Severity;
-        confidence: number;
-        source: string;
-        description: string | null;
-        tags: string[];
-        active: boolean;
-        expires_at: Date | null;
-      }[]
-    >`
-      select id, ioc_type, ioc_value, severity, confidence, source, description, tags, active, expires_at
-      from public.siem_iocs
-      where active and (expires_at is null or expires_at > ${now})`;
-
-    if (activeIocRows.length > 0) {
-      const iocEntries: SiemIocEntry[] = activeIocRows.map((r) => ({
-        id: r.id,
-        ioc_type: r.ioc_type,
-        ioc_value: r.ioc_value,
-        severity: r.severity,
-        confidence: r.confidence,
-        source: r.source,
-        description: r.description,
-        tags: r.tags,
-        active: r.active,
-        expires_at: r.expires_at,
-      }));
-      iocHits = matchSiemIocs(evalEvents, iocEntries, now).length;
-    }
-
     const { compiled, dbRuleKeys } = await loadActiveCompiledRules(db);
     if (compiled.length > 0) {
       const singleRules = compiled.filter((c) => c.rule.definition.mode === 'single');

@@ -4303,9 +4303,9 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
   },
   {
     rule_key: 'siem:egress_or_dns_ioc_hit',
-    title: 'High-confidence DNS or network egress IOC match',
+    title: 'High-confidence IOC match',
     description:
-      'Detects high or critical severity DNS or outbound network events tagged with threat intelligence hits.',
+      'Detects high or critical severity events tagged with threat intelligence hits. A listed client that was blocked or denied, and a low or medium indicator, do not count.',
     severity: 'high',
     enabled: true,
     builtin: true,
@@ -4315,6 +4315,7 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
       where: [
         { field: 'tags', in: ['ioc_hit', 'threat_intel', 'dns_c2', 'egress_blocked'] },
         { field: 'severity', in: ['high', 'critical'] },
+        { field: 'attrs.ioc_severity', in: ['info', 'low', 'medium'], negate: true },
       ],
     },
   },
@@ -5475,6 +5476,61 @@ export function matchSiemIocs(
   return matches.sort((a, b) => SEVERITY_RANK[b.ioc.severity] - SEVERITY_RANK[a.ioc.severity]);
 }
 
+const IOC_MATCHES_IN_ATTRS_MAX = 8;
+
+/** These fields describe the client, so a refused request from a listed one reached nothing. */
+function isClientIocMatch(match: SiemIocMatch): boolean {
+  return (
+    match.matched_field === 'src_ip' ||
+    match.ioc.ioc_type === 'user_agent' ||
+    match.ioc.ioc_type === 'ja3'
+  );
+}
+
+/**
+ * Marks each event that matched the watchlist, before it is stored. `ioc_hit` raises the severity
+ * to that of the indicator, and `siem:egress_or_dns_ioc_hit` reads it. A listed client that was
+ * blocked or denied gets `ioc_hit_inbound` instead, which changes nothing else and opens no case.
+ */
+export function applySiemIocMatches(
+  events: readonly NormalizedSiemEvent[],
+  matches: readonly SiemIocMatch[]
+): NormalizedSiemEvent[] {
+  const byDigest = new Map<string, SiemIocMatch[]>();
+  for (const match of matches) {
+    if (match.event_kind === 'siem') pushMultiMap(byDigest, match.event_digest, match);
+  }
+  return events.map((event) => {
+    const found = byDigest.get(event.raw_digest);
+    if (!found) return event;
+    const refused = event.outcome === 'blocked' || event.outcome === 'denied';
+    const hits = found.filter((match) => !(refused && isClientIocMatch(match)));
+    const worst = hits.reduce<Severity>(
+      (max, { ioc }) => (SEVERITY_RANK[ioc.severity] > SEVERITY_RANK[max] ? ioc.severity : max),
+      'info'
+    );
+    const added = [
+      ...(hits.length > 0 ? ['ioc_hit'] : []),
+      ...(hits.length < found.length ? ['ioc_hit_inbound'] : []),
+    ];
+    return {
+      ...event,
+      severity: SEVERITY_RANK[worst] > SEVERITY_RANK[event.severity] ? worst : event.severity,
+      tags: [...event.tags.slice(0, SIEM_MAX_TAGS - added.length), ...added],
+      attrs: {
+        ...event.attrs,
+        ...(hits.length > 0 ? { ioc_severity: worst, severity_before_ioc: event.severity } : {}),
+        ioc_matches: found.slice(0, IOC_MATCHES_IN_ATTRS_MAX).map(({ ioc }) => ({
+          type: ioc.ioc_type,
+          value: ioc.ioc_value,
+          source: ioc.source,
+          severity: ioc.severity,
+        })),
+      },
+    };
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 7. WAF Mitigation Live-Effectiveness Analyzer
 // ---------------------------------------------------------------------------
@@ -5693,12 +5749,14 @@ export function analyzeWafMitigationTelemetry(
       ev.tags.includes('benign') ||
       ev.tags.includes('false_positive') ||
       ev.tags.includes('healthcheck');
+    // An indicator match says who called, not that this rule caught an attack.
+    const ownSeverity = ev.attrs.severity_before_ioc ?? ev.severity;
     const hasAttackSignal =
       !explicitBenign &&
-      (ev.tags.some((t) => ATTACK_TAG_SET.has(t)) ||
+      (ev.tags.some((t) => t !== 'ioc_hit' && ATTACK_TAG_SET.has(t)) ||
         classifyHttpAttackTags(ev.http_path, ev.user_agent).some((t) => ATTACK_TAG_SET.has(t)) ||
-        ev.severity === 'high' ||
-        ev.severity === 'critical');
+        ownSeverity === 'high' ||
+        ownSeverity === 'critical');
 
     if (hasAttackSignal) {
       attackHits += 1;

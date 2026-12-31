@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { computeEdrRawDigest, evaluateEdrEvents, type EdrEventInput } from './edr.js';
 import {
   analyzeWafMitigationTelemetry,
+  applySiemIocMatches,
   BUILTIN_SIEM_RULES,
   compileIocIndex,
   compileSiemRule,
@@ -1059,6 +1060,77 @@ describe('WAF mitigation live-effectiveness analyzer', () => {
       { now }
     );
     expect(retire.promotion_readiness).toBe('ready_for_retirement_after_fix');
+  });
+
+  it('judges ordinary requests from a listed address the same as any other', () => {
+    const lines = Array.from({ length: 60 }, (_, i) =>
+      JSON.stringify({
+        RayID: `ordinary-${i}`,
+        EdgeStartTimestamp: '2026-12-27T12:00:00Z',
+        ClientIP: `203.0.113.${i + 1}`,
+        ClientRequestHost: 'api.northwind.example',
+        ClientRequestMethod: 'GET',
+        ClientRequestURI: `/api/v1/orders/${i}`,
+        EdgeResponseStatus: 200,
+        Action: i < 50 ? 'log' : 'allow',
+        ...(i < 50 ? { RuleID: 'waf-orders-sqli' } : {}),
+      })
+    );
+    const mitigation = {
+      rule_name: 'waf-orders-sqli',
+      target_scope: 'api.northwind.example/api/v1/orders',
+      rule_mode: 'audit_only' as const,
+      deployed_at: '2026-12-26T00:00:00.000Z',
+    };
+    const now = new Date('2026-12-28T00:00:00.000Z');
+    const plain = parseSiemBatch(lines).events;
+    const listed = applySiemIocMatches(
+      plain,
+      matchSiemIocs(plain, [
+        {
+          ioc_type: 'cidr',
+          ioc_value: '203.0.113.0/24',
+          severity: 'critical',
+          confidence: 90,
+          source: 'northwind-feed',
+        },
+      ])
+    );
+    expect(listed.every((ev) => ev.severity === 'critical' && ev.tags.includes('ioc_hit'))).toBe(
+      true
+    );
+    const report = analyzeWafMitigationTelemetry(mitigation, listed, { now });
+    expect(report.promotion_readiness).toBe('needs_tuning');
+    expect(report).toEqual(analyzeWafMitigationTelemetry(mitigation, plain, { now }));
+  });
+
+  it('keeps a match on an event that already has the maximum number of tags', () => {
+    const [event] = parseSiemBatch([
+      JSON.stringify({
+        RayID: 'full',
+        EdgeStartTimestamp: '2026-12-27T12:00:00Z',
+        ClientIP: '203.0.113.7',
+        EdgeResponseStatus: 200,
+      }),
+    ]).events;
+    const full = { ...event!, tags: Array.from({ length: 32 }, (_, i) => `tag-${i}`) };
+    const [marked] = applySiemIocMatches(
+      [full],
+      matchSiemIocs(
+        [full],
+        [
+          {
+            ioc_type: 'ip',
+            ioc_value: '203.0.113.7',
+            severity: 'high',
+            confidence: 90,
+            source: 'northwind-feed',
+          },
+        ]
+      )
+    );
+    expect(marked!.tags).toHaveLength(32);
+    expect(marked!.tags).toContain('ioc_hit');
   });
 });
 
