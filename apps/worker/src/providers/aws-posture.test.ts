@@ -1,4 +1,6 @@
+import { withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
+import { collectProviders } from '../providers.js';
 import { collectAws } from './aws.js';
 import type { CloudAccountSnapshot } from './cloud-types.js';
 import type { RemoteFeed } from './settings.js';
@@ -211,6 +213,64 @@ describe('AWS security groups', () => {
       },
     });
   });
+
+  it('shows the account as partly collected until every group is read again', () =>
+    withRuntimeTestDb(async (db) => {
+      const env = {
+        PANOPTES_PROVIDER_AWS_ACCOUNTS: 'Prod=123456789012:us-east-1',
+        PANOPTES_PROVIDER_AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+        PANOPTES_PROVIDER_AWS_SECRET_ACCESS_KEY: 'synthetic-secret-access-key',
+      };
+      const poll = async (minutes: number, secondPage: () => Response) => {
+        await collectProviders(
+          db,
+          new Date(NOW.getTime() + minutes * 60_000),
+          env,
+          (input, init) => {
+            const { hostname } = new URL(input instanceof Request ? input.url : input);
+            if (hostname.startsWith('cloudtrail.')) {
+              return Promise.resolve(Response.json({ Events: [] }));
+            }
+            if (!hostname.startsWith('ec2.'))
+              return Promise.resolve(new Response('', { status: 403 }));
+            const next = new URLSearchParams(init?.body as string).get('NextToken');
+            return Promise.resolve(
+              next === null ? new Response(answer([typical('sg-1')], 'more')) : secondPage()
+            );
+          }
+        );
+        const accounts = await db`select last_status, collection_sections from cloud_accounts`;
+        const groups = await db<{ name: string }[]>`
+          select name from cloud_resources
+          where resource_kind = 'security_group'
+            and coalesce((posture_attrs ->> 'panoptes_retired')::boolean, false) = false
+          order by name`;
+        return { accounts: [...accounts], groups: groups.map(({ name }) => name) };
+      };
+      const complete = () => new Response(answer([typical('sg-2')]));
+      const both = ['sg-1-name', 'sg-2-name'];
+
+      expect(await poll(0, complete)).toEqual({
+        accounts: [{ last_status: 'ok', collection_sections: {} }],
+        groups: both,
+      });
+      expect(await poll(10, () => new Response('', { status: 503 }))).toEqual({
+        accounts: [
+          {
+            last_status: 'partial',
+            collection_sections: {
+              security_groups: { status: 'partial', error: 'http_error', items: 1 },
+            },
+          },
+        ],
+        // The group that was not read is kept, not taken to be gone.
+        groups: both,
+      });
+      expect(await poll(20, complete)).toEqual({
+        accounts: [{ last_status: 'ok', collection_sections: {} }],
+        groups: both,
+      });
+    }));
 });
 
 describe('AWS bucket public access block', () => {
