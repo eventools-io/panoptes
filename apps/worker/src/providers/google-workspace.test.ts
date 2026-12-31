@@ -197,6 +197,23 @@ describe('Google Workspace log reads', () => {
     expect(result.events.filter((event) => event.action === 'key_created')).toHaveLength(1);
   });
 
+  it('gives up the three hours of app grants before the ten minutes of the other logs', async () => {
+    const { fetcher } = domain([
+      ...evenly('token', 'authorize', minute(-187), minute(-7), 10),
+      ...evenly('token', 'revoke', minute(-187), minute(-7), 10),
+      entry('login', 'login_failure', minute(-9)),
+    ]);
+    const { events, through } = await collectGoogleWorkspace(
+      feed,
+      NOW,
+      minute(-7),
+      minute(-600),
+      fetcher
+    );
+    expect(events.map((event) => event.action)).toContain('sign_in_failed');
+    expect(through).toEqual(minute(-2));
+  });
+
   it('fails closed when one minute holds more than a poll can read', async () => {
     const { asked, fetcher } = domain(
       evenly('login', 'login_failure', minute(-7), minute(-2), 2_100)

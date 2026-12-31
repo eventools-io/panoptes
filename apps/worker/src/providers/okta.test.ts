@@ -39,7 +39,10 @@ const urlOf = (input: Parameters<typeof fetch>[0]): URL =>
   new URL(input instanceof Request ? input.url : input);
 
 /** Answers like the System Log: bounded, ordered by `published`, `limit` entries at a time. */
-function tenant(entries: readonly Entry[], options: { mostPerPage?: number } = {}) {
+function tenant(
+  entries: readonly Entry[],
+  options: { mostPerPage?: number; exclusive?: boolean } = {}
+) {
   const asked: string[] = [];
   const fetcher: typeof fetch = (input) => {
     const url = urlOf(input);
@@ -49,8 +52,9 @@ function tenant(entries: readonly Entry[], options: { mostPerPage?: number } = {
     }
     const newestFirst = url.searchParams.get('sortOrder') === 'DESCENDING';
     asked.push(newestFirst ? 'replay' : 'logs');
-    const since = Date.parse(url.searchParams.get('since')!);
-    const until = Date.parse(url.searchParams.get('until')!);
+    const edge = options.exclusive ? 1 : 0;
+    const since = Date.parse(url.searchParams.get('since')!) + edge;
+    const until = Date.parse(url.searchParams.get('until')!) - edge;
     const found = entries
       .filter((row) => Date.parse(row.published) >= since && Date.parse(row.published) <= until)
       .sort((a, b) => Date.parse(a.published) - Date.parse(b.published));
@@ -146,6 +150,26 @@ describe('Okta System Log reads', () => {
     expect(result.events).toHaveLength(log.length);
     expect(result.through).toEqual(minute(-2));
   });
+
+  // Okta does not say whether `since` and `until` include entries at exactly that time.
+  it.each([true, false])(
+    'reads a time that two pages share (bounds excluded: %s)',
+    async (exclusive) => {
+      const three = (from: Date, name: string) =>
+        Array.from({ length: 300 }, (_, i) =>
+          entry(`${name}-${i}`, new Date(from.getTime() + Math.floor(i / 3)), 'user.session.start')
+        );
+      const log = [...three(minute(-10), 'late'), ...three(minute(-5), 'new')];
+      const result = await collectOkta(
+        feed,
+        NOW,
+        minute(-7),
+        minute(-60),
+        tenant(log, { exclusive }).fetcher
+      );
+      expect(result.events).toHaveLength(600);
+    }
+  );
 
   it('fails closed when one millisecond fills a page', async () => {
     const log = Array.from({ length: 201 }, (_, i) =>

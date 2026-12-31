@@ -194,8 +194,10 @@ export async function collectGoogleWorkspace(
     if (events.length > MAX_EVENTS) {
       const fresh = events.filter((event) => Date.parse(event.at) >= start).length;
       if (fresh > MAX_EVENTS) fits = Math.min(fits, ((range * MAX_EVENTS) / fresh) * 0.8);
-      dropped += replaying.size;
-      replaying.clear();
+      // The three hours of app grants go first. Alone they can be more than a poll can store.
+      const grants = [...replaying].filter((stream) => stream.app === 'token');
+      for (const stream of fresh <= MAX_EVENTS && grants.length > 0 ? grants : [...replaying])
+        if (replaying.delete(stream)) dropped += 1;
     }
     if (attempt === MAX_ATTEMPTS || (range <= MINUTE && dropped === 0))
       throw full[0]?.error ?? new ReadError('window_full');

@@ -197,9 +197,10 @@ export async function collectOkta(
       const last = unseen.at(-1);
       if (!last || (logs.length < PAGE_SIZE && !linksNextPage))
         return { rows, complete: logs.length < PAGE_SIZE };
-      const lastAt = new Date(last.published).toISOString();
-      if (sortOrder === 'ASCENDING') since = lastAt;
-      else until = lastAt;
+      // Overlap by 1 ms: Okta does not say whether these bounds include entries at that time.
+      const lastMs = Date.parse(last.published);
+      if (sortOrder === 'ASCENDING') since = new Date(lastMs - 1).toISOString();
+      else until = new Date(lastMs + 1).toISOString();
     }
     return { rows, complete: false };
   };
