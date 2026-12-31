@@ -401,6 +401,24 @@ describe('the notice about a feed that has not updated', () => {
       });
     }));
 
+  it('stays open for a feed that never read its log, when a refusal turns into an outage', () =>
+    withRuntimeTestDb(async (db) => {
+      for (let minutes = 0; minutes <= 50; minutes += 5) {
+        // The key had no permission at first, and now has it, but CloudTrail is down.
+        const status = minutes <= 35 ? 403 : 500;
+        expect(await poll(db, minutes, () => new Response('', { status }))).toMatchObject({
+          last_error: status === 403 ? 'not_permitted' : 'rate_limited',
+          last_ok_at: null,
+          notices: minutes < 30 ? [] : [true],
+        });
+      }
+      expect(await poll(db, 55, quiet)).toMatchObject({
+        last_error: null,
+        last_ok_at: at(55),
+        notices: [false],
+      });
+    }));
+
   it('is not sent for a log that fails after part of it was read', { timeout: 30_000 }, () =>
     withRuntimeTestDb(async (db) => {
       await poll(db, 0, quiet);

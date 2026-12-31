@@ -35,7 +35,7 @@ import { collectGitLab } from './providers/gitlab.js';
 import { collectGoogleWorkspace } from './providers/google-workspace.js';
 import { localSnapshot, SnapshotFailure } from './providers/local.js';
 import { collectOkta } from './providers/okta.js';
-import { ReadError, reader } from './providers/read.js';
+import { collectionWindow, ReadError, reader } from './providers/read.js';
 import { collectSentry } from './providers/sentry.js';
 import {
   configuredFeeds,
@@ -506,12 +506,12 @@ async function poll(
       received = result.received;
       const checkedAt = 'local' in feed ? result.through : now;
       // A log that stays down must still reach the inbox as a feed that does not update, although
-      // the rest of the read is stored.
+      // the rest of the read is stored. Without a checkpoint, the first window is where it starts.
       const stuck =
         result.logUnread === true &&
-        previous.collected_through !== null &&
-        result.through <= previous.collected_through;
-      const lastOkAt = stuck ? (previous.last_ok_at ?? checkedAt) : checkedAt;
+        result.through <=
+          (previous.collected_through ?? collectionWindow(now, null, previous.created_at).from);
+      const lastOkAt = stuck ? previous.last_ok_at : checkedAt;
       const deployment = result.deployment;
       const sha = deployment?.commit_sha ?? null;
       const prior =
