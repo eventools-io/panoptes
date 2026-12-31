@@ -110,8 +110,8 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   allows for an account and Region. The other AWS reads share eight seconds and twelve requests.
   - The worker asks for write events only. When there are more than it can page through, it reads a
     shorter window from the checkpoint, down to one minute.
-  - If one minute holds more than 20 requests can read, the worker keeps the newest events it read,
-    moves on and stores a high severity **log_gap** event with the start and end of the part it did
+  - If one minute holds more than the requests or the time can read, the worker keeps the newest
+    events it read, moves on and stores a high severity **log_gap** event with the start and end of the part it did
     not read. The worker does not read that part again, and no built-in rule raises an alert for the
     event. A flood of calls can hide others in the same minute, so look that part up in CloudTrail.
   - The checkpoint stays at least seven minutes behind, because events reach CloudTrail late.
@@ -119,6 +119,9 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     read are kept and the other checks still run. The feed shows **Needs attention** with the rate
     limit message for every such failure. A **log_unread** event gives the reason when it was not a
     rate limit. A key without permission for CloudTrail stops the whole read.
+  - While CloudTrail fails and the checkpoint does not move, the feed does not count as updated, so
+    the [stale feed notice](inbox.md) is sent after 30 minutes. A log that needs more than about nine
+    seconds for one page is treated the same way.
   - A call AWS refused is stored as denied, and one that failed as a failure, with the caller's IP
     address. If the CloudTrail record cannot be read, the event is stored as a failure and marked
     `record_unreadable`.
@@ -128,8 +131,9 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   - Each feed reads one Region. AWS can record console sign-ins in other Regions, depending on the
     user type and the sign-in address, so add a target for each Region you use.
 - Entra directory audits and sign-ins have 25 seconds and up to five requests each, at most five in
-  ten seconds. Shorter windows, **log_gap** and **log_unread** events and the seven minutes work as
-  they do for CloudTrail.
+  ten seconds. The audits can use the first half of that time and the sign-ins the rest. Shorter
+  windows, **log_gap** and **log_unread** events, the seven minutes and the stale feed notice work as
+  they do for CloudTrail, but a log is treated as down when a page takes more than about six seconds.
   - Both logs share one checkpoint, which stays at the log that was read less far. If one fails, the
     rows of the other are kept and the network checks still run. The feed shows **Needs attention**.
   - A sign-in log that keeps failing holds the audits back too, once the checkpoint is six hours old.

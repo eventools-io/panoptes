@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { withSlowPages } from './aws-azure-test-support.js';
 import { collectAws } from './aws.js';
 import { type PageClock, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
@@ -455,6 +456,74 @@ describe('paging CloudTrail', () => {
         log: 'cloudtrail',
         reason: 'http_error',
       },
+    });
+  });
+
+  describe('when CloudTrail answers slowly', () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const poll = (fetcher: typeof fetch, ms: number, cursor = start, now = NOW.getTime()) =>
+      withSlowPages(ms, (slow, clock) =>
+        collectAws(feed, new Date(now), new Date(cursor), NOW, slow(fetcher), undefined, clock)
+      );
+
+    it.each([
+      [1_300, 900, true],
+      [2_000, 100, false],
+      [6_000, 100, true],
+    ])(
+      'moves on at every poll, with pages of %d ms and %d writes a minute',
+      async (ms, writes, loses) => {
+        const log = activity(start - 10 * MINUTE, NOW.getTime() + 10 * MINUTE, writes, 0);
+        const stored = new Set<string>();
+        const gaps: Record<string, unknown>[] = [];
+        let cursor = start;
+        for (let minute = 0; minute < 6; minute += 1) {
+          const now = NOW.getTime() + minute * MINUTE;
+          const { events, through, retryAfterMs } = await poll(serve(log, now), ms, cursor, now);
+          expect(through.getTime()).toBeGreaterThanOrEqual(cursor + MINUTE);
+          expect(retryAfterMs).toBeUndefined();
+          for (const event of events) stored.add(event.event_id);
+          gaps.push(...gapsIn(events));
+          cursor = through.getTime();
+        }
+        expect(gaps.length > 0).toBe(loses);
+        const lost = log.filter(
+          ({ id, at }) =>
+            at > start &&
+            at <= cursor &&
+            !stored.has(digest(`aws:ct:${id}`)) &&
+            !gaps.some(
+              ({ from, until }) => at >= Date.parse(String(from)) && at <= Date.parse(String(until))
+            )
+        );
+        expect(lost).toEqual([]);
+      }
+    );
+
+    it('moves past a minute whose answers are too large until the time ends', async () => {
+      const { events, through, retryAfterMs } = await poll(account(huge), 1_300);
+      expect(through).toEqual(new Date(start + MINUTE));
+      expect(retryAfterMs).toBeUndefined();
+      expect(gapsIn(events)).toHaveLength(1);
+    });
+
+    it.each<[string, number, number]>([
+      ['does not answer before the time ends', 30_000, 1],
+      ['ends the connection at once', 1_300, 1],
+      ['ends the connection after a page of the busy minute', 1_300, 4],
+    ])('holds the checkpoint and reports a log that %s', async (_name, ms, broken) => {
+      const log = serve(activity(start - 10 * MINUTE, NOW.getTime(), 900, 0));
+      let page = 0;
+      const { events, through, retryAfterMs } = await poll((input, init) => {
+        const { hostname } = new URL(input instanceof Request ? input.url : input);
+        return hostname.startsWith('cloudtrail.') && ++page >= broken
+          ? Promise.reject(new TypeError('fetch failed'))
+          : log(input, init);
+      }, ms);
+      expect(through).toEqual(new Date(start));
+      expect(retryAfterMs).toBe(5 * MINUTE);
+      expect(events[0]?.detail).toMatchObject({ check: 'log_unread', reason: 'unreachable' });
+      expect(gapsIn(events)).toEqual([]);
     });
   });
 

@@ -208,12 +208,17 @@ export interface LogRead<Row> {
 const SETTLED_MS = 7 * MINUTE;
 /** Asking again with this much less per page, when an answer is too large. */
 const SMALLER_PAGE = 5;
+/** A read counts its time as over this long before its client does, as the two start apart. */
+const TIME_MARGIN_MS = 500;
 
 /**
  * Reads a log that lists its newest rows first. When there is more than the requests can page
  * through, only a shorter window that starts at the checkpoint can be finished, so it asks for that
  * and goes on from there while requests are left. A minute that can't be finished is passed over and
  * returned as a gap, because a checkpoint that waited there would never move again.
+ *
+ * Time that runs out counts as requests that run out, not as a log that is down. That is known from
+ * `clock`, never from the error, which looks the same as a lost connection.
  */
 export async function readNewestFirst<Row>(options: {
   readonly range: TimeRange;
@@ -221,6 +226,11 @@ export async function readNewestFirst<Row>(options: {
   readonly now: Date;
   readonly requests: number;
   readonly pageSize: number;
+  readonly clock: PageClock;
+  /** How long the client that `page` uses still allows from now, waits included. */
+  readonly timeMs: number;
+  /** Waits until the service allows the next page. */
+  readonly turn: () => Promise<void>;
   readonly page: (
     range: TimeRange,
     size: number,
@@ -228,13 +238,18 @@ export async function readNewestFirst<Row>(options: {
   ) => Promise<{ readonly rows: readonly Row[]; readonly next: string | undefined }>;
   readonly timeOf: (row: Row) => number;
 }): Promise<LogRead<Row>> {
-  const { range, requests, page, timeOf } = options;
+  const { range, requests, clock, turn, page, timeOf } = options;
+  const timeEnds = clock.now() + options.timeMs - TIME_MARGIN_MS;
   const checkpoint = (options.cursor ?? range.from).getTime();
   const end = range.until.getTime();
   const settled = Math.floor(options.now.getTime() / MINUTE) * MINUTE - SETTLED_MS;
   const rows: Row[] = [];
   let left = requests;
   let size = options.pageSize;
+  // Half of the time that is there once the first page may be asked for.
+  let halfTime: number | undefined;
+  let pageMs = 0;
+  let tooLarge = false;
   // The window that is read now. All before `start` is done. Only the first window also asks for
   // the overlap before the checkpoint.
   let start = checkpoint;
@@ -249,8 +264,17 @@ export async function readNewestFirst<Row>(options: {
 
   while (start < end) {
     const smallest = until - start <= MINUTE;
-    // Until something was finished, keep enough requests for one minute.
-    const spare = smallest || start > checkpoint ? 0 : Math.floor(requests / 2);
+    // Until something was finished, keep enough requests and time for one minute.
+    const reserve = !smallest && start === checkpoint;
+    const spare = Math.floor(requests / 2);
+    /** How many more pages fit, if each takes as long as the last one. */
+    const room = (keep = reserve) => {
+      const time = (keep ? (halfTime ?? timeEnds) : timeEnds) - clock.now();
+      return Math.max(
+        0,
+        Math.min(left - (keep ? spare : 0), Math.floor(time / Math.max(1, pageMs)))
+      );
+    };
     const found: Row[] = [];
     const tokens = new Set<string>();
     let token: string | undefined;
@@ -261,13 +285,22 @@ export async function readNewestFirst<Row>(options: {
       if (smallest || oldest < start) return left > 0;
       // Whether the rest fits as well, if it is as busy as what was read.
       const rest = pages * (oldest - start);
-      return left > spare && (oldest === until || rest <= (left - spare) * (until - oldest));
+      return room() > 0 && (oldest === until || rest <= room() * (until - oldest));
     };
     try {
       do {
         if (left === 0) return result();
         left -= 1;
-        const answer = await page({ from: new Date(from), until: new Date(until) }, size, token);
+        await turn();
+        const asked = clock.now();
+        halfTime ??= asked + (timeEnds - asked) / 2;
+        const answer = await page(
+          { from: new Date(from), until: new Date(until) },
+          size,
+          token
+        ).finally(() => {
+          pageMs = clock.now() - asked;
+        });
         pages += 1;
         found.push(...answer.rows);
         oldest = answer.rows.reduce((least, row) => Math.min(least, timeOf(row)), oldest);
@@ -283,13 +316,21 @@ export async function readNewestFirst<Row>(options: {
         start = until;
         return result(error.kind === 'rate_limited' ? { failure: error } : {});
       }
-      if (error.kind !== 'too_large') {
+      const timeIsUp = error.kind === 'unreachable' && clock.now() >= timeEnds;
+      if (timeIsUp && start > checkpoint) {
+        rows.push(...found);
+        return result();
+      }
+      // A minute that was answered at least in part is passed over below, like one that needs more
+      // requests. One without any answer may be an outage.
+      if (error.kind !== 'too_large' && !(timeIsUp && smallest && (pages > 0 || tooLarge))) {
         rows.push(...found);
         return result({ failure: error });
       }
-      if (left > 0) {
+      if (error.kind === 'too_large' && left > 0) {
         size = Math.max(1, Math.floor(size / SMALLER_PAGE));
-        if (left <= spare) {
+        tooLarge = smallest;
+        if (room() === 0 && reserve) {
           from = start;
           until = start + MINUTE;
         }
@@ -299,7 +340,7 @@ export async function readNewestFirst<Row>(options: {
     if (token === undefined && pages > 0) {
       rows.push(...found);
       // Go on from here. The next window is as long as the requests should last for.
-      const next = until + minutes(((until - start) / pages) * 0.8 * left);
+      const next = until + minutes(((until - start) / pages) * 0.8 * room(false));
       start = until;
       from = start;
       until = Math.min(end, next);
@@ -314,7 +355,7 @@ export async function readNewestFirst<Row>(options: {
     } else {
       const perPage = (until - oldest) / Math.max(1, pages);
       from = start;
-      until = start + minutes(Math.min(perPage * 0.8 * (left - spare), (until - start) / 2));
+      until = start + minutes(Math.min(perPage * 0.8 * room(), (until - start) / 2));
     }
   }
   return result();

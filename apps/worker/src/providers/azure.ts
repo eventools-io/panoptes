@@ -35,6 +35,8 @@ const LOG_REQUESTS = 5;
 // One poll is stored in one statement, which holds about 3,400 rows. Both logs together stay below.
 const LOG_PAGE = 300;
 const LOG_TIMEOUT_MS = 25_000;
+// The audits are read first. The sign-ins get what they leave, and at least the other half.
+const AUDITS_TIMEOUT_MS = LOG_TIMEOUT_MS / 2;
 
 const azureCredsFileSchema = z.object({
   clientId: z.guid(),
@@ -272,14 +274,7 @@ export async function collectAzure(
     signal
   );
   const graphHeaders = { Authorization: 'Bearer ' + graphToken };
-  const logs = createProviderHttpClient({
-    allowedOrigins: [GRAPH_ORIGIN],
-    now,
-    fetcher,
-    maxRequests: 2 * LOG_REQUESTS,
-    timeoutMs: LOG_TIMEOUT_MS,
-    ...(signal ? { signal } : {}),
-  });
+  const logsEnd = clock.now() + LOG_TIMEOUT_MS;
   const turn = pacer(5, 10_000, clock);
   const readLog = <Row>(log: {
     readonly name: 'directoryAudits' | 'signIns';
@@ -287,23 +282,35 @@ export async function collectAzure(
     readonly timeField: string;
     readonly timeOf: (row: Row) => string;
     readonly params?: Readonly<Record<string, string>>;
-  }) =>
-    readNewestFirst<Row>({
+    readonly timeMs: number;
+  }) => {
+    const timeMs = Math.max(1, Math.round(log.timeMs));
+    const client = createProviderHttpClient({
+      allowedOrigins: [GRAPH_ORIGIN],
+      now,
+      fetcher,
+      maxRequests: LOG_REQUESTS,
+      timeoutMs: timeMs,
+      ...(signal ? { signal } : {}),
+    });
+    return readNewestFirst<Row>({
       range,
       cursor,
       now,
       requests: LOG_REQUESTS,
       pageSize: LOG_PAGE,
+      clock,
+      timeMs,
+      turn,
       timeOf: (row) => Date.parse(log.timeOf(row)),
       page: async ({ from, until }, size, token) => {
-        await turn();
         const query = new URLSearchParams({
           $filter: `${log.timeField} ge ${from.toISOString()} and ${log.timeField} le ${until.toISOString()}`,
           $top: String(size),
           ...log.params,
           ...(token === undefined ? {} : { $skiptoken: token }),
         });
-        const answer = await logs.requestJson(
+        const answer = await client.requestJson(
           `${GRAPH_ORIGIN}/v1.0/auditLogs/${log.name}?${query.toString()}`,
           { method: 'GET', headers: graphHeaders },
           log.schema
@@ -311,6 +318,7 @@ export async function collectAzure(
         return { rows: answer.value, next: skipTokenIn(answer['@odata.nextLink']) };
       },
     });
+  };
 
   const events: EventInput[] = [];
   const resources: CloudResourceSnapshot[] = [];
@@ -323,6 +331,7 @@ export async function collectAzure(
     timeField: 'activityDateTime',
     timeOf: (row) => row.activityDateTime,
     params: { $orderby: 'activityDateTime desc' },
+    timeMs: AUDITS_TIMEOUT_MS,
   });
   // An application that may not read the audits is set up wrong, and the feed says so. After
   // anything else the reads below still run, and the rows that were read are kept.
@@ -356,6 +365,7 @@ export async function collectAzure(
   // 2. Entra ID Sign-in Logs: failures, and successes that no Conditional Access policy covered.
   // Both logs share the checkpoint, so it stays at the one that was read less far.
   let through = audits.through;
+  let logUnread = audits.failure !== undefined;
   const graphRefused = () => failures.some((failure) => failure?.kind === 'rate_limited');
   if (!graphRefused()) {
     const signIns = await readLog({
@@ -363,6 +373,7 @@ export async function collectAzure(
       schema: signInsSchema,
       timeField: 'createdDateTime',
       timeOf: (row) => row.createdDateTime,
+      timeMs: logsEnd - clock.now(),
     });
     for (const row of signIns.rows) {
       const failed = (row.status?.errorCode ?? 0) !== 0;
@@ -400,6 +411,7 @@ export async function collectAzure(
     } else {
       // Any other failure keeps the checkpoint, or these sign-ins would never be asked for again.
       failures.push(signIns.failure);
+      if (signIns.failure) logUnread = true;
       events.push(...logNotes(feed, 'sign_ins', signIns));
       if (signIns.through < through) through = signIns.through;
     }
@@ -521,6 +533,7 @@ export async function collectAzure(
     events,
     through,
     ...pauseFor(failures),
+    ...(logUnread ? { logUnread } : {}),
     cloudSnapshot: {
       provider: 'azure',
       accountKey: creds.tenantId,

@@ -1,5 +1,8 @@
-import { withRuntimeTestDb } from '@panoptes/db';
+import { type Sql, withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
+import { runInboxCycle } from '../inbox.js';
+import { discordRelay } from '../inbox-discord.js';
+import { noticeStillOpen } from '../notifications/notices.js';
 import { collectProviders } from '../providers.js';
 import { collectAws } from './aws.js';
 import type { CloudAccountSnapshot } from './cloud-types.js';
@@ -345,6 +348,95 @@ describe('AWS security groups', () => {
         groups: both,
       });
     }));
+});
+
+describe('the notice about a feed that has not updated', () => {
+  const env = {
+    PANOPTES_PROVIDER_AWS_ACCOUNTS: 'Prod=123456789012:us-east-1',
+    PANOPTES_PROVIDER_AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+    PANOPTES_PROVIDER_AWS_SECRET_ACCESS_KEY: 'synthetic-secret-access-key',
+  };
+  // The inbox starts when it is installed, which is now.
+  const started = Math.ceil(Date.now() / 60_000) * 60_000 + 60_000;
+  const at = (minutes: number) => new Date(started + minutes * 60_000);
+
+  /** One poll and one inbox check, as the worker does. */
+  const poll = async (db: Sql, minutes: number, trail: () => Response) => {
+    await collectProviders(db, at(minutes), env, (input) => {
+      const { hostname } = new URL(input instanceof Request ? input.url : input);
+      if (hostname.startsWith('cloudtrail.')) return Promise.resolve(trail());
+      return Promise.resolve(
+        hostname.startsWith('ec2.')
+          ? new Response(answer([group(`sg-${minutes}`, [])]))
+          : new Response('', { status: 403 })
+      );
+    });
+    await runInboxCycle(db, at(minutes), discordRelay({}));
+    const [state] = await db`
+      select last_error, last_ok_at, collected_through from provider_feeds where provider = 'aws'`;
+    const notices = await db<{ open: boolean }[]>`
+      select ${noticeStillOpen(db, at(minutes))} as open from inbox_notices n
+      where n.kind = 'provider_stale'`;
+    return { ...state, notices: notices.map(({ open }) => open) };
+  };
+  const quiet = () => Response.json({ Events: [] });
+
+  it('is sent when CloudTrail stays down, and is resolved when it answers again', () =>
+    withRuntimeTestDb(async (db) => {
+      expect(await poll(db, 0, quiet)).toMatchObject({ last_error: null, last_ok_at: at(0) });
+      const down = { last_error: 'rate_limited', last_ok_at: at(0), collected_through: at(-7) };
+      for (let minutes = 5; minutes <= 40; minutes += 5) {
+        expect(await poll(db, minutes, () => new Response('', { status: 500 }))).toEqual({
+          ...down,
+          notices: minutes < 30 ? [] : [true],
+        });
+      }
+      // The groups were still read and stored at the last of those polls.
+      expect(await db`select 1 from cloud_resources where name = 'sg-40-name'`).toHaveLength(1);
+      expect(await poll(db, 45, quiet)).toEqual({
+        last_error: null,
+        last_ok_at: at(45),
+        collected_through: at(38),
+        notices: [false],
+      });
+    }));
+
+  it('is not sent for a log that fails after part of it was read', { timeout: 30_000 }, () =>
+    withRuntimeTestDb(async (db) => {
+      await poll(db, 0, quiet);
+      let before = at(-7);
+      for (const minutes of [15, 30, 45]) {
+        const answers = [
+          // More than fits, so the worker asks for the oldest minute alone, and then for more.
+          () =>
+            Response.json({
+              Events: [
+                {
+                  EventId: `event-${minutes}`,
+                  EventName: 'CreateAccessKey',
+                  EventTime: at(minutes - 3).getTime() / 1_000,
+                },
+              ],
+              NextToken: 'more',
+            }),
+          quiet,
+        ];
+        const state = await poll(
+          db,
+          minutes,
+          () => answers.shift()?.() ?? new Response('', { status: 500 })
+        );
+        expect(state).toMatchObject({
+          last_error: 'rate_limited',
+          last_ok_at: at(minutes),
+          notices: [],
+        });
+        const through = (state as unknown as { collected_through: Date }).collected_through;
+        expect(through.getTime()).toBeGreaterThan(before.getTime());
+        before = through;
+      }
+    })
+  );
 });
 
 describe('AWS bucket public access block', () => {

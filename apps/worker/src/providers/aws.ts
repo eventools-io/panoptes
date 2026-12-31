@@ -418,16 +418,17 @@ export async function collectAws(
     explainStatus: { status: 400, explain: explainThrottling },
     ...(signal ? { signal } : {}),
   });
-  const turn = pacer(1, TRAIL_PAGE_MS, clock);
   const trailRead = await readNewestFirst<CloudTrailRow>({
     range,
     cursor,
     now,
     requests: TRAIL_REQUESTS,
     pageSize: TRAIL_PAGE,
+    clock,
+    timeMs: TRAIL_TIMEOUT_MS,
+    turn: pacer(1, TRAIL_PAGE_MS, clock),
     timeOf: (row) => Date.parse(parseEventTime(row.EventTime, range.until)),
     page: async ({ from, until }, size, token) => {
-      await turn();
       const body = JSON.stringify({
         StartTime: Math.floor(from.getTime() / 1000),
         EndTime: Math.floor(until.getTime() / 1000),
@@ -782,6 +783,7 @@ export async function collectAws(
     events,
     through: trailRead.through,
     ...pauseFor(failures),
+    ...(trailRead.failure ? { logUnread: true } : {}),
     cloudSnapshot: {
       provider: 'aws',
       accountKey: `${accountId}_${region}`.replace(/[^A-Za-z0-9._:/@+#~=-]/g, '_'),

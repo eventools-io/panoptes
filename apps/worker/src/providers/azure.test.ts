@@ -1,6 +1,7 @@
 import { withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it, vi } from 'vitest';
 import { collectProviders } from '../providers.js';
+import { withSlowPages } from './aws-azure-test-support.js';
 import { collectAzure } from './azure.js';
 import type { PageClock } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
@@ -318,6 +319,33 @@ describe('paging Entra logs', () => {
         },
       },
     ]);
+  });
+
+  it.each([
+    ['both logs are', 5_000, 5_000, 2_500],
+    ['the audits are', 5_000, 5, 5_000],
+    ['the sign-ins are', 5, 5_000, 5_000],
+  ])('moves on when %s busy and answer slowly', async (_name, audits, signIns, ms) => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const log = (rows: number) => activity(start - 10 * MINUTE, NOW.getTime(), rows);
+    const { through, retryAfterMs, events } = await withSlowPages(ms, (slow, clock) =>
+      collectAzure(
+        feed,
+        NOW,
+        new Date(start),
+        NOW,
+        slow(
+          graph({ [AUDITS]: serve(log(audits), audit), [SIGN_INS]: serve(log(signIns), signIn) })
+        ),
+        undefined,
+        clock
+      )
+    );
+    expect(through.getTime()).toBeGreaterThanOrEqual(start + MINUTE);
+    expect(retryAfterMs).toBeUndefined();
+    expect(
+      events.filter(({ detail }) => detail?.check === 'log_gap').map(({ detail }) => detail?.log)
+    ).toEqual([...(audits > 5 ? ['directory_audits'] : []), ...(signIns > 5 ? ['sign_ins'] : [])]);
   });
 });
 
