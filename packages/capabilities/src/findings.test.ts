@@ -2,6 +2,7 @@
 // under them, the platform itself can, and every other rule of the posture source is still open.
 
 import { randomUUID } from 'node:crypto';
+import { FINDING_FAMILIES, findingFamilyOf } from '@panoptes/core';
 import { type Sql, withRuntimeTestDb, withScannerTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -17,6 +18,7 @@ import {
   setStatus,
 } from './findings.js';
 import { invoke } from './index.js';
+import { findingsGroups } from './refined.js';
 import {
   NOW,
   SYSTEM,
@@ -860,6 +862,79 @@ describe('accepted risk and a later report at another severity', () => {
         fileFinding(tx, later, item(rule, { severity: 'critical' }), true)
       );
       expect(result.filed).toMatchObject({ id, status: 'open' });
+    }));
+});
+
+describe('scanner family filter', () => {
+  const rules = {
+    'agent-guard': [
+      'panoptes:agent-guardrail-bypass-directive',
+      'panoptes:mcp-cross-tool-poisoning',
+      'ci:ide-vscode-folder-open-exec',
+    ],
+    'intent-drift': ['supply:intent-drift-patch-install-script'],
+    'auth-parity': ['panoptes:auth-parity-sibling-outlier', 'ci:auth-parity-sibling-outlier'],
+    'attack-delta': ['ci:panoptes-attack-delta:new-attack-path', 'ci:attack-delta:new-route'],
+    'hndl-pqc': ['pqc_tls:no_pqc_kex', 'ci:pqc_hndl:long-lived-data', 'pqc:classical_rsa_key'],
+    dogfood: ['pentest:panoptes-dogfood-headers', 'ci:panoptes-dogfood-headers'],
+  };
+  const others = [
+    'panoptes:mcp-tool-poisoning-pattern',
+    'host_cis:sshd_pqc_kex',
+    'opengrep:sql-injection',
+  ];
+
+  it('returns exactly the findings of the family it names', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin } = await actors(db);
+      for (const rule of [...Object.values(rules).flat(), ...others])
+        await invoke(ctxFor(db, SYSTEM), 'findings.file', item(rule, { title: `Seen by ${rule}` }));
+      const search = async (args: object) =>
+        findingsSearch.output
+          .parse(await invoke(ctxFor(db, admin), 'findings.search', args))
+          .items.map((row) => row.rule_id)
+          .sort();
+      const groups = async (args: object) =>
+        findingsGroups.output.parse(await invoke(ctxFor(db, admin), 'findings.groups', args));
+
+      expect(Object.keys(rules)).toEqual([...FINDING_FAMILIES]);
+      for (const family of FINDING_FAMILIES) {
+        const expected = [...rules[family]].sort();
+        expect(await search({ family }), family).toEqual(expected);
+        const grouped = await groups({ family });
+        expect(grouped.items.map((row) => row.rule_id).sort(), family).toEqual(expected);
+        expect(grouped.total_findings, family).toBe(expected.length);
+        // The badge and the filter read the same pattern.
+        for (const rule of expected) expect(findingFamilyOf(rule), rule).toBe(family);
+      }
+      for (const rule of others) expect(findingFamilyOf(rule), rule).toBeNull();
+
+      // Search text narrows the family instead of replacing it.
+      expect(await search({ family: 'agent-guard', q: 'poisoning' })).toEqual([
+        'panoptes:mcp-cross-tool-poisoning',
+      ]);
+      expect(await search({ family: 'intent-drift', q: 'poisoning' })).toEqual([]);
+      await expectCode(search({ family: 'unknown' }), 'invalid_input');
+    }));
+
+  it('changes a group that was opened through the family filter', () =>
+    withRuntimeTestDb(async (db) => {
+      const { admin } = await actors(db);
+      const rule = rules['agent-guard'][0] ?? '';
+      const { id } = filed.parse(await invoke(ctxFor(db, SYSTEM), 'findings.file', item(rule, {})));
+      const filters = { family: 'agent-guard' } as const;
+      const [group] = findingsGroups.output.parse(
+        await invoke(ctxFor(db, admin), 'findings.groups', filters)
+      ).items;
+      await invoke(ctxFor(db, admin), 'findings.group_action', {
+        key: group?.key,
+        revision: group?.revision,
+        filters,
+        change: { action: 'status', status: 'triaged', reason: 'Working on it' },
+      });
+      expect(
+        findingsGet.output.parse(await invoke(ctxFor(db, admin), 'findings.get', { id })).status
+      ).toBe('triaged');
     }));
 });
 
