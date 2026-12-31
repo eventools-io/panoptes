@@ -44,6 +44,8 @@ export const SEARCH_RESULTS_PER_TARGET_DEFAULT = 10;
 export const SEARCH_RESULTS_PER_TARGET_MAX = 25;
 export const SEARCH_MAX_OUTPUT_TOKENS = 1_000;
 export const SEARCH_EVENT_RANGE_MAX_DAYS = 92;
+/** Must match the check on `security_searches.explanation`: a longer text can never be stored. */
+export const SEARCH_EXPLANATION_MAX = 1_000;
 
 const NUL = String.fromCharCode(0);
 const SOURCE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}$/;
@@ -453,8 +455,9 @@ interface QuestionWords {
   /** Every value named, whichever way. */
   readonly named: ReadonlySet<string>;
   readonly keywords: readonly string[];
-  /** Negations that were not read as an exclusion, and those kept as keywords. */
-  readonly unclear: ReadonlySet<string>;
+  /** Negations that were not read as an exclusion, with the values or record type after each. */
+  readonly unclear: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Negations kept as keywords. */
   readonly asText: ReadonlySet<string>;
 }
 
@@ -464,8 +467,13 @@ function readQuestion(text: string): QuestionWords {
   const excluded = new Map<string, string>();
   const named = new Set<string>();
   const keywords: string[] = [];
-  const unclear = new Set<string>();
+  const unclear = new Map<string, Set<string>>();
   const asText = new Set<string>();
+  const notRead = (word: string, after: string | null) => {
+    const list = unclear.get(word) ?? new Set<string>();
+    if (after !== null) list.add(after);
+    unclear.set(word, list);
+  };
   let negation: {
     word: string;
     clear: boolean;
@@ -474,8 +482,7 @@ function readQuestion(text: string): QuestionWords {
     link: 'and' | 'or' | null;
   } | null = null;
   const endNegation = () => {
-    if (negation && negation.last === null)
-      unclear.add(negation.word + (negation.noun === null ? '' : ' ' + negation.noun));
+    if (negation && negation.last === null) notRead(negation.word, negation.noun);
     negation = null;
   };
 
@@ -495,7 +502,7 @@ function readQuestion(text: string): QuestionWords {
       if (!negation) asked.add(value);
       else {
         if (negation.clear) excluded.set(value, negation.word);
-        else unclear.add(negation.word + ' ' + value.replaceAll('_', ' '));
+        else notRead(negation.word, value);
         negation.last = value;
         negation.link = null;
       }
@@ -562,6 +569,21 @@ function inferTargets(
   const allowed = requested && requested.length > 0 ? [...new Set(requested)] : SEARCH_TARGETS;
   const targets = allowed.filter((target) => chosen.has(target));
   return targets.length > 0 ? targets : [...allowed];
+}
+
+const EXPLANATION_LIST_MAX = 4;
+/** Lists the first few entries and counts the rest. */
+function firstFew(entries: readonly string[], separator = ', '): string {
+  const shown = entries.slice(0, EXPLANATION_LIST_MAX).map((entry) => entry.replaceAll('_', ' '));
+  const more = entries.length - shown.length;
+  return shown.join(separator) + (more > 0 ? ' and ' + String(more) + ' more' : '');
+}
+
+/** Cuts a fallback explanation at a space when it is longer than its column. */
+export function limitExplanation(text: string): string {
+  if (text.length <= SEARCH_EXPLANATION_MAX) return text;
+  const room = text.slice(0, SEARCH_EXPLANATION_MAX - 3);
+  return room.slice(0, room.lastIndexOf(' ') + 1) + '...';
 }
 
 /**
@@ -661,27 +683,36 @@ export function buildFallbackSearchPlan(
   });
 
   const recordTargets = targets.filter((target) => target !== 'events');
-  const spokenList = (values: Iterable<string>) =>
-    [...values].map((value) => value.replaceAll('_', ' ')).join(', ');
-  const notApplied = new Set(words.unclear);
+  const notApplied = new Map([...words.unclear].map(([word, after]) => [word, new Set(after)]));
   for (const [value, word] of words.excluded)
-    if (!applied.has(value)) notApplied.add(word + ' ' + value);
+    if (!applied.has(value))
+      notApplied.set(word, (notApplied.get(word) ?? new Set<string>()).add(value));
+
+  // What was not applied comes first, so nothing after it can push it out of the text.
   const notes: string[] = [];
-  const skipped = (options.targets ?? []).filter((target) => !targets.includes(target));
-  if (skipped.length > 0) notes.push('Not searched: ' + skipped.join(', ') + '.');
-  if (keywordQuery !== null && recordTargets.length > 0) {
+  if (notApplied.size > 0)
     notes.push(
-      'Keywords required in ' +
-        recordTargets.join(', ') +
-        ': ' +
-        keywordQuery.split(' ').join(', ') +
+      'Not applied: ' +
+        firstFew(
+          [...notApplied].map(([word, after]) => (word + ' ' + firstFew([...after])).trim()),
+          '; '
+        ) +
         '.'
     );
-    if (words.asText.size > 0)
-      notes.push('"' + spokenList(words.asText) + '" is matched as text and excludes nothing.');
+  if (applied.size > 0) notes.push('Excluded: ' + firstFew([...applied]) + '.');
+  if (keywordQuery !== null && recordTargets.length > 0) {
+    const required = keywordQuery.split(' ');
+    notes.push(
+      'Keywords required in ' + recordTargets.join(', ') + ': ' + required.join(', ') + '.'
+    );
+    const asText = required.filter((word) => words.asText.has(word));
+    if (asText.length > 0)
+      notes.push(
+        '"' + firstFew([...new Set(asText)]) + '" is matched as text and excludes nothing.'
+      );
   }
-  if (applied.size > 0) notes.push('Excluded: ' + spokenList(applied) + '.');
-  if (notApplied.size > 0) notes.push('Not applied: ' + spokenList(notApplied) + '.');
+  const skipped = (options.targets ?? []).filter((target) => !targets.includes(target));
+  if (skipped.length > 0) notes.push('Not searched: ' + skipped.join(', ') + '.');
   if (
     ASSET_KINDS.some((kind) => words.named.has(kind)) &&
     (targets.includes('findings') || targets.includes('cases'))
@@ -699,5 +730,5 @@ export function buildFallbackSearchPlan(
       '; no model answer applied).',
     ...notes,
   ].join(' ');
-  return { plan, explanation };
+  return { plan, explanation: limitExplanation(explanation) };
 }

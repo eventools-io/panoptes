@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ASSET_KINDS,
   DEFAULT_MODEL_PROFILES,
+  EVENT_ACTIONS,
+  FINDING_STATUSES,
   type ModelOutcome,
   type ModelProfileSettings,
   type ModelProvider,
@@ -411,6 +414,48 @@ describe('plain-language security search capabilities', () => {
         assets: ['domain:example.com', 'edge_function:billing-export'],
         others: [null, null],
       });
+    }));
+
+  it('finishes the longest fallback explanation when models are off and after a provider error', () =>
+    withRuntimeTestDb(async (db) => {
+      const memberId = await insertAccount(db, { role: 'member' });
+      const member = { kind: 'account' as const, id: memberId, scopes: scopesForRole('member') };
+      const values = [...new Set<string>([...EVENT_ACTIONS, ...ASSET_KINDS, ...FINDING_STATUSES])]
+        .sort((a, b) => a.length - b.length)
+        .join(' or ');
+      const question = ('excluding just ' + values).slice(0, 490) + ' xx not yy';
+      expect(question).toHaveLength(500);
+      const ask = async () =>
+        searchAsk.output.parse(await invoke(ctxFor(db, member), 'search.ask', { question }));
+      const read = async (id: string) =>
+        searchGet.output.parse(await invoke(ctxFor(db, member), 'search.get', { id }));
+
+      const off = await ask();
+      expect(off).toMatchObject({ state: 'done', fallback_reason: 'switched_off' });
+      expect(off.explanation?.text).toContain('Not applied: excluding');
+
+      // Queued while models were on: the provider fails, then models go off before the worker runs.
+      const { provider } = scriptedSearchProvider({
+        reply: () => Promise.reject(new Error('connection reset')),
+      });
+      for (const [enabled, reason] of [
+        [true, 'provider_error'],
+        [false, 'switched_off'],
+      ] as const) {
+        await db`update model_settings set enabled=true,key_present=true`;
+        const queued = await ask();
+        expect(queued.state).toBe('queued');
+        await db`update model_settings set enabled=${enabled}`;
+        expect(await processNextSecuritySearch({ db, provider, now: () => NOW })).toMatchObject({
+          ran: true,
+          id: queued.id,
+          mode: 'fallback',
+          fallbackReason: reason,
+        });
+        const done = await read(queued.id);
+        expect(done).toMatchObject({ state: 'done', fallback_reason: reason });
+        expect(done.explanation?.text).toContain('Not applied: excluding');
+      }
     }));
 
   it('matches separate keywords across the fields of cases and assets', () =>

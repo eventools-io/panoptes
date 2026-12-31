@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { ASSET_KINDS, FINDING_STATUSES, SEVERITIES } from './enums.js';
+import { ASSET_KINDS, EVENT_ACTIONS, FINDING_STATUSES, SEVERITIES } from './enums.js';
 import {
   SEARCH_EVENT_RANGE_MAX_DAYS,
+  SEARCH_EXPLANATION_MAX,
   SEARCH_RESULTS_PER_TARGET_MAX,
   SEARCH_TARGETS,
   type SearchTarget,
   buildFallbackSearchPlan,
+  limitExplanation,
   parseSearchResponse,
   searchModelMessages,
   searchPlanSchema,
@@ -468,10 +470,40 @@ describe('plain-language security search contracts', () => {
       expect(plan('findings about <bogus> tags').plan.findings?.q).toBe('bogus tags');
     });
 
-    it('keeps the longest explanation within its column', () => {
-      const question =
-        'not ' + [...FINDING_STATUSES, ...SEVERITIES, ...ASSET_KINDS].join(' or ').slice(0, 495);
-      expect(plan(question).explanation.length).toBeLessThanOrEqual(1000);
+    it('keeps the explanation within its column and still says what was not applied', () => {
+      // The shortest values name the most of them, and each one used to repeat its negation.
+      const values = [
+        ...new Set<string>([...EVENT_ACTIONS, ...ASSET_KINDS, ...FINDING_STATUSES, ...SEVERITIES]),
+      ].sort((a, b) => a.length - b.length);
+      const longest = (start: string, join: string) =>
+        values.reduce(
+          (text, value) =>
+            text.length + join.length + value.length > 490 ? text : text + join + value,
+          start + values[0]
+        ) + ' xx not yy';
+      const listed = plan(longest('excluding just ', ' or ')).explanation;
+      expect(listed).toMatch(/Not applied: excluding low, read, repo, site and \d+ more\./);
+      for (const question of [
+        longest('excluding just ', ' or '),
+        longest('excluding ', ' or '),
+        longest('excluding just ', '. excluding just '),
+        ['no', 'not', 'except', 'exclude', 'hide', 'ignore', 'never', 'omit', 'skip', 'without']
+          .map((word) => word + ' ' + values.slice(0, 8).join(' or '))
+          .join('. ')
+          .slice(0, 500),
+      ]) {
+        expect(question.length, question).toBeGreaterThan(400);
+        expect(question.length, question).toBeLessThanOrEqual(500);
+        const { explanation } = plan(question);
+        expect(explanation.length, question).toBeLessThanOrEqual(SEARCH_EXPLANATION_MAX);
+        expect(explanation, question).toContain('Not applied:');
+      }
+      // The last resort, for vocabularies that grow: never cut inside a word.
+      const long = 'Not applied: not scanner. ' + 'checkout '.repeat(200);
+      const cut = limitExplanation(long);
+      expect(cut.length).toBeLessThanOrEqual(SEARCH_EXPLANATION_MAX);
+      expect(cut).toMatch(/^Not applied: not scanner\. (?:checkout )+\.\.\.$/);
+      expect(limitExplanation('Short.')).toBe('Short.');
     });
   });
 
