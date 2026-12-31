@@ -5,15 +5,23 @@ import {
   type ModelProfileSettings,
   type ModelProvider,
   type ModelRequest,
+  type SearchPlan,
   untrustedModelObject,
 } from '@panoptes/core';
 import { type Sql, withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { scopesForRole } from './accounts.js';
 import { invoke } from './index.js';
-import { processNextSecuritySearch, searchAsk, searchGet, searchList } from './search.js';
+import {
+  executeSearchPlan,
+  processNextSecuritySearch,
+  searchAsk,
+  searchGet,
+  searchList,
+} from './search.js';
 import {
   NOW,
+  SYSTEM,
   adversarialCursors,
   auditRows,
   ctxFor,
@@ -281,6 +289,96 @@ describe('plain-language security search capabilities', () => {
         fallback_reason: 'profile_held',
       });
       expect(held.results?.assets?.items.map((item) => item.id)).toEqual([seeded.pkgId]);
+    }));
+
+  it('answers ordinary questions with models off instead of requiring one exact phrase', () =>
+    withRuntimeTestDb(async (db) => {
+      const adminId = await insertAccount(db, { role: 'admin' });
+      const admin = { kind: 'account' as const, id: adminId, scopes: scopesForRole('admin') };
+      for (const asset of [
+        { kind: 'repo', key: 'repo:acme/checkout', name: 'acme/checkout' },
+        { kind: 'domain', key: 'domain:example.com', name: 'example.com' },
+        { kind: 'edge_function', key: 'edge_function:billing-export', name: 'billing-export' },
+        { kind: 'account', key: 'account:northwind', name: 'northwind' },
+      ])
+        await invoke(ctxFor(db, admin), 'assets.upsert', asset);
+      await invoke(ctxFor(db, SYSTEM), 'findings.file', {
+        source: 'scanner',
+        rule_id: 'opengrep:sql-injection',
+        asset_key: 'repo:acme/checkout',
+        severity: 'critical',
+        title: 'Unsanitized SQL query in checkout invoice report',
+      });
+      const ask = async (question: string) => {
+        const answer = searchAsk.output.parse(
+          await invoke(ctxFor(db, admin), 'search.ask', { question })
+        );
+        expect(answer, question).toMatchObject({
+          state: 'done',
+          mode: 'fallback',
+          fallback_reason: 'switched_off',
+        });
+        return answer;
+      };
+
+      const found: Record<string, number | undefined> = {};
+      for (const question of [
+        'Do we have any critical findings?',
+        'How many critical findings do we have?',
+        'Which repos have critical findings?',
+        'What critical findings are open right now?',
+        'Can you please list critical findings',
+        'Critical findings in the last 30 days',
+        'sql injection',
+        'critical sql findings in the checkout report',
+        'findings in acme/checkout',
+      ])
+        found[question] = (await ask(question)).results?.findings?.items.length;
+      expect(found).toEqual(Object.fromEntries(Object.keys(found).map((key) => [key, 1])));
+
+      const assets = await ask('Domain and edge function assets');
+      expect(assets.results?.assets?.items.map((item) => item.key).sort()).toEqual([
+        'domain:example.com',
+        'edge_function:billing-export',
+      ]);
+
+      // Every keyword is still required, and the explanation names the ones that were.
+      const unrelated = await ask('sql injection in payroll');
+      expect(unrelated.results?.findings?.items).toEqual([]);
+      expect(unrelated.explanation?.text).toContain('sql, injection, payroll');
+      const refiled = await ask('Do we have any false positives?');
+      expect(refiled.results?.findings?.items).toEqual([]);
+      expect(refiled.plan?.findings).toMatchObject({ status: ['false_positive'], q: null });
+    }));
+
+  it('matches separate keywords across the fields of cases and assets', () =>
+    withRuntimeTestDb(async (db) => {
+      const seeded = await seedDeskRecords(db);
+      const memberId = await insertAccount(db, { role: 'member' });
+      const member = { kind: 'account' as const, id: memberId, scopes: scopesForRole('member') };
+      const ask = async (question: string) =>
+        searchAsk.output.parse(await invoke(ctxFor(db, member), 'search.ask', { question }))
+          .results;
+
+      expect((await ask('cases checkout stuffing'))?.cases?.items.map((item) => item.id)).toEqual([
+        seeded.openCaseId,
+      ]);
+      expect((await ask('cases payroll stuffing'))?.cases?.items).toEqual([]);
+      expect((await ask('assets sdk npm'))?.assets?.items.map((item) => item.id)).toEqual([
+        seeded.pkgId,
+      ]);
+      // A few characters of a case id are not a match; the whole id is.
+      const plan = (q: string): SearchPlan => ({
+        targets: ['cases'],
+        findings: null,
+        cases: { status: null, severity: null, verdict: null, q },
+        assets: null,
+        events: null,
+        limit_per_target: 10,
+      });
+      const run = (q: string) => db.begin((tx) => executeSearchPlan(tx, plan(q), NOW));
+      expect((await run(seeded.openCaseId.slice(0, 8))).cases?.items).toEqual([]);
+      expect((await run(seeded.openCaseId.toUpperCase())).cases?.items).toHaveLength(1);
     }));
 
   it('plans through the search model profile, executes read-only queries and returns provenance', () =>

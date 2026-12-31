@@ -303,11 +303,16 @@ export function parseSearchResponse(
   return { plan: normalized, explanation: redactedExplanation };
 }
 
+// Words that carry no search meaning. Negations such as "not" and "without" are left out on purpose:
+// dropping one would answer the opposite question.
 const STOPWORDS = new Set([
   'a',
   'about',
   'active',
+  'affected',
+  'affecting',
   'all',
+  'am',
   'an',
   'and',
   'any',
@@ -317,54 +322,137 @@ const STOPWORDS = new Set([
   'assets',
   'at',
   'be',
+  'been',
   'by',
+  'can',
   'case',
   'cases',
+  'could',
+  'current',
+  'currently',
   'days',
+  'did',
+  'do',
+  'does',
   'event',
   'events',
+  'exist',
+  'exists',
   'find',
   'finding',
   'findings',
   'for',
   'from',
   'get',
+  'got',
+  'had',
+  'has',
   'have',
+  'here',
   'hours',
+  'how',
+  'if',
   'in',
   'incident',
   'incidents',
+  'into',
   'is',
   'issue',
   'issues',
+  'it',
+  'its',
+  'just',
   'last',
+  'like',
   'list',
+  'many',
   'me',
+  'most',
+  'much',
   'my',
+  'need',
+  'now',
   'of',
   'on',
+  'only',
   'or',
+  'our',
+  'ours',
   'overdue',
   'past',
+  'please',
   'recent',
+  'related',
   'repo',
+  'repositories',
   'repository',
+  'right',
   'search',
   'security',
+  'see',
   'severity',
+  'should',
   'show',
+  'some',
   'status',
+  'tell',
+  'than',
   'that',
   'the',
+  'their',
+  'them',
+  'then',
+  'there',
+  'these',
+  'they',
   'this',
+  'those',
   'to',
+  'us',
   'vulnerabilities',
   'vulnerability',
+  'want',
+  'was',
+  'we',
+  'were',
   'what',
+  'when',
   'where',
   'which',
+  'who',
+  'whose',
+  'will',
   'with',
+  'would',
+  'you',
+  'your',
 ]);
+
+/**
+ * Finds closed vocabulary values written as people write them: `edge_function`, "edge function",
+ * "edge-function" or "edge functions". Longer values go first, so "cloud account" is not also an
+ * account. A value inside a longer name (acme/edge-function-gateway) stays part of that name.
+ * Returns the values found and the text without them.
+ */
+function takeNamed<T extends string>(
+  text: string,
+  values: readonly T[]
+): { found: ReadonlySet<T>; rest: string } {
+  const found = new Set<T>();
+  let rest = text;
+  const longestFirst = [...values].sort((a, b) => b.split('_').length - a.split('_').length);
+  for (const value of longestFirst) {
+    const phrase = new RegExp(
+      '(?<![\\w/.:-])' + value.replaceAll('_', '[\\s_-]+') + '(?:e?s)?(?![.:]?[\\w/-])',
+      'g'
+    );
+    rest = rest.replace(phrase, () => {
+      found.add(value);
+      return ' ';
+    });
+  }
+  return { found, rest };
+}
 
 function pickEnum<T extends string>(tokens: readonly string[], values: readonly T[]): T[] {
   const set = new Set(tokens);
@@ -427,6 +515,8 @@ function defaultEventsFilter(
   };
 }
 
+const RELATIVE_RANGE = /\b(?:last|past)\s+\d+\s+(?:day|hour)s?\b/g;
+
 /**
  * Deterministic keyword fallback when the model provider is off, unconfigured, held, over budget
  * or fails. Never contacts a model and always emits a schema-validated read-only plan.
@@ -441,11 +531,17 @@ export function buildFallbackSearchPlan(
   const tokenSet = new Set(rawTokens);
 
   const severities = pickEnum(rawTokens, SEVERITIES);
-  const findingStatuses = pickEnum(rawTokens, FINDING_STATUSES);
+  const namedKinds = takeNamed(lower, ASSET_KINDS);
+  const namedStatuses = takeNamed(namedKinds.rest, FINDING_STATUSES);
+  const unmatched = namedStatuses.rest.replace(RELATIVE_RANGE, ' ');
+  const hasRange = unmatched !== namedStatuses.rest;
+  const remainingTokens = unmatched.match(/[a-z0-9_]+/g) ?? [];
+  const findingStatuses = pickEnum([...namedStatuses.found, ...remainingTokens], FINDING_STATUSES);
   const findingSources = pickEnum(rawTokens, FINDING_SOURCES);
   const caseStatuses = pickEnum(rawTokens, CASE_STATUSES);
   const caseVerdicts = pickEnum(rawTokens, CASE_VERDICTS);
-  const assetKinds = pickEnum(rawTokens, ASSET_KINDS);
+  // Event actions stay literal: reading "failed sign-in" as sign_in would hide sign_in_failed.
+  const assetKinds = pickEnum([...namedKinds.found, ...remainingTokens], ASSET_KINDS);
   const eventActions = pickEnum(rawTokens, EVENT_ACTIONS);
   const eventActors = pickEnum(rawTokens, EVENT_ACTOR_KINDS);
   const eventOutcomes = pickEnum(rawTokens, EVENT_OUTCOMES);
@@ -470,7 +566,7 @@ export function buildFallbackSearchPlan(
     'activity',
     'audit',
   ]);
-  const keywords = rawTokens.filter((token) => token.length >= 2 && !reserved.has(token));
+  const keywords = remainingTokens.filter((token) => token.length >= 2 && !reserved.has(token));
   const keywordQuery = keywords.length > 0 ? keywords.slice(0, 6).join(' ').slice(0, 120) : null;
 
   let targets: SearchTarget[];
@@ -502,6 +598,7 @@ export function buildFallbackSearchPlan(
       tokenSet.has('assets') ||
       tokenSet.has('repo') ||
       tokenSet.has('repository') ||
+      tokenSet.has('repositories') ||
       assetKinds.length > 0
     )
       inferred.push('assets');
@@ -562,11 +659,25 @@ export function buildFallbackSearchPlan(
   });
 
   const reasonText = options.reason.replaceAll('_', ' ');
+  const recordTargets = targets.filter((target) => target !== 'events');
+  const notes: string[] = [];
+  if (keywordQuery !== null && recordTargets.length > 0)
+    notes.push(
+      ' Keywords required in ' +
+        recordTargets.join(', ') +
+        ': ' +
+        keywordQuery.split(' ').join(', ') +
+        '.'
+    );
+  if (assetKinds.length > 0 && (targets.includes('findings') || targets.includes('cases')))
+    notes.push(' The asset kind applies to assets only.');
+  if (hasRange && recordTargets.length > 0) notes.push(' The time range applies to events only.');
   const explanation =
     'Deterministic keyword fallback over ' +
     targets.join(', ') +
     ' (' +
     reasonText +
-    '; no model answer applied).';
+    '; no model answer applied).' +
+    notes.join('');
   return { plan, explanation };
 }

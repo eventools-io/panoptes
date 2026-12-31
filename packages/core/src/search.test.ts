@@ -199,6 +199,89 @@ describe('plain-language security search contracts', () => {
     });
   });
 
+  it('drops question words from the fallback keywords and names the ones it requires', () => {
+    const ask = (question: string) =>
+      buildFallbackSearchPlan(question, {
+        targets: null,
+        limit: 10,
+        now: NOW,
+        reason: 'switched_off',
+      });
+    for (const question of [
+      'Do we have any critical findings?',
+      'How many critical findings do we have?',
+      'What critical findings are open right now?',
+      'Can you please list critical findings',
+      'Critical findings in the last 30 days',
+    ]) {
+      const { plan, explanation } = ask(question);
+      expect(plan.targets, question).toEqual(['findings']);
+      expect(plan.findings, question).toMatchObject({ severity: ['critical'], q: null });
+      expect(explanation, question).not.toContain('Keywords required');
+    }
+
+    const keywords = ask('How many critical sql findings are in the checkout report?');
+    expect(keywords.plan.findings?.q).toBe('sql checkout report');
+    expect(keywords.explanation).toContain('Keywords required in findings: sql, checkout, report.');
+    // A negation changes the question, so it is never dropped as filler.
+    expect(ask('findings that do not mention checkout').plan.findings?.q).toContain('not');
+    // Parts of the question that only filter other records are named instead of passing silently.
+    expect(ask('Which repos have critical findings?')).toMatchObject({
+      plan: { findings: { severity: ['critical'], q: null }, assets: { kind: ['repo'], q: null } },
+      explanation: expect.stringContaining('The asset kind applies to assets only.') as string,
+    });
+    expect(ask('Critical findings in the last 30 days').explanation).toContain(
+      'The time range applies to events only.'
+    );
+    // Event searches have no keyword filter, so no keyword is claimed for them.
+    const events = ask('failed sign_in_failed events for mallory');
+    expect(events.plan.targets).toEqual(['events']);
+    expect(events.explanation).not.toContain('Keywords required');
+  });
+
+  it('reads asset kinds and finding statuses written as words, plurals or identifiers', () => {
+    const ask = (question: string) =>
+      buildFallbackSearchPlan(question, {
+        targets: null,
+        limit: 10,
+        now: NOW,
+        reason: 'switched_off',
+      }).plan;
+    for (const [question, kind] of [
+      ['Domain and edge function assets', ['edge_function', 'domain']],
+      ['edge_function assets', ['edge_function']],
+      ['List our domains, sites and branches.', ['branch', 'site', 'domain']],
+      // The longer name wins: a cloud account is not also an account.
+      ['Show cloud accounts', ['cloud_account']],
+      ['Show accounts and cloud accounts', ['account', 'cloud_account']],
+    ] as const)
+      expect(ask(question).assets, question).toMatchObject({ kind, q: null });
+
+    for (const [question, status] of [
+      ['accepted risk findings', ['accepted_risk']],
+      ['Do we have any false-positive or fixed findings?', ['false_positive', 'fixed']],
+      ['findings awaiting promotion', ['awaiting_promotion']],
+    ] as const)
+      expect(ask(question).findings, question).toMatchObject({ status, q: null });
+
+    // A kind inside a longer name stays part of that name.
+    expect(ask('findings in acme/edge-function-gateway')).toMatchObject({
+      targets: ['findings'],
+      findings: { q: 'acme edge function gateway' },
+    });
+  });
+
+  it('keeps event actions literal so failed sign-ins are not narrowed to successful ones', () => {
+    const { plan } = buildFallbackSearchPlan('Failed sign-in events', {
+      targets: null,
+      limit: 10,
+      now: NOW,
+      reason: 'switched_off',
+    });
+    expect(plan.targets).toEqual(['events']);
+    expect(plan.events).toMatchObject({ action: null, outcome: 'failure' });
+  });
+
   it('marks stored security_searches question, plan and explanation as untrusted', () => {
     const row = securitySearchFromRow({
       id: randomUUID(),
