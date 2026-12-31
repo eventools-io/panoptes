@@ -146,13 +146,18 @@ async function syncFindings(
   if (items.length > 0) {
     const accepted = await db<{ id: string; severity: Severity }[]>`select id,severity from findings
       where id=any(${items.map((item) => item.id)}::uuid[]) and status='accepted_risk'`;
+    // Hold the severity of an accepted risk while its alert is closed, because that is what the next
+    // open report is compared with. A closed alert can carry another severity, such as the raw one
+    // of an alert that a rule had lowered.
     const updated = await db`insert into findings as f
         (id,asset_id,fingerprint,source,rule_id,title,severity,location,evidence,first_seen_at,last_seen_at)
       select id,${asset.id},key,'scanner',${DEPENDABOT_RULE},title,severity,location,evidence,${checkedAt},${checkedAt}
         from jsonb_to_recordset(${db.json(items)}) as item
           (id uuid,key text,title text,severity text,location jsonb,evidence jsonb)
       on conflict(fingerprint) do update set
-        title=excluded.title,severity=excluded.severity,location=excluded.location,evidence=excluded.evidence,
+        title=excluded.title,location=excluded.location,evidence=excluded.evidence,
+        severity=case when f.status='accepted_risk' and excluded.evidence->>'state'<>'open'
+          then f.severity else excluded.severity end,
         last_seen_at=greatest(f.last_seen_at,excluded.last_seen_at)
       where f.id=excluded.id and f.asset_id=excluded.asset_id
         and f.rule_id=excluded.rule_id and f.source=excluded.source`;
@@ -162,10 +167,6 @@ async function syncFindings(
       const [stored] = await db<{ status: FindingStatus; severity: Severity }[]>`
         select status,severity from findings where id=${id}`;
       if (!stored) continue;
-      // A lowering rule covers open alerts only, so a fix brings the raw severity back. That is not
-      // a new risk, and the fix must not reopen an acceptance.
-      const open = linked.some((a) => a.finding_id === id && a.state === 'open');
-      if (stored.status === 'accepted_risk' && !open) continue;
       await reviewAcceptance(
         db,
         { id, status: stored.status, before, after: stored.severity },

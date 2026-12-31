@@ -865,6 +865,47 @@ describe('saved Dependabot alerts', () => {
         });
       }));
 
+    it.each([
+      ['fixed', 'bulk'],
+      ['dismissed', 'bulk'],
+      ['fixed', 'exception'],
+    ] as const)(
+      'ends the acceptance when a %s alert returns at a higher severity (%s)',
+      (state, how) =>
+        withRuntimeTestDb(async (db, owner) => {
+          await feed(db);
+          await save(db, 0, [{ ...alert(1), severity: 'low' }]);
+          const detail = await accept(db, owner, how);
+          // Nothing is open upstream, so the severity that was accepted stays on record.
+          await save(db, 3, [later('critical', state)]);
+          expect(await detail()).toMatchObject({
+            status: 'accepted_risk',
+            severity: 'low',
+            comments_total: 1,
+          });
+          await save(db, 5, [{ ...alert(1, 'open', 4), severity: 'critical' }]);
+          const found = await detail();
+          expect(found).toMatchObject({ status: 'open', severity: 'critical', comments_total: 2 });
+          expect(found.comments[0]?.body.text).toContain(
+            'severity was low at the last report and is now critical.'
+          );
+        })
+    );
+
+    it('keeps the acceptance when a fixed alert returns at the same severity', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await save(db, 0, [alert(1)]);
+        const detail = await accept(db, owner, 'bulk');
+        await save(db, 3, [later('medium', 'fixed')]);
+        await save(db, 5, [alert(1, 'open', 4)]);
+        expect(await detail()).toMatchObject({
+          status: 'accepted_risk',
+          severity: 'medium',
+          comments_total: 1,
+        });
+      }));
+
     it('keeps the acceptance when GitHub fixes an alert that a rule had lowered', () =>
       withRuntimeTestDb(async (db, owner) => {
         await feed(db);
@@ -875,13 +916,12 @@ describe('saved Dependabot alerts', () => {
         await save(db, 0, [{ ...alert(1), severity: 'high' }]);
         const detail = await accept(db, owner, 'bulk');
         expect(await detail()).toMatchObject({ status: 'accepted_risk', severity: 'low' });
-        // The rule covers open alerts only, so the raw severity comes back with the fix.
+        // The rule covers open alerts only, so the fix carries the raw severity.
+        const unchanged = { status: 'accepted_risk', severity: 'low', comments_total: 1 };
         await save(db, 3, [later('high', 'fixed')]);
-        expect(await detail()).toMatchObject({
-          status: 'accepted_risk',
-          severity: 'high',
-          comments_total: 1,
-        });
+        expect(await detail()).toMatchObject(unchanged);
+        await save(db, 5, [{ ...alert(1, 'open', 4), severity: 'high' }]);
+        expect(await detail()).toMatchObject(unchanged);
       }));
   });
 });
