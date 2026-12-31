@@ -1145,6 +1145,118 @@ describe('SIEM capabilities', () => {
       ));
   });
 
+  describe('a built-in rule that this release narrows', () => {
+    const at = (seconds: number) =>
+      new Date(NOW.getTime() - 60_000 + seconds * 1_000).toISOString();
+    const narrowed = [
+      {
+        rule_key: 'siem:distributed_waf_idp_brute_force',
+        // Ten people who each mistype their AWS password once.
+        records: Array.from({ length: 10 }, (_, i) => ({
+          eventTime: at(i),
+          eventSource: 'signin.amazonaws.com',
+          eventName: 'ConsoleLogin',
+          awsRegion: 'us-east-1',
+          sourceIPAddress: `198.51.100.${i + 1}`,
+          userIdentity: { type: 'IAMUser', accountId: '111122223333', userName: `person-${i}` },
+          errorMessage: 'Failed authentication',
+          responseElements: { ConsoleLogin: 'Failure' },
+        })),
+        earlier: {
+          title: 'Distributed brute force across multiple source IPs',
+          description:
+            'Detects denied or failed authentication requests targeting the same host from 5 or more distinct source IPs within 10 minutes.',
+          severity: 'high',
+          mitre_techniques: ['T1110.004'],
+          definition: {
+            mode: 'threshold',
+            where: [
+              { field: 'outcome', in: ['denied', 'failure', 'blocked'] },
+              { field: 'tags', in: ['auth_endpoint', 'auth', 'auth_failure'] },
+            ],
+            group_by: ['host'],
+            window_seconds: 600,
+            threshold: 10,
+            distinct_field: 'src_ip',
+            distinct_threshold: 5,
+          },
+        },
+      },
+      {
+        rule_key: 'siem:egress_or_dns_ioc_hit',
+        // A severe event that only matches a medium indicator.
+        records: [
+          `${at(0)} [INFO] 198.51.100.53:54321 - 12345 "A IN mzxw6ytboi2ge3dfoj2xi4t.kjsdf9823lkjdf09823.tun.bad.example. udp 80 false 512" NOERROR qr,rd,ra 61 0.0012s`,
+        ],
+        earlier: {
+          title: 'High-confidence DNS or network egress IOC match',
+          description:
+            'Detects high or critical severity DNS or outbound network events tagged with threat intelligence hits.',
+          severity: 'high',
+          mitre_techniques: ['T1071'],
+          definition: {
+            mode: 'single',
+            where: [
+              { field: 'tags', in: ['ioc_hit', 'threat_intel', 'dns_c2', 'egress_blocked'] },
+              { field: 'severity', in: ['high', 'critical'] },
+            ],
+          },
+        },
+      },
+    ];
+
+    it.each(
+      narrowed.flatMap((rule) => [
+        { ...rule, state: 'unchanged, stored without a base', base: false, edit: {}, hits: 0 },
+        { ...rule, state: 'unchanged', base: true, edit: {}, hits: 0 },
+        { ...rule, state: 'edited', base: true, edit: { severity: 'medium' }, hits: 1 },
+      ])
+    )('$rule_key, $state: $hits matches', ({ rule_key, records, earlier, base, edit, hits }) =>
+      withRuntimeTestDb(async (db) => {
+        const adminId = await insertAccount(db, { role: 'admin' });
+        const ctx = ctxFor(
+          db,
+          { kind: 'account', id: adminId, scopes: ['read', 'triage', 'run', 'admin'] },
+          NOW
+        );
+        await invokeWith(siemCapabilities, ctx, 'siem.ioc_upsert', {
+          ioc_type: 'domain',
+          ioc_value: 'bad.example',
+          severity: 'medium',
+          confidence: 95,
+          source: 'northwind-feed',
+        });
+        const stored = { ...earlier, ...edit };
+        await db`
+          insert into siem_correlation_rules (
+            rule_key, title, description, severity, enabled, builtin, definition,
+            mitre_techniques, builtin_base
+          )
+          values (
+            ${rule_key}, ${stored.title}, ${stored.description}, ${stored.severity}, true, true,
+            ${db.json(stored.definition)}, ${stored.mitre_techniques}::text[],
+            ${base ? db.json(earlier) : null}
+          )`;
+
+        const res = siemIngestOutputSchema.parse(
+          await invokeWith(siemCapabilities, ctx, 'siem.ingest', { format: 'auto', records })
+        );
+        expect(res).toMatchObject({ inserted: records.length, rule_hits: hits });
+
+        const { items } = z
+          .object({ items: z.array(siemRuleViewSchema) })
+          .parse(await invokeWith(siemCapabilities, ctx, 'siem.rules_list', {}));
+        const shown = JSON.parse(
+          items.find((item) => item.rule_key === rule_key)!.definition.text
+        ) as unknown;
+        const shipped = BUILTIN_SIEM_RULES.find((rule) => rule.rule_key === rule_key)!;
+        expect(shown).toEqual(
+          hits > 0 ? earlier.definition : JSON.parse(JSON.stringify(shipped.definition))
+        );
+      })
+    );
+  });
+
   it('stores a syslog line from late December under the year it was written', () =>
     withRuntimeTestDb(async (db) => {
       const adminId = await insertAccount(db, { role: 'admin' });
