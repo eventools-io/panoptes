@@ -1837,6 +1837,8 @@ export interface ActorBehavioralSummary {
   readonly targets?: readonly string[];
   readonly countries?: readonly string[];
   readonly event_count?: number;
+  /** False when the actor did too little to be judged alone, see `hasEnoughBehavioralEvidence`. */
+  readonly enough_evidence?: boolean;
 }
 
 export interface CampaignSharedIndicators {
@@ -2087,7 +2089,15 @@ export function* behavioralCampaignSteps(
       if (memberIndices.length < 2) continue;
       const members = memberIndices.map((idx) => prepared[idx]!);
       const maxAnomaly = Math.max(...members.map((m) => m.actor.anomaly_score));
-      if (maxAnomaly < minLeadScore) continue;
+      const leads = members.filter((m) => m.actor.anomaly_score >= minLeadScore);
+      // Many networks that each fail once or twice are a spray. Two strangers are not.
+      const leadEvents = leads.reduce((sum, m) => sum + (m.actor.event_count ?? 0), 0);
+      if (
+        !leads.some((m) => m.actor.enough_evidence !== false) &&
+        leadEvents < BEHAVIORAL_MIN_EVENTS
+      ) {
+        continue;
+      }
 
       // Collect indicators shared by at least 2 actors in this cluster.
       const netFreq = new Map<string, number>();
@@ -2277,6 +2287,10 @@ export interface BehavioralBaselineStats {
   readonly std_events_per_hour?: number;
   readonly baseline_window_hours?: number;
   readonly window_counts_history?: readonly number[];
+  /** For each action: its median and MAD on the days that have it, and how many days those are. */
+  readonly daily_actions?: Readonly<
+    Record<string, { readonly median: number; readonly mad: number; readonly days: number }>
+  >;
 }
 
 export interface BehavioralPeerStats {
@@ -2285,6 +2299,8 @@ export interface BehavioralPeerStats {
   readonly peer_mad_events_per_hour?: number;
   readonly peer_count?: number;
   readonly peer_action_centroid?: ActionDistributionInput | null;
+  /** Median distance of the peers from their own average, so that a diverse group counts less. */
+  readonly peer_typical_distance?: number;
 }
 
 export interface BehavioralCrossActorContext {
@@ -2411,6 +2427,115 @@ function resolvePrivilegedActorScore(input: BehavioralWindowInput): number {
   if (effectiveKind === 'admin') return 1;
   if (effectiveKind === 'api_key' || input.subject_kind === 'api_key') return 0.5;
   return 0;
+}
+
+export interface ClientFingerprint {
+  readonly ja3?: string | null;
+  readonly ua?: string | null;
+  readonly asn?: number | null;
+}
+
+/** A browser without its version numbers, so that an update is not a new browser. */
+function userAgentFamily(userAgent: string): string {
+  return userAgent
+    .trim()
+    .slice(0, 200)
+    .replace(/[\d.]+/g, '');
+}
+
+/**
+ * Counts how often a session moves from one client to another. People move between a laptop and a
+ * phone all day, so with a history a move counts only when one of the two is a client that the
+ * subject does not normally use: another browser, or their browser at another network operator. A
+ * TLS fingerprint is then compared within one browser, because two devices have two of them.
+ */
+export function countFingerprintChanges(
+  clients: Iterable<ClientFingerprint>,
+  usual: Pick<
+    BehavioralBaselineStats,
+    'usual_user_agents' | 'network_numbers' | 'known_asns'
+  > | null
+): number {
+  const browsers = new Set((usual?.usual_user_agents ?? []).map(userAgentFamily));
+  const operators = new Set([...(usual?.network_numbers ?? []), ...(usual?.known_asns ?? [])]);
+  const hasHistory = browsers.size > 0;
+  const lastJa3 = new Map<string, string>();
+  let lastUa: string | null = null;
+  let lastOperator: number | null = null;
+  let lastWasUsual = false;
+  let changes = 0;
+  for (const { ua, ja3, asn } of clients) {
+    let changed = false;
+    if (ua) {
+      // Firewall records name no operator, so they are taken to be from the last one.
+      const operator: number | null = asn ?? lastOperator;
+      const isUsual =
+        hasHistory &&
+        browsers.has(userAgentFamily(ua)) &&
+        (operator === null || operators.size === 0 || operators.has(operator));
+      changed =
+        lastUa !== null &&
+        (ua !== lastUa || (hasHistory && operator !== lastOperator)) &&
+        !(isUsual && lastWasUsual);
+      lastUa = ua;
+      lastOperator = operator;
+      lastWasUsual = isUsual;
+    }
+    if (ja3) {
+      const browser = hasHistory ? (ua ?? '') : '';
+      const before = lastJa3.get(browser);
+      if (before !== undefined && before !== ja3) changed = true;
+      lastJa3.set(browser, ja3);
+    }
+    if (changed) changes += 1;
+  }
+  return changes;
+}
+
+/**
+ * How often the subject normally does each action in a window of this length. Only actions of at
+ * least three days and half of the active days are routine. A backup key exports every day, but one
+ * role change last month does not make the next one normal.
+ */
+function routineAmounts(
+  baseline: BehavioralBaselineStats,
+  windowHours: number
+): ReadonlyMap<string, number> {
+  const amounts = new Map<string, number>();
+  for (const [action, daily] of Object.entries(baseline.daily_actions ?? {})) {
+    if (daily.days < 3 || daily.days * 2 < (baseline.active_days ?? 0)) continue;
+    const spread = Math.max(daily.mad * 1.4826, daily.median * 0.1);
+    amounts.set(action, (daily.median + 3 * spread) * Math.max(1, windowHours / 24));
+  }
+  return amounts;
+}
+
+/** With fewer events, shares and entropies are extreme: one mistyped password is 100% failures. */
+export const BEHAVIORAL_MIN_EVENTS = 5;
+
+/** One event of these kinds is worth a look, however little else the subject did. */
+const STRONG_EVIDENCE_FEATURES = [
+  'priv_action_ratio',
+  'exfil_action_ratio',
+  'persistence_action_ratio',
+  'evasion_destructive_ratio',
+  'threat_list_hit_ratio',
+  'impossible_travel_score',
+  'waf_block_to_bypass_ratio',
+  'edr_runtime_alert_density',
+  'edr_priv_or_escape_signal',
+  'siem_ioc_hit_ratio',
+  'siem_k8s_or_cloud_admin_ratio',
+] as const satisfies readonly BehavioralFeatureName[];
+
+/** Whether a subject did enough in the window for its score to mean something. */
+export function hasEnoughBehavioralEvidence(
+  extracted: Pick<ExtractedBehavioralFeatures, 'eventCount' | 'features'>
+): boolean {
+  return (
+    extracted.eventCount >= BEHAVIORAL_MIN_EVENTS ||
+    STRONG_EVIDENCE_FEATURES.some((name) => extracted.features[name] > 0)
+  );
 }
 
 /**
@@ -2566,10 +2691,6 @@ export function extractBehavioralFeatures(
   let authFailureCount = 0;
   let threatListHitCount = 0;
   let offHoursCount = 0;
-  let privCount = 0;
-  let exfilCount = 0;
-  let persistenceCount = 0;
-  let evasionDestructiveCount = 0;
 
   const actionCounts = new Map<string, number>();
   const targetCounts = new Map<string, number>();
@@ -2661,11 +2782,6 @@ export function extractBehavioralFeatures(
     const hourUtc = new Date(toEpochMs(ev.at)).getUTCHours();
     eventHoursUtc.push(hourUtc);
     if (offHoursSet.has(hourUtc)) offHoursCount += 1;
-
-    if (PRIV_ACTIONS.has(ev.action)) privCount += 1;
-    if (EXFIL_ACTIONS.has(ev.action)) exfilCount += 1;
-    if (PERSISTENCE_ACTIONS.has(ev.action)) persistenceCount += 1;
-    if (EVASION_DESTRUCTIVE_ACTIONS.has(ev.action)) evasionDestructiveCount += 1;
   }
 
   const denom = Math.max(1, eventCount);
@@ -2728,10 +2844,20 @@ export function extractBehavioralFeatures(
   const markov = analyzeMarkovKillChain(ordered);
   const impossibleTravel = detectImpossibleTravel(ordered);
 
-  const privActionRatio = eventCount > 0 ? clamp(privCount / denom, 0, 1) : 0;
-  const exfilActionRatio = eventCount > 0 ? clamp(exfilCount / denom, 0, 1) : 0;
-  const persistenceActionRatio = eventCount > 0 ? clamp(persistenceCount / denom, 0, 1) : 0;
-  const evasionDestructiveRatio = eventCount > 0 ? clamp(evasionDestructiveCount / denom, 0, 1) : 0;
+  // Sensitive actions count from the point where they exceed what the subject does every day.
+  const routine =
+    hasBaselineHistory && baseline ? routineAmounts(baseline, actualDurationHours) : null;
+  const shareBeyondRoutine = (actions: ReadonlySet<string>): number => {
+    let beyond = 0;
+    for (const [action, count] of actionCounts) {
+      if (actions.has(action)) beyond += Math.max(0, count - (routine?.get(action) ?? 0));
+    }
+    return clamp(beyond / denom, 0, 1);
+  };
+  const privActionRatio = shareBeyondRoutine(PRIV_ACTIONS);
+  const exfilActionRatio = shareBeyondRoutine(EXFIL_ACTIONS);
+  const persistenceActionRatio = shareBeyondRoutine(PERSISTENCE_ACTIONS);
+  const evasionDestructiveRatio = shareBeyondRoutine(EVASION_DESTRUCTIVE_ACTIONS);
   const isPrivilegedActor = resolvePrivilegedActorScore(input);
   const crossActorCampaignSignal = resolveCrossActorSignal(input.cross_actor);
 
@@ -2750,17 +2876,11 @@ export function extractBehavioralFeatures(
     );
     sessionJa3UaDrift = transitions > 0 ? clamp(transitions / Math.max(1, total - 1), 0, 1) : 0;
   } else {
-    let prevUa: string | null = null;
-    let uaEvents = 0;
-    let uaTransitions = 0;
-    for (const ev of ordered) {
-      const ua = ev.user_agent?.trim() ?? '';
-      if (!ua) continue;
-      uaEvents += 1;
-      if (prevUa !== null && ua !== prevUa) uaTransitions += 1;
-      prevUa = ua;
-    }
-    sessionJa3UaDrift = uaEvents >= 2 ? clamp(uaTransitions / (uaEvents - 1), 0, 1) : 0;
+    const seen = ordered
+      .map((ev) => ({ ua: ev.user_agent?.trim() ?? '', asn: ev.asn ?? null }))
+      .filter(({ ua }) => ua.length > 0);
+    const changes = countFingerprintChanges(seen, hasBaselineHistory ? baseline : null);
+    sessionJa3UaDrift = seen.length >= 2 ? clamp(changes / (seen.length - 1), 0, 1) : 0;
   }
 
   // 40: waf_block_to_bypass_ratio [0, 1]
@@ -2837,7 +2957,23 @@ export function extractBehavioralFeatures(
 
   // 46: peer_group_cosine_distance [0, 1]
   const peerCentroid = cross?.peerActionCentroid ?? input.peer?.peer_action_centroid ?? null;
-  const peerGroupCosineDistance = computePeerGroupCosineDistance(actionCounts, peerCentroid);
+  // Keys that each do a different job are all far from their average, so only the part beyond the
+  // distance that is usual among the peers says something about this subject.
+  const typicalDistance = clamp(nonNegativeFinite(input.peer?.peer_typical_distance), 0, 1);
+  const excessDistance =
+    computePeerGroupCosineDistance(actionCounts, peerCentroid) - typicalDistance;
+  // Someone who does today what they always do has not moved away from the peers.
+  const usualMix = new Map(
+    Object.entries((hasBaselineHistory && baseline?.daily_actions) || {}).map(
+      ([action, daily]) => [action, daily.median * daily.days] as const
+    )
+  );
+  const peerGroupCosineDistance = round4(
+    Math.min(
+      excessDistance > 0 ? excessDistance / (1 - typicalDistance) : 0,
+      usualMix.size > 0 ? computePeerGroupCosineDistance(actionCounts, usualMix) : 1
+    )
+  );
 
   // 47: dwell_time_persistence_score [0, 1]
   let dwellTimePersistenceScore = 0;
@@ -2850,7 +2986,8 @@ export function extractBehavioralFeatures(
         : Math.max(1, actualDurationHours / 24)
     );
     dwellTimePersistenceScore = anomalousDays > 0 ? clamp(anomalousDays / windowDays, 0, 1) : 0;
-  } else if (eventCount > 0) {
+  } else if (eventCount > 0 && actualDurationHours >= 48) {
+    // A 24 hour window touches two dates, so it cannot tell one day from two.
     const suspiciousDays = new Set<string>();
     for (const ev of ordered) {
       const outcome = ev.outcome ?? 'success';

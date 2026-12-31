@@ -170,6 +170,7 @@ describe('behavioral intelligence capabilities', () => {
       const enriched = enrichedBaselineSchema.parse(row?.stats);
       expect(enriched.action_daily_median?.read).toBe(3);
       expect(enriched.action_daily_mad?.read).toBe(1);
+      expect(enriched.action_days?.read).toBe(4);
       expect(enriched.usual_user_agents).toEqual(['NorthwindCLI/2.1']);
       expect(enriched.hourly_counts?.['15']).toBe(14);
       expect(enriched.known_networks).toEqual(['192.0.2.0/24']);
@@ -1640,6 +1641,207 @@ describe('behavioral intelligence capabilities', () => {
       expect(routine?.people).toBe(40);
       expect(routine?.highest).toBeLessThan(45);
     }));
+
+  it('keeps one campaign as hourly runs move the window, and opens a second one for other actors', () =>
+    withRuntimeTestDb(async (db) => {
+      const spray = (network: number, at: string, asn: number) => db`
+        insert into events (
+          source, actor_kind, at, action, outcome, ip, asn, country, user_agent, target_kind,
+          target_id, ingest_key
+        )
+        select 'northwind-ledger', 'anonymous', ${at}::timestamptz + n * interval '1 minute',
+               'sign_in_failed', 'failure', ${`10.210.${String(network)}.7`}::inet, ${asn}, 'US',
+               'okhttp/4.9', 'account', ${network}::text || '-' || n, ${`${String(network)}-${at}-`} || n
+        from generate_series(1, 6) as x(n)`;
+      const analyze = async (at: string) => {
+        await runBehavioralAnalysis({ db, now: () => new Date(at) }, { window: '24h' });
+        const rows = await db<{ actors: number; first: Date; last: Date }[]>`
+          select cardinality(actor_keys) as actors, first_seen_at as first, last_seen_at as last
+          from behavioral_campaigns order by first_seen_at, actors`;
+        return rows.map((row) => [
+          row.actors,
+          row.first.toISOString().slice(11, 16),
+          row.last.toISOString().slice(11, 16),
+        ]);
+      };
+      for (let n = 0; n < 4; n += 1) await spray(n, '2026-12-14T11:10:00Z', 64900);
+      expect(await analyze('2026-12-14T12:00:00Z')).toEqual([[4, '11:11', '11:16']]);
+
+      // The spray goes on from the same networks and three more.
+      for (let n = 0; n < 7; n += 1) await spray(n, '2026-12-14T12:10:00Z', 64900);
+      expect(await analyze('2026-12-14T13:00:00Z')).toEqual([[7, '11:11', '12:16']]);
+
+      // The first hour leaves the window, and two other networks start one of their own.
+      for (let n = 20; n < 22; n += 1) await spray(n, '2026-12-15T11:20:00Z', 64901);
+      expect(await analyze('2026-12-15T12:00:00Z')).toEqual([
+        [7, '11:11', '12:16'],
+        [2, '11:21', '11:26'],
+      ]);
+    }));
+
+  it('does not call a key unlike its peers when all of them do different jobs', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-15T11:00:00Z');
+      await db`
+        insert into events (source, actor_kind, actor_id, at, action, outcome, ingest_key)
+        select 'northwind-ledger', kind, actor, ${now}::timestamptz - n * interval '17 minutes',
+               action, 'success', actor || '-' || n
+        from (values
+          ('api_key', 'sync-1', 'read'), ('api_key', 'sync-2', 'key_used'),
+          ('api_key', 'sync-3', 'billing_event'), ('api_key', 'sync-4', 'deployment_recorded'),
+          ('user', 'person-1', 'read'), ('user', 'person-2', 'read'), ('user', 'person-3', 'read'),
+          ('user', 'person-4', 'read'), ('user', 'zoe', 'export')
+        ) as subjects(kind, actor, action), generate_series(1, 20) as x(n)`;
+      await runBehavioralAnalysis({ db, now: () => now }, { window: '24h' });
+      const rows = await db<{ subject_id: string; distance: number }[]>`
+        select subject_id, (feature_vector->>'peer_group_cosine_distance')::float8 as distance
+        from behavioral_profiles order by subject_id`;
+      expect(rows.filter((row) => row.distance > 0).map((row) => row.subject_id)).toEqual(['zoe']);
+    }));
+
+  it('opens no insight for a key that exports every day as usual, and one when it exports far more', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-15T11:00:00Z');
+      await db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent,
+          target_kind, target_id, ingest_key
+        )
+        select 'northwind-ledger', 'api_key', key, ${now}::timestamptz - n * interval '15 minutes',
+               action, 'success', '192.0.2.20', 64540, 'US', 'ledger-sync/2.1', 'record',
+               'feed-' || key, key || '-' || n
+        from (values ('sync-1', 'export'), ('sync-2', 'export'), ('sync-3', 'read'),
+                     ('sync-4', 'key_used'), ('sync-5', 'read')) as keys(key, action),
+             generate_series(1, 10 * 96) as x(n)`;
+      await refreshBaselines(db, now);
+      await db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent,
+          target_kind, target_id, ingest_key
+        )
+        select 'northwind-ledger', 'api_key', 'sync-2', ${now}::timestamptz - n * interval '10 seconds',
+               'export', 'success', '192.0.2.20', 64540, 'US', 'ledger-sync/2.1', 'record',
+               'customer-' || n, 'more-' || n
+        from generate_series(1, 300) as x(n)`;
+      await runBehavioralAnalysis({ db, now: () => now }, { window: '24h' });
+      const insights = await db<
+        { subject_id: string }[]
+      >`select subject_id from behavioral_insights`;
+      expect(insights.map((row) => row.subject_id)).toEqual(['sync-2']);
+    }));
+
+  it('knows the devices of a person, also in firewall records, and sees a stranger on the session', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-15T11:00:00Z');
+      const laptop = 'Mozilla/5.0 (Macintosh) Chrome/140';
+      const phone = 'Mozilla/5.0 (iPhone) Safari/604.1';
+      for (const actor of ['person-1', 'person-2']) {
+        await db`
+          insert into events (
+            source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent,
+            ingest_key
+          )
+          select 'northwind-ledger', 'user', ${actor}::text,
+                 ${now}::timestamptz - d * interval '1 day' - n * interval '9 minutes', 'read',
+                 'success', '192.0.2.10', 64500, 'US',
+                 case when n % 2 = 0 then ${laptop}::text else ${phone}::text end,
+                 ${actor}::text || '-' || d || '-' || n
+          from generate_series(1, 8) as day(d), generate_series(1, 12) as x(n)`;
+      }
+      await refreshBaselines(db, now);
+      await db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent, ingest_key
+        )
+        select 'northwind-ledger', 'user', actor, ${now}::timestamptz - n * interval '4 minutes', 'read',
+               'success', '192.0.2.10', 64500, 'US',
+               case when n % 2 = 0 then ${laptop}::text
+                    when actor = 'person-2' then 'python-requests/2.32' else ${phone}::text end,
+               actor || '-today-' || n
+        from unnest(array['person-1', 'person-2']) as a(actor), generate_series(1, 14) as x(n)`;
+      for (const [n, actor] of ['person-1', 'person-2'].entries()) {
+        await db`
+          insert into public.siem_events (
+            observed_at, source_type, source_name, category, action, outcome, severity, actor,
+            user_agent, attrs, raw_digest
+          )
+          values (
+            ${new Date(now.getTime() - 60_000)}, 'waf_http', 'edge-gateway', 'http', 'request',
+            'success', 'info', ${`user:${actor}`}, ${laptop}, ${db.json({ ja3: 'a'.repeat(32) })},
+            ${String(n).padStart(64, 'e')}
+          )`;
+      }
+      await runBehavioralAnalysis({ db, now: () => now }, { window: '24h' });
+      const rows = await db<{ subject_id: string; drift: number }[]>`
+        select subject_id, (feature_vector->>'session_ja3_ua_drift')::float8 as drift
+        from behavioral_profiles where source = 'northwind-ledger' order by subject_id`;
+      expect(rows[0]).toEqual({ subject_id: 'person-1', drift: 0 });
+      expect(rows[1]?.drift).toBeGreaterThan(0.2);
+      const insights = await db<
+        { subject_id: string }[]
+      >`select subject_id from behavioral_insights`;
+      expect(insights.map((row) => row.subject_id)).toEqual(['person-2']);
+    }));
+
+  describe('with only a few events of a subject', () => {
+    const now = new Date('2026-12-15T11:00:00Z');
+    const failedSignIns = (db: Sql, network: string, count: number, userAgent: string) => db`
+      insert into events (
+        source, actor_kind, at, action, outcome, ip, asn, country, user_agent, target_kind,
+        target_id, ingest_key
+      )
+      select 'northwind-ledger', 'anonymous', ${now}::timestamptz - n * interval '40 seconds',
+             'sign_in_failed', 'failure', ${network + '.7'}::inet, 64900, 'US', ${userAgent},
+             'account', ${network} || '-' || n, ${network} || '-' || n
+      from generate_series(1, ${count}::int) as x(n)`;
+    const insightSubjects = async (db: Sql) => {
+      await runBehavioralAnalysis({ db, now: () => now }, { window: '24h' });
+      const rows = await db<{ subject_id: string }[]>`
+        select subject_id from behavioral_insights order by subject_id`;
+      return rows.map((row) => row.subject_id);
+    };
+
+    it('opens no insight for two mistyped passwords, and one for a burst of them', () =>
+      withRuntimeTestDb(async (db) => {
+        await failedSignIns(db, '192.0.2', 2, 'Mozilla/5.0 Chrome/140');
+        await failedSignIns(db, '203.0.113', 12, 'curl/8.8.0');
+        expect(await insightSubjects(db)).toEqual(['203.0.113.0/24']);
+      }));
+
+    it('opens an insight for four events that take over an account', () =>
+      withRuntimeTestDb(async (db) => {
+        await db`
+          insert into events (
+            source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent,
+            target_kind, target_id, ingest_key
+          )
+          select 'northwind-ledger', 'user', 'mallory', ${now}::timestamptz - (9 - n) * interval '2 minutes',
+                 action, 'success', '203.0.113.9', 64999, 'US', 'python-requests/2.32',
+                 'iam_role', 'owner', 'mallory-' || n
+          from unnest(array['account_created', 'role_change', 'key_created', 'export'])
+               with ordinality as x(action, n)`;
+        expect(await insightSubjects(db)).toEqual(['mallory']);
+      }));
+
+    it('reports a password spray from many networks as one campaign', () =>
+      withRuntimeTestDb(async (db) => {
+        for (let n = 0; n < 12; n += 1) {
+          await failedSignIns(db, `10.210.${String(n)}`, 2, 'okhttp/4.9');
+        }
+        expect(await insightSubjects(db)).toEqual([]);
+        const campaigns = await db<{ pattern_class: string; actors: number }[]>`
+          select pattern_class, cardinality(actor_keys) as actors from behavioral_campaigns`;
+        expect(campaigns).toEqual([{ pattern_class: 'credential_stuffing_spray', actors: 12 }]);
+      }));
+
+    it('opens no campaign for two strangers who each mistyped a password', () =>
+      withRuntimeTestDb(async (db) => {
+        await failedSignIns(db, '192.0.2', 1, 'Mozilla/5.0 Chrome/140');
+        await failedSignIns(db, '198.51.100', 2, 'Mozilla/5.0 Chrome/140');
+        expect(await insightSubjects(db)).toEqual([]);
+        expect(await db`select 1 from behavioral_campaigns`).toHaveLength(0);
+      }));
+  });
 
   it('limits how many shared indicators a campaign in the list names', () =>
     withRuntimeTestDb(async (db) => {

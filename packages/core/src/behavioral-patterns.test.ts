@@ -21,10 +21,12 @@ import {
   computePeerGroupCosineDistance,
   computeRobustMadZScore,
   correlateBehavioralCampaigns,
+  countFingerprintChanges,
   deriveNetworkPrefix,
   detectBeaconingCadence,
   detectImpossibleTravel,
   extractBehavioralFeatures,
+  type BehavioralBaselineStats,
   type BehavioralEventInput,
 } from './behavioral-patterns.js';
 
@@ -1158,6 +1160,182 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
     expect(extracted30d.windowDurationHours).toBe(720);
     expect(extracted30d.features.window_duration_hours).toBe(168);
     expect(extracted30d.features.dwell_time_persistence_score).toBeCloseTo(10 / 30, 4);
+  });
+
+  describe('dwell time from suspicious days', () => {
+    const dwell = (windowName: '24h' | '7d', endsAt: string, times: readonly string[]) =>
+      extractBehavioralFeatures({
+        source: 'northwind-ledger',
+        subject_kind: 'user',
+        subject_id: 'person-1',
+        window_name: windowName,
+        window_start_ms: Date.parse(endsAt) - (windowName === '24h' ? 24 : 168) * 3_600_000,
+        window_end_ms: Date.parse(endsAt),
+        events: times.map((at) => ({ at, action: 'export', outcome: 'success' })),
+      }).features.dwell_time_persistence_score;
+
+    it('is zero in a 24 hour window, which cannot show persistence although it touches two dates', () => {
+      expect(
+        dwell('24h', '2026-12-15T12:00:00Z', ['2026-12-14T15:00:00Z', '2026-12-15T09:00:00Z'])
+      ).toBe(0);
+    });
+
+    it('is the share of days in a longer window', () => {
+      expect(
+        dwell('7d', '2026-12-15T12:00:00Z', [
+          '2026-12-10T22:00:00Z',
+          '2026-12-12T22:00:00Z',
+          '2026-12-13T22:00:00Z',
+          '2026-12-14T22:00:00Z',
+        ])
+      ).toBeCloseTo(4 / 7, 4);
+    });
+  });
+
+  describe('session drift between clients', () => {
+    const laptop = { user_agent: 'Mozilla/5.0 (Macintosh) Chrome/140.0.0.0', asn: 64500 };
+    const updated = { user_agent: 'Mozilla/5.0 (Macintosh) Chrome/141.0.0.0', asn: 64500 };
+    const phone = { user_agent: 'Mozilla/5.0 (iPhone) Safari/604.1', asn: 64510 };
+    const script = { user_agent: 'python-requests/2.32', asn: 64500 };
+    const sameBrowserElsewhere = { ...laptop, asn: 64999 };
+    const usual = {
+      active_days: 20,
+      enough_history: true,
+      usual_user_agents: [laptop.user_agent, phone.user_agent],
+      network_numbers: [laptop.asn, phone.asn],
+    };
+    const drift = (
+      clients: readonly { user_agent: string; asn: number }[],
+      baseline: BehavioralBaselineStats | null = usual
+    ) =>
+      extractBehavioralFeatures({
+        source: 'northwind-ledger',
+        subject_kind: 'user',
+        subject_id: 'person-1',
+        events: clients.map((client, n) => ({
+          ...client,
+          at: Date.UTC(2026, 11, 15, 9, n),
+          action: 'read',
+          outcome: 'success',
+        })),
+        baseline,
+      }).features.session_ja3_ua_drift;
+
+    it('is zero for someone who moves between the laptop and the phone they always use', () => {
+      expect(drift([laptop, phone, laptop, phone, laptop])).toBe(0);
+    });
+
+    it('is zero when one of their browsers was updated', () => {
+      expect(drift([updated, phone, updated, phone, updated])).toBe(0);
+    });
+
+    it('counts every move to or from a client the person does not use', () => {
+      expect(drift([laptop, script, laptop, script, laptop])).toBe(1);
+      expect(drift([laptop, laptop, script, script, script])).toBe(0.25);
+    });
+
+    it('sees a stranger with the same browser by the network operator', () => {
+      expect(drift([laptop, sameBrowserElsewhere, laptop, sameBrowserElsewhere])).toBe(1);
+    });
+
+    it('counts every move when there is no history to compare with', () => {
+      expect(drift([laptop, phone, laptop, phone, laptop], null)).toBe(1);
+      expect(drift([laptop, phone, laptop], { ...usual, enough_history: false })).toBe(1);
+      expect(drift([laptop, phone, laptop], { active_days: 20, enough_history: true })).toBe(1);
+    });
+  });
+
+  it('compares TLS fingerprints within one browser for someone with a history', () => {
+    const laptop = { ua: 'Mozilla/5.0 (Macintosh) Chrome/140', ja3: 'a'.repeat(32) };
+    const phone = { ua: 'Mozilla/5.0 (iPhone) Safari/604.1', ja3: 'b'.repeat(32) };
+    const copied = { ...laptop, ja3: 'c'.repeat(32) };
+    const usual = { usual_user_agents: [laptop.ua, phone.ua], enough_history: true };
+    expect(countFingerprintChanges([laptop, phone, laptop, phone], usual)).toBe(0);
+    expect(countFingerprintChanges([laptop, copied, laptop, copied], usual)).toBe(3);
+    expect(countFingerprintChanges([laptop, phone, laptop, phone], null)).toBe(3);
+  });
+
+  describe('actions that a subject does every day', () => {
+    const extract = (
+      actions: Readonly<Record<string, number>>,
+      daily: NonNullable<BehavioralBaselineStats['daily_actions']>,
+      windowDays = 1
+    ) => {
+      const end = Date.UTC(2026, 11, 15, 12);
+      const start = end - windowDays * 86_400_000;
+      const names = Object.entries(actions).flatMap(([action, n]) => Array<string>(n).fill(action));
+      return extractBehavioralFeatures({
+        source: 'northwind-ledger',
+        subject_kind: 'api_key',
+        subject_id: 'sync-1',
+        window_start_ms: start,
+        window_end_ms: end,
+        events: names.map((action, n) => ({
+          at: start + ((n + 1) * (end - start)) / (names.length + 1),
+          action,
+          outcome: 'success',
+        })),
+        baseline: { active_days: 20, enough_history: true, daily_actions: daily },
+        peer: { peer_action_centroid: { read: 1 } },
+      }).features;
+    };
+    const exportsDaily = { export: { median: 100, mad: 4, days: 20 } };
+
+    it('do not count as exfiltration or as unlike the peers', () => {
+      const features = extract({ export: 104 }, exportsDaily);
+      expect(features.exfil_action_ratio).toBe(0);
+      expect(features.peer_group_cosine_distance).toBe(0);
+      expect(extract({ export: 300 }, exportsDaily, 3).exfil_action_ratio).toBe(0);
+    });
+
+    it('count from the point where they exceed the usual amount', () => {
+      // 100 a day, give or take three times a tenth of that.
+      expect(extract({ export: 260 }, exportsDaily).exfil_action_ratio).toBeCloseTo(0.5, 4);
+    });
+
+    it('do not cover another action, or one that is rare for the subject', () => {
+      const features = extract(
+        { export: 100, role_change: 10, key_created: 10, delete: 5 },
+        {
+          ...exportsDaily,
+          role_change: { median: 10, mad: 0, days: 9 },
+        }
+      );
+      expect(features.exfil_action_ratio).toBe(0);
+      expect(features.priv_action_ratio).toBeCloseTo(10 / 125, 4);
+      expect(features.persistence_action_ratio).toBeCloseTo(10 / 125, 4);
+      expect(features.evasion_destructive_ratio).toBeCloseTo(5 / 125, 4);
+    });
+
+    it('leave a change of job as far from the peers as it is', () => {
+      const features = extract({ bulk_read: 30 }, exportsDaily);
+      expect(features.exfil_action_ratio).toBe(1);
+      expect(features.peer_group_cosine_distance).toBe(1);
+    });
+  });
+
+  it('measures the peer distance beyond what is usual among the peers', () => {
+    const distance = (typical?: number) =>
+      extractBehavioralFeatures({
+        source: 'northwind-ledger',
+        subject_kind: 'api_key',
+        subject_id: 'sync-1',
+        events: Array.from({ length: 6 }, (_, n) => ({
+          at: Date.UTC(2026, 11, 15, 9, n),
+          action: n < 3 ? 'export' : 'read',
+          outcome: 'success',
+        })),
+        peer: {
+          peer_action_centroid: { read: 1 },
+          ...(typical === undefined ? {} : { peer_typical_distance: typical }),
+        },
+      }).features.peer_group_cosine_distance;
+    // Half export and half read is 1 - 1/sqrt(2) away from peers who only read.
+    expect(distance()).toBeCloseTo(0.2929, 4);
+    expect(distance(0)).toBeCloseTo(0.2929, 4);
+    expect(distance(0.2)).toBeCloseTo((0.2929 - 0.2) / 0.8, 3);
+    expect(distance(0.5)).toBe(0);
+    expect(distance(1)).toBe(0);
   });
 
   it('satisfies finite bounds and range invariants for arbitrary randomized event streams', () => {

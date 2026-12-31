@@ -27,16 +27,21 @@ import {
   SEVERITIES,
   analyzeMarkovKillChain,
   behavioralCampaignSteps,
+  computePeerGroupCosineDistance,
+  countFingerprintChanges,
   deriveNetworkPrefix,
   detectBeaconingCadence,
   detectImpossibleTravel,
   extractBehavioralFeatures,
+  hasEnoughBehavioralEvidence,
   matchSiemIocs,
   normalizeIpAddress,
   untrusted,
   untrustedJson,
   untrustedTextSchema,
   type ActorBehavioralSummary,
+  type BehavioralCampaignCandidate,
+  type ClientFingerprint,
   type BehavioralBaselineStats,
   type BehavioralCounterfactual,
   type BehavioralEventInput,
@@ -696,9 +701,15 @@ function toBehavioralBaselineStats(stats: EnrichedBaseline): BehavioralBaselineS
       madDaily = Math.sqrt(sumMadSq);
     }
   }
+  // Baselines from before `action_days` was stored cannot tell a routine from a single day.
+  const dailyActions = Object.entries(stats.action_days ?? {}).map(([action, days]) => {
+    const median = stats.action_daily_median?.[action] ?? 0;
+    return [action, { median, mad: stats.action_daily_mad?.[action] ?? 0, days }] as const;
+  });
   return {
     active_days: stats.active_days,
     events: stats.events,
+    ...(dailyActions.length > 0 ? { daily_actions: Object.fromEntries(dailyActions) } : {}),
     enough_history: stats.enough_history,
     countries: stats.countries,
     network_numbers: stats.network_numbers,
@@ -824,6 +835,57 @@ function insightFingerprint(
     .digest('hex')
     .slice(0, 48);
   return `beh_${digest}`;
+}
+
+/**
+ * Finds the campaigns that an earlier run stored. A key names the first event and every member, and
+ * both change as the window moves, so an hourly run would store the same campaign again each time.
+ * It is the same one when it began less than a day earlier, was active since the first event of
+ * this one, and shares at least half of the members of the smaller of the two.
+ */
+async function storedCampaignKeys(
+  tx: TransactionSql,
+  campaigns: readonly BehavioralCampaignCandidate[]
+): Promise<Map<BehavioralCampaignCandidate, string>> {
+  const found = new Map<BehavioralCampaignCandidate, string>();
+  if (campaigns.length === 0) return found;
+  const members = campaigns.flatMap((camp, n) => camp.actor_keys.map((key) => ({ n, key })));
+  const matches = await tx<{ n: number; campaign_key: string }[]>`
+    with current as (
+      select * from unnest(
+        ${campaigns.map((_, n) => n)}::int[],
+        ${campaigns.map((camp) => stripControlChars(camp.source, 100))}::text[],
+        ${campaigns.map((camp) => camp.first_seen_at)}::timestamptz[],
+        ${campaigns.map((camp) => camp.last_seen_at)}::timestamptz[],
+        ${campaigns.map((camp) => camp.actor_keys.length)}::int[]
+      ) as c(n, source, first_seen_at, last_seen_at, size)
+    ), member as (
+      select * from unnest(
+        ${members.map((member) => member.n)}::int[], ${members.map((member) => member.key)}::text[]
+      ) as m(n, key)
+    ), stored as (
+      select b.campaign_key, b.source, b.first_seen_at, b.last_seen_at,
+             cardinality(b.actor_keys) as size, k.key
+      from behavioral_campaigns b cross join lateral unnest(b.actor_keys) as k(key)
+      where b.status <> 'resolved'
+        and b.last_seen_at >= (select min(first_seen_at) from current)
+    )
+    select c.n, s.campaign_key
+    from member m join current c using (n)
+    join stored s on s.key = m.key and s.source = c.source
+      and s.last_seen_at >= c.first_seen_at and s.first_seen_at <= c.last_seen_at
+      and s.first_seen_at > c.first_seen_at - interval '1 day'
+    group by c.n, c.size, s.campaign_key, s.size
+    having count(*) * 2 >= least(c.size, s.size)
+    order by count(*) desc, c.n, s.campaign_key`;
+  const taken = new Set<string>();
+  for (const { n, campaign_key: key } of matches) {
+    const camp = campaigns[n];
+    if (!camp || found.has(camp) || taken.has(key)) continue;
+    found.set(camp, key);
+    taken.add(key);
+  }
+  return found;
 }
 
 function pickJsonStr(
@@ -1561,7 +1623,8 @@ export async function runBehavioralAnalysis(
 
     // Build per-subject CrossLayerBehavioralSignals object + summary counters.
     const buildCrossLayerForGroup = (
-      group: SubjectGroup
+      group: SubjectGroup,
+      baseline: BehavioralBaselineStats | null
     ): {
       signals: CrossLayerBehavioralSignals | null;
       enriched: boolean;
@@ -1609,27 +1672,22 @@ export async function runBehavioralAnalysis(
 
       let sessionTransitions: number | undefined;
       let sessionTotal: number | undefined;
-      const timeline = siem.flatMap((matches) => matches.fingerprints);
+      const timeline: Array<ClientFingerprint & { ms: number; seq: number }> = siem.flatMap(
+        (matches) => matches.fingerprints
+      );
       if (timeline.length > 0) {
         let actSeq = siemRows.length;
         for (const ev of group.events) {
           const ua = ev.user_agent?.trim() ?? '';
           if (ua.length > 0) {
-            timeline.push({ ms: ev.at.getTime(), seq: ++actSeq, ja3: null, ua });
+            timeline.push({ ms: ev.at.getTime(), seq: ++actSeq, ja3: null, ua, asn: ev.asn });
           }
         }
         timeline.sort((a, b) => a.ms - b.ms || a.seq - b.seq);
-        let transitions = 0;
-        let prevJa3: string | null = null;
-        let prevUa: string | null = null;
-        for (const entry of timeline) {
-          const ja3Changed = entry.ja3 !== null && prevJa3 !== null && entry.ja3 !== prevJa3;
-          const uaChanged = entry.ua !== null && prevUa !== null && entry.ua !== prevUa;
-          if (ja3Changed || uaChanged) transitions += 1;
-          if (entry.ja3 !== null) prevJa3 = entry.ja3;
-          if (entry.ua !== null) prevUa = entry.ua;
-        }
-        sessionTransitions = transitions;
+        sessionTransitions = countFingerprintChanges(
+          timeline,
+          baseline?.enough_history ? baseline : null
+        );
         sessionTotal = timeline.length;
       }
 
@@ -1694,6 +1752,7 @@ export async function runBehavioralAnalysis(
         peer_median_events_per_hour?: number;
         peer_count?: number;
         peer_action_centroid?: Map<string, number> | null;
+        peer_typical_distance?: number;
       } | null;
       crossLayer: CrossLayerBehavioralSignals | null;
       crossLayerMeta: Record<string, number | boolean>;
@@ -1737,14 +1796,14 @@ export async function runBehavioralAnalysis(
         signals: crossLayer,
         enriched,
         meta: crossLayerMeta,
-      } = buildCrossLayerForGroup(group);
+      } = buildCrossLayerForGroup(group, baseline);
       if (enriched) crossLayerEnrichedCount += 1;
       const isTeamAdmin = teamAdminSet.has(subjectRef);
 
       const firstMs = group.events[0]?.at.getTime() ?? since.getTime();
       const lastMs = group.events.at(-1)?.at.getTime() ?? now.getTime();
       const item = { group, baseline, peer, crossLayer, crossLayerMeta, isTeamAdmin };
-      const { prediction } = evaluate(item);
+      const { extracted, prediction } = evaluate(item);
 
       evaluated.set(groupKey, {
         ...item,
@@ -1803,6 +1862,7 @@ export async function runBehavioralAnalysis(
         targets,
         countries,
         event_count: group.events.length,
+        enough_evidence: hasEnoughBehavioralEvidence(extracted),
       });
     }
 
@@ -1817,9 +1877,10 @@ export async function runBehavioralAnalysis(
     const actorCampaignSignal = new Map<string, number>();
     const actorCampaignId = new Map<string, string>();
     let campaignsUpserted = 0;
+    const storedKeys = await storedCampaignKeys(tx, campaigns);
 
     for (const camp of campaigns) {
-      const cleanKey = stripControlChars(camp.campaign_key, 200);
+      const cleanKey = storedKeys.get(camp) ?? stripControlChars(camp.campaign_key, 200);
       const cleanSource = stripControlChars(camp.source, 100);
       const cleanTitle = toAsciiClean(camp.title, 300) || 'Coordinated behavioral campaign';
       const cleanSummary = toAsciiClean(camp.summary, 4000) || cleanTitle;
@@ -1902,33 +1963,54 @@ export async function runBehavioralAnalysis(
       addBenignToBucket(benignKindActions, item.group.subject_kind, item.groupKey, norm);
     }
 
-    const computeRobustPeerCentroid = (group: SubjectGroup): Map<string, number> | null => {
-      const selfNorm = normalizedActionByGroup.get(group.groupKey);
-      const cohortKey = `${group.source}\0${group.subject_kind}`;
-      const cohortBucket = benignCohortActions.get(cohortKey);
-      const kindBucket = benignKindActions.get(group.subject_kind);
-      const peerCountIn = (bucket: PeerActionBucket | undefined): number => {
-        if (!bucket) return 0;
-        return bucket.members.size - (bucket.members.has(group.groupKey) ? 1 : 0);
-      };
-      const chosen =
-        peerCountIn(cohortBucket) >= 1
-          ? cohortBucket!
-          : peerCountIn(kindBucket) >= 1
-            ? kindBucket!
-            : null;
-      if (!chosen) return null;
-      const includeSelf = chosen.members.has(group.groupKey);
-      const peerCount = chosen.members.size - (includeSelf ? 1 : 0);
+    /** The average of a bucket without one group, or null when nobody else is in it. */
+    const centroidWithout = (
+      bucket: PeerActionBucket | undefined,
+      groupKey: string
+    ): Map<string, number> | null => {
+      if (!bucket) return null;
+      const own = bucket.members.has(groupKey) ? normalizedActionByGroup.get(groupKey) : undefined;
+      const peerCount = bucket.members.size - (bucket.members.has(groupKey) ? 1 : 0);
       if (peerCount <= 0) return null;
       const centroid = new Map<string, number>();
-      for (const [action, sumWeight] of chosen.weights) {
-        const remainder = sumWeight - (includeSelf && selfNorm ? (selfNorm.get(action) ?? 0) : 0);
-        if (remainder > 1e-9) {
-          centroid.set(action, remainder / peerCount);
-        }
+      for (const [action, sumWeight] of bucket.weights) {
+        const remainder = sumWeight - (own?.get(action) ?? 0);
+        if (remainder > 1e-9) centroid.set(action, remainder / peerCount);
       }
       return centroid.size > 0 ? centroid : null;
+    };
+
+    const typicalDistances = new Map<PeerActionBucket, number>();
+    const typicalDistanceIn = async (bucket: PeerActionBucket): Promise<number> => {
+      let typical = typicalDistances.get(bucket);
+      if (typical === undefined) {
+        const distances: number[] = [];
+        for (const member of bucket.members) {
+          await letOtherWorkRun();
+          distances.push(
+            computePeerGroupCosineDistance(
+              normalizedActionByGroup.get(member),
+              centroidWithout(bucket, member)
+            )
+          );
+        }
+        typical = medianNumber(distances);
+        typicalDistances.set(bucket, typical);
+      }
+      return typical;
+    };
+
+    const peersOf = async (
+      group: SubjectGroup
+    ): Promise<{ centroid: Map<string, number>; typicalDistance: number } | null> => {
+      const cohort = benignCohortActions.get(`${group.source}\0${group.subject_kind}`);
+      for (const bucket of [cohort, benignKindActions.get(group.subject_kind)]) {
+        const centroid = centroidWithout(bucket, group.groupKey);
+        if (bucket && centroid) {
+          return { centroid, typicalDistance: await typicalDistanceIn(bucket) };
+        }
+      }
+      return null;
     };
 
     // Pass 2: Re-score actors with robust benign peer centroids and/or campaign signals, then upsert profiles and insights.
@@ -1942,14 +2024,18 @@ export async function runBehavioralAnalysis(
       const { group } = item;
       const actorRef = `${group.source}\0${group.subject_kind}:${group.subject_id}`;
       const campaignSignal = actorCampaignSignal.get(actorRef) ?? 0;
-      const peerActionCentroid = computeRobustPeerCentroid(group);
+      const peers = await peersOf(group);
       const withPeers =
-        peerActionCentroid === null
+        peers === null
           ? item
           : {
               ...item,
-              peer: { ...(item.peer ?? {}), peer_action_centroid: peerActionCentroid },
-              crossLayer: { ...item.crossLayer, peerActionCentroid },
+              peer: {
+                ...(item.peer ?? {}),
+                peer_action_centroid: peers.centroid,
+                peer_typical_distance: peers.typicalDistance,
+              },
+              crossLayer: { ...item.crossLayer, peerActionCentroid: peers.centroid },
             };
       const rescore = (signal: number) => evaluate(withPeers, signal);
       // Whole offices share a browser and an operator, so one suspicious user can link all of them.
@@ -2010,7 +2096,8 @@ export async function runBehavioralAnalysis(
           computed_at = excluded.computed_at`;
       profilesUpdated += 1;
 
-      if (!isAnomalous(prediction)) continue;
+      // The profile keeps the score. An insight asks a person to look, so it needs more to go on.
+      if (!isAnomalous(prediction) || !hasEnoughBehavioralEvidence(extracted)) continue;
 
       const markov = analyzeMarkovKillChain(group.behavioralEvents);
       const impossibleTravel = detectImpossibleTravel(group.behavioralEvents);
