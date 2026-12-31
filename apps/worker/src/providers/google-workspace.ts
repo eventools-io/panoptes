@@ -184,7 +184,8 @@ export async function collectGoogleWorkspace(
   // full. When one has too much, read a shorter range from the checkpoint instead.
   const began = performance.now();
   let reads = await Promise.all(STREAMS.map(readStream));
-  for (let shorter = false; ;) {
+  let [shorter, slow] = [false, false];
+  for (;;) {
     const events = reads.flatMap((read) => read.events);
     const full = reads.filter((read) => read.full);
     if (full.length === 0 && events.length <= MAX_EVENTS)
@@ -192,8 +193,9 @@ export async function collectGoogleWorkspace(
 
     const fresh = events.filter((event) => Date.parse(event.at) >= start);
     const range = until - start;
-    if (full.filter((read) => replaying.delete(read.stream)).length > 0) {
-      // Read those again without the overlap first.
+    const dropped = full.filter((read) => replaying.delete(read.stream)).length > 0;
+    if (dropped && (range <= SMALLEST_MS || full.every((read) => read.full!.oldest < start))) {
+      // The overlap was too much. Read the same range again without it.
     } else if (full.length === 0 && fresh.length <= MAX_EVENTS) {
       // The three hours of app grants go first. Alone they can be more than a poll can store.
       const grants = [...replaying].filter((stream) => stream.app === 'token');
@@ -210,17 +212,24 @@ export async function collectGoogleWorkspace(
         through: new Date(until),
       };
     } else {
-      let next = range / 4;
+      let next: number;
       if (full.length === 0) {
         // Every record is here, so stop just before the first one that does not fit.
         const times = fresh.map((event) => Date.parse(event.at)).sort((a, b) => a - b);
         next = times[MAX_EVENTS]! - 1 - start;
-      } else if (performance.now() - began > TIMEOUT_MS / 2) {
-        next = SMALLEST_MS;
-      } else if (!shorter) {
-        // Google gives the newest first, so what is left is older than the pages it gave. That is
-        // not documented: a wrong guess here only costs another turn.
-        next = Math.max(next, Math.min(...full.map((read) => read.full!.oldest)) - 1 - start);
+      } else {
+        // Google gives the newest first, so the pages cover the time from their oldest record to
+        // `until`. That is not documented: a wrong guess here only costs another turn.
+        const oldest = full.map((read) => read.full!.oldest);
+        const covered = (until - Math.max(...oldest)) * 0.8;
+        if (performance.now() - began > TIMEOUT_MS / 2) {
+          // There is no time left to look for the longest range.
+          next = slow ? SMALLEST_MS : Math.min(covered, range) / 4;
+          slow = true;
+        } else if (shorter) next = Math.min(range / 4, Math.max(covered, range / 16));
+        else if (covered >= range / 16) next = covered;
+        // A short, dense burst says nothing about the rest. Try all that is older than it.
+        else next = Math.max(range / 4, Math.min(...oldest) - 1 - start);
       }
       shorter = true;
       until = Math.min(until, start + Math.max(SMALLEST_MS, Math.floor(next)));

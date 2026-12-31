@@ -274,12 +274,34 @@ describe('Google Workspace log reads', () => {
     expect(Date.parse(until) - Date.parse(from)).toBeLessThanOrEqual(1_000);
   });
 
-  it('reads one second when the answers are too slow to look for the longest range', async () => {
-    let clock = 0;
-    const spy = vi.spyOn(performance, 'now').mockImplementation(() => (clock += 11_000));
-    const { fetcher } = domain(evenly('login', 'login_failure', minute(-7), minute(-2), 2_100));
-    const result = await collectGoogleWorkspace(feed, NOW, minute(-7), minute(-60), fetcher);
+  /** One poll in which every page of the login log takes `perPage` milliseconds. */
+  async function slowPoll(log: readonly Entry[], cursor: Date, perPage: number) {
+    const { asked, fetcher } = domain(log);
+    const pages = () => asked.filter((url) => url.pathname.endsWith('/login')).length;
+    const spy = vi.spyOn(performance, 'now').mockImplementation(() => pages() * perPage);
+    const { through } = await collectGoogleWorkspace(feed, NOW, cursor, minute(-600), fetcher);
     spy.mockRestore();
-    expect(result.through).toEqual(new Date(minute(-7).getTime() + 1_000));
+    return { seconds: (through.getTime() - cursor.getTime()) / 1_000, pages: pages() };
+  }
+
+  it.each([
+    ['three hours', 182],
+    ['six hours', 362],
+  ])('catches up after %s when each answer takes 700 ms', async (_name, behind) => {
+    const log = evenly('login', 'login_success', minute(-behind - 10), minute(0), 60);
+    const { seconds, pages } = await slowPoll(log, minute(-behind), 700);
+    expect(seconds).toBeGreaterThan(15 * 60);
+    // The time limit is 20 seconds.
+    expect(pages * 700).toBeLessThan(15_000);
+  });
+
+  it('still moves when slow answers leave no time to look for the longest range', async () => {
+    const burst = Array.from({ length: 3_000 }, (_, i) =>
+      entry('login', 'login_failure', new Date(minute(-7).getTime() + i), `login-${i}`)
+    );
+    const log = [...burst, ...evenly('login', 'login_success', minute(-6), minute(-2), 5)];
+    const { seconds, pages } = await slowPoll(log, minute(-7), 1_300);
+    expect(seconds).toBe(1);
+    expect(pages * 1_300).toBeLessThan(20_000);
   });
 });

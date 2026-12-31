@@ -109,7 +109,7 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
 - Okta has 20 seconds and up to 23 requests for its log, then the usual eight seconds and five
   requests for the MFA and role settings. Each poll reads up to 2,000 entries after the checkpoint,
   then up to 1,000 from the ten minutes before it. When more remain, or Okta stops answering, it
-  follows the Auth0 rules above.
+  follows the Auth0 rules above, except that a burst does not stop it (see below).
   - One sign-in writes several entries. Policy checks and token grants that Okta allowed are not
     stored. Refused ones are.
   - Earlier versions stored these steps as policy, MFA and key changes. Panoptes does not relabel
