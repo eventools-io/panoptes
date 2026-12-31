@@ -1139,6 +1139,120 @@ describe('OIDC SSO end-to-end HTTP + PostgreSQL flows', () => {
     });
   });
 
+  it('gives a browser a way back after a refused sign-in, and keeps JSON for other clients', async () => {
+    idp.setKeys([rsaKey1]);
+    const browser = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+    const page = async (response: Response, status: number, links: string[]) => {
+      expect(response.status).toBe(status);
+      expect(response.headers.get('content-type')).toMatch(/^text\/html/);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = await response.text();
+      expect([...html.matchAll(/href="([^"]*)"/g)].map((match) => match[1])).toEqual(links);
+      expect(html).not.toMatch(
+        /<script|state_mismatch|oidc_error|not_allowed|outsider|cloudflare/i
+      );
+      return html;
+    };
+    const both = ['/auth/oidc/start', '/signin'];
+
+    await withOidcServer({}, {}, async ({ origin, clock, db, startFlow }) => {
+      const callback = (query: string, cookie: string, accept = browser) =>
+        fetch(`${origin}/auth/oidc/callback?${query}`, {
+          headers: { accept, cookie: `${OIDC_STATE_COOKIE}=${cookie}` },
+          redirect: 'manual',
+        });
+
+      const expired = await startFlow();
+      const refused = await callback('code=c1&state=wrong-state-value', expired.stateCookie);
+      expect(
+        refused.headers
+          .getSetCookie()
+          .some((c) => c.startsWith(`${OIDC_STATE_COOKIE}=`) && c.includes('Max-Age=0'))
+      ).toBe(true);
+      expect(await page(refused, 401, both)).toContain('expired');
+      const cancelled = await callback('error=access_denied', expired.stateCookie);
+      expect(await page(cancelled, 401, both)).toContain('cancelled');
+
+      const machine = await callback(
+        'code=c1&state=wrong',
+        expired.stateCookie,
+        'application/json'
+      );
+      expect(machine.status).toBe(401);
+      expect(await machine.json()).toEqual({
+        error: { code: 'unauthenticated', message: 'Sign in to continue.' },
+      });
+
+      const outsider = await startFlow();
+      const nowSec = Math.floor(clock.now.getTime() / 1000);
+      idp.setTokenPlan({
+        key: rsaKey1,
+        claims: {
+          iss: idp.issuer,
+          sub: 'u-outsider',
+          aud: 'panoptes-demo-client',
+          iat: nowSec - 5,
+          exp: nowSec + 300,
+          nonce: outsider.nonce,
+          email: 'eve@outsider.example',
+          email_verified: true,
+        },
+      });
+      const denied = await callback(
+        `code=c2&state=${encodeURIComponent(outsider.state)}`,
+        outsider.stateCookie
+      );
+      expect(await page(denied, 403, both)).toContain('Ask an administrator');
+
+      for (let i = 4; i < 10; i++) await callback('code=c3&state=wrong', expired.stateCookie);
+      clock.now = new Date(clock.now.getTime() + 20_000);
+      for (const path of ['/auth/oidc/callback', '/auth/oidc/start']) {
+        const limited = await fetch(origin + path, {
+          headers: { accept: browser },
+          redirect: 'manual',
+        });
+        expect(limited.headers.get('retry-after')).toBe('40');
+        expect(await page(limited, 429, ['/signin'])).toContain('Wait a minute');
+      }
+      const reasons = await db<{ reason: string }[]>`
+        select args->>'reason' as reason from audit_log where capability = 'auth.failed' order by id`;
+      expect(reasons.slice(0, 4).map((row) => row.reason)).toEqual([
+        'state_mismatch',
+        'oidc_error',
+        'state_mismatch',
+        'not_allowed',
+      ]);
+    });
+
+    const outage = { fetcher: () => Promise.reject(new Error('offline')) };
+    await withOidcServer({}, outage, async ({ origin }) => {
+      const start = await fetch(origin + '/auth/oidc/start', {
+        headers: { accept: browser },
+        redirect: 'manual',
+      });
+      expect(await page(start, 503, both)).toContain('identity provider');
+    });
+    const disabled = Object.fromEntries(
+      [
+        'ISSUER',
+        'CLIENT_ID',
+        'CLIENT_SECRET_FILE',
+        'LABEL',
+        'ALLOWED_DOMAINS',
+        'ALLOWED_EMAILS',
+        'ADMIN_GROUPS',
+      ].map((name) => ['PANOPTES_OIDC_' + name, undefined])
+    );
+    await withOidcServer(disabled, {}, async ({ origin }) => {
+      const start = await fetch(origin + '/auth/oidc/start', {
+        headers: { accept: browser },
+        redirect: 'manual',
+      });
+      expect(await page(start, 404, ['/signin'])).toContain('not enabled');
+    });
+  });
+
   it('enforces existing_accounts trust mode: allows active Panoptes users of any domain, preserves role, and rejects disabled or unknown users without auto-provisioning', async () => {
     idp.setKeys([rsaKey1]);
     await withOidcServer(
