@@ -419,7 +419,7 @@ describe('institutional triage memory and compensating-control drift capabilitie
         compensating_controls: 'Mitigated by WAF rules and Content-Security-Policy header.',
       })) as { id: string };
 
-      // Full workspace drift check via read-only token.
+      // The token belongs to the administrator who asked for all three exceptions.
       const allDrift = (await invoke(ctxFor(app, readToken, tAfter), 'workflow.exceptions_drift', {
         limit: 50,
       })) as WorkflowExceptionsDriftOutput;
