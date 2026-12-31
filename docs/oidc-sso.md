@@ -113,11 +113,15 @@ return {
 
 ## Demote an administrator
 
-With `PANOPTES_OIDC_ADMIN_GROUPS` set, removing a person from every administrator group takes effect at their next single sign-on. Panoptes changes the role to `member`, revokes their API tokens and unused sign-in links, and clears their runner pairing. Sessions that are still open keep working with member access. **Audit log** records the role change with the number of tokens revoked.
+With `PANOPTES_OIDC_ADMIN_GROUPS` set, a person removed from every administrator group is demoted when they next complete single sign-on. Panoptes changes the role to `member`, revokes their API tokens and unused sign-in links, and clears their runner pairing. Sessions that are still open keep working with member access. **Audit log** records the role change with the number of tokens revoked.
 
-- **Before that sign-in nothing changes.** Panoptes does not poll the identity provider. To remove access now, use **Suspend access** or **Revoke sessions and tokens** in **Team access** (`/people`).
-- **An ID token without a `groups` claim changes the role but keeps the tokens and links.** The audit entry has the reason `no_groups_claim`. Request the `groups` scope, then use **Revoke sessions and tokens** if the person should lose them.
-- **The last active administrator keeps the role and credentials.** Make another person an administrator first.
+Some removals do not end the tokens and links. In these cases use **Suspend access** or **Revoke sessions and tokens** in **Team access** (`/people`):
+
+- **The person has not signed in since the removal.** Panoptes does not poll the identity provider.
+- **The trust mode is `idp_groups` and the person is in none of the listed groups.** Sign-in is refused with `403` and the account does not change. The administrator role, tokens and links all stay. Use **Suspend access**.
+- **The ID token has no `groups` claim.** In the other trust modes the role changes, but the tokens and links stay, and no later sign-in revokes them. The audit entry has the reason `no_groups_claim`. Request the `groups` scope. Some identity providers leave the claim out when a person is in no group.
+
+The last active administrator keeps the role and credentials. Make another person an administrator first.
 
 ## Troubleshooting
 
@@ -127,5 +131,5 @@ A browser that is refused on `/auth/oidc/start` or `/auth/oidc/callback` gets a 
 - **Callback returns `401` ("Sign-in did not finish"):** Inspect `audit_log` for `capability = 'auth.failed'`. Fixed `reason` codes distinguish `state_mismatch`, `cookie_expired`, `claim_nonce`, `signature`, `claim_exp`, and `email_unverified` without recording token payloads.
 - **Callback returns `403` ("This account does not have access"):** Check the active trust mode: in `allowlist` mode confirm the verified email matches `allowed_domains`/`allowed_emails`; in `existing_accounts` mode confirm an active (non-suspended) account exists in **Team access** (`/people`); in `idp_groups` mode confirm the ID token `groups` claim includes an entry from `allowed_groups` or `admin_groups` and `groups` is requested in `scopes`; in all modes confirm the account is not suspended in **Team access**.
 - **`429` ("Too many sign-in attempts"):** More than 10 refused attempts came from one address within a minute. Wait the number of seconds in `Retry-After`.
-- **`503` ("Single sign-on is not available"):** Panoptes could not reach the identity provider or read its response. Check the issuer address, DNS and outbound access from the API.
+- **`503` ("Single sign-on is not available"):** Panoptes could not reach the identity provider, read its response or load the client secret. Check the issuer address, DNS and outbound access from the API. Check that the API can read the file in `PANOPTES_OIDC_CLIENT_SECRET_FILE`. For a secret saved in **Settings -> Integrations**, check that `PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE` still holds the key that encrypted it. If the key changed, save the client secret again.
 - **Interactive local demo mode:** To explore Panoptes locally with synthetic `Northwind Ledger` (`acme.example`) fixtures before wiring SSO, run `PANOPTES_DEMO_SEED=true pnpm demo` against a local development database and open the printed one-time sign-in URL for `demo@northwind.example`.

@@ -145,6 +145,22 @@ describe('connection refusals', () => {
       });
     }));
 
+  it('keeps JSON on the sign-in routes of a listener that has no sign-in page to return to', () =>
+    withRuntimeTestDb(async (db) => {
+      const cases: [Partial<AppDeps>, string, number][] = [
+        [{ cloudflare: { verify: () => Promise.resolve(null) } }, site, 401],
+        [{ clientsOnly: { browserOrigin: site } }, 'http://127.0.0.1:58080', 403],
+      ];
+      for (const [extra, origin, status] of cases)
+        for (const path of ['/auth/oidc/start', '/auth/oidc/callback']) {
+          const response = await desk(db, extra).request(origin + path, {
+            headers: { accept: 'text/html' },
+          });
+          expect(response.status).toBe(status);
+          expect(response.headers.get('content-type')).toMatch(/^application\/json/);
+        }
+    }));
+
   it('points an unknown tool name to tools/list, never repeats it, and still audits the call', () =>
     withRuntimeTestDb(async (db) => {
       const app = desk(db);
@@ -253,6 +269,24 @@ describe('input refusals', () => {
     const four = z.strictObject({ a: z.string(), b: z.string(), c: z.string(), d: z.string() });
     expect(refuse(four, {})).toBe(
       'a (expected a string); b (expected a string); c (expected a string); and 1 more.'
+    );
+  });
+
+  it('describes a bounded number of issues, whatever the size of the request', () => {
+    const entries = Array.from({ length: 5000 }, (_, i) => [`key-${i}`, marker] as const);
+    const labels = z.strictObject({ labels: z.record(z.string(), z.enum(['a'])), q: z.string() });
+    // The missing `q` is issue 5001, so reading every issue would name it.
+    expect(refuse(labels, { labels: Object.fromEntries(entries) })).toBe(
+      'labels (an entry is not valid); and more.'
+    );
+    // One union issue can hold just as many.
+    const items = z.array(z.strictObject({ name: z.string() }));
+    expect(
+      refuse(z.strictObject({ items: z.union([z.string(), items]) }), {
+        items: entries.map(() => ({})),
+      })
+    ).toBe(
+      'items[0].name (expected a string); items[1].name (expected a string); items[2].name (expected a string); and more.'
     );
   });
 

@@ -1231,7 +1231,7 @@ describe('OIDC SSO end-to-end HTTP + PostgreSQL flows', () => {
         headers: { accept: browser },
         redirect: 'manual',
       });
-      expect(await page(start, 503, both)).toContain('identity provider');
+      expect(await page(start, 503, both)).toContain('check the single sign-on settings');
     });
     const disabled = Object.fromEntries(
       [
@@ -1626,6 +1626,42 @@ describe('OIDC SSO end-to-end HTTP + PostgreSQL flows', () => {
             )
           ).status
         ).toBe(401);
+
+        // 5. An administrator who has left every listed group is refused before the role sync, so
+        // the role and credentials stay until someone changes them in Team access. The operator
+        // guide says so. A second administrator rules out the last-administrator rule.
+        await db`insert into accounts (email, role, display_name)
+          values ('second@personal-mail.example', 'admin', 'Second Admin')`;
+        const lead = await seedAdminCredentials(db, 'lead@personal-mail.example', clock.now);
+        const fRemoved = await startFlow();
+        idp.setTokenPlan({
+          key: rsaKey1,
+          claims: {
+            iss: idp.issuer,
+            sub: 'grp-admin-1',
+            aud: 'panoptes-demo-client',
+            iat: nowSec - 5,
+            exp: nowSec + 300,
+            nonce: fRemoved.nonce,
+            email: 'lead@personal-mail.example',
+            email_verified: true,
+            groups: ['engineering'],
+          },
+        });
+        const cbRemoved = await fetch(
+          `${origin}/auth/oidc/callback?code=gp-5&state=${encodeURIComponent(fRemoved.state)}`,
+          {
+            headers: { cookie: `${OIDC_STATE_COOKIE}=${fRemoved.stateCookie}` },
+            redirect: 'manual',
+          }
+        );
+        expect(cbRemoved.status).toBe(403);
+        expect(await credentialState(db, lead.id)).toEqual({
+          role: 'admin',
+          live_tokens: 1,
+          live_links: 1,
+          paired: true,
+        });
       }
     );
   });
@@ -2402,7 +2438,20 @@ describe('Live database-backed OIDC SSO, hot-reload, multi-replica, and discover
         },
       });
 
-      for (const badIssuer of [
+      const testIssuer = (issuer: string) =>
+        ssrfApp.fetch(
+          new Request(`${origin}/api/v1/auth/oidc/test`, {
+            method: 'POST',
+            headers: {
+              host: 'desk.northwind.example',
+              origin,
+              cookie: adminCookie,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ issuer }),
+          })
+        );
+      const badIssuers = [
         'http://id.northwind.example',
         'http://127.0.0.1:8080',
         'https://127.0.0.1',
@@ -2414,24 +2463,20 @@ describe('Live database-backed OIDC SSO, hot-reload, multi-replica, and discover
         'https://localhost',
         'https://idp.internal',
         'https://rebind.northwind.example',
-      ]) {
-        const res = await ssrfApp.fetch(
-          new Request(`${origin}/api/v1/auth/oidc/test`, {
-            method: 'POST',
-            headers: {
-              host: 'desk.northwind.example',
-              origin,
-              cookie: adminCookie,
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({ issuer: badIssuer }),
-          })
-        );
+      ];
+      for (const badIssuer of badIssuers) {
+        const res = await testIssuer(badIssuer);
         expect(res.status, badIssuer).toBe(200);
         const payload = (await res.json()) as { ok: boolean; error?: string };
         expect(payload.ok, badIssuer).toBe(false);
         expect(payload.error, badIssuer).toBeTruthy();
       }
+
+      // One address gets 30 tests a minute, and the refusal says how long is left.
+      for (let i = badIssuers.length; i < 30; i++)
+        expect((await testIssuer('https://localhost')).status).toBe(200);
+      const limited = await testIssuer('https://localhost');
+      expect([limited.status, limited.headers.get('retry-after')]).toEqual([429, '60']);
 
       // Direct unit check on testOidcDiscovery rejecting DNS rebinding to RFC1918.
       const rebindRes = await testOidcDiscovery('https://rebind.northwind.example', {

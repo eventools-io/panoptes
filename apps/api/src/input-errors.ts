@@ -10,6 +10,8 @@ type Schema = z.core.JSONSchema.BaseSchema;
 type Issue = z.core.$ZodIssue;
 
 const MAX_PROBLEMS = 3;
+// The request body sets the number of issues, and each one described blocks the event loop.
+const MAX_ISSUES = 100;
 const MAX_VALUES_LENGTH = 160;
 
 const isSchema = (value: unknown): value is Schema => typeof value === 'object' && value !== null;
@@ -127,9 +129,12 @@ function reason(issue: Issue, schemas: readonly Schema[]): string {
  * Replaces a union issue with the issues of the alternative the caller most likely meant: one whose
  * type matched, with the fewest problems. The union itself stays when no alternative fits.
  */
-function resolveUnion(issue: Issue, parent: readonly PropertyKey[] = []): Issue[] {
+function* resolveUnion(issue: Issue, parent: readonly PropertyKey[] = []): Generator<Issue> {
   const path = [...parent, ...issue.path];
-  if (issue.code !== 'invalid_union') return [{ ...issue, path }];
+  if (issue.code !== 'invalid_union') {
+    yield { ...issue, path };
+    return;
+  }
   const [closest] = issue.errors
     .filter(
       (branch) =>
@@ -140,7 +145,12 @@ function resolveUnion(issue: Issue, parent: readonly PropertyKey[] = []): Issue[
         )
     )
     .sort((a, b) => a.length - b.length);
-  return closest ? closest.flatMap((item) => resolveUnion(item, path)) : [{ ...issue, path }];
+  if (closest) for (const item of closest) yield* resolveUnion(item, path);
+  else yield { ...issue, path };
+}
+
+function* resolveIssues(issues: readonly Issue[]): Generator<Issue> {
+  for (const issue of issues) yield* resolveUnion(issue);
 }
 
 function describe(root: Schema, issue: Issue): string {
@@ -169,10 +179,15 @@ export function inputError(
   )
     return error;
   const root = inputJsonSchema(entry);
-  const issues = (error.details as Issue[]).flatMap((issue) => resolveUnion(issue));
-  const problems = [...new Set(issues.map((issue) => describe(root, issue)))];
-  if (!problems.length) return error;
-  const shown = problems.slice(0, MAX_PROBLEMS);
-  if (problems.length > shown.length) shown.push(`and ${problems.length - shown.length} more`);
+  const problems = new Set<string>();
+  let read = 0;
+  for (const issue of resolveIssues(error.details as Issue[])) {
+    if (++read > MAX_ISSUES) break;
+    problems.add(describe(root, issue));
+  }
+  if (!problems.size) return error;
+  const shown = [...problems].slice(0, MAX_PROBLEMS);
+  if (read > MAX_ISSUES) shown.push('and more');
+  else if (problems.size > shown.length) shown.push(`and ${problems.size - shown.length} more`);
   return new PublicError('invalid_input', `Check the supplied fields: ${shown.join('; ')}.`);
 }

@@ -105,7 +105,7 @@ export function ssoPage(status: number): string {
     return page('Too many sign-in attempts', 'Wait a minute, then sign in again.', BACK);
   return page(
     'Single sign-on is not available',
-    'Panoptes could not complete sign-in with the identity provider. Try again in a few minutes. If this keeps happening, ask an administrator to check the provider.',
+    'Panoptes could not complete sign-in with the identity provider. Try again in a few minutes. If this keeps happening, ask an administrator to check the single sign-on settings.',
     TRY_AGAIN + BACK
   );
 }
