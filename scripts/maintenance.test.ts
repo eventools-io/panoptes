@@ -315,9 +315,40 @@ it('runs notice and maintenance checks in verify static lane before lint, typech
   expect(jobs.static.steps[install + 1]?.run).toContain('scripts/opengrep-rules.test.ts');
 });
 
+it('runs every browser spec file on pull requests and before a nightly image', () => {
+  const step = z.object({ name: z.string().optional(), run: z.string().optional() });
+  const lane = z.object({
+    strategy: z.object({
+      'fail-fast': z.literal(false),
+      matrix: z.strictObject({ shard: z.array(z.int()) }),
+    }),
+    steps: z.array(step),
+  });
+  for (const [file, job] of [
+    ['verify.yml', 'browser-e2e'],
+    ['nightly.yml', 'e2e-and-recovery'],
+  ] as const) {
+    const { jobs } = z
+      .object({ jobs: z.record(z.string(), z.unknown()) })
+      .parse(parse(read('.github/workflows/' + file)));
+    const { strategy, steps } = lane.parse(jobs[job]);
+    const { shard } = strategy.matrix;
+    expect(shard, file).toEqual(shard.map((_, index) => index + 1));
+    // A list of files or a filter here would leave specs out without a failure.
+    expect(
+      steps.flatMap(({ run }) => (run?.includes('pnpm e2e') ? [run.trim()] : [])),
+      file
+    ).toEqual(['pnpm e2e --shard=${{ matrix.shard }}/' + String(shard.length)]);
+  }
+  const specs = readdirSync('e2e').filter((name) => name.endsWith('.spec.ts'));
+  expect(specs.length).toBeGreaterThan(0);
+  expect(specs.filter((name) => !name.endsWith('.operations.spec.ts'))).toEqual([]);
+  expect(read('e2e/operations.config.ts')).toContain("testMatch: '*.operations.spec.ts'");
+});
+
 it('locks every Node stage and the database to multi-platform image digests', () => {
-  const stages = [...read('Dockerfile').matchAll(/^FROM (\S+) AS (\S+)$/gm)];
-  const bases = stages.map((m) => m[1]);
+  const stages = [...read('Dockerfile').matchAll(/^FROM (?:--platform=(\S+) )?(\S+) AS (\S+)$/gm)];
+  const bases = stages.map((m) => m[2]);
   expect([...read('Dockerfile').matchAll(/^FROM /gm)]).toHaveLength(5);
   expect(bases[0]).toMatch(/^node:[^@]+@sha256:[0-9a-f]{64}$/);
   expect(bases[1]).toBe('dependencies');
@@ -327,12 +358,14 @@ it('locks every Node stage and the database to multi-platform image digests', ()
   // Compose builds the last stage for the API and worker. The optional scanner and its engine
   // stage must stay named targets before it, so the default image never gains git, opengrep,
   // gitleaks or a package manager step.
-  expect(stages.map((m) => m[2])).toEqual([
-    'dependencies',
-    'build',
-    'engines',
-    'scanner',
-    'runtime',
+  // Only the engine stage, which just downloads files, runs on the build machine's own platform.
+  // Node can crash there under emulation. The other stages must run on the target platform.
+  expect(stages.map((m) => [m[3], m[1]])).toEqual([
+    ['dependencies', undefined],
+    ['build', undefined],
+    ['engines', '$BUILDPLATFORM'],
+    ['scanner', undefined],
+    ['runtime', undefined],
   ]);
   const database = z.object({
     image: z.string(),

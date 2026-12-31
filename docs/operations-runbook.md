@@ -10,7 +10,7 @@ For a [shared installation](shared-access.md) behind any supported [access gatew
 
 ## Check the installation
 
-Start with the zero-dependency operator diagnostic tool (`install.sh --doctor` or `node scripts/doctor.mjs`), which checks runtime reachability (Docker/Compose v2, Colima, Podman, or bare-metal Node 24 + `psql`), `.env` `0600` permissions and secret hygiene, `PANOPTES_PUBLIC_URL` HTTPS posture, access/trusted-proxy/OIDC completeness (including Authentik's `email_verified` Scope Mapping hint), local `/healthz` readiness and `clientsOnly` bridge alignment, backup freshness (`>24h` / `>7d` warnings), and disk free space (`<10%` or `<2 GiB` warnings) without printing any secrets:
+Start with the zero-dependency operator diagnostic tool (`install.sh --doctor` or `node scripts/doctor.mjs`), which checks runtime reachability (Docker/Compose v2, Colima, Podman, or bare-metal Node 24 + `psql`), `.env` `0600` permissions and secret hygiene, `PANOPTES_PUBLIC_URL` HTTPS posture, access/trusted-proxy/OIDC completeness (including Authentik's `email_verified` Scope Mapping hint), local `/healthz` readiness and `clientsOnly` bridge alignment, Compose service state (a stopped, restarting or unhealthy `worker` fails), backup freshness (`>24h` / `>7d` warnings) and completeness (a cut-short, damaged or unrelated newest archive fails), and disk free space (`<10%` or `<2 GiB` warnings) without printing any secrets:
 
 ```sh
 sh install.sh --doctor --dir "$HOME/.local/share/panoptes"
@@ -117,6 +117,17 @@ pnpm start
 ```
 
 4. Repeat [the installation checks](#check-the-installation). Confirm a known case and report, worker progress and expected feed state. Check enabled rules after an update. A changed built-in rule can require fresh validation and activation. Resume inputs and optional delivery in stages.
+
+### Upgrade a pinned installation
+
+`PANOPTES_IMAGE_TAG` in `.env` decides which images Compose downloads. After `install.sh --channel vX.Y.Z` it names that one release. Another run of `install.sh` keeps it, even with a new `--channel`. Set it to the new release yourself, then run:
+
+```sh
+docker compose pull
+docker compose up -d --wait
+```
+
+The value `latest` needs no change.
 
 ### Move Compose data to PostgreSQL 19
 

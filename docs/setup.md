@@ -45,7 +45,7 @@ sh install.sh --non-interactive --yes --mode kubernetes --dir "$HOME/.local/shar
   --k8s-db-mode cnpg --k8s-cnpg-cluster panoptes-pg --k8s-external-tls \
   --k8s-egress-cidrs 203.0.113.20/32 --public-url https://panoptes.example.com
 
-# Run zero-dependency operator diagnostics (runtime, .env permissions, /healthz, backups, disk space)
+# Run zero-dependency operator diagnostics (runtime, .env permissions, /healthz, service state, backups, disk space)
 sh install.sh --doctor --dir "$HOME/.local/share/panoptes"
 node scripts/doctor.mjs --dir "$HOME/.local/share/panoptes" --json
 ```
@@ -60,7 +60,20 @@ node scripts/doctor.mjs --dir "$HOME/.local/share/panoptes" --json
 4. Bare-metal native fallback when no container runtime is reachable (or whenever `--mode bare-metal` is selected)
 5. Kubernetes Helm generator (`--mode kubernetes`), outputting a hardened `0600` `panoptes-values.yaml` (with `serviceAccount.create: true`, bundled PostgreSQL 17 or external CloudNativePG internal DNS `<cluster>-rw.<ns>.svc.cluster.local:5432`, optional external reverse-proxy `ingress.tls: []`, and pinned `networkPolicy.externalHttpsEgressCidrs`) plus a `0700` `k8s-create-secrets.sh` snippet using `openssl rand -hex 24` and zero plaintext passwords in YAML.
 
-When invoked over a pipe (`curl ... | sh`), `install.sh` re-attaches interactive input to `/dev/tty`. If the host does not have Node.js 24 installed, `install.sh` runs `scripts/install-wizard.mjs` inside `ghcr.io/eventools-io/panoptes/desk:<channel>` without mounting the container socket, or falls back to a POSIX `sh` setup flow while preserving the same `0400`/`0600` secret file boundaries.
+When invoked over a pipe (`curl ... | sh`), `install.sh` re-attaches interactive input to `/dev/tty`. If the host does not have Node.js 24 installed, `install.sh` runs `scripts/install-wizard.mjs` inside `ghcr.io/eventools-io/panoptes/desk:<channel>` without mounting the container socket. For a dry run, or when it cannot pull that image, it falls back to a POSIX `sh` setup flow, which preserves the same `0400`/`0600` secret file boundaries.
+
+On a host without Node.js 24, `install.sh` checks the Compose files, pulls the images and starts the services itself after the wizard finishes. It exits non-zero when the wizard, that check, the pull or the start fails, or when `/healthz` does not answer in time. Two things need Node.js 24 on the host:
+
+- **Update and backup timers:** the wizard writes them but reports `warn`. Install Node.js 24, then run `install.sh` again with the same `--autoupdate` and `--daily-backup` options to enable them.
+- **`--bootstrap-admin`:** `install.sh` creates no administrator. It prints the command to run instead.
+
+### Run setup again
+
+Setup never rewrites `.env`, `compose.local.yaml` or the files under `secrets/`. When it finds an `.env`, it uses the ports, database name, project name, public URL, access mode, `COMPOSE_FILE` and `COMPOSE_PROFILES` saved there, so you do not need to repeat those options.
+
+If you give a port, name, public URL or access mode that differs from the saved one, the wizard stops before it changes your configuration and names the key. To change a saved value, edit it in `.env` and in the matching lines of `compose.local.yaml`. The update timer reads the port from `.env` on every run, unless an [earlier version of setup](./auto-updates.md#cli-flags-reference) wrote it. To refresh the MCP config, run setup again with `--mcp-config`. A non-interactive run writes timers and the MCP config only when you repeat `--autoupdate`, `--daily-backup` and `--mcp-config`.
+
+The wizard does not compare anything else. `--channel`, `--enable-scanner` and the settings within an access mode, such as an OIDC issuer or an email allowlist, do not change `.env` or `compose.local.yaml`, so edit those files instead. The POSIX setup flow compares no options at all and keeps the saved values.
 
 ### Interactive wizard steps and security contract
 
@@ -160,7 +173,7 @@ Use [Team access](./access.md) to add members, issue private links, reset a team
 
 ## Check the installation
 
-- Run the zero-dependency operator doctor (`sh install.sh --doctor --dir "$HOME/.local/share/panoptes"` or `node scripts/doctor.mjs --json`) to verify container/bare-metal runtime health, `.env` `0600` permissions, HTTPS `PANOPTES_PUBLIC_URL`, gateway/OIDC completeness (including Authentik `email_verified` reminders), `/healthz` migration readiness and `clientsOnly` bridge alignment, backup freshness, and free disk space without printing any secrets.
+- Run the zero-dependency operator doctor (`sh install.sh --doctor --dir "$HOME/.local/share/panoptes"` or `node scripts/doctor.mjs --json`) to verify container/bare-metal runtime health, `.env` `0600` permissions, HTTPS `PANOPTES_PUBLIC_URL`, gateway/OIDC completeness (including Authentik `email_verified` reminders), `/healthz` migration readiness and `clientsOnly` bridge alignment, Compose service state, newest backup age and completeness, and free disk space without printing any secrets.
 - Open `http://127.0.0.1:58080/healthz` on the default port. Look for `ok` and the applied migration list. Check **Jobs** for worker activity and **Integrations** for provider state.
 - Preview the [sample issue report](../examples/checkout.issues.json) and a [component inventory](../examples/checkout.cyclonedx.json) in **CI reports**. Choose a disposable installation if you plan to save examples.
 - Expect `db`, `api` and `worker` to be healthy. The one-time `migrate` task should exit with code 0. If those results differ, [inspect the first failure privately](./operations-runbook.md#inspect-a-failure-privately).
