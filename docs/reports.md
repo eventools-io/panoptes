@@ -20,6 +20,10 @@ Select a row to read its details. Use the Up and Down arrow keys to move between
 
 **Assign to me** claims an unassigned finding or case for your account, as **Claim** does in [My work](workflow.md). The list then loads again. If the owner changed first, the desk says so and offers **Refresh owner**. Alerts have no owner.
 
+Tick findings in the list to review several at once: assign them, clear their owner, or set a status with a reason. The desk saves them one at a time. If a request fails part way, the message says how many findings were saved. The list then loads again, and the findings that were not saved stay selected with your reason kept. When a reply is lost, the desk reads that finding before it counts it as unsaved, so a decision that landed is not sent again. If that read fails too, check the findings that are still selected before you try again.
+
+When the queue deadline and the framework SLA differ, the deadline column names the clock that applies first, such as **SLA 72h governs**, and shows the other date below it.
+
 The strip under the list counts open items, items in **Act now**, overdue items, workspaces that have reported and current feeds. It also gives the UTC time of the list. A token with `read` gets the same list from `rundown.list`. Its `path` field lists linked attack-path hops when an item participates in an open chain (or is empty when no chain connects to it).
 
 ## Read Trends

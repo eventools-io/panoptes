@@ -1,4 +1,5 @@
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
+import type { Sql } from '@panoptes/db';
 import { expect, test } from './desk.js';
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
@@ -10,6 +11,32 @@ const fits = async (page: Page) =>
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
   ).toBeLessThanOrEqual(1);
+/** Open findings in a known rank order: the first title was seen first. */
+async function findings(db: Sql, severity: string, titles: string[]): Promise<void> {
+  const [asset] = await db<{ id: string }[]>`
+    insert into assets(key,kind,name)
+    values('repo:northwind/ledger-api','repo','northwind/ledger-api')
+    on conflict (key) do update set name=excluded.name returning id`;
+  if (!asset) throw new Error('The repository was not created');
+  for (const [at, title] of titles.entries())
+    await db`insert into findings(asset_id,fingerprint,source,rule_id,severity,title,status,
+        first_seen_at,last_seen_at)
+      values(${asset.id},${'rundown:' + title},'scanner','opengrep:sql-concat',${severity},${title},
+        'open',now()-interval '1 day'+make_interval(mins => ${at}),now())`;
+}
+/** How many review notes each finding holds. One decision leaves one note. */
+const notes = (db: Sql) => db<{ title: string; status: string; notes: number }[]>`
+  select f.title,f.status,count(c.id)::int as notes from findings f
+  left join finding_comments c on c.finding_id=f.id group by f.id order by f.first_seen_at`;
+const selectAll = (page: Page) =>
+  page.getByRole('checkbox', { name: 'Select all visible findings for bulk review' }).check();
+/** Selects every finding and starts one status review. */
+async function review(page: Page, action: string, reason: string): Promise<void> {
+  await selectAll(page);
+  await page.getByLabel('Action', { exact: true }).selectOption({ label: action });
+  await page.getByLabel('Review reason (required)').fill(reason);
+  await button(page, 'Apply to 4').click();
+}
 
 test('rank open work, move by keyboard, read the details and take an unassigned item', async ({
   page,
@@ -218,5 +245,132 @@ test('stop a stale assignment, then page through a long rundown in rank order', 
   await expect(button(page, 'Show more')).toHaveCount(0);
   await expect(more).toHaveCount(0);
   await expect(rows(page).nth(54).locator('.c-rank')).toHaveText('55');
+  await fits(page);
+});
+
+test('report a bulk review that stopped part way and retry only what was not saved', async ({
+  page,
+  desk,
+}) => {
+  test.skip((page.viewportSize()?.width ?? 0) < 640, 'Stacked rows have no bulk selection');
+  await findings(desk.app, 'high', ['Route one', 'Route two', 'Route three', 'Route four']);
+  await page.goto(desk.origin);
+  await expect(rows(page)).toHaveCount(4);
+  let calls = 0;
+  await page.route('**/capabilities/findings.triage', (route) => {
+    calls += 1;
+    return calls === 3 ? route.abort() : route.continue();
+  });
+  await review(page, 'Mark fixed', 'Verified the parameterized query');
+  const problem = page.getByRole('alert');
+  await expect(problem).toContainText('Updated 2 of 4 findings. 2 were not saved');
+  await expect(problem).toContainText('The request failed');
+  // The list was read again: the saved findings left it and the other two wait for another try.
+  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page).nth(0)).toContainText('Route three');
+  await expect(rows(page).nth(1)).toContainText('Route four');
+  await expect(page.getByLabel('Action', { exact: true })).toHaveValue('fixed');
+  await expect(page.getByLabel('Review reason (required)')).toHaveValue(
+    'Verified the parameterized query'
+  );
+  await fits(page);
+  expect(calls).toBe(3);
+  await button(page, 'Apply to 2').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Updated 2 findings.' })).toBeVisible();
+  await expect(problem).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(0);
+  expect(calls).toBe(5);
+  expect(await notes(desk.app)).toEqual(
+    ['Route one', 'Route two', 'Route three', 'Route four'].map((title) => ({
+      title,
+      status: 'fixed',
+      notes: 1,
+    }))
+  );
+});
+
+test('never save a bulk decision twice when the reply to it is lost', async ({ page, desk }) => {
+  test.skip((page.viewportSize()?.width ?? 0) < 640, 'Stacked rows have no bulk selection');
+  await findings(desk.app, 'high', ['Route one', 'Route two', 'Route three', 'Route four']);
+  await page.goto(desk.origin);
+  await expect(rows(page)).toHaveCount(4);
+  // The server saves the third change of each batch, but its reply never arrives.
+  let calls = 0;
+  const loseThirdReply = async (route: Route) => {
+    calls += 1;
+    if (calls % 4 !== 3) return route.continue();
+    await route.fetch();
+    return route.abort();
+  };
+  await page.route('**/capabilities/findings.assign', loseThirdReply);
+  await selectAll(page);
+  await button(page, 'Apply to 4').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Updated 4 findings.' })).toBeVisible();
+  await expect(page.locator('.c-owner').getByText('You', { exact: true })).toHaveCount(4);
+  expect(calls).toBe(4);
+
+  calls = 0;
+  await page.route('**/capabilities/findings.triage', loseThirdReply);
+  // A triaged finding stays in the list, so only its record can say that the decision landed.
+  await review(page, 'Mark triaged', 'Confirmed by the ledger team');
+  await expect(page.getByRole('status').filter({ hasText: 'Updated 4 findings.' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(4);
+  expect(calls).toBe(4);
+  expect((await notes(desk.app)).map((row) => [row.status, row.notes])).toEqual(
+    Array(4).fill(['triaged', 1])
+  );
+
+  // The connection goes down with the third reply: neither the record nor the list can be read.
+  await page.route('**/capabilities/findings.get', (route) => route.abort(), { times: 1 });
+  await page.route('**/capabilities/rundown.list', (route) => route.abort(), { times: 1 });
+  await review(page, 'Mark fixed', 'Verified the parameterized query');
+  const problem = page.getByRole('alert').filter({ hasText: 'Updated 2 of 4 findings.' });
+  await expect(problem).toContainText('2 could not be confirmed');
+  await button(page, 'Retry').click();
+  // The third decision had landed, so only the fourth finding is left to apply.
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page).nth(0)).toContainText('Route four');
+  await expect(problem).toBeVisible();
+  await button(page, 'Apply to 1').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Updated 1 finding.' })).toBeVisible();
+  expect((await notes(desk.app)).map((row) => [row.status, row.notes])).toEqual(
+    Array(4).fill(['fixed', 2])
+  );
+});
+
+test('keep the deadline text clear of the severity badge when the two clocks differ', async ({
+  page,
+  desk,
+}) => {
+  // Under the default policies both severities have a queue deadline and an SLA that differ.
+  await findings(desk.app, 'critical', ['Critical route']);
+  await findings(desk.app, 'high', ['High route']);
+  await page.goto(desk.origin);
+  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page).nth(0).locator('.c-due')).toContainText('SLA 72h');
+  await expect(rows(page).nth(1).locator('.c-due')).toContainText('SLA 336h');
+  const overlaps = await rows(page).evaluateAll((list) =>
+    list.flatMap((row) => {
+      const badge = row.querySelector('.severity')?.getBoundingClientRect();
+      const due = row.querySelector('.c-due');
+      if (!badge || !due) return ['The row is incomplete'];
+      // Measure the drawn text. The cell box stays in its column while the text runs past it.
+      return Array.from(due.querySelectorAll('span, time')).flatMap((line) => {
+        const range = document.createRange();
+        range.selectNodeContents(line);
+        const text = range.getBoundingClientRect();
+        const apart =
+          text.right <= badge.left ||
+          text.left >= badge.right ||
+          text.bottom <= badge.top ||
+          text.top >= badge.bottom;
+        return apart
+          ? []
+          : [line.textContent + ' by ' + (text.right - badge.left).toFixed(1) + ' px'];
+      });
+    })
+  );
+  expect(overlaps).toEqual([]);
   await fits(page);
 });
