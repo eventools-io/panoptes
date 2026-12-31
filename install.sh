@@ -1388,9 +1388,63 @@ YAML
   host_compose_finish "$FB_SCANNER" "$FB_PORT"
 }
 
+# Prints the compose command for this runtime, for messages the operator can paste.
+compose_command_text() {
+  case "$DETECTED_COMPOSE_KIND" in
+    podman-compose-plugin) printf 'podman compose' ;;
+    podman-compose-standalone) printf 'podman-compose' ;;
+    nerdctl-compose-plugin) printf 'nerdctl compose' ;;
+    *) printf 'docker compose' ;;
+  esac
+}
+
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# The address is loopback, so a proxy set in the environment must not get the request.
+probe_healthz() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --noproxy '*' --max-time 5 "$1" >/dev/null 2>&1
+  else
+    http_proxy='' HTTP_PROXY='' wget -q -t 1 -T 5 -O /dev/null "$1" >/dev/null 2>&1
+  fi
+}
+
+# Returns 0 when healthy, 1 when it never answers, and 2 when this host has no HTTP client.
+wait_for_healthz() {
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    return 2
+  fi
+  HEALTH_TRIES=45
+  while [ "$HEALTH_TRIES" -gt 0 ]; do
+    if probe_healthz "$1"; then
+      return 0
+    fi
+    HEALTH_TRIES=$((HEALTH_TRIES - 1))
+    sleep 2
+  done
+  return 1
+}
+
+warn_admin_not_created() {
+  ADMIN_PASSWORD_PATH="${OPT_ADMIN_PASSWORD_FILE:-/path/to/admin-password-file}"
+  case "$ADMIN_PASSWORD_PATH" in
+    /*) ;;
+    *) ADMIN_PASSWORD_PATH="$(pwd)/${ADMIN_PASSWORD_PATH}" ;;
+  esac
+  log_warn "--bootstrap-admin needs Node.js 24 on this host, so no administrator was created. Run this in ${OPT_DIR}:"
+  log_warn "  $(compose_command_text) exec -T api node /opt/desk/api/bin/admin-create.js --email $(shell_quote "${OPT_ADMIN_EMAIL:-owner@example.com}") --name $(shell_quote "${OPT_ADMIN_NAME:-Desk owner}") --password-stdin < $(shell_quote "$ADMIN_PASSWORD_PATH")"
+}
+
+# Call this as a plain command. POSIX sh ignores set -e inside an if condition and beside && or ||,
+# so a failed pull or start would look like a finished install.
 host_compose_finish() {
   FINISH_SCANNER="$1"
   FINISH_PORT="$2"
+  # An existing .env is never rewritten, so its port is the one the desk listens on.
+  SAVED_PORT=$(awk -F= '$1 == "PANOPTES_PORT" { gsub(/["\047\r]/, "", $2); print $2; exit }' "${OPT_DIR}/.env" 2>/dev/null || true)
+  FINISH_HEALTH_URL="http://127.0.0.1:${SAVED_PORT:-$FINISH_PORT}/healthz"
   (
     cd "$OPT_DIR"
     set -- -f docker-compose.yml
@@ -1427,15 +1481,23 @@ host_compose_finish() {
     else
       run_compose_cmd "$@" up -d
     fi
-    if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${FINISH_PORT}/healthz" >/dev/null 2>&1; then
-      log_info "[pass] Panoptes is healthy at http://127.0.0.1:${FINISH_PORT}/healthz"
-    else
-      log_warn "Services started; verify http://127.0.0.1:${FINISH_PORT}/healthz manually."
-    fi
+    HEALTH_RESULT=0
+    wait_for_healthz "$FINISH_HEALTH_URL" || HEALTH_RESULT=$?
+    case "$HEALTH_RESULT" in
+      0) log_info "[pass] Panoptes is healthy at ${FINISH_HEALTH_URL}" ;;
+      2) log_warn "Services started. Health was not checked, because this host has neither curl nor wget. Open ${FINISH_HEALTH_URL} to check it." ;;
+      *)
+        log_err "Panoptes did not become healthy at ${FINISH_HEALTH_URL}. To see why, run this in ${OPT_DIR}: $(compose_command_text) logs migrate api worker"
+        exit 1
+        ;;
+    esac
     if [ "$OPT_DEMO" -eq 1 ]; then
       run_compose_cmd "$@" exec -T -e PANOPTES_DEMO_SEED=true api node /opt/desk/api/bin/demo-seed.js
     fi
   )
+  if [ "$OPT_DRY_RUN" -eq 0 ] && [ "$OPT_BOOTSTRAP_ADMIN" -eq 1 ]; then
+    warn_admin_not_created
+  fi
 }
 
 run_doctor_on_host() {
@@ -1560,16 +1622,18 @@ run_node_wizard_on_host() {
   fi
 }
 
-run_container_node_wizard() {
+# Whether the desk image is here to run the wizard in. A dry run pulls nothing.
+pull_wizard_image() {
   CTR_IMAGE="${DESK_IMAGE_REPO}:${OPT_CHANNEL}"
   if [ "$OPT_DRY_RUN" -eq 1 ]; then
     return 1
   fi
-  log_info "Host Node.js 24 not found; running interactive setup wizard inside ${CTR_IMAGE}..."
-  if ! "$DETECTED_MODE" pull "$CTR_IMAGE" >/dev/null 2>&1; then
-    return 1
-  fi
+  log_info "Host Node.js 24 not found; pulling ${CTR_IMAGE} to run the setup wizard in a container..."
+  "$DETECTED_MODE" pull "$CTR_IMAGE" >/dev/null 2>&1
+}
 
+# Call this as a plain command, for the reason given at host_compose_finish.
+run_container_node_wizard() {
   HOST_PLATFORM=$(uname -s 2>/dev/null || printf 'Linux')
   set -- run --rm
   if [ "$OPT_NON_INTERACTIVE" -eq 0 ] && [ "$TTY_AVAILABLE" -eq 1 ]; then
@@ -1657,6 +1721,9 @@ run_container_node_wizard() {
   [ "$OPT_DAILY_BACKUP" = "no" ] && set -- "$@" --no-daily-backup
   [ "$OPT_MCP_CONFIG" = "yes" ] && set -- "$@" --mcp-config
   [ "$OPT_MCP_CONFIG" = "no" ] && set -- "$@" --no-mcp-config
+  # Only for the command in the summary. The password file stays on the host.
+  [ -n "$OPT_ADMIN_EMAIL" ] && set -- "$@" --admin-email "$OPT_ADMIN_EMAIL"
+  [ -n "$OPT_ADMIN_NAME" ] && set -- "$@" --admin-name "$OPT_ADMIN_NAME"
 
   if [ "$OPT_NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ] && [ "$TTY_AVAILABLE" -eq 1 ]; then
     "$DETECTED_MODE" "$@" </dev/tty
@@ -1664,14 +1731,7 @@ run_container_node_wizard() {
     "$DETECTED_MODE" "$@"
   fi
 
-  LAUNCH_PORT="${OPT_PORT:-8080}"
-  if [ -f "${OPT_DIR}/.env" ]; then
-    ENV_PORT=$(awk -F= '$1 == "PANOPTES_PORT" { print $2; exit }' "${OPT_DIR}/.env" 2>/dev/null || true)
-    if [ -n "$ENV_PORT" ]; then
-      LAUNCH_PORT="$ENV_PORT"
-    fi
-  fi
-  host_compose_finish "$OPT_ENABLE_SCANNER" "$LAUNCH_PORT"
+  host_compose_finish "$OPT_ENABLE_SCANNER" "${OPT_PORT:-8080}"
 }
 
 main() {
@@ -1746,7 +1806,8 @@ main() {
     exit 0
   fi
 
-  if run_container_node_wizard; then
+  if pull_wizard_image; then
+    run_container_node_wizard
     exit 0
   fi
 

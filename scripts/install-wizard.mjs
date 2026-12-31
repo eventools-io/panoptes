@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isIP } from 'node:net';
 import { isCommand } from './entrypoint.mjs';
@@ -4682,8 +4682,16 @@ function describeAiSetup(result) {
   return `litellm (${address}; ${key}; ${caps}; ZDR not attested, calls stay blocked until an administrator attests it in Settings -> Models & budget)`;
 }
 
+/** Turns a path inside the wizard's own container into the path the operator sees on the host. */
+function pathOnHost(path, { installDir, hostDir }) {
+  const inside = relative(installDir, path);
+  if (!hostDir || inside.startsWith('..') || isAbsolute(inside)) return path;
+  return join(hostDir, inside);
+}
+
 export function renderSummaryCard(result, fmt) {
   const displayDir = result.hostDir || result.installDir;
+  const onHost = (path) => pathOnHost(path, result);
   if (result.mode === 'kubernetes' && result.kubernetes) {
     const k8s = result.kubernetes;
     const lines = [
@@ -4751,14 +4759,14 @@ export function renderSummaryCard(result, fmt) {
   }
 
   lines.push(
-    `  Compose check:    ${fmt.pill(result.doctor.composeConfig, result.doctor.composeConfig)}`,
+    `  Compose check:    ${fmt.pill(result.doctor.composeConfig, result.doctor.composeConfig)}${result.doctor.composeConfigDetail ? ` (${result.doctor.composeConfigDetail})` : ''}`,
     `  Health (/healthz):${' '}${fmt.pill(result.doctor.health, result.doctor.health)}${result.doctor.healthDetail ? ` (${result.doctor.healthDetail})` : ''}`,
-    `  Auto-updates:     ${result.autoupdate === 'manual' ? `${fmt.pill('not_run', 'manual')}` : `${fmt.pill(result.doctor.autoupdate, result.autoupdate)} (${result.autoupdateUnits.join(', ') || 'configured'})`}`,
-    `  Daily backups:    ${result.dailyBackup ? `${fmt.pill(result.doctor.dailyBackup, 'daily 14d')} (${result.backupUnits.join(', ') || 'configured'})` : fmt.pill('not_run', 'off')}`
+    `  Auto-updates:     ${result.autoupdate === 'manual' ? `${fmt.pill('not_run', 'manual')}` : `${fmt.pill(result.doctor.autoupdate, result.autoupdate)} (${result.autoupdateUnits.map(onHost).join(', ') || 'configured'})`}`,
+    `  Daily backups:    ${result.dailyBackup ? `${fmt.pill(result.doctor.dailyBackup, 'daily 14d')} (${result.backupUnits.map(onHost).join(', ') || 'configured'})` : fmt.pill('not_run', 'off')}`
   );
 
   if (result.mcpQuickstartPath) {
-    lines.push(`  MCP quickstart:   ${result.mcpQuickstartPath} (redacted placeholder)`);
+    lines.push(`  MCP quickstart:   ${onHost(result.mcpQuickstartPath)} (redacted placeholder)`);
   }
 
   lines.push('', fmt.bold('  Next steps:'));
@@ -4785,7 +4793,9 @@ export function renderSummaryCard(result, fmt) {
           ? 'podman-compose'
           : `${result.composeBinary || 'docker'} compose`;
       lines.push(
-        `  1. Launch Panoptes when ready (dry-run skipped pull and start):`,
+        displayDir === result.installDir
+          ? `  1. Launch Panoptes when ready (${result.dryRun ? 'dry-run' : '--no-launch'} skipped pull and start):`
+          : '  1. install.sh starts Panoptes next. To start it yourself later:',
         `     cd ${displayDir} && ${composePrefix}${profileFlag} up -d --wait`
       );
     }
@@ -4846,16 +4856,16 @@ export function renderSummaryCard(result, fmt) {
     lines.push('', fmt.bold('  Reverse proxy configuration snippet:'), result.reverseProxySnippet);
   }
   if (result.proxyConfigPath) {
-    lines.push(`  Proxy config file: ${result.proxyConfigPath} (mode 0600)`);
+    lines.push(`  Proxy config file: ${onHost(result.proxyConfigPath)} (mode 0600)`);
   }
   if (result.tailscaleScriptPath) {
     lines.push(
-      `  Tailscale helper:  ${result.tailscaleScriptPath} (run: sh ${result.tailscaleScriptPath} up)`
+      `  Tailscale helper:  ${onHost(result.tailscaleScriptPath)} (run: sh ${onHost(result.tailscaleScriptPath)} up)`
     );
   }
   if (result.trustedProxySecretPath) {
     lines.push(
-      `  Proxy secret file: ${fmt.pill('pass', '0400')} ${result.trustedProxySecretPath} (never in .env)`
+      `  Proxy secret file: ${fmt.pill('pass', '0400')} ${onHost(result.trustedProxySecretPath)} (never in .env)`
     );
   }
   if (result.accessMode === 'vpn-lan') {
@@ -4870,6 +4880,7 @@ export function renderSummaryCard(result, fmt) {
 
   if (result.serviceCommands.length > 0) {
     lines.push('', fmt.bold('  Timer / LaunchAgent management:'));
+    if (result.timerNote) lines.push(`    ${result.timerNote}`);
     for (const cmd of result.serviceCommands) {
       lines.push(`    ${cmd}`);
     }
@@ -6472,8 +6483,13 @@ export async function runWizard(rawOptions, deps = {}) {
     const autoupdateUnits = [];
     const backupUnits = [];
     const serviceCommands = [];
-    let autoupdateDoctor = autoupdate === 'manual' ? 'not_run' : 'pass';
-    let dailyBackupDoctor = dailyBackup ? 'pass' : 'not_run';
+    // install.sh runs this wizard in a container only when the host has no Node.js 24. The timers
+    // run on the host, so there they cannot work yet.
+    const inContainer = plan.hostDir !== installDir;
+    const timerDoctor = inContainer ? 'warn' : 'pass';
+    let autoupdateDoctor = autoupdate === 'manual' ? 'not_run' : timerDoctor;
+    let dailyBackupDoctor = dailyBackup ? timerDoctor : 'not_run';
+    const onHost = (path) => pathOnHost(path, { installDir, hostDir: plan.hostDir });
 
     const canEnableServices = !options.dryRun && !options.noServiceEnable && !options.noLaunch;
 
@@ -6529,7 +6545,7 @@ export async function runWizard(rawOptions, deps = {}) {
           }
         } else {
           serviceCommands.push(
-            `cp ${svcFile} ${tmrFile} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now panoptes-autoupdate.timer`
+            `cp ${onHost(svcFile)} ${onHost(tmrFile)} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now panoptes-autoupdate.timer`
           );
         }
       } else if (platform === 'darwin') {
@@ -6549,7 +6565,7 @@ export async function runWizard(rawOptions, deps = {}) {
           0o644
         );
         autoupdateUnits.push(plistFile);
-        serviceCommands.push(`launchctl load -w ${plistFile}`);
+        serviceCommands.push(`launchctl load -w ${onHost(plistFile)}`);
       }
     }
 
@@ -6583,7 +6599,7 @@ export async function runWizard(rawOptions, deps = {}) {
           }
         } else {
           serviceCommands.push(
-            `cp ${svcFile} ${tmrFile} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now panoptes-backup.timer`
+            `cp ${onHost(svcFile)} ${onHost(tmrFile)} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now panoptes-backup.timer`
           );
         }
       } else if (platform === 'darwin') {
@@ -6602,7 +6618,7 @@ export async function runWizard(rawOptions, deps = {}) {
           0o644
         );
         backupUnits.push(plistFile);
-        serviceCommands.push(`launchctl load -w ${plistFile}`);
+        serviceCommands.push(`launchctl load -w ${onHost(plistFile)}`);
       }
     }
 
@@ -6633,14 +6649,18 @@ export async function runWizard(rawOptions, deps = {}) {
         cwd: installDir,
         timeoutMs: 20_000,
       });
-      if (checkRes.status !== 0) {
+      if (options.noLaunch && checkRes.error?.code === 'ENOENT') {
+        // The desk image has no container runtime. install.sh validates on the host instead.
+        doctor.composeConfigDetail = `${runtime.composeBinary} is not available here`;
+      } else if (checkRes.status !== 0) {
         doctor.composeConfig = 'fail';
         throw new WizardError(
           'compose_invalid',
           `Compose configuration validation failed: ${(checkRes.stderr || checkRes.stdout).trim()}`
         );
+      } else {
+        doctor.composeConfig = 'pass';
       }
-      doctor.composeConfig = 'pass';
 
       if (!options.dryRun && !options.noLaunch) {
         if (!options.json) {
@@ -6867,6 +6887,11 @@ export async function runWizard(rawOptions, deps = {}) {
       autoupdateUnits,
       backupUnits,
       serviceCommands,
+      ...(inContainer && serviceCommands.length > 0
+        ? {
+            timerNote: `These timers need Node.js 24 on this host. Install it, then run install.sh again to write and enable them. The files below expect node at ${nodePath}.`,
+          }
+        : {}),
       mcpQuickstartPath,
       reverseProxySnippet,
       proxyConfigPath,

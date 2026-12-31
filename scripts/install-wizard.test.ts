@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -55,6 +56,7 @@ import {
   validateTrustedProxyCidrs,
   type ExecSyncFn,
   type ExecSyncResult,
+  type WizardResult,
 } from './install-wizard.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
@@ -2313,6 +2315,254 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
       }
     }
   );
+
+  // Each run starts many short processes, which is slow on a busy machine.
+  describe.runIf(POSIX)('on a host without Node.js 24', { timeout: 120_000 }, () => {
+    interface StubHost {
+      /** Exit codes of the stubbed runtime. Zero, the default, means the step works. */
+      imagePull?: number;
+      wizard?: number;
+      up?: number;
+      postgres17Data?: boolean;
+      /** Exit code of the HTTP client that asks for /healthz, or null for a host without one. */
+      health?: number | null;
+      httpClient?: 'curl' | 'wget';
+    }
+
+    const shells = ['/bin/sh', '/bin/dash'].filter((shell) => existsSync(shell));
+
+    /** Every system tool except the HTTP clients, so a test decides which client exists. */
+    function systemToolsWithoutHttpClient(): string {
+      const bin = makeTempDir('panoptes-tools-');
+      for (const source of ['/usr/bin', '/bin']) {
+        for (const name of readdirSync(source)) {
+          const link = join(bin, name);
+          if (name === 'curl' || name === 'wget' || name === 'node' || existsSync(link)) continue;
+          symlinkSync(join(source, name), link);
+        }
+      }
+      return bin;
+    }
+
+    /** Runs the real install.sh against a stub container runtime that records every call. */
+    function installWithoutNode(host: StubHost = {}, args: string[] = [], shell = '/bin/sh') {
+      const dir = makeTempDir('panoptes-no-node-');
+      const bin = makeTempDir('panoptes-fakebin-');
+      const log = join(bin, 'calls.log');
+      const stub = (name: string, lines: string[]) =>
+        writeFileSync(join(bin, name), ['#!/bin/sh', ...lines, ''].join('\n'), { mode: 0o755 });
+      stub('docker', [
+        `printf '%s\\n' "docker $*" >> '${log}'`,
+        'case "$*" in',
+        '  info*|"compose version"*) echo 27.0.0; exit 0 ;;',
+        `  pull*) exit ${host.imagePull ?? 0} ;;`,
+        // The wizard inside the container writes the saved settings, or fails before it can.
+        `  run*) [ ${host.wizard ?? 0} -eq 0 ] || exit ${host.wizard ?? 0}`,
+        `    printf 'PANOPTES_PORT=9090\\n' > '${dir}/.env'; : > '${dir}/compose.local.yaml'; exit 0 ;;`,
+        // Exit 0 from this check means the volume holds PostgreSQL 17 data.
+        `  *" run --rm --no-deps -T "*) exit ${host.postgres17Data ? 0 : 1} ;;`,
+        `  *" up -d --wait") exit ${host.up ?? 0} ;;`,
+        'esac',
+        'exit 0',
+      ]);
+      stub('node', ['echo 20']);
+      stub('sleep', ['exit 0']);
+      const health = host.health === undefined ? 0 : host.health;
+      if (health !== null) {
+        const client = host.httpClient ?? 'curl';
+        stub(client, [`printf '%s\\n' "${client} $*" >> '${log}'`, `exit ${health}`]);
+      }
+      const result = spawnSync(
+        shell,
+        [
+          join(REPO_ROOT, 'install.sh'),
+          '--non-interactive',
+          '--yes',
+          '--mode',
+          'docker',
+          '--dir',
+          dir,
+          ...args,
+        ],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            HOME: makeTempDir('panoptes-home-'),
+            PATH: `${bin}:${systemToolsWithoutHttpClient()}`,
+            NO_COLOR: '1',
+          },
+          encoding: 'utf8',
+          timeout: 60_000,
+        }
+      );
+      const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+      return { status: result.status, text: result.stdout + result.stderr, calls };
+    }
+    const started = (calls: string[]) => calls.some((call) => call.endsWith(' up -d --wait'));
+
+    it.each(shells)('exits non-zero when the services do not start (%s)', (shell) => {
+      const run = installWithoutNode({ up: 1 }, [], shell);
+      expect(started(run.calls), run.text).toBe(true);
+      expect(run.status, run.text).toBe(1);
+      expect(run.text).not.toContain('Services started');
+      expect(run.text).not.toContain('is healthy at');
+    });
+
+    it.each(shells)('exits non-zero and starts nothing when the wizard fails (%s)', (shell) => {
+      const run = installWithoutNode({ wizard: 1 }, [], shell);
+      expect(run.status, run.text).toBe(1);
+      expect(run.calls.some((call) => call.startsWith('docker run '))).toBe(true);
+      expect(run.calls.filter((call) => call.startsWith('docker compose -f'))).toEqual([]);
+      expect(run.text).not.toContain('Services started');
+      expect(run.text).not.toContain('POSIX setup fallback');
+    });
+
+    it('stops once for PostgreSQL 17 data, without running setup a second time', () => {
+      const run = installWithoutNode({ postgres17Data: true });
+      expect(run.status, run.text).toBe(1);
+      expect(started(run.calls)).toBe(false);
+      expect(run.text.split('still holds PostgreSQL 17 data')).toHaveLength(2);
+      expect(run.text).not.toContain('POSIX setup fallback');
+    });
+
+    it.each(['curl', 'wget'] as const)(
+      'fails after a bounded wait when /healthz never answers (%s)',
+      (httpClient) => {
+        const run = installWithoutNode({ health: 7, httpClient });
+        const probes = run.calls.filter((call) => call.startsWith(`${httpClient} `));
+        expect(run.status, run.text).toBe(1);
+        expect(run.text).toContain('did not become healthy');
+        expect(probes.length).toBeGreaterThan(1);
+        expect(probes.length).toBeLessThan(100);
+        expect(probes.every((call) => call.endsWith('http://127.0.0.1:9090/healthz'))).toBe(true);
+      }
+    );
+
+    it('confirms health on the saved port, and says so when it cannot check', () => {
+      for (const httpClient of ['curl', 'wget'] as const) {
+        const healthy = installWithoutNode({ httpClient });
+        expect(healthy.status, healthy.text).toBe(0);
+        expect(healthy.text).toContain('is healthy at http://127.0.0.1:9090/healthz');
+      }
+      const unknown = installWithoutNode({ health: null });
+      expect(unknown.status, unknown.text).toBe(0);
+      expect(unknown.text).toContain('Health was not checked');
+      expect(unknown.text).not.toContain('is healthy at');
+    });
+
+    it('uses the POSIX setup only when the wizard image cannot be pulled', () => {
+      const run = installWithoutNode({ imagePull: 1 }, ['--port', '9191']);
+      expect(run.status, run.text).toBe(0);
+      expect(run.text).toContain('POSIX setup fallback');
+      expect(run.calls.some((call) => call.startsWith('docker run '))).toBe(false);
+      expect(run.text).toContain('is healthy at http://127.0.0.1:9191/healthz');
+    });
+
+    it('says that --bootstrap-admin did not run and prints the command to run', () => {
+      const run = installWithoutNode({}, [
+        '--bootstrap-admin',
+        '--admin-email',
+        'owner@example.com',
+        '--admin-name',
+        'Desk Owner',
+        '--admin-password-file',
+        '/run/user/admin-password',
+      ]);
+      expect(run.status, run.text).toBe(0);
+      expect(run.text).toContain('--bootstrap-admin needs Node.js 24');
+      expect(run.text).toContain(
+        `docker compose exec -T api node /opt/desk/api/bin/admin-create.js --email 'owner@example.com' --name 'Desk Owner' --password-stdin < '/run/user/admin-password'`
+      );
+      const wizard = run.calls.find((call) => call.startsWith('docker run ')) ?? '';
+      expect(wizard).toContain('--admin-email owner@example.com --admin-name Desk Owner');
+      expect(wizard).not.toContain('admin-password');
+    });
+  });
+
+  it('finishes setup in a container that has no container runtime', () => {
+    const dir = makeTempDir('panoptes-in-container-');
+    stageComposeFiles(dir);
+    const runWizardInContainer = (args: string[]) =>
+      spawnSync(
+        process.execPath,
+        [
+          join(REPO_ROOT, 'scripts', 'install-wizard.mjs'),
+          '--dir',
+          dir,
+          '--host-dir',
+          '/srv/panoptes',
+          '--mode',
+          'docker',
+          '--no-launch',
+          '--non-interactive',
+          '--yes',
+          '--autoupdate',
+          'latest',
+          '--daily-backup',
+          '--mcp-config',
+          ...args,
+        ],
+        {
+          env: { PATH: '', HOME: dir, NO_COLOR: '1', PANOPTES_HOST_PLATFORM: 'Linux' },
+          encoding: 'utf8',
+          timeout: 30_000,
+        }
+      );
+
+    const json = runWizardInContainer(['--json']);
+    expect(json.status, json.stderr).toBe(0);
+    const { doctor } = JSON.parse(json.stdout) as WizardResult;
+    // The host has no Node.js 24, so a timer there cannot be reported as working.
+    expect(doctor).toMatchObject({
+      composeConfig: 'not_run',
+      health: 'not_run',
+      autoupdate: 'warn',
+      dailyBackup: 'warn',
+    });
+
+    const card = runWizardInContainer([]);
+    expect(card.status, card.stderr).toBe(0);
+    expect(card.stdout).toContain('Panoptes Post-Install Doctor Summary');
+    expect(card.stdout).toContain(
+      'cp /srv/panoptes/systemd/panoptes-autoupdate.service /srv/panoptes/systemd/panoptes-autoupdate.timer'
+    );
+    expect(card.stdout).toContain('/srv/panoptes/mcp-quickstart.json');
+    expect(card.stdout).toContain('Node.js 24');
+    expect(card.stdout).not.toContain('dry-run skipped');
+    const summary = card.stdout.slice(card.stdout.indexOf('Post-Install Doctor Summary'));
+    expect(summary).not.toContain(dir);
+  });
+
+  it('still fails when Compose rejects the files, or is missing while the wizard must launch', async () => {
+    const run = (noLaunch: boolean, configResult: ExecSyncResult) => {
+      const dir = makeTempDir();
+      stageComposeFiles(dir);
+      return runWizard(
+        {
+          ...parseWizardArgs(
+            ['--non-interactive', '--yes', '--mode', 'docker', '--dir', dir, '--no-mcp-config'],
+            {}
+          ),
+          noLaunch,
+        },
+        {
+          exec: (_file, args) => (args.includes('config') ? configResult : okExec('27.0.0')),
+          output: captureOutput().stream,
+          platform: 'linux',
+          homeDir: makeTempDir('panoptes-home-'),
+        }
+      );
+    };
+    const missing: ExecSyncResult = {
+      ...failExec('', 127),
+      error: Object.assign(new Error('spawnSync docker ENOENT'), { code: 'ENOENT' }),
+    };
+    await expect(run(true, failExec('services.api is invalid'))).rejects.toThrow(
+      'Compose configuration validation failed: services.api is invalid'
+    );
+    await expect(run(false, missing)).rejects.toThrow('Compose configuration validation failed');
+    expect((await run(true, missing)).doctor?.composeConfig).toBe('not_run');
+  });
 
   it('invokes scripts/doctor.mjs via install.sh --doctor and generates Helm values via install.sh --mode kubernetes', () => {
     const dir = makeTempDir('panoptes-sh-doctor-');

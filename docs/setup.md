@@ -60,7 +60,12 @@ node scripts/doctor.mjs --dir "$HOME/.local/share/panoptes" --json
 4. Bare-metal native fallback when no container runtime is reachable (or whenever `--mode bare-metal` is selected)
 5. Kubernetes Helm generator (`--mode kubernetes`), outputting a hardened `0600` `panoptes-values.yaml` (with `serviceAccount.create: true`, bundled PostgreSQL 17 or external CloudNativePG internal DNS `<cluster>-rw.<ns>.svc.cluster.local:5432`, optional external reverse-proxy `ingress.tls: []`, and pinned `networkPolicy.externalHttpsEgressCidrs`) plus a `0700` `k8s-create-secrets.sh` snippet using `openssl rand -hex 24` and zero plaintext passwords in YAML.
 
-When invoked over a pipe (`curl ... | sh`), `install.sh` re-attaches interactive input to `/dev/tty`. If the host does not have Node.js 24 installed, `install.sh` runs `scripts/install-wizard.mjs` inside `ghcr.io/eventools-io/panoptes/desk:<channel>` without mounting the container socket, or falls back to a POSIX `sh` setup flow while preserving the same `0400`/`0600` secret file boundaries.
+When invoked over a pipe (`curl ... | sh`), `install.sh` re-attaches interactive input to `/dev/tty`. If the host does not have Node.js 24 installed, `install.sh` runs `scripts/install-wizard.mjs` inside `ghcr.io/eventools-io/panoptes/desk:<channel>` without mounting the container socket. For a dry run, or when it cannot pull that image, it falls back to a POSIX `sh` setup flow, which preserves the same `0400`/`0600` secret file boundaries.
+
+On a host without Node.js 24, `install.sh` checks the Compose files, pulls the images and starts the services itself after the wizard finishes. It exits non-zero when the wizard, that check, the pull or the start fails, or when `/healthz` does not answer in time. Two things need Node.js 24 on the host:
+
+- **Update and backup timers:** the wizard writes them but reports `warn`. Install Node.js 24, then run `install.sh` again to enable them.
+- **`--bootstrap-admin`:** `install.sh` creates no administrator. It prints the command to run instead.
 
 ### Interactive wizard steps and security contract
 

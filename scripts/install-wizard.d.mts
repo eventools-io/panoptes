@@ -298,6 +298,7 @@ export interface WizardResult {
   autoupdateUnits?: string[];
   backupUnits?: string[];
   serviceCommands?: string[];
+  timerNote?: string;
   mcpQuickstartPath?: string;
   reverseProxySnippet?: string;
   proxyConfigPath?: string;
@@ -308,6 +309,8 @@ export interface WizardResult {
     composeConfig: string;
     health: string;
     healthDetail: string;
+    /** Why the Compose check did not run, when it did not. */
+    composeConfigDetail?: string;
     autoupdate: string;
     dailyBackup: string;
   };
