@@ -44,6 +44,7 @@ export interface AutoupdateOptions {
   dbName: string;
   dbNameFromEnv?: boolean;
   channelFromCli?: boolean;
+  retryFailed?: boolean;
   envComposeFile: string;
 }
 
@@ -119,6 +120,15 @@ export interface AutoupdateDeps {
   onEvent?: (entry: AutoupdateEvent) => void;
 }
 
+export interface AutoupdateHold {
+  failedStatus: string;
+  failedAt: string | null;
+  failureCount: number;
+  nextRetryAt: string;
+  reason: string;
+  backupPath: string | null;
+}
+
 export interface AutoupdateResult {
   exitCode: number;
   status: string;
@@ -145,6 +155,7 @@ export interface AutoupdateResult {
     scanner: string | null;
   };
   healthUrl?: string;
+  hold?: AutoupdateHold;
 }
 
 export interface LockResult {

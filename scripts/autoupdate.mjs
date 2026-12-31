@@ -455,6 +455,7 @@ export function usageText() {
     '  --desk-image <repo>        Desk GHCR image repository',
     '  --scanner-image <repo>     Scanner GHCR image repository',
     '  --require-attestation      Require gh attestation verify before updating',
+    '  --retry-failed             Retry a release now, even if it failed here and is on hold',
     '  --retain-backups <count>   Minimum pre-update backups to retain (default: 5)',
     '  --min-disk-mb <mb>         Minimum free disk space in MiB before pull/backup (default: 1024)',
     '  --min-disk-pct <pct>       Minimum free disk space percentage before pull/backup (default: 5)',
@@ -561,6 +562,7 @@ export function parseArgs(argv, env = process.env) {
     dbName: env.PANOPTES_DB_NAME || 'panoptes',
     dbNameFromEnv: Boolean(env.PANOPTES_DB_NAME),
     channelFromCli: false,
+    retryFailed: false,
     envComposeFile: env.COMPOSE_FILE || '',
   };
 
@@ -594,6 +596,9 @@ export function parseArgs(argv, env = process.env) {
         break;
       case '--json':
         options.json = true;
+        break;
+      case '--retry-failed':
+        options.retryFailed = true;
         break;
       case '--require-attestation':
         options.requireAttestation = true;
@@ -1317,6 +1322,57 @@ async function readDotEnvValue(composeDir, key) {
   return readEnvFileValue(join(composeDir, '.env'), key);
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+// Wait after the first failure of a release, then after each later one.
+const RETRY_DELAYS_MS = [6 * HOUR_MS, 24 * HOUR_MS];
+const FAILED_STATUSES = new Set(['migration_failed', 'rolled_back', 'rollback_failed']);
+
+function retryDelayMs(failureCount) {
+  return RETRY_DELAYS_MS[Math.min(failureCount, RETRY_DELAYS_MS.length) - 1];
+}
+
+/**
+ * Reads what the last run recorded about this same release, checked at this same health address.
+ * Anything missing, unreadable or about another release is null, so it can never block an update.
+ */
+async function readPreviousAttempt(statePath, { targetDigests, healthUrl }) {
+  let state;
+  try {
+    state = JSON.parse(await readFile(statePath, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (
+    state?.targetDigests?.desk !== targetDigests.desk ||
+    (state.targetDigests.scanner ?? null) !== targetDigests.scanner ||
+    // A wrong health address fails a good release, so correcting it earns a new attempt.
+    state.healthUrl !== healthUrl ||
+    state.status === 'healthy'
+  ) {
+    return null;
+  }
+  return {
+    ...state,
+    failureCount:
+      Number.isSafeInteger(state.failureCount) && state.failureCount > 0 ? state.failureCount : 0,
+  };
+}
+
+function activeHold(attempt, nowMs) {
+  if (!attempt || !FAILED_STATUSES.has(attempt.status) || attempt.failureCount === 0) return null;
+  const waitMs = Date.parse(attempt.nextRetryAt) - nowMs;
+  // A wait longer than the longest delay means a clock moved, not that the release needs it.
+  if (!(waitMs > 0 && waitMs <= RETRY_DELAYS_MS.at(-1))) return null;
+  return {
+    failedStatus: attempt.status,
+    failedAt: typeof attempt.finishedAt === 'string' ? attempt.finishedAt : null,
+    failureCount: attempt.failureCount,
+    nextRetryAt: attempt.nextRetryAt,
+    reason: sanitizeAutoupdateText(attempt.failureReason ?? attempt.error ?? ''),
+    backupPath: typeof attempt.backupPath === 'string' ? attempt.backupPath : null,
+  };
+}
+
 async function restoreBackupDatabase({
   backupPath,
   dbName,
@@ -1463,6 +1519,7 @@ export async function runAutoupdate(options, deps = {}) {
     const effectiveHealthUrl = isUsablePort(dotEnvPort)
       ? localHealthUrl(dotEnvPort)
       : options.healthUrl;
+    const healthUrl = describeHealthUrl(effectiveHealthUrl);
 
     const composeFiles = await discoverComposeFiles(
       options.composeDir,
@@ -1502,11 +1559,13 @@ export async function runAutoupdate(options, deps = {}) {
         channel: effectiveChannel,
         deskDigest: remoteDeskDigest,
         scannerDigest: remoteScannerDigest || null,
+        healthUrl,
       });
       return {
         exitCode: 0,
         status: 'up_to_date',
         targetDigests: { desk: remoteDeskDigest, scanner: remoteScannerDigest || null },
+        healthUrl,
         events,
       };
     }
@@ -1520,8 +1579,11 @@ export async function runAutoupdate(options, deps = {}) {
         desk: remoteDeskDigest,
         scanner: remoteScannerDigest || null,
       },
-      healthUrl: describeHealthUrl(effectiveHealthUrl),
+      healthUrl,
     };
+    const previousAttempt = await readPreviousAttempt(statePath, plan);
+    const hold = options.retryFailed ? null : activeHold(previousAttempt, nowMs());
+    if (hold) plan.hold = hold;
 
     if (options.checkOnly) {
       log('update_available', plan);
@@ -1531,6 +1593,17 @@ export async function runAutoupdate(options, deps = {}) {
     if (options.dryRun) {
       log('dry_run_plan', plan);
       return { exitCode: 0, status: 'dry_run', ...plan, events };
+    }
+
+    // The timer runs every few minutes. Without this stop, one bad release would take the desk
+    // down, restore the database and copy it again on every run until a new image is published.
+    if (hold) {
+      log(
+        'update_held',
+        { ...hold, targetDigests: plan.targetDigests, retryNow: '--retry-failed' },
+        'warn'
+      );
+      return { exitCode: 0, status: 'update_held', ...plan, events };
     }
 
     const emitSummaryAndNotify = async ({
@@ -1835,12 +1908,24 @@ export async function runAutoupdate(options, deps = {}) {
         desk: remoteDeskDigest,
         scanner: remoteScannerDigest || null,
       },
-      healthUrl: plan.healthUrl,
+      healthUrl,
+      failureCount: previousAttempt?.failureCount ?? 0,
       schemaHeadBefore,
       backupPath,
       backupSha256: backupMeta.sha256,
     };
     await writeAtomicFile(statePath, JSON.stringify(rollbackState, null, 2) + '\n', 0o600);
+    const recordFailure = async (status, fields) => {
+      const finishedAt = now();
+      const failureCount = rollbackState.failureCount + 1;
+      Object.assign(rollbackState, fields, {
+        status,
+        finishedAt: finishedAt.toISOString(),
+        failureCount,
+        nextRetryAt: new Date(finishedAt.getTime() + retryDelayMs(failureCount)).toISOString(),
+      });
+      await writeAtomicFile(statePath, JSON.stringify(rollbackState, null, 2) + '\n', 0o600);
+    };
 
     // Phase 5: Write override pinned to target digests and run forward DB migrations.
     const targetOverrideYaml = renderOverrideYaml({
@@ -1943,12 +2028,11 @@ export async function runAutoupdate(options, deps = {}) {
       } catch (rbErr) {
         migrationRollbackError = rbErr instanceof Error ? rbErr.message : String(rbErr);
       }
-      rollbackState.status = 'migration_failed';
-      rollbackState.finishedAt = now().toISOString();
-      rollbackState.error = error instanceof Error ? error.message : String(error);
-      rollbackState.dbRestored = dbRestoredOnMigrationFail;
-      if (migrationRollbackError) rollbackState.rollbackError = migrationRollbackError;
-      await writeAtomicFile(statePath, JSON.stringify(rollbackState, null, 2) + '\n', 0o600);
+      await recordFailure('migration_failed', {
+        error: error instanceof Error ? error.message : String(error),
+        dbRestored: dbRestoredOnMigrationFail,
+        ...(migrationRollbackError ? { rollbackError: migrationRollbackError } : {}),
+      });
       log(
         'migration_failed',
         {
@@ -2156,12 +2240,11 @@ export async function runAutoupdate(options, deps = {}) {
       rollbackError = error instanceof Error ? error.message : String(error);
     }
 
-    rollbackState.status = rollbackError ? 'rollback_failed' : 'rolled_back';
-    rollbackState.finishedAt = now().toISOString();
-    rollbackState.failureReason = swapFailureReason;
-    rollbackState.dbRestored = dbRestored;
-    if (rollbackError) rollbackState.rollbackError = rollbackError;
-    await writeAtomicFile(statePath, JSON.stringify(rollbackState, null, 2) + '\n', 0o600);
+    await recordFailure(rollbackError ? 'rollback_failed' : 'rolled_back', {
+      failureReason: swapFailureReason,
+      dbRestored,
+      ...(rollbackError ? { rollbackError } : {}),
+    });
 
     if (rollbackError) {
       log(

@@ -154,6 +154,7 @@ interface SimulatorConfig {
   diskTotalBytes?: number;
   webhookResponses?: Array<{ status?: number; throwError?: string }>;
   lookupResults?: Array<{ address: string; family: number }>;
+  startAt?: string;
 }
 
 function createSimulator(config: SimulatorConfig = {}) {
@@ -323,7 +324,7 @@ function createSimulator(config: SimulatorConfig = {}) {
     throw new Error(`Unhandled docker command: ${cmd}`);
   };
 
-  let clock = Date.parse('2026-12-19T12:00:00Z');
+  let clock = Date.parse(config.startAt ?? '2026-12-19T12:00:00Z');
   const now = () => new Date(clock);
   const sleep = async (ms: number) => {
     clock += Math.max(ms, 1000);
@@ -893,6 +894,10 @@ describe('health check address', () => {
       const result = await runAutoupdate(parseFor(fixture, [flag]), sim.deps);
       expect(result.healthUrl, flag).toBe('http://127.0.0.1:8080/healthz');
     }
+    const current = createSimulator({ remoteDeskDigest: OLD_DESK_DIGEST });
+    const result = await runAutoupdate(parseFor(fixture, ['--check']), current.deps);
+    expect(result.status).toBe('up_to_date');
+    expect(result.healthUrl).toBe('http://127.0.0.1:8080/healthz');
   });
 
   it('prefers an explicit URL or port over .env, and ignores an unusable saved port', async () => {
@@ -919,6 +924,177 @@ describe('health check address', () => {
     ]) {
       await writeFile(join(fixture.dir, '.env'), saved, 'utf8');
       expect(await check([]), saved).toBe('http://127.0.0.1:58080/healthz');
+    }
+  });
+});
+
+describe('hold after a failed release', () => {
+  const webhookUrl = 'https://hooks.example.com/panoptes';
+  const badRelease: SimulatorConfig = {
+    advanceSchemaOnMigrate: true,
+    healthSequence: [{ status: 503, body: { ok: false } }],
+  };
+  const stateFile = (fixture: HostFixture) => join(fixture.stateDir, ROLLBACK_STATE_FILENAME);
+  const readState = async (fixture: HostFixture) =>
+    JSON.parse(await readFile(stateFile(fixture), 'utf8')) as Record<string, unknown>;
+  /** One timer run on a host that is still on the old release, at a given time. */
+  const runAt = async (
+    fixture: HostFixture,
+    startAt: string,
+    config: SimulatorConfig = badRelease,
+    overrides: Partial<AutoupdateOptions> = {}
+  ) => {
+    const sim = createSimulator({ startAt, ...config });
+    const result = await runAutoupdate(
+      baseOptions(fixture, { webhookUrl, ...overrides }),
+      sim.deps
+    );
+    return { result, ...sim };
+  };
+  const changesAnything = (calls: string[]) =>
+    calls.filter(
+      (call) =>
+        call.startsWith('docker pull') ||
+        /backup\.mjs|restore\.mjs| stop | up -d | run --rm /.test(call)
+    );
+
+  it('does not reinstall a release it just rolled back', async () => {
+    const fixture = await createHostFixture();
+    const first = await runAt(fixture, '2026-12-19T12:00:00Z');
+    expect(first.result.status).toBe('rolled_back');
+    expect(first.webhookRequests).toHaveLength(1);
+    const stateAfterFailure = await readFile(stateFile(fixture), 'utf8');
+
+    const second = await runAt(fixture, '2026-12-19T12:15:00Z');
+    expect(second.result.status).toBe('update_held');
+    expect(second.result.exitCode).toBe(0);
+    expect(changesAnything(second.calls)).toEqual([]);
+    expect(second.webhookRequests).toEqual([]);
+    expect(await readFile(stateFile(fixture), 'utf8')).toBe(stateAfterFailure);
+
+    const held = second.result.events.find((entry) => entry.event === 'update_held');
+    expect(held?.level).toBe('warn');
+    expect(held).toMatchObject({
+      failedStatus: 'rolled_back',
+      failureCount: 1,
+      backupPath: first.result.backupPath,
+    });
+    expect(String(held?.['reason'])).toContain('503');
+    expect(Date.parse(String(held?.['nextRetryAt']))).toBe(
+      Date.parse(String(held?.['failedAt'])) + 6 * 60 * 60 * 1000
+    );
+  });
+
+  it('holds a release whose migration failed, and one whose rollback failed', async () => {
+    const failures: Array<[string, SimulatorConfig]> = [
+      ['migration_failed', { failMigrate: true }],
+      ['rollback_failed', { ...badRelease, rollbackRecoversHealth: false }],
+    ];
+    for (const [status, config] of failures) {
+      const fixture = await createHostFixture();
+      const first = await runAt(fixture, '2026-12-19T12:00:00Z', config);
+      expect(first.result.status).toBe(status);
+      const second = await runAt(fixture, '2026-12-19T12:15:00Z', config);
+      expect(second.result.status, status).toBe('update_held');
+      expect(second.result.hold?.reason, status).toBeTruthy();
+      expect(changesAnything(second.calls), status).toEqual([]);
+    }
+  });
+
+  it('redacts secrets in the reason it repeats', async () => {
+    const fixture = await createHostFixture();
+    const config: SimulatorConfig = {
+      ...badRelease,
+      healthSequence: [
+        {
+          status: 500,
+          throwError: 'failed postgresql://panoptes_app:SyntheticPw99@127.0.0.1/desk',
+        },
+      ],
+    };
+    await runAt(fixture, '2026-12-19T12:00:00Z', config);
+    const held = await runAt(fixture, '2026-12-19T12:15:00Z', config);
+    expect(held.result.hold?.reason).toContain('[REDACTED]');
+    expect(JSON.stringify(held.result)).not.toContain('SyntheticPw99');
+  });
+
+  it('retries after six hours, then holds for a day at a time', async () => {
+    const fixture = await createHostFixture();
+    const statusAt = async (at: string) => (await runAt(fixture, at)).result.status;
+
+    expect(await statusAt('2026-12-19T12:00:00Z')).toBe('rolled_back');
+    expect(await statusAt('2026-12-19T17:45:00Z')).toBe('update_held');
+    expect(await statusAt('2026-12-19T18:15:00Z')).toBe('rolled_back');
+    expect((await readState(fixture))['failureCount']).toBe(2);
+    expect(await statusAt('2026-12-20T17:45:00Z')).toBe('update_held');
+    expect(await statusAt('2026-12-20T18:45:00Z')).toBe('rolled_back');
+    expect((await readState(fixture))['failureCount']).toBe(3);
+    expect(await statusAt('2026-12-21T18:15:00Z')).toBe('update_held');
+    expect(await statusAt('2026-12-21T19:15:00Z')).toBe('rolled_back');
+  });
+
+  it('goes ahead for a new release, for --retry-failed, and for another health address', async () => {
+    const good: SimulatorConfig = { advanceSchemaOnMigrate: true };
+    const cases: Array<[string, SimulatorConfig, Partial<AutoupdateOptions>]> = [
+      ['new digest', { ...good, remoteDeskDigest: 'sha256:' + 'e'.repeat(64) }, {}],
+      ['--retry-failed', good, { retryFailed: true }],
+      ['another health address', good, { healthUrl: 'http://127.0.0.1:8080/healthz' }],
+    ];
+    for (const [name, config, overrides] of cases) {
+      const fixture = await createHostFixture();
+      await runAt(fixture, '2026-12-19T12:00:00Z');
+      const next = await runAt(fixture, '2026-12-19T12:15:00Z', config, overrides);
+      expect(next.result.status, name).toBe('updated');
+    }
+    expect(parseArgs(['--retry-failed'], {}).retryFailed).toBe(true);
+    expect(parseArgs([], {}).retryFailed).toBe(false);
+  });
+
+  it('starts the count again for a new release', async () => {
+    const fixture = await createHostFixture();
+    await runAt(fixture, '2026-12-19T12:00:00Z');
+    await runAt(fixture, '2026-12-19T12:15:00Z', badRelease, { retryFailed: true });
+    expect((await readState(fixture))['failureCount']).toBe(2);
+    await runAt(fixture, '2026-12-19T12:30:00Z', {
+      ...badRelease,
+      remoteDeskDigest: 'sha256:' + 'e'.repeat(64),
+    });
+    expect((await readState(fixture))['failureCount']).toBe(1);
+  });
+
+  it('never holds on a state file it cannot trust', async () => {
+    const good: SimulatorConfig = { advanceSchemaOnMigrate: true };
+    const edits: Array<[string, (state: Record<string, unknown>) => string]> = [
+      ['not JSON', () => '{"status":"rolled_back"'],
+      ['not an object', () => 'null'],
+      ['in progress', (state) => JSON.stringify({ ...state, status: 'in_progress' })],
+      ['no retry time', (state) => JSON.stringify({ ...state, nextRetryAt: undefined })],
+      ['bad retry time', (state) => JSON.stringify({ ...state, nextRetryAt: 'soon' })],
+      [
+        'retry time years away',
+        (state) => JSON.stringify({ ...state, nextRetryAt: '2036-12-19T12:00:00.000Z' }),
+      ],
+    ];
+    for (const [name, edit] of edits) {
+      const fixture = await createHostFixture();
+      await runAt(fixture, '2026-12-19T12:00:00Z');
+      await writeFile(stateFile(fixture), edit(await readState(fixture)), 'utf8');
+      const next = await runAt(fixture, '2026-12-19T12:15:00Z', good);
+      expect(next.result.status, name).toBe('updated');
+    }
+  });
+
+  it('reports the hold in --check and --dry-run without changing anything', async () => {
+    const fixture = await createHostFixture();
+    await runAt(fixture, '2026-12-19T12:00:00Z');
+    for (const [flags, status] of [
+      [{ checkOnly: true }, 'update_available'],
+      [{ dryRun: true }, 'dry_run'],
+    ] as const) {
+      const run = await runAt(fixture, '2026-12-19T12:15:00Z', badRelease, flags);
+      expect(run.result.status).toBe(status);
+      expect(run.result.hold).toMatchObject({ failedStatus: 'rolled_back', failureCount: 1 });
+      expect(changesAnything(run.calls)).toEqual([]);
     }
   });
 });
@@ -1134,7 +1310,11 @@ describe('pre-flight disk check, structured JSON summary, and SSRF-guarded webho
     const whFailSim = createSimulator({
       webhookResponses: [{ throwError: 'webhook timeout' }],
     });
-    const whFailRes = await runAutoupdate(baseOptions(fixture), whFailSim.deps);
+    // Step 2 rolled this same release back, so it is on hold unless the operator retries it.
+    const whFailRes = await runAutoupdate(
+      baseOptions(fixture, { retryFailed: true }),
+      whFailSim.deps
+    );
     expect(whFailRes.exitCode).toBe(0);
     expect(whFailRes.status).toBe('updated');
     expect(whFailRes.webhook?.sent).toBe(false);

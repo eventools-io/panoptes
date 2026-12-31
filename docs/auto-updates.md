@@ -51,6 +51,21 @@ When a newer immutable digest exists on GHCR, `scripts/autoupdate.mjs` executes 
 6. **Clean service swap and health verification:** Runs `docker compose ... up -d --no-build --wait` for `api`, `worker`, and active `scanner`, then polls `/healthz` (`ok === true` with non-empty `migrations`) and verifies Docker container health within `--health-timeout` seconds.
 7. **Automatic rollback and structured summary notification:** If swap or health verification fails, the updater pins `compose.autoupdate.override.yaml` back to the recorded previous digests. If forward migrations advanced `public.schema_migrations`, it stops the app services, restores the verified pre-update backup via `scripts/restore.mjs` (preserving the failed database copy under `<db>_failed_<timestamp>` for inspection), brings back the previous containers, re-verifies `/healthz`, emits a sanitized `update_summary` JSON event (with zero secrets or host paths), optionally posts that summary to `PANOPTES_AUTOUPDATE_WEBHOOK_URL` (HTTPS-only with DNS/IP SSRF blocking and `redirect: 'error'`), and exits `1` so systemd flags the failed run. On a healthy upgrade, the same sanitized `update_summary` event is emitted and posted with `status: "updated"`.
 
+### Hold after a failed release
+
+A release that ends in `rolled_back`, `rollback_failed` or `migration_failed` goes on hold, so the timer does not install it again every 15 minutes. The updater retries the same digests after 6 hours, then once every 24 hours. While the hold lasts, each run logs `update_held` at `warn` level with the reason, failure time, next retry and backup path. It exits `0`, sends no webhook, and does not touch images, backups, the database or services.
+
+The hold does not fix a desk that is already down. After `rollback_failed`, check the services and follow [manual rollback and forensics](#manual-rollback-and-forensics).
+
+The updater goes ahead before the next retry time when:
+
+- the channel points to a new digest
+- the health address differs from the one that failed
+- you pass `--retry-failed`
+- `rollback-state.json` is missing, unreadable, or was written before holds existed
+
+`--check` and `--dry-run` show an active hold under `hold`.
+
 ## Host-local configuration preservation
 
 `scripts/autoupdate.mjs` writes image pins exclusively to `compose.autoupdate.override.yaml` and refuses to overwrite or delete any host-local configuration file:
@@ -100,6 +115,7 @@ node scripts/autoupdate.mjs \
 | `--health-url <url>`     | `http://127.0.0.1:<port>/healthz`       | Health endpoint checked after swap and rollback. See the note below.    |
 | `--health-timeout <sec>` | `90`                                    | Seconds to wait for `/healthz` and healthy containers.                  |
 | `--require-attestation`  | `false`                                 | Enforce `gh attestation verify` against `--owner eventools-io`.         |
+| `--retry-failed`         | `false`                                 | Retry a release now, even if it failed here and is on hold.             |
 | `--retain-backups <n>`   | `5`                                     | Minimum recent backups kept when pruning archives over 14 days.         |
 | `--min-disk-mb <mb>`     | `1024`                                  | Minimum free disk space in MiB required before image pull and backup.   |
 | `--min-disk-pct <pct>`   | `5`                                     | Minimum free disk space percentage required before pull and backup.     |
@@ -152,4 +168,6 @@ gh attestation verify oci://ghcr.io/eventools-io/panoptes/scanner:latest --owner
 
 ## Manual rollback and forensics
 
-If an automatic rollback occurred, inspect `rollback-state.json` inside `--state-dir` for the recorded `previousDigests`, `backupPath`, `backupSha256`, and `failureReason`. To restore any verified pre-update backup into a fresh side-by-side database for inspection, follow [the backup and recovery guide](recovery.md) with `pnpm restore <backup-file> <new-database>`.
+If an automatic rollback occurred, inspect `rollback-state.json` inside `--state-dir` for the recorded `previousDigests`, `backupPath`, `backupSha256`, and `failureReason` (`error` after a failed migration), plus `failureCount` and `nextRetryAt` for the [hold](#hold-after-a-failed-release). To restore any verified pre-update backup into a fresh side-by-side database for inspection, follow [the backup and recovery guide](recovery.md) with `pnpm restore <backup-file> <new-database>`.
+
+Each restore keeps the replaced database as `<db>_failed_<timestamp>`, and the updater never deletes it. Drop these copies once you no longer need them, because each one takes as much disk space as the desk database.
