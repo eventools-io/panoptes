@@ -60,6 +60,12 @@ export interface LockedPackage {
   integrity: string | null;
   /** All normalized integrity digests sorted lexicographically. */
   integrities: readonly string[];
+  /**
+   * Addresses of the lockfile entries behind this package that have no digest, '' when an entry has
+   * no address either. Set where one package stands for several entries: the digest of one entry
+   * says nothing about another.
+   */
+  unverifiedUrls?: readonly string[];
   /** Resolved download/registry/git URL when recorded in the lockfile. */
   resolvedUrl: string | null;
   /** Lowercase hostname parsed from resolvedUrl, or null when local/absent. */
@@ -552,6 +558,7 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
     name: string;
     version: string;
     integrities: Set<string>;
+    unverifiedUrls: Set<string>;
     urls: Set<string>;
     gitUrl: string | null;
     dev: boolean;
@@ -591,6 +598,7 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
         name,
         version,
         integrities: new Set<string>(),
+        unverifiedUrls: new Set<string>(),
         urls: new Set<string>(),
         gitUrl: null,
         dev: false,
@@ -645,6 +653,9 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
       const integrity = stringOf(resolution.integrity);
       if (integrity !== undefined && integrity.trim() !== '') {
         pkg.integrities.add(clampText(integrity.trim()));
+      } else {
+        const address = stringOf(resolution.tarball) ?? stringOf(resolution.repo) ?? '';
+        pkg.unverifiedUrls.add(clampText(address.trim()));
       }
       const tarball = stringOf(resolution.tarball);
       if (tarball !== undefined && tarball.trim() !== '') {
@@ -754,6 +765,7 @@ export function parsePnpmLockfile(text: string, file = 'pnpm-lock.yaml'): Locked
       version: pkg.version,
       integrity: sortedIntegrities.length > 0 ? clampText(sortedIntegrities.join('|'), 1024) : null,
       integrities: sortedIntegrities,
+      unverifiedUrls: [...pkg.unverifiedUrls].sort(),
       resolvedUrl,
       sourceHost,
       isGitOrUrl,
@@ -999,6 +1011,7 @@ export function parseYarnLockfile(text: string, file = 'yarn.lock'): LockedPacka
     name: string;
     version: string;
     integrities: Set<string>;
+    unverifiedUrls: Set<string>;
     urls: Set<string>;
     deps: Set<string>;
     isGitOrUrl: boolean;
@@ -1017,6 +1030,7 @@ export function parseYarnLockfile(text: string, file = 'yarn.lock'): LockedPacka
         name,
         version,
         integrities: new Set<string>(),
+        unverifiedUrls: new Set<string>(),
         urls: new Set<string>(),
         deps: new Set<string>(),
         isGitOrUrl: false,
@@ -1080,6 +1094,7 @@ export function parseYarnLockfile(text: string, file = 'yarn.lock'): LockedPacka
         const pkg = ensurePkg(curName, curVersion);
         if (pkg !== null) {
           if (curIntegrity !== null) pkg.integrities.add(curIntegrity);
+          else pkg.unverifiedUrls.add(curResolved ?? '');
           if (curResolved !== null) {
             pkg.urls.add(curResolved);
             if (!isCanonicalSource('npm', curResolved, extractHostFromUrl(curResolved))) {
@@ -1162,6 +1177,7 @@ export function parseYarnLockfile(text: string, file = 'yarn.lock'): LockedPacka
       version: pkg.version,
       integrity: sortedIntegrities.length > 0 ? clampText(sortedIntegrities.join('|'), 1024) : null,
       integrities: sortedIntegrities,
+      unverifiedUrls: [...pkg.unverifiedUrls].sort(),
       resolvedUrl,
       sourceHost,
       isGitOrUrl,
@@ -1653,6 +1669,7 @@ function exactSignature(pkg: LockedPackage): string {
   return JSON.stringify([
     pkg.version,
     integritiesDigest(pkg),
+    pkg.unverifiedUrls ?? [],
     pkg.resolvedUrl,
     pkg.hasInstallScript,
     pkg.peerSignature,
@@ -1673,6 +1690,58 @@ function sameIntegrity(a: LockedPackage, b: LockedPackage): boolean {
     return true;
   }
   return a.integrity === b.integrity;
+}
+
+/** True when an entry behind `after` has no digest, and an address no such entry had `before`. */
+function hasNewUnverifiedUrl(before: LockedPackage, after: LockedPackage): boolean {
+  const known = new Set(before.unverifiedUrls);
+  return (after.unverifiedUrls ?? []).some((url) => !known.has(url));
+}
+
+function digestAlgorithm(integrity: string): string {
+  return /^[a-z0-9]+/i.exec(integrity)?.[0].toLowerCase() ?? '';
+}
+
+/**
+ * Finds the entry a further copy of a known version changed from. The files of one version never
+ * differ, so a digest that no old entry of it has is a change, and so is a new address without one.
+ * A digest of another algorithm cannot be compared.
+ */
+function changedCopyOf(
+  list: readonly LockedPackage[]
+): (pkg: LockedPackage) => LockedPackage | null {
+  const byVersion = new Map<
+    string,
+    {
+      first: LockedPackage;
+      digests: Set<string>;
+      algorithms: Set<string>;
+      urls: Set<string | null>;
+    }
+  >();
+  for (const pkg of list) {
+    let known = byVersion.get(pkg.version);
+    if (known === undefined) {
+      known = { first: pkg, digests: new Set(), algorithms: new Set(), urls: new Set([null]) };
+      byVersion.set(pkg.version, known);
+    }
+    for (const digest of pkg.integrities) {
+      known.digests.add(digest);
+      known.algorithms.add(digestAlgorithm(digest));
+    }
+    known.urls.add(pkg.resolvedUrl);
+  }
+  return (pkg) => {
+    const known = byVersion.get(pkg.version);
+    if (known === undefined || known.digests.size === 0) return null;
+    const changed =
+      pkg.integrities.length === 0
+        ? !known.urls.has(pkg.resolvedUrl)
+        : pkg.integrities.some(
+            (digest) => !known.digests.has(digest) && known.algorithms.has(digestAlgorithm(digest))
+          );
+    return changed ? known.first : null;
+  };
 }
 
 function diffWorkflowPackages(
@@ -1941,21 +2010,24 @@ export function diffParsedLockfiles(
     }
 
     // Pass 2: Same-version mutations (CRITICAL: integrity or tarball changed on identical version!).
+    // A copy left over, such as one behind an npm alias, is compared with every old copy.
     const takeSameVersion = lowestUnused(bList, usedB, (pkg) => pkg.version);
+    const changedCopy = changedCopyOf(bList);
     for (let ai = 0; ai < aList.length; ai += 1) {
       if (usedA.has(ai)) continue;
       const a = aList[ai];
       if (a === undefined) continue;
-      const b = takeSameVersion(a);
-      if (b === undefined) continue;
+      const b = takeSameVersion(a) ?? changedCopy(a);
+      if (b === null) continue;
       usedA.add(ai);
 
       const integrityChanged =
-        !sameIntegrity(b, a) &&
-        (b.integrity !== null ||
-          a.integrity !== null ||
-          b.integrities.length > 0 ||
-          a.integrities.length > 0);
+        hasNewUnverifiedUrl(b, a) ||
+        (!sameIntegrity(b, a) &&
+          (b.integrity !== null ||
+            a.integrity !== null ||
+            b.integrities.length > 0 ||
+            a.integrities.length > 0));
       const sourceChanged = b.resolvedUrl !== a.resolvedUrl;
       const installScriptAddedInLockfile =
         b.hasInstallScript === false && a.hasInstallScript === true;

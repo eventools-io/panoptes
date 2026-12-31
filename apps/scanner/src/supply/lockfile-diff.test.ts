@@ -275,7 +275,15 @@ describe('npm aliases', () => {
     );
     expect(
       deltas.map((delta) => [delta.kind, delta.name, delta.after?.resolvedUrl, delta.semverJump])
-    ).toEqual([['added', 'lodash', 'https://evil.example/lodash.tgz', 'git_or_url']]);
+    ).toEqual([
+      [
+        'integrity_changed_same_version',
+        'lodash',
+        'https://evil.example/lodash.tgz',
+        'same_version',
+      ],
+    ]);
+    expect(deltas[0]?.before?.resolvedUrl).toBe(clean.resolved);
   });
 
   it('keeps a yarn or pnpm package from another source under any spelling of its key', () => {
@@ -298,6 +306,85 @@ describe('npm aliases', () => {
     );
     expect(names(pnpm)).toEqual(['evil@1.0.0', 'evil@_peer', 'evil@1.0.1', '@evil/x@1.0.2']);
     expect(pnpm.every((pkg) => pkg.isGitOrUrl)).toBe(true);
+  });
+});
+
+describe('a changed copy behind an alias', () => {
+  const url = (name: string) => `https://registry.npmjs.org/${name}/-/${name}-4.17.20.tgz`;
+  const entry = (integrity: string | undefined, resolved: string | undefined = url('lodash')) => ({
+    integrity,
+    resolved,
+  });
+  type Entry = Partial<ReturnType<typeof entry>>;
+  const clean = entry('sha512-AAAA');
+  const npm = (direct: Entry, alias?: Entry) =>
+    JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        lodash: { version: '4.17.20', ...direct },
+        ...(alias && { 'lodash-old': { version: 'npm:lodash@4.17.20', ...alias } }),
+      },
+    });
+  const yarn = (direct: Entry, alias?: Entry) =>
+    [
+      ['lodash@^4.17.0', direct] as const,
+      ...(alias ? [['"lodash-old@npm:lodash@4.17.20"', alias] as const] : []),
+    ]
+      .map(([key, { integrity, resolved }]) =>
+        [
+          `${key}:`,
+          '  version "4.17.20"',
+          ...(resolved ? [`  resolved "${resolved}"`] : []),
+          ...(integrity ? [`  integrity ${integrity}`] : []),
+          '',
+        ].join('\n')
+      )
+      .join('\n');
+  const pnpm = (direct: Entry, peer?: Entry) =>
+    [
+      'lockfileVersion: 5.4',
+      'packages:',
+      ...[['', direct] as const, ...(peer ? [['_react@17.0.2', peer] as const] : [])].map(
+        ([suffix, { integrity, resolved }]) =>
+          `  /lodash/4.17.20${suffix}:\n    resolution: ${JSON.stringify({ integrity, tarball: resolved })}`
+      ),
+      '',
+    ].join('\n');
+  const changes = (
+    kind: 'package-lock' | 'yarn-lock' | 'pnpm-lock',
+    before: string,
+    after: string
+  ) => diffLockfiles(kind, before, after, 'lock').map((delta) => delta.kind);
+
+  const kinds = [
+    ['package-lock', npm],
+    ['yarn-lock', yarn],
+    ['pnpm-lock', pnpm],
+  ] as const;
+
+  it.each(kinds)('shows a new digest beside an unchanged copy (%s)', (kind, lock) => {
+    const changed = lock(clean, entry('sha512-BBBB'));
+    expect(changes(kind, lock(clean, clean), changed)).toEqual(['integrity_changed_same_version']);
+    expect(changes(kind, lock(clean), changed)).toEqual(['integrity_changed_same_version']);
+  });
+
+  it.each(kinds)('shows a new address that has no digest (%s)', (kind, lock) => {
+    const changed = lock(clean, entry(undefined, url('left-pad')));
+    expect(changes(kind, lock(clean, clean), changed)).toEqual(['integrity_changed_same_version']);
+    // The same lockfile on both sides is no change.
+    expect(changes(kind, changed, changed)).toEqual([]);
+  });
+
+  it.each(kinds)('says nothing about a second copy of the same files (%s)', (kind, lock) => {
+    // Another peer variant is a change of the graph, not of the files.
+    const expected = kind === 'pnpm-lock' ? ['source_changed'] : [];
+    expect(changes(kind, lock(clean), lock(clean, clean))).toEqual(expected);
+  });
+
+  it('calls a copy with only a stronger digest, or with none and no address, added', () => {
+    const sha1 = entry('sha1-aaaa');
+    expect(changes('package-lock', npm(sha1), npm(sha1, clean))).toEqual(['added']);
+    expect(changes('package-lock', npm(clean), npm(clean, {}))).toEqual(['added']);
   });
 });
 
