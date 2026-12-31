@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { ASSET_KINDS, FINDING_STATUSES, SEVERITIES } from './enums.js';
 import {
   SEARCH_EVENT_RANGE_MAX_DAYS,
   SEARCH_RESULTS_PER_TARGET_MAX,
+  SEARCH_TARGETS,
+  type SearchTarget,
   buildFallbackSearchPlan,
   parseSearchResponse,
   searchModelMessages,
@@ -280,6 +283,196 @@ describe('plain-language security search contracts', () => {
     });
     expect(plan.targets).toEqual(['events']);
     expect(plan.events).toMatchObject({ action: null, outcome: 'failure' });
+  });
+
+  describe('fallback reading of ordinary questions', () => {
+    const plan = (question: string, targets: readonly SearchTarget[] | null = SEARCH_TARGETS) =>
+      buildFallbackSearchPlan(question, { targets, limit: 10, now: NOW, reason: 'switched_off' });
+    const hoursAgo = (hours: number) => new Date(NOW.getTime() - hours * 3_600_000).toISOString();
+
+    it('never turns a negated filter into the opposite answer', () => {
+      const without = <T extends string>(values: readonly T[], ...gone: T[]) =>
+        values.filter((value) => !gone.includes(value));
+      for (const [question, status] of [
+        ['Which critical findings are not false positives?', ['false_positive']],
+        ["Which critical findings aren't false positives?", ['false_positive']],
+        ['Which critical findings aren\u2019t accepted risks?', ['accepted_risk']],
+        ['Critical findings that are not fixed or retired', ['fixed', 'retired']],
+        [
+          'Critical findings, excluding false positives and accepted risks',
+          ['accepted_risk', 'false_positive'],
+        ],
+        ['Critical findings other than fixed', ['fixed']],
+        ['Critical non-fixed findings', ['fixed']],
+      ] as const) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.targets, question).toEqual(['findings']);
+        expect(read.findings, question).toMatchObject({
+          severity: ['critical'],
+          status: without(FINDING_STATUSES, ...status),
+          q: null,
+        });
+        for (const value of status)
+          expect(explanation, question).toContain(value.replaceAll('_', ' '));
+        expect(explanation, question).toContain('Excluded:');
+      }
+      expect(plan('Open findings that are not critical').plan.findings).toMatchObject({
+        severity: without(SEVERITIES, 'critical'),
+        status: ['open'],
+        q: null,
+      });
+      expect(plan('Findings that are not fixed and critical').plan.findings).toMatchObject({
+        severity: ['critical'],
+        status: without(FINDING_STATUSES, 'fixed'),
+      });
+      expect(plan('Findings that are not overdue').plan.findings?.overdue).toBe(false);
+      expect(plan('Cases that are not closed').plan.cases?.status).toBe('open');
+      expect(plan('Assets except domains').plan.assets?.kind).toEqual(
+        without(ASSET_KINDS, 'domain')
+      );
+    });
+
+    it('drops a filter it cannot negate and says so instead of guessing', () => {
+      // "No critical" can ask whether any exist or ask to leave them out, so neither is assumed.
+      for (const question of [
+        'Are there no critical findings?',
+        "Don't we have any critical findings?",
+        'Not just critical findings',
+      ]) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings, question).toMatchObject({ severity: null, q: null });
+        expect(explanation, question).toContain('Not applied:');
+        expect(explanation, question).toContain('critical');
+      }
+      // The plan holds one source and one verdict, so everything else cannot be asked for.
+      expect(plan('Findings not from the scanner')).toMatchObject({
+        plan: { findings: { source: null, q: null } },
+        explanation: expect.stringContaining('Not applied: not scanner.') as string,
+      });
+      expect(plan('Cases that are not benign')).toMatchObject({
+        plan: { cases: { verdict: null, q: null } },
+        explanation: expect.stringContaining('Not applied: not benign.') as string,
+      });
+      // Before an ordinary keyword a negation is only text, and the explanation says so.
+      expect(plan('Findings about actions not pinned')).toMatchObject({
+        plan: { findings: { q: 'actions not pinned' } },
+        explanation: expect.stringContaining('matched as text and excludes nothing') as string,
+      });
+    });
+
+    it('ignores request, ranking and recency words', () => {
+      for (const question of [
+        'Give me all critical findings',
+        'What are the latest critical findings?',
+        'Are there any new critical findings?',
+        "Show me every critical finding we've got",
+        'What are our top critical findings?',
+        "What's the worst critical finding?",
+        'Any more critical findings?',
+        "Let's see today's critical findings",
+        'What critical findings did we get this week?',
+        'Critical findings from the last 2 weeks',
+        'Critical findings found yesterday',
+        'Critical findings in the past month',
+      ])
+        expect(plan(question).plan, question).toMatchObject({
+          targets: ['findings'],
+          findings: { severity: ['critical'], status: null, q: null },
+        });
+      // Words that can describe a weakness stay required.
+      expect(plan('Give me the latest critical sql findings').plan.findings?.q).toBe('sql');
+    });
+
+    it('uses one time range for the event filter and its explanation', () => {
+      for (const [phrase, hours] of [
+        ['today', 24],
+        ['yesterday', 48],
+        ['this week', 7 * 24],
+        ['last week', 7 * 24],
+        ['in the last 2 weeks', 14 * 24],
+        ['in the past month', 30 * 24],
+        ['in the last 1000 hours', 1000],
+        ['in the last 24h', 24],
+        ['in the last 365 days', SEARCH_EVENT_RANGE_MAX_DAYS * 24],
+      ] as const)
+        expect(plan('Failed sign-in events ' + phrase).plan.events, phrase).toMatchObject({
+          outcome: 'failure',
+          since: hoursAgo(hours),
+        });
+      const mixed = plan('Show failed sign-ins and cases from the last 1000 hours');
+      expect(mixed.plan).toMatchObject({
+        targets: ['cases', 'events'],
+        events: { since: hoursAgo(1000) },
+      });
+      expect(mixed.explanation).toContain('The time range applies to events only.');
+      // A range it cannot read is reported, not claimed.
+      const vague = plan('Failed sign-in events in the last few weeks');
+      expect(vague.plan.events?.since).toBeNull();
+      expect(vague.explanation).toContain('The time range was not understood');
+      expect(vague.explanation).not.toContain('applies to events only');
+    });
+
+    it('searches the record types the question names, within the ones requested', () => {
+      for (const [question, targets] of [
+        // The four questions the search screen suggests, sent with every record type ticked.
+        ['Critical overdue open findings', ['findings']],
+        ['Open high severity cases', ['cases']],
+        ['Failed sign-in events', ['events']],
+        ['Domain and edge function assets', ['assets']],
+        ['Do we have any critical findings?', ['findings']],
+        ['List our domains', ['assets']],
+        ['What happened in the last 24 hours?', ['events']],
+        // Without a named record type, keywords are still looked up in every record that has them.
+        ['Cross-site scripting', ['findings', 'cases', 'assets']],
+        ['exposed storage buckets', ['findings', 'cases', 'assets']],
+        ['sql injection in repo acme/checkout', ['findings', 'cases', 'assets']],
+      ] as const) {
+        expect(plan(question).plan.targets, question).toEqual(targets);
+        expect(plan(question, null).plan.targets, question).toEqual(targets);
+      }
+      // Requested types are a limit, never widened, and are used as given when none is named.
+      expect(plan('Critical findings', ['findings', 'cases']).plan.targets).toEqual(['findings']);
+      expect(plan('Critical findings', ['cases']).plan.targets).toEqual(['cases']);
+      expect(plan('Failed sign-in events', ['findings', 'assets']).plan.targets).toEqual([
+        'findings',
+        'assets',
+      ]);
+    });
+
+    it('reads names and spaced sources without splitting or shortening them', () => {
+      for (const [question, q] of [
+        ['findings in acme/site', 'acme site'],
+        ['findings in acme/billing-account', 'acme billing account'],
+        ['Cross-site scripting findings', 'cross site scripting'],
+      ] as const)
+        expect(plan(question), question).toMatchObject({
+          plan: { targets: ['findings'], findings: { status: null, q } },
+          explanation: expect.not.stringContaining('asset kind') as string,
+        });
+      expect(plan('assets domain:example.com').plan.assets).toMatchObject({
+        kind: ['domain'],
+        q: 'example com',
+      });
+      for (const [question, source] of [
+        ['Show cloud posture findings', 'cloud_posture'],
+        ['deep analysis findings', 'deep_analysis'],
+        ['posture findings', 'posture'],
+      ] as const)
+        expect(plan(question).plan.findings, question).toMatchObject({ source, q: null });
+      expect(plan('open/triaged critical/high findings').plan.findings).toMatchObject({
+        severity: ['high', 'critical'],
+        status: ['open', 'triaged'],
+        q: null,
+      });
+      // Text shaped like the reader's own markers is only text.
+      expect(plan('findings about <bogus> tags').plan.findings?.q).toBe('bogus tags');
+    });
+
+    it('keeps the longest explanation within its column', () => {
+      const question =
+        'not ' + [...FINDING_STATUSES, ...SEVERITIES, ...ASSET_KINDS].join(' or ').slice(0, 495);
+      expect(plan(question).explanation.length).toBeLessThanOrEqual(1000);
+    });
   });
 
   it('marks stored security_searches question, plan and explanation as untrusted', () => {

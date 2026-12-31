@@ -14,15 +14,6 @@ import {
   FINDING_STATUSES,
   IDENTIFIER_PATTERN,
   SEVERITIES,
-  type AssetKind,
-  type CaseStatus,
-  type CaseVerdict,
-  type EventAction,
-  type EventActorKind,
-  type EventOutcome,
-  type FindingSource,
-  type FindingStatus,
-  type Severity,
 } from './enums.js';
 import { redactCaseText } from './investigator.js';
 import type { ModelMessage } from './models.js';
@@ -303,381 +294,410 @@ export function parseSearchResponse(
   return { plan: normalized, explanation: redactedExplanation };
 }
 
-// Words that carry no search meaning. Negations such as "not" and "without" are left out on purpose:
-// dropping one would answer the opposite question.
-const STOPWORDS = new Set([
-  'a',
-  'about',
-  'active',
-  'affected',
-  'affecting',
-  'all',
-  'am',
-  'an',
-  'and',
-  'any',
-  'are',
-  'as',
-  'asset',
-  'assets',
-  'at',
-  'be',
-  'been',
-  'by',
-  'can',
-  'case',
-  'cases',
-  'could',
-  'current',
-  'currently',
-  'days',
-  'did',
-  'do',
-  'does',
-  'event',
-  'events',
-  'exist',
-  'exists',
-  'find',
-  'finding',
-  'findings',
-  'for',
-  'from',
-  'get',
+// Words that carry no search meaning: asking, counting, ranking, timing and naming record types.
+// Leave out any word that could describe a weakness, because dropping it widens the answer.
+const STOPWORDS = new Set(
+  (
+    'a about active activity affected affecting all already also am an and another any anything are ' +
+    'as asset assets at audit be been being biggest both but by can case cases could count couple ' +
+    'current currently days detected did discovered do does during each either ever every ' +
+    'everything event events exist exists few find finding findings for found from get give got ' +
+    'had happened happening has have having hello here hey highest hi hours how if in incident ' +
+    'incidents include including into is issue issues it its just know last latest let lets like ' +
+    'list login logins longer look looking many marked me month months more most much my need new ' +
+    'newest now number of on one ones only or other others our ours out over past please problem ' +
+    'problems recent recently related repo reported repositories repository right search security ' +
+    'see seen severity should show signin since so some status still summarize summary tell than ' +
+    'thanks that the their them then there these they this those to too top total up us ' +
+    'vulnerabilities vulnerability want was we week weeks were what when where which who whose why ' +
+    'will with within worst would yet you your'
+  ).split(' ')
+);
+
+const RECORD_NOUNS: Readonly<Record<SearchTarget, ReadonlySet<string>>> = {
+  findings: new Set(['finding', 'findings', 'issue', 'issues', 'vulnerability', 'vulnerabilities']),
+  cases: new Set(['case', 'cases', 'incident', 'incidents']),
+  assets: new Set(['asset', 'assets']),
+  events: new Set(['event', 'events', 'activity', 'happened']),
+};
+const isRecordNoun = (word: string) =>
+  SEARCH_TARGETS.some((target) => RECORD_NOUNS[target].has(word));
+
+const VALUE_ALIASES: Readonly<Record<string, string>> = {
+  repository: 'repo',
+  repositories: 'repo',
+  failed: 'failure',
+  successful: 'success',
+};
+const namedValue = (text: string): string => {
+  const value = text.replace(/[\s_-]+/g, '_');
+  return VALUE_ALIASES[value] ?? value;
+};
+
+const VOCABULARIES: readonly (readonly string[])[] = [
+  SEVERITIES,
+  FINDING_STATUSES,
+  FINDING_SOURCES,
+  CASE_STATUSES,
+  CASE_VERDICTS,
+  ASSET_KINDS,
+  EVENT_ACTIONS,
+  EVENT_ACTOR_KINDS,
+  EVENT_OUTCOMES,
+];
+// Event values stay literal: reading "failed sign-in" as sign_in would hide sign_in_failed.
+const LITERAL_VALUES: ReadonlySet<string> = new Set([
+  ...SEVERITIES,
+  ...EVENT_ACTIONS,
+  ...EVENT_ACTOR_KINDS,
+  ...EVENT_OUTCOMES,
+  'overdue',
+]);
+// The other values are read as people write them: `edge_function`, "edge-function" or "edge
+// functions". The longest goes first, so "cloud posture" is not also posture. A value inside a
+// longer name or term (acme/site, cross-site) stays part of it.
+const SPOKEN_VALUES = new RegExp(
+  '(?<![\\w/.:@-])(' +
+    [
+      ...ASSET_KINDS,
+      ...FINDING_STATUSES,
+      ...FINDING_SOURCES,
+      ...CASE_STATUSES,
+      ...CASE_VERDICTS,
+      'repository',
+      'repositories',
+    ]
+      .sort((a, b) => b.length - a.length)
+      .map((value) => value.replaceAll('_', '[\\s_-]+'))
+      .join('|') +
+    ')(?:e?s)?(?!\\.?[\\w/@-])',
+  'g'
+);
+const STATUS_WORDS = [...FINDING_STATUSES, ...CASE_STATUSES].join('|');
+const STATUS_LIST = new RegExp(`\\b(${STATUS_WORDS})/(?=(?:${STATUS_WORDS})\\b)`, 'g');
+
+const SIGN_IN = /\b((?:failed|denied|successful)\s+)?sign(?:ed|ing)?[\s-]?(?:in|on|out)s?\b/g;
+
+const RANGE =
+  /\b(?:(today|yesterday)|(?:this|last|past|previous)\s+(?:(\d{1,6})\s*)?(hours?|hrs?|h|days?|d|weeks?|w|months?|quarters?|years?))\b/g;
+const RANGE_HOURS: Readonly<Record<string, number>> = {
+  h: 1,
+  d: 24,
+  w: 7 * 24,
+  m: 30 * 24,
+  q: SEARCH_EVENT_RANGE_MAX_DAYS * 24,
+  y: 365 * 24,
+};
+
+/** Takes the time range out of a question. Days, weeks and months are rolling, up to 92 days. */
+function takeRange(text: string): { hours: number | null; rest: string } {
+  let hours: number | null = null;
+  const rest = text.replace(
+    RANGE,
+    (_match, day: string | undefined, count: string | undefined, unit: string | undefined) => {
+      const span =
+        day === undefined
+          ? Math.max(1, Number(count ?? 1)) * (RANGE_HOURS[unit?.[0] ?? 'd'] ?? 24)
+          : day === 'today'
+            ? 24
+            : 48;
+      hours ??= Math.min(SEARCH_EVENT_RANGE_MAX_DAYS * 24, span);
+      return ' ';
+    }
+  );
+  return { hours, rest };
+}
+
+function normalizeQuestion(question: string): string {
+  return question
+    .toLowerCase()
+    .replace(/[<>]/g, ' ')
+    .replaceAll('\u2019', "'")
+    .replace(/\b(?:can'?t|cannot)\b/g, 'can not')
+    .replace(/\bwon't\b/g, 'will not')
+    .replace(/\b(are|could|did|do|does|had|has|have|is|should|was|were|would)n'?t\b/g, '$1 not')
+    .replace(/'(?:s|ve|re|ll|d|m)\b/g, '')
+    .replace(/\b(non|not)-/g, '$1 ')
+    .replace(/\b(?:other than|apart from|aside from|(?:all|anything|everything) but)\b/g, 'except')
+    .replace(/\b(?:kind|severity|source|status|verdict)\s*[:=]\s*/g, ' ')
+    .replace(STATUS_LIST, '$1 or ');
+}
+
+const NEGATIONS = new Set(
+  (
+    'except exclude excludes excluding hide ignore ignoring neither never no non none nor not omit ' +
+    'skip without'
+  ).split(' ')
+);
+// "No critical", "don't we have any critical" and "not just critical" do not ask to leave critical
+// out, or may not, so the value after them is never turned into a filter.
+const UNCLEAR_NEGATIONS = new Set(['no', 'none']);
+const UNCLEAR_AFTER = new Set([
   'got',
   'had',
   'has',
   'have',
-  'here',
-  'hours',
-  'how',
-  'if',
-  'in',
-  'incident',
-  'incidents',
-  'into',
-  'is',
-  'issue',
-  'issues',
-  'it',
-  'its',
+  'i',
   'just',
-  'last',
-  'like',
-  'list',
-  'many',
-  'me',
-  'most',
-  'much',
-  'my',
-  'need',
-  'now',
-  'of',
-  'on',
   'only',
-  'or',
-  'our',
-  'ours',
-  'overdue',
-  'past',
-  'please',
-  'recent',
-  'related',
-  'repo',
-  'repositories',
-  'repository',
-  'right',
-  'search',
-  'security',
-  'see',
-  'severity',
-  'should',
-  'show',
-  'some',
-  'status',
-  'tell',
-  'than',
-  'that',
-  'the',
-  'their',
-  'them',
-  'then',
   'there',
-  'these',
-  'they',
-  'this',
-  'those',
-  'to',
-  'us',
-  'vulnerabilities',
-  'vulnerability',
-  'want',
-  'was',
   'we',
-  'were',
-  'what',
-  'when',
-  'where',
-  'which',
-  'who',
-  'whose',
-  'will',
-  'with',
-  'would',
   'you',
-  'your',
 ]);
+const NEGATED_LIST_WORDS = new Set(['a', 'an', 'any', 'as', 'in', 'marked', 'the']);
+
+interface QuestionWords {
+  readonly asked: ReadonlySet<string>;
+  /** Values the question leaves out, with the word that says so. */
+  readonly excluded: ReadonlyMap<string, string>;
+  /** Every value named, whichever way. */
+  readonly named: ReadonlySet<string>;
+  readonly keywords: readonly string[];
+  /** Negations that were not read as an exclusion, and those kept as keywords. */
+  readonly unclear: ReadonlySet<string>;
+  readonly asText: ReadonlySet<string>;
+}
+
+/** Reads closed values and keywords in order, so a negation reaches the values it applies to. */
+function readQuestion(text: string): QuestionWords {
+  const asked = new Set<string>();
+  const excluded = new Map<string, string>();
+  const named = new Set<string>();
+  const keywords: string[] = [];
+  const unclear = new Set<string>();
+  const asText = new Set<string>();
+  let negation: {
+    word: string;
+    clear: boolean;
+    noun: string | null;
+    last: string | null;
+    link: 'and' | 'or' | null;
+  } | null = null;
+  const endNegation = () => {
+    if (negation && negation.last === null)
+      unclear.add(negation.word + (negation.noun === null ? '' : ' ' + negation.noun));
+    negation = null;
+  };
+
+  const marked = text.replace(SPOKEN_VALUES, (_match, value: string) => ` <${namedValue(value)}> `);
+  for (const [token, spoken] of marked.matchAll(/<([a-z0-9_]+)>|[a-z0-9_]+|[,;.?!](?=\s|$)/g)) {
+    const value: string = spoken ?? namedValue(token);
+    if (spoken !== undefined || LITERAL_VALUES.has(value)) {
+      named.add(value);
+      if (negation && negation.last !== null) {
+        const { last, link } = negation;
+        const listed =
+          link === 'or' ||
+          (link === 'and' &&
+            VOCABULARIES.some((values) => values.includes(last) && values.includes(value)));
+        if (!listed) endNegation();
+      }
+      if (!negation) asked.add(value);
+      else {
+        if (negation.clear) excluded.set(value, negation.word);
+        else unclear.add(negation.word + ' ' + value.replaceAll('_', ' '));
+        negation.last = value;
+        negation.link = null;
+      }
+    } else if (NEGATIONS.has(token)) {
+      endNegation();
+      negation = {
+        word: token,
+        clear: !UNCLEAR_NEGATIONS.has(token),
+        noun: null,
+        last: null,
+        link: null,
+      };
+    } else if (/^[,;.?!]$/.test(token)) {
+      if (token === ',' && negation && negation.last !== null) negation.link ??= 'and';
+      else endNegation();
+    } else if (token.length >= 2 && !STOPWORDS.has(token)) {
+      if (negation && negation.last === null) {
+        keywords.push(negation.word);
+        asText.add(negation.word);
+      }
+      negation = null;
+      keywords.push(token);
+    } else if (negation) {
+      if (token === 'or' || token === 'and') negation.link = token;
+      else if (negation.last === null) {
+        if (isRecordNoun(token)) negation.noun ??= token;
+        if (UNCLEAR_AFTER.has(token) || isRecordNoun(token)) negation.clear = false;
+      } else if (!NEGATED_LIST_WORDS.has(token) && !isRecordNoun(token)) endNegation();
+    }
+  }
+  endNegation();
+  return { asked, excluded, named, keywords, unclear, asText };
+}
 
 /**
- * Finds closed vocabulary values written as people write them: `edge_function`, "edge function",
- * "edge-function" or "edge functions". Longer values go first, so "cloud account" is not also an
- * account. A value inside a longer name (acme/edge-function-gateway) stays part of that name.
- * Returns the values found and the text without them.
+ * Picks the record types to search. A type named in the question wins, together with any type its
+ * filters belong to. With keywords and no named type, every type that has text is searched too.
+ * Requested types only limit the choice, as they do for a model-made plan.
  */
-function takeNamed<T extends string>(
-  text: string,
-  values: readonly T[]
-): { found: ReadonlySet<T>; rest: string } {
-  const found = new Set<T>();
-  let rest = text;
-  const longestFirst = [...values].sort((a, b) => b.split('_').length - a.split('_').length);
-  for (const value of longestFirst) {
-    const phrase = new RegExp(
-      '(?<![\\w/.:-])' + value.replaceAll('_', '[\\s_-]+') + '(?:e?s)?(?![.:]?[\\w/-])',
-      'g'
-    );
-    rest = rest.replace(phrase, () => {
-      found.add(value);
-      return ' ';
-    });
+function inferTargets(
+  nouns: ReadonlySet<SearchTarget>,
+  words: QuestionWords,
+  hints: { readonly signIn: boolean; readonly range: boolean },
+  requested: readonly SearchTarget[] | null | undefined
+): SearchTarget[] {
+  const names = (values: readonly string[]) => values.some((value) => words.named.has(value));
+  const chosen = new Set<SearchTarget>(nouns);
+  if (
+    names(FINDING_SOURCES) ||
+    names(FINDING_STATUSES.filter((status) => status !== 'open')) ||
+    names(['overdue'])
+  )
+    chosen.add('findings');
+  if (names(CASE_VERDICTS) || names(['closed'])) chosen.add('cases');
+  if (names(ASSET_KINDS)) chosen.add('assets');
+  if (hints.signIn || names(EVENT_ACTIONS) || names(EVENT_OUTCOMES)) chosen.add('events');
+  if (nouns.size === 0) {
+    if (names(SEVERITIES) && !chosen.has('findings') && !chosen.has('cases'))
+      chosen.add('findings').add('cases');
+    if (chosen.size === 0 && hints.range) chosen.add('events');
+    if (chosen.size === 0 || words.keywords.length > 0)
+      chosen.add('findings').add('cases').add('assets');
   }
-  return { found, rest };
+  const allowed = requested && requested.length > 0 ? [...new Set(requested)] : SEARCH_TARGETS;
+  const targets = allowed.filter((target) => chosen.has(target));
+  return targets.length > 0 ? targets : [...allowed];
 }
-
-function pickEnum<T extends string>(tokens: readonly string[], values: readonly T[]): T[] {
-  const set = new Set(tokens);
-  return values.filter((value) => set.has(value));
-}
-
-function defaultFindingsFilter(
-  severities: readonly Severity[],
-  statuses: readonly FindingStatus[],
-  source: FindingSource | null,
-  overdue: boolean | null,
-  q: string | null
-): FindingsSearchPlan {
-  return {
-    severity: severities.length > 0 ? [...severities] : null,
-    status: statuses.length > 0 ? [...statuses] : null,
-    source,
-    overdue,
-    repo: null,
-    asset_key: null,
-    q,
-  };
-}
-
-function defaultCasesFilter(
-  status: CaseStatus | null,
-  severities: readonly Severity[],
-  verdict: CaseVerdict | null,
-  q: string | null
-): CasesSearchPlan {
-  return {
-    status,
-    severity: severities.length > 0 ? [...severities] : null,
-    verdict,
-    q,
-  };
-}
-
-function defaultAssetsFilter(kinds: readonly AssetKind[], q: string | null): AssetsSearchPlan {
-  return {
-    kind: kinds.length > 0 ? [...kinds] : null,
-    parent_key: null,
-    q,
-  };
-}
-
-function defaultEventsFilter(
-  actions: readonly EventAction[],
-  actorKind: EventActorKind | null,
-  outcome: EventOutcome | null,
-  since: string | null
-): EventsSearchPlan {
-  return {
-    action: actions.length > 0 ? [...actions] : null,
-    actor_kind: actorKind,
-    outcome,
-    source: null,
-    since,
-    until: null,
-  };
-}
-
-const RELATIVE_RANGE = /\b(?:last|past)\s+\d+\s+(?:day|hour)s?\b/g;
 
 /**
  * Deterministic keyword fallback when the model provider is off, unconfigured, held, over budget
- * or fails. Never contacts a model and always emits a schema-validated read-only plan.
+ * or fails. Never contacts a model and always emits a schema-validated read-only plan. Whatever
+ * the question asks for that the plan cannot express is named in the explanation.
  */
 export function buildFallbackSearchPlan(
   question: string,
   options: SearchPromptOptions & { readonly reason: SearchFallbackReason }
 ): { plan: SearchPlan; explanation: string } {
-  const clean = isCleanText(question) ? question.trim() : '';
-  const lower = clean.toLowerCase();
-  const rawTokens = lower.match(/[a-z0-9_]+/g) ?? [];
-  const tokenSet = new Set(rawTokens);
+  const range = takeRange(normalizeQuestion(isCleanText(question) ? question.trim() : ''));
+  const since =
+    range.hours === null
+      ? null
+      : new Date(options.now.getTime() - range.hours * 3_600_000).toISOString();
 
-  const severities = pickEnum(rawTokens, SEVERITIES);
-  const namedKinds = takeNamed(lower, ASSET_KINDS);
-  const namedStatuses = takeNamed(namedKinds.rest, FINDING_STATUSES);
-  const unmatched = namedStatuses.rest.replace(RELATIVE_RANGE, ' ');
-  const hasRange = unmatched !== namedStatuses.rest;
-  const remainingTokens = unmatched.match(/[a-z0-9_]+/g) ?? [];
-  const findingStatuses = pickEnum([...namedStatuses.found, ...remainingTokens], FINDING_STATUSES);
-  const findingSources = pickEnum(rawTokens, FINDING_SOURCES);
-  const caseStatuses = pickEnum(rawTokens, CASE_STATUSES);
-  const caseVerdicts = pickEnum(rawTokens, CASE_VERDICTS);
-  // Event actions stay literal: reading "failed sign-in" as sign_in would hide sign_in_failed.
-  const assetKinds = pickEnum([...namedKinds.found, ...remainingTokens], ASSET_KINDS);
-  const eventActions = pickEnum(rawTokens, EVENT_ACTIONS);
-  const eventActors = pickEnum(rawTokens, EVENT_ACTOR_KINDS);
-  const eventOutcomes = pickEnum(rawTokens, EVENT_OUTCOMES);
-  if (tokenSet.has('failed') && !eventOutcomes.includes('failure')) eventOutcomes.push('failure');
-  const overdue = tokenSet.has('overdue') ? true : null;
+  const tokens = range.rest.match(/[a-z0-9_]+/g) ?? [];
+  const nouns = new Set(
+    SEARCH_TARGETS.filter((target) => tokens.some((token) => RECORD_NOUNS[target].has(token)))
+  );
+  // A sign-in is an event unless the question looks for the words in another record type.
+  let signIn = tokens.some((token) => token === 'login' || token === 'logins');
+  const text = range.rest.replace(SIGN_IN, (match, outcome: string | undefined) => {
+    if (outcome === undefined && nouns.size > 0) return match;
+    signIn = true;
+    return outcome ?? ' ';
+  });
+  const words = readQuestion(text);
+  const targets = inferTargets(nouns, words, { signIn, range: since !== null }, options.targets);
+  const keywordQuery = words.keywords.slice(0, 6).join(' ').slice(0, 120).trim() || null;
 
-  const reserved = new Set<string>([
-    ...STOPWORDS,
-    ...severities,
-    ...findingStatuses,
-    ...findingSources,
-    ...caseStatuses,
-    ...caseVerdicts,
-    ...assetKinds,
-    ...eventActions,
-    ...eventActors,
-    ...eventOutcomes,
-    'failed',
-    'login',
-    'logins',
-    'signin',
-    'activity',
-    'audit',
-  ]);
-  const keywords = remainingTokens.filter((token) => token.length >= 2 && !reserved.has(token));
-  const keywordQuery = keywords.length > 0 ? keywords.slice(0, 6).join(' ').slice(0, 120) : null;
+  const applied = new Set<string>();
+  /** The values asked for, or everything in the vocabulary except the ones left out. */
+  const several = <T extends string>(values: readonly T[]): T[] | null => {
+    const left = values.filter((value) => !words.excluded.has(value));
+    const wanted = left.filter((value) => words.asked.has(value));
+    const kept = wanted.length > 0 ? wanted : left;
+    if (kept.length === 0 || kept.length === values.length) return null;
+    for (const value of values) if (words.excluded.has(value)) applied.add(value);
+    return kept;
+  };
+  /** A filter that holds one value cannot leave another out unless only one remains. */
+  const single = <T extends string>(values: readonly T[]): T | null => {
+    const kept = several(values);
+    const first = kept?.[0];
+    if (first === undefined || kept?.length === 1 || words.asked.has(first)) return first ?? null;
+    for (const value of values) applied.delete(value);
+    return null;
+  };
+  const overdue = (): boolean | null => {
+    if (words.asked.has('overdue')) return true;
+    if (!words.excluded.has('overdue')) return null;
+    applied.add('overdue');
+    return false;
+  };
+  const actions = EVENT_ACTIONS.filter((action) => words.asked.has(action)).slice(0, 12);
 
-  let targets: SearchTarget[];
-  if (options.targets && options.targets.length > 0) {
-    targets = [...new Set(options.targets)];
-  } else {
-    const inferred: SearchTarget[] = [];
-    if (
-      tokenSet.has('finding') ||
-      tokenSet.has('findings') ||
-      tokenSet.has('vulnerability') ||
-      tokenSet.has('vulnerabilities') ||
-      overdue !== null ||
-      findingSources.length > 0 ||
-      findingStatuses.some((status) => status !== 'open')
-    )
-      inferred.push('findings');
-    if (
-      tokenSet.has('case') ||
-      tokenSet.has('cases') ||
-      tokenSet.has('incident') ||
-      tokenSet.has('incidents') ||
-      caseVerdicts.length > 0 ||
-      caseStatuses.includes('closed')
-    )
-      inferred.push('cases');
-    if (
-      tokenSet.has('asset') ||
-      tokenSet.has('assets') ||
-      tokenSet.has('repo') ||
-      tokenSet.has('repository') ||
-      tokenSet.has('repositories') ||
-      assetKinds.length > 0
-    )
-      inferred.push('assets');
-    if (
-      tokenSet.has('event') ||
-      tokenSet.has('events') ||
-      tokenSet.has('activity') ||
-      tokenSet.has('login') ||
-      tokenSet.has('logins') ||
-      eventActions.length > 0 ||
-      eventOutcomes.length > 0
-    )
-      inferred.push('events');
-    targets = inferred.length > 0 ? inferred : ['findings', 'cases', 'assets'];
-  }
-
-  const daysMatch = /\b(?:last|past)\s+(\d{1,2})\s+days?\b/.exec(lower);
-  const hoursMatch = /\b(?:last|past)\s+(\d{1,3})\s+hours?\b/.exec(lower);
-  let since: string | null = null;
-  if (daysMatch?.[1]) {
-    const days = Math.min(SEARCH_EVENT_RANGE_MAX_DAYS, Math.max(1, Number(daysMatch[1])));
-    since = new Date(options.now.getTime() - days * 86_400_000).toISOString();
-  } else if (hoursMatch?.[1]) {
-    const hours = Math.min(SEARCH_EVENT_RANGE_MAX_DAYS * 24, Math.max(1, Number(hoursMatch[1])));
-    since = new Date(options.now.getTime() - hours * 3_600_000).toISOString();
-  }
-
-  const limit = Math.max(1, Math.min(SEARCH_RESULTS_PER_TARGET_MAX, Math.trunc(options.limit)));
   const plan = searchPlanSchema.parse({
     targets,
     findings: targets.includes('findings')
-      ? defaultFindingsFilter(
-          severities,
-          findingStatuses,
-          findingSources[0] ?? null,
-          overdue,
-          keywordQuery
-        )
+      ? {
+          severity: several(SEVERITIES),
+          status: several(FINDING_STATUSES),
+          source: single(FINDING_SOURCES),
+          overdue: overdue(),
+          repo: null,
+          asset_key: null,
+          q: keywordQuery,
+        }
       : null,
     cases: targets.includes('cases')
-      ? defaultCasesFilter(
-          caseStatuses[0] ?? null,
-          severities,
-          caseVerdicts[0] ?? null,
-          keywordQuery
-        )
+      ? {
+          status: single(CASE_STATUSES),
+          severity: several(SEVERITIES),
+          verdict: single(CASE_VERDICTS),
+          q: keywordQuery,
+        }
       : null,
-    assets: targets.includes('assets') ? defaultAssetsFilter(assetKinds, keywordQuery) : null,
+    assets: targets.includes('assets')
+      ? { kind: several(ASSET_KINDS), parent_key: null, q: keywordQuery }
+      : null,
     events: targets.includes('events')
-      ? defaultEventsFilter(
-          eventActions.slice(0, 12),
-          eventActors[0] ?? null,
-          eventOutcomes[0] ?? null,
-          since
-        )
+      ? {
+          action: actions.length > 0 ? actions : null,
+          actor_kind: single(EVENT_ACTOR_KINDS),
+          outcome: single(EVENT_OUTCOMES),
+          source: null,
+          since,
+          until: null,
+        }
       : null,
-    limit_per_target: limit,
+    limit_per_target: Math.max(
+      1,
+      Math.min(SEARCH_RESULTS_PER_TARGET_MAX, Math.trunc(options.limit))
+    ),
   });
 
-  const reasonText = options.reason.replaceAll('_', ' ');
   const recordTargets = targets.filter((target) => target !== 'events');
+  const spokenList = (values: Iterable<string>) =>
+    [...values].map((value) => value.replaceAll('_', ' ')).join(', ');
+  const notApplied = new Set(words.unclear);
+  for (const [value, word] of words.excluded)
+    if (!applied.has(value)) notApplied.add(word + ' ' + value);
   const notes: string[] = [];
-  if (keywordQuery !== null && recordTargets.length > 0)
+  const skipped = (options.targets ?? []).filter((target) => !targets.includes(target));
+  if (skipped.length > 0) notes.push('Not searched: ' + skipped.join(', ') + '.');
+  if (keywordQuery !== null && recordTargets.length > 0) {
     notes.push(
-      ' Keywords required in ' +
+      'Keywords required in ' +
         recordTargets.join(', ') +
         ': ' +
         keywordQuery.split(' ').join(', ') +
         '.'
     );
-  if (assetKinds.length > 0 && (targets.includes('findings') || targets.includes('cases')))
-    notes.push(' The asset kind applies to assets only.');
-  if (hasRange && recordTargets.length > 0) notes.push(' The time range applies to events only.');
-  const explanation =
+    if (words.asText.size > 0)
+      notes.push('"' + spokenList(words.asText) + '" is matched as text and excludes nothing.');
+  }
+  if (applied.size > 0) notes.push('Excluded: ' + spokenList(applied) + '.');
+  if (notApplied.size > 0) notes.push('Not applied: ' + spokenList(notApplied) + '.');
+  if (
+    ASSET_KINDS.some((kind) => words.named.has(kind)) &&
+    (targets.includes('findings') || targets.includes('cases'))
+  )
+    notes.push('The asset kind applies to assets only.');
+  if (since === null && /\b(?:hours?|days|weeks?|months?)\b/.test(range.rest))
+    notes.push('The time range was not understood and was not applied.');
+  else if (since !== null && recordTargets.length > 0)
+    notes.push('The time range applies to events only.');
+  const explanation = [
     'Deterministic keyword fallback over ' +
-    targets.join(', ') +
-    ' (' +
-    reasonText +
-    '; no model answer applied).' +
-    notes.join('');
+      targets.join(', ') +
+      ' (' +
+      options.reason.replaceAll('_', ' ') +
+      '; no model answer applied).',
+    ...notes,
+  ].join(' ');
   return { plan, explanation };
 }

@@ -5,6 +5,7 @@ import {
   type ModelProfileSettings,
   type ModelProvider,
   type ModelRequest,
+  SEARCH_TARGETS,
   type SearchPlan,
   untrustedModelObject,
 } from '@panoptes/core';
@@ -349,6 +350,67 @@ describe('plain-language security search capabilities', () => {
       const refiled = await ask('Do we have any false positives?');
       expect(refiled.results?.findings?.items).toEqual([]);
       expect(refiled.plan?.findings).toMatchObject({ status: ['false_positive'], q: null });
+    }));
+
+  it('answers the search screen, which sends every record type, without opposite or unrelated records', () =>
+    withRuntimeTestDb(async (db) => {
+      const adminId = await insertAccount(db, { role: 'admin' });
+      const admin = { kind: 'account' as const, id: adminId, scopes: scopesForRole('admin') };
+      for (const asset of [
+        { kind: 'repo', key: 'repo:acme/checkout', name: 'acme/checkout' },
+        { kind: 'domain', key: 'domain:example.com', name: 'example.com' },
+        { kind: 'edge_function', key: 'edge_function:billing-export', name: 'billing-export' },
+      ])
+        await invoke(ctxFor(db, admin), 'assets.upsert', asset);
+      const file = async (rule: string, title: string) => {
+        await invoke(ctxFor(db, SYSTEM), 'findings.file', {
+          source: 'scanner',
+          rule_id: rule,
+          asset_key: 'repo:acme/checkout',
+          severity: 'critical',
+          title,
+        });
+        const [row] = await db<{ id: string }[]>`select id from findings where rule_id=${rule}`;
+        return row!.id;
+      };
+      const real = await file('opengrep:sql-injection', 'Unsanitized SQL query in invoice report');
+      const refuted = await file('zizmor:unpinned', 'GitHub Action is not pinned to a commit');
+      await db`update findings set status='false_positive' where id=${refuted}`;
+
+      const ask = async (question: string) => {
+        const { results } = searchAsk.output.parse(
+          await invoke(ctxFor(db, admin), 'search.ask', { question, targets: [...SEARCH_TARGETS] })
+        );
+        return {
+          findings: results?.findings?.items.map((item) => item.id).sort() ?? null,
+          assets: results?.assets?.items.map((item) => item.key).sort() ?? null,
+          others: [results?.cases ?? null, results?.events ?? null],
+        };
+      };
+      const only = { assets: null, others: [null, null] };
+      for (const question of [
+        'Which critical findings are not false positives?',
+        'Which findings are not accepted risks or false positives?',
+      ])
+        expect(await ask(question), question).toEqual({ findings: [real], ...only });
+      for (const question of [
+        'Do we have any critical findings?',
+        'Give me all critical findings',
+        'What are the latest critical findings?',
+        'Are there any new critical findings?',
+        'What critical findings did we get this week?',
+        "Show me the critical findings we've got",
+      ])
+        expect(await ask(question), question).toEqual({
+          findings: [real, refuted].sort(),
+          ...only,
+        });
+      expect(await ask('Do we have any low findings?')).toEqual({ findings: [], ...only });
+      expect(await ask('Domain and edge function assets')).toEqual({
+        findings: null,
+        assets: ['domain:example.com', 'edge_function:billing-export'],
+        others: [null, null],
+      });
     }));
 
   it('matches separate keywords across the fields of cases and assets', () =>
