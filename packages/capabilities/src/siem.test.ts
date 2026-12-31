@@ -1123,6 +1123,29 @@ describe('SIEM capabilities', () => {
         }
       ));
 
+    it('opens no case for listed scanners that a site answered, and still one for a DNS match', () =>
+      withIndicators(
+        [
+          { ioc_type: 'cidr', ioc_value: '203.0.113.0/24', severity: 'high' },
+          { ioc_type: 'domain', ioc_value: 'c2.example.net', severity: 'critical' },
+        ],
+        async (desk) => {
+          const scanners = Array.from({ length: 60 }, (_, i) =>
+            wafRequest(`ray-${i}`, `203.0.113.${i + 1}`, i % 2 ? 404 : 200, 'allow')
+          );
+          expect(await desk.ingest(scanners)).toMatchObject({ ioc_hits: 60, rule_hits: 0 });
+          expect(await desk.cases()).toHaveLength(0);
+
+          expect(await desk.ingest([dnsLine('beacon.c2.example.net')])).toMatchObject({
+            ioc_hits: 1,
+            rule_hits: 1,
+          });
+          expect((await desk.cases()).map((row) => row.evidence[0]!.group_keys)).toEqual([
+            ['198.51.100.53'],
+          ]);
+        }
+      ));
+
     it('tags a low or medium indicator match without a case, even on a severe event', () =>
       withIndicators(
         [
@@ -1144,6 +1167,47 @@ describe('SIEM capabilities', () => {
         }
       ));
   });
+
+  it('opens another case for a new actor once the first is full, at most hourly', () =>
+    withRuntimeTestDb(async (db) => {
+      const adminId = await insertAccount(db, { role: 'admin' });
+      const grantAt = async (minutes: number, names: readonly string[]) => {
+        const now = new Date(NOW.getTime() + minutes * 60_000);
+        await invokeWith(
+          siemCapabilities,
+          ctxFor(db, { kind: 'account', id: adminId, scopes: ['read', 'run', 'admin'] }, now),
+          'siem.ingest',
+          {
+            format: 'k8s_audit',
+            records: names.map((name) => ({
+              apiVersion: 'audit.k8s.io/v1',
+              kind: 'Event',
+              auditID: `${name}-${minutes}`,
+              requestReceivedTimestamp: new Date(now.getTime() - 60_000).toISOString(),
+              verb: 'create',
+              user: { username: `system:serviceaccount:demo:${name}` },
+              sourceIPs: ['192.0.2.50'],
+              objectRef: { resource: 'clusterrolebindings', name: `cluster-admin-${name}` },
+              responseStatus: { code: 201 },
+            })),
+          }
+        );
+        const cases = await db<{ size: number }[]>`
+          select jsonb_array_length(evidence->0->'group_keys') as size
+          from cases where status = 'open' order by opened_at`;
+        return cases.map((row) => row.size);
+      };
+      expect(await grantAt(0, ['first'])).toEqual([1]);
+      expect(
+        await grantAt(
+          5,
+          Array.from({ length: 60 }, (_, i) => `service-${i}`)
+        )
+      ).toEqual([50]);
+      expect(await grantAt(10, ['late'])).toEqual([50]);
+      expect(await grantAt(90, ['late'])).toEqual([50, 1]);
+      expect(await grantAt(95, ['later'])).toEqual([50, 2]);
+    }));
 
   describe('a built-in rule that this release narrows', () => {
     const at = (seconds: number) =>

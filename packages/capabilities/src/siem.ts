@@ -743,8 +743,9 @@ async function noteRuleMatches(
 
 /**
  * Puts high and critical matches in front of a person. A rule has no owner or status of its own,
- * so its matches share one open case. Once someone owns that case, a new group (another host,
- * actor or address) opens the next one, at most hourly. The caller holds the rule's row lock.
+ * so its matches share one open case. Once someone owns that case or it is full, a new group
+ * (another host, actor or address) opens the next one, at most hourly. The caller holds the rule's
+ * row lock.
  */
 async function openRuleCase(
   db: TransactionSql,
@@ -787,7 +788,8 @@ async function openRuleCase(
     .slice(0, RULE_CASE_GROUPS_MAX);
   const home =
     added.length > 0
-      ? (open.find((entry) => !entry.owned) ?? open.find((entry) => entry.young))
+      ? (open.find((entry) => !entry.owned && entry.groups.length < RULE_CASE_GROUPS_MAX) ??
+        open.find((entry) => entry.young))
       : undefined;
 
   const active = open.flatMap((entry) => {

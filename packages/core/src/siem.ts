@@ -787,6 +787,9 @@ export type SiemParseLineResult =
   | { readonly ok: true; readonly event: NormalizedSiemEvent }
   | { readonly ok: false; readonly reason: string };
 
+/** Blocked, Dropped, Reset and Rejected in the OCSF security control profile. */
+const OCSF_BLOCKING_DISPOSITIONS: ReadonlySet<unknown> = new Set([2, 6, 21, 25]);
+
 function parseOcsfObject(
   obj: Record<string, unknown>,
   rawLine: string,
@@ -823,22 +826,27 @@ function parseOcsfObject(
 
   const statusId = typeof obj.status_id === 'number' ? obj.status_id : undefined;
   const statusStr = cleanText(obj.status, 32)?.toLowerCase();
+  const isAuthentication = obj.class_uid === 3002;
+  const isLogon = isAuthentication && obj.activity_id === 1;
+  // The status of a refused connection can still be "success", so the action comes first.
+  const stopped = OCSF_BLOCKING_DISPOSITIONS.has(obj.disposition_id);
   let outcome: SiemOutcome = 'unknown';
   if (statusStr === 'blocked' || statusStr === 'dropped') outcome = 'blocked';
-  else if (statusStr === 'denied') outcome = 'denied';
+  else if (statusStr === 'denied' || obj.action_id === 2 || (isLogon && stopped))
+    outcome = 'denied';
+  else if (stopped) outcome = 'blocked';
   else if (statusId === 1 || statusStr === 'success') outcome = 'success';
   else if (statusId === 2 || statusStr === 'failure') outcome = 'failure';
 
   const actorObj = isRecord(obj.actor) ? obj.actor : undefined;
-  // Class 3002 is Authentication. There the top-level user is the account that signs in.
-  const isAuthentication = obj.class_uid === 3002;
-  const isLogon = isAuthentication && obj.activity_id === 1;
-  const actorUser =
-    actorObj && isRecord(actorObj.user)
-      ? actorObj.user
-      : isAuthentication && isRecord(obj.user)
-        ? obj.user
-        : undefined;
+  const requester = actorObj && isRecord(actorObj.user) ? actorObj.user : undefined;
+  // In an Authentication record `user` is the account that signs in, and `actor` only asked for it.
+  const signingIn = isAuthentication && isRecord(obj.user) ? obj.user : undefined;
+  const actorUser = [signingIn?.email_addr, signingIn?.name, signingIn?.uid].some((id) =>
+    cleanText(id, 300)
+  )
+    ? signingIn
+    : requester;
   const device = isRecord(obj.device) ? obj.device : undefined;
   const srcEnd = isRecord(obj.src_endpoint) ? obj.src_endpoint : undefined;
   const dstEnd = isRecord(obj.dst_endpoint) ? obj.dst_endpoint : undefined;
@@ -877,7 +885,19 @@ function parseOcsfObject(
     }
   }
 
+  const tags = [
+    'ocsf',
+    isLogon ? 'auth' : undefined,
+    isLogon && ['failure', 'denied', 'blocked'].includes(outcome) ? 'auth_failure' : undefined,
+    ...classifyHttpAttackTags(httpPath, userAgent),
+  ];
+
   const attrs: Record<string, unknown> = {};
+  // `device` is the machine someone signs in to. Any other host can be the whole company's sign-in
+  // service, where many people mistype a password. A request to a sign-in page counts as web traffic.
+  if (isLogon && !cleanText(device?.hostname, 255) && !tags.includes('auth_endpoint')) {
+    attrs.shared_sign_in = true;
+  }
   if (typeof obj.class_uid === 'number') attrs.class_uid = obj.class_uid;
   if (typeof obj.category_uid === 'number') attrs.category_uid = obj.category_uid;
   if (typeof obj.activity_id === 'number') attrs.activity_id = obj.activity_id;
@@ -903,16 +923,7 @@ function parseOcsfObject(
       http_status: cleanHttpStatus(httpRes?.code),
       user_agent: userAgent,
       message: cleanSecretScrubbed(obj.message, 2000),
-      tags: uniqueBounded(
-        [
-          'ocsf',
-          isLogon ? 'auth' : undefined,
-          isLogon && outcome === 'failure' ? 'auth_failure' : undefined,
-          ...classifyHttpAttackTags(httpPath, userAgent),
-        ],
-        SIEM_MAX_TAGS,
-        64
-      ),
+      tags: uniqueBounded(tags, SIEM_MAX_TAGS, 64),
       indicators: uniqueBounded(indicators, SIEM_MAX_INDICATORS, 256),
       mitre_techniques: uniqueBounded(mitre, 24, 32),
       attrs,
@@ -3076,7 +3087,12 @@ export function parseScmAuditLine(
   } else if (isSecretTamper) {
     tags.push('scm_secret_tamper', 'secret_access');
     mitre.push('T1552.001');
-    if (actionLower.includes('disable') || actionLower.includes('bypass')) {
+    if (
+      actionLower.includes('disable') ||
+      actionLower.includes('bypass') ||
+      // Someone may push a secret, or did.
+      /push_protection_request\.(?:approve|complete)$/.test(actionLower)
+    ) {
       mitre.push('T1562.001');
       severity = 'critical';
     } else if (SEVERITY_RANK[severity] < SEVERITY_RANK.high) {
@@ -4321,7 +4337,7 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     title: 'Distributed brute force across multiple source IPs',
     description:
       'Detects denied or failed authentication requests targeting the same host from 5 or more distinct source IPs within 10 minutes. ' +
-      'Cloud console and OCSF sign-ins are left out, because everyone in the company shares their host.',
+      'Cloud console sign-ins and OCSF sign-ins to a shared service are left out, because everyone in the company uses the same host.',
     severity: 'high',
     enabled: true,
     builtin: true,
@@ -4333,7 +4349,7 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
         { field: 'tags', in: ['auth_endpoint', 'auth', 'auth_failure'] },
         // Not in `except`: the exclusions editor only opens a rule whose groups are accounts.
         { field: 'source_type', equals: 'cloud_audit', negate: true },
-        { field: 'attrs.class_uid', equals: 3002, negate: true },
+        { field: 'attrs.shared_sign_in', equals: true, negate: true },
       ],
       group_by: ['host'],
       window_seconds: 600,
@@ -4428,7 +4444,7 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     rule_key: 'siem:egress_or_dns_ioc_hit',
     title: 'High-confidence IOC match',
     description:
-      'Detects high or critical severity events tagged with threat intelligence hits. A listed client that was blocked or denied, and a low or medium indicator, do not count.',
+      'Detects high or critical severity events tagged with threat intelligence hits. A listed client that was blocked or denied or only sent a web request, and a low or medium indicator, do not count.',
     severity: 'high',
     enabled: true,
     builtin: true,
@@ -5601,7 +5617,7 @@ export function matchSiemIocs(
 
 const IOC_MATCHES_IN_ATTRS_MAX = 8;
 
-/** These fields describe the client, so a refused request from a listed one reached nothing. */
+/** These fields describe the client, not something that a host here contacted. */
 function isClientIocMatch(match: SiemIocMatch): boolean {
   return (
     match.matched_field === 'src_ip' ||
@@ -5613,7 +5629,8 @@ function isClientIocMatch(match: SiemIocMatch): boolean {
 /**
  * Marks each event that matched the watchlist, before it is stored. `ioc_hit` raises the severity
  * to that of the indicator, and `siem:egress_or_dns_ioc_hit` reads it. A listed client that was
- * blocked or denied gets `ioc_hit_inbound` instead, which changes nothing else and opens no case.
+ * blocked or denied, or that only sent a web request, gets `ioc_hit_inbound` instead, which changes
+ * nothing else and opens no case. Any public site gets such requests all day.
  */
 export function applySiemIocMatches(
   events: readonly NormalizedSiemEvent[],
@@ -5626,8 +5643,9 @@ export function applySiemIocMatches(
   return events.map((event) => {
     const found = byDigest.get(event.raw_digest);
     if (!found) return event;
-    const refused = event.outcome === 'blocked' || event.outcome === 'denied';
-    const hits = found.filter((match) => !(refused && isClientIocMatch(match)));
+    const harmless =
+      event.source_type === 'waf_http' || event.outcome === 'blocked' || event.outcome === 'denied';
+    const hits = found.filter((match) => !(harmless && isClientIocMatch(match)));
     const worst = hits.reduce<Severity>(
       (max, { ioc }) => (SEVERITY_RANK[ioc.severity] > SEVERITY_RANK[max] ? ioc.severity : max),
       'info'

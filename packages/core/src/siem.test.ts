@@ -512,6 +512,56 @@ describe('sign-in failures', () => {
     expect(firedBy(lines)).toEqual(['siem:single_ip_credential_spray']);
   });
 
+  it.each([
+    ['the empty subject of a Windows network logon', { name: '-', uid: 'S-1-0-0' }],
+    ['the server that asked', { name: 'WEB01$' }],
+  ])('counts the accounts under attack in OCSF records, not %s', (_requester, user) => {
+    const lines = people.map((name, i) => ocsfSignIn(name, i, '203.0.113.90', { actor: { user } }));
+    expect(parseSiemBatch(lines).events.map((ev) => ev.actor)).toEqual(people);
+    expect(firedBy(lines)).toEqual(['siem:single_ip_credential_spray']);
+  });
+
+  it('falls back to the requester when an OCSF sign-in names no account', () => {
+    const [signIn, other] = parseSiemBatch([
+      ocsfSignIn('', 0, '203.0.113.90', { user: { type_id: 0 }, actor: { user: { name: 'svc' } } }),
+      ocsfSignIn('target', 0, '203.0.113.90', {
+        class_uid: 3001,
+        actor: { user: { name: 'admin-1' } },
+      }),
+    ]).events;
+    expect(signIn!.actor).toBe('svc');
+    expect(other!.actor).toBe('admin-1');
+  });
+
+  it.each([
+    [
+      'a sign-in page',
+      {
+        dst_endpoint: { hostname: 'sign-in.northwind.example' },
+        http_request: { http_method: 'POST', url: { path: '/login' } },
+      },
+    ],
+    ['a Windows server', { device: { hostname: 'web01.northwind.example' }, dst_endpoint: {} }],
+  ])('detects one account attacked from many addresses on %s', (_place, extra) => {
+    const lines = Array.from({ length: 60 }, (_, i) =>
+      ocsfSignIn('owner', i % 12, `198.51.100.${(i % 40) + 1}`, { ...extra, status_code: `${i}` })
+    );
+    expect(parseSiemBatch(lines).events).toHaveLength(60);
+    expect(firedBy(lines)).toEqual(['siem:distributed_waf_idp_brute_force']);
+  });
+
+  it('counts an OCSF sign-in that a policy refused as a failure', () => {
+    for (const refused of [
+      { status_id: 0, action_id: 2 },
+      { status_id: 2, action_id: 2, disposition_id: 2 },
+      { status_id: 0, disposition_id: 2 },
+    ]) {
+      const lines = people.map((name, i) => ocsfSignIn(name, i, '203.0.113.90', refused));
+      expect(parseSiemBatch(lines).events[0]!.tags).toContain('auth_failure');
+      expect(firedBy(lines)).toEqual(['siem:single_ip_credential_spray']);
+    }
+  });
+
   it('stays quiet when people sign in, or mistype a password on their own machines', () => {
     expect(
       firedBy(people.map((name, i) => consoleSignIn(name, i, '203.0.113.90', 'Success')))
@@ -537,6 +587,66 @@ describe('sign-in failures', () => {
     ]).events;
     expect(mfa!.outcome).toBe('failure');
     expect(logoff!.tags).toEqual(['ocsf']);
+  });
+});
+
+describe('OCSF network records', () => {
+  const flow = (extra: Record<string, unknown>) => {
+    const res = parseSiemLine(
+      JSON.stringify({
+        class_uid: 4001,
+        category_uid: 4,
+        activity_id: 6,
+        severity_id: 1,
+        time: '2026-12-28T12:00:00Z',
+        src_endpoint: { ip: '203.0.113.77', port: 40112 },
+        dst_endpoint: { ip: '198.51.100.20', port: 22 },
+        status_code: 'OK',
+        ...extra,
+      })
+    );
+    if (!res.ok) throw new Error(res.reason);
+    return res.event;
+  };
+
+  it.each([
+    ['denied', { action: 'Denied', action_id: 2, disposition: 'Blocked', disposition_id: 2 }],
+    ['denied', { action_id: 2, status_id: 1 }],
+    ['blocked', { disposition_id: 2 }],
+    ['blocked', { disposition_id: 6, status_id: 1 }],
+    ['blocked', { disposition_id: 21 }],
+    ['blocked', { disposition_id: 25 }],
+    ['success', { action_id: 1, disposition_id: 1, status_id: 1 }],
+    ['unknown', { disposition_id: 19 }],
+  ])('reads %s from %j', (outcome, extra) => {
+    expect(flow(extra).outcome).toBe(outcome);
+  });
+
+  it('opens nothing for a listed address that the firewall refused', () => {
+    const rules = BUILTIN_SIEM_RULES.map(compileSiemRule);
+    const mark = (event: NormalizedSiemEvent) =>
+      applySiemIocMatches(
+        [event],
+        matchSiemIocs(
+          [event],
+          [
+            {
+              ioc_type: 'cidr',
+              ioc_value: '203.0.113.0/24',
+              severity: 'high',
+              confidence: 90,
+              source: 'northwind-feed',
+            },
+          ]
+        )
+      );
+    const refused = mark(flow({ action_id: 2, disposition_id: 2 }));
+    expect(refused[0]).toMatchObject({ severity: 'info', tags: ['ocsf', 'ioc_hit_inbound'] });
+    expect(evaluateSiemRules(refused, rules)).toEqual([]);
+    const allowed = mark(flow({ action_id: 1, disposition_id: 1 }));
+    expect(evaluateSiemRules(allowed, rules).map((match) => match.rule_key)).toEqual([
+      'siem:egress_or_dns_ioc_hit',
+    ]);
   });
 });
 
@@ -688,6 +798,9 @@ describe('routine activity', () => {
     ],
     ['repository_secret_scanning_push_protection_bypass_list.add', 'critical', 'scm_secret_tamper'],
     ['secret_scanning_push_protection.bypass', 'critical', 'scm_secret_tamper'],
+    ['secret_scanning_push_protection_request.approve', 'critical', 'scm_secret_tamper'],
+    ['secret_scanning_push_protection_request.complete', 'critical', 'scm_secret_tamper'],
+    ['secret_scanning_push_protection_request.deny', 'high', 'scm_secret_tamper'],
     ['org.secret_scanning_push_protection_custom_message_updated', 'high', 'scm_secret_tamper'],
   ])('still raises %s', (action, severity, tag) => {
     const event = audit(action);
@@ -1366,11 +1479,19 @@ describe('WAF mitigation live-effectiveness analyzer', () => {
           confidence: 90,
           source: 'northwind-feed',
         },
+        {
+          ioc_type: 'domain',
+          ioc_value: 'api.northwind.example',
+          severity: 'critical',
+          confidence: 90,
+          source: 'northwind-feed',
+        },
       ])
     );
-    expect(listed.every((ev) => ev.severity === 'critical' && ev.tags.includes('ioc_hit'))).toBe(
-      true
-    );
+    for (const ev of listed) {
+      expect(ev.severity).toBe('critical');
+      expect(ev.tags).toEqual(expect.arrayContaining(['ioc_hit', 'ioc_hit_inbound']));
+    }
     const report = analyzeWafMitigationTelemetry(mitigation, listed, { now });
     expect(report.promotion_readiness).toBe('needs_tuning');
     expect(report).toEqual(analyzeWafMitigationTelemetry(mitigation, plain, { now }));
@@ -1402,7 +1523,7 @@ describe('WAF mitigation live-effectiveness analyzer', () => {
       )
     );
     expect(marked!.tags).toHaveLength(32);
-    expect(marked!.tags).toContain('ioc_hit');
+    expect(marked!.tags).toContain('ioc_hit_inbound');
   });
 });
 
