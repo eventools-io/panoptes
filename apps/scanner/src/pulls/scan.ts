@@ -552,9 +552,10 @@ async function scanPull(
         !inTree.has(file.path) &&
         skipReason({ path: file.path, size: 0, oid: '' }) === undefined
     );
-    const unscanned = new Set(
-      leftOut.flatMap((file) => [file.path, previousPaths.get(file.path) ?? file.path])
-    );
+    // A finding filed before a rename names the old path, so a renamed file counts under both.
+    const underBothNames = (files: Iterable<string>): ReadonlySet<string> =>
+      new Set([...files].flatMap((file) => [file, previousPaths.get(file) ?? file]));
+    const unscanned = underBothNames(leftOut.map((file) => file.path));
     await writeFile(
       path.join(tree, OPENGREP_IGNORE_FILE),
       `${OPENGREP_IGNORE_LINES.join('\n')}\n`,
@@ -867,6 +868,8 @@ async function scanPull(
       }
       let closed = 0;
       if (complete) {
+        const unparsedFiles = underBothNames(unparsed);
+        const opengrepErrorFiles = underBothNames(scanned.opengrepErrorPaths);
         const canClose = (
           source: string,
           ruleId: string,
@@ -878,10 +881,10 @@ async function scanPull(
           if (source === 'scanner') {
             if (/^(?:opengrep|gitleaks|panoptes):/.test(ruleId) && isIn(unscanned)) return false;
             if (ruleId.startsWith('opengrep:')) {
-              return scanned.outcomes.opengrep === 'ok' && !isIn(scanned.opengrepErrorPaths);
+              return scanned.outcomes.opengrep === 'ok' && !isIn(opengrepErrorFiles);
             }
             if (ruleId.startsWith('gitleaks:')) return scanned.outcomes.gitleaks === 'ok';
-            if (ruleId.startsWith('panoptes:licence-')) return !isIn(unparsed);
+            if (ruleId.startsWith('panoptes:licence-')) return !isIn(unparsedFiles);
             if (ruleId.startsWith('panoptes:')) return true;
             if (ruleId.startsWith('supply:intent-drift-')) {
               return config.intentDrift !== false && !intentDriftIncomplete;

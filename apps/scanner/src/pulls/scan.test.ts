@@ -52,6 +52,33 @@ const GITLEAKS_STAND_IN = [
   'writeFileSync(report, JSON.stringify(leaks));',
 ].join(NL);
 
+/**
+ * A stand-in opengrep: a file with a merge conflict marker is an error (it could not be parsed),
+ * and in any other file the first `eval(` is a hit.
+ */
+const OPENGREP_STAND_IN = [
+  '#!/usr/bin/env node',
+  "import { readFileSync, readdirSync, writeFileSync } from 'node:fs';",
+  "import path from 'node:path';",
+  "const output = process.argv[process.argv.indexOf('--output') + 1];",
+  'const results = [];',
+  'const errors = [];',
+  'const walk = (dir) => {',
+  '  for (const entry of readdirSync(dir, { withFileTypes: true })) {',
+  '    const full = path.join(dir, entry.name);',
+  '    if (entry.isDirectory()) { walk(full); continue; }',
+  "    const text = readFileSync(full, 'utf8');",
+  "    const at = text.indexOf('eval(');",
+  "    if (text.includes('<<<<<<<')) errors.push({ path: full, message: 'Syntax error' });",
+  "    else if (at >= 0) results.push({ check_id: 'panoptes-ts-eval', path: full,",
+  '      start: { line: 1, col: at + 1, offset: at }, end: { line: 1, col: at + 5, offset: at + 4 },',
+  "      extra: { message: 'Text is run as code.', severity: 'ERROR' } });",
+  '  }',
+  '};',
+  "walk('.');",
+  "writeFileSync(output, JSON.stringify({ version: '2.2.0', results, errors }));",
+].join(NL);
+
 const OLD_SECRET = 'oldoldoldoldoldoldold1';
 const NEW_SECRET = 'newnewnewnewnewnewnew2';
 const MOVED_SECRET = 'movedmovedmovedmoved3';
@@ -320,6 +347,8 @@ describe('pulls.scan', () => {
     await mkdir(path.join(work, 'engines'));
     await writeFile(path.join(work, 'engines', 'gitleaks'), GITLEAKS_STAND_IN);
     await chmod(path.join(work, 'engines', 'gitleaks'), 0o755);
+    await writeFile(path.join(work, 'engines', 'opengrep'), OPENGREP_STAND_IN);
+    await chmod(path.join(work, 'engines', 'opengrep'), 0o755);
     await mkdir(path.join(work, 'scratch'));
     config = {
       scratchDir: path.join(work, 'scratch'),
@@ -1077,6 +1106,17 @@ describe('pulls.scan', () => {
         incomplete: 1,
       },
       {
+        part: 'a renamed lockfile with a merge conflict marker',
+        filename: 'package-lock.json',
+        answer: () => blob(`<<<<<<< HEAD${NL}${lockfile('4.17.20', AGPL)}`),
+        change: {
+          filename: 'web/package-lock.json',
+          previous_filename: 'package-lock.json',
+          status: 'renamed',
+        },
+        incomplete: 1,
+      },
+      {
         part: 'more than 2,000 changed dependencies ahead of the affected one',
         filename: 'package-lock.json',
         answer: () => blob(lockfile('4.17.20', { ...AGPL, ...many })),
@@ -1151,6 +1191,40 @@ describe('pulls.scan', () => {
         expect(await findingsOf(db, 1)).toEqual(
           OPEN.map((row) => (row.includes('config/app.py') ? row.replace('open', 'fixed') : row))
         );
+      }));
+
+    it('keeps a static analysis finding in a renamed file opengrep could not parse', () =>
+      withRuntimeTestDb(async (db) => {
+        const later = (hours: number): PullsConfig => ({
+          ...laterBy(hours),
+          scan: {
+            ...config.scan,
+            opengrep: {
+              command: path.join(work, 'engines', 'opengrep'),
+              rulesDir: '/unused/rules',
+            },
+          },
+        });
+        const code = 'eval(process.argv[2]);';
+        const renamed = {
+          filename: 'src/main.ts',
+          previous_filename: 'src/run.ts',
+          status: 'renamed',
+        };
+        await firstHead(db);
+        changeOnNewHead('config/app.py', blob(code), { filename: 'src/run.ts' });
+        await runJob(db, later(1));
+        const evalAt = (status: string) => `opengrep:panoptes-ts-eval ${status} src/run.ts`;
+        expect(await findingsOf(db, 1)).toContain(evalAt('open'));
+
+        const broken = blob(`<<<<<<< HEAD${NL}${code}`);
+        changeOnNewHead('src/run.ts', broken, renamed, 'e'.repeat(40));
+        await runJob(db, later(2));
+        expect(await findingsOf(db, 1)).toContain(evalAt('open'));
+
+        changeOnNewHead('src/main.ts', blob('run();'), {}, 'f'.repeat(40));
+        await runJob(db, later(3));
+        expect(await findingsOf(db, 1)).toContain(evalAt('fixed'));
       }));
 
     it('keeps an advisory whose other lockfile is not read, and closes it once all are', () =>
