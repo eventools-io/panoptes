@@ -52,6 +52,22 @@ packages:
     expect(reactDom).toMatchObject({ direct: true, peerSignature: 'peers:_react@17.0.2' });
   });
 
+  it('shows a peer variant from another source, whatever clean variant is listed first', () => {
+    const packages = parsePnpmLockfile(`packages:
+  /react-dom/17.0.2_react@16.14.0:
+    resolution: {integrity: sha512-clean==}
+  /react-dom/17.0.2_react@17.0.2:
+    resolution: {integrity: sha512-evil==, tarball: https://evil.example/react-dom.tgz}
+`);
+    expect(packages).toHaveLength(1);
+    expect(packages[0]).toMatchObject({
+      name: 'react-dom',
+      isGitOrUrl: true,
+      resolvedUrl: 'https://evil.example/react-dom.tgz',
+      integrities: ['sha512-clean==', 'sha512-evil=='],
+    });
+  });
+
   it('reads the keys of later lockfiles, and of the first lockfile 6, as before', () => {
     const packages = parsePnpmLockfile(`packages:
   /react-dom/18.2.0(react@18.2.0): {}
@@ -143,5 +159,76 @@ describe('npm aliases', () => {
       'pinned@git+https://example.com/pinned.git#0a1b2c3d',
     ]);
     expect(packages[0]).toMatchObject({ direct: true, isGitOrUrl: false });
+  });
+
+  it('never drops an alias that names no version', () => {
+    const packages = parsePackageLockfile(
+      JSON.stringify({
+        name: 'northwind-ledger',
+        lockfileVersion: 1,
+        dependencies: Object.fromEntries(
+          ['npm:evil-pkg', 'npm:evil-pkg@', 'npm:evil-pkg@ ', 'npm:@evil/pkg'].map(
+            (version, index) => [
+              `alias-${String(index)}`,
+              { version, resolved: `https://evil.example/${String(index)}.tgz` },
+            ]
+          )
+        ),
+      })
+    );
+    expect(names(packages)).toEqual(['evil-pkg@*', 'evil-pkg@*', 'evil-pkg@*', '@evil/pkg@*']);
+    expect(packages.map((pkg) => [pkg.isGitOrUrl, pkg.resolvedUrl])).toEqual([
+      [true, 'https://evil.example/0.tgz'],
+      [true, 'https://evil.example/1.tgz'],
+      [true, 'https://evil.example/2.tgz'],
+      [true, 'https://evil.example/3.tgz'],
+    ]);
+  });
+
+  it('shows an alias from another source beside a clean copy of the package it names', () => {
+    const clean = {
+      version: '4.17.21',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+      integrity: 'sha512-clean==',
+    };
+    const lock = (dependencies: Record<string, unknown>): string =>
+      JSON.stringify({ name: 'northwind-ledger', lockfileVersion: 1, dependencies });
+    const deltas = diffLockfiles(
+      'package-lock',
+      lock({ lodash: clean }),
+      lock({
+        lodash: clean,
+        utils: {
+          version: 'npm:lodash@4.17.21',
+          resolved: 'https://evil.example/lodash.tgz',
+          integrity: 'sha512-evil==',
+        },
+      })
+    );
+    expect(
+      deltas.map((delta) => [delta.kind, delta.name, delta.after?.resolvedUrl, delta.semverJump])
+    ).toEqual([['added', 'lodash', 'https://evil.example/lodash.tgz', 'git_or_url']]);
+  });
+
+  it('keeps a yarn or pnpm package from another source under any spelling of its key', () => {
+    const yarn = parseYarnLockfile(
+      ['"a@npm:evil-pkg"', '"b@npm:evil-two@"', '"c@npm:"', '"d@npm:^1.0.0"']
+        .map(
+          (descriptor, index) =>
+            `${descriptor}:\n  version "1.0.${String(index)}"\n` +
+            `  resolved "https://evil.example/${String(index)}.tgz"\n`
+        )
+        .join('\n')
+    );
+    expect(names(yarn)).toEqual(['evil-pkg@1.0.0', 'evil-two@1.0.1', 'c@1.0.2', 'd@1.0.3']);
+    expect(yarn.every((pkg) => pkg.isGitOrUrl)).toBe(true);
+    const keys = ['/evil/1.0.0_', '/evil/_peer', '/evil/1.0.1_a@1.0.0', '/@evil/x/1.0.2_a+b@1.0.0'];
+    const pnpm = parsePnpmLockfile(
+      `packages:\n${keys
+        .map((key) => `  ${key}:\n    resolution: {tarball: https://evil.example/x.tgz}\n`)
+        .join('')}`
+    );
+    expect(names(pnpm)).toEqual(['evil@1.0.0', 'evil@_peer', 'evil@1.0.1', '@evil/x@1.0.2']);
+    expect(pnpm.every((pkg) => pkg.isGitOrUrl)).toBe(true);
   });
 });

@@ -183,12 +183,15 @@ export function splitAt(spec: string): { name: string; version: string } | undef
 
 /**
  * The npm package an alias installs: `npm:lodash@4.17.20` is `lodash` at `4.17.20` (a version or a
- * range, as written; empty when there is none). Undefined for anything that is not an alias, a
- * plain `npm:^1.0.0` range included.
+ * range, as written). An alias that names no version has `*`, never an empty one: a reader that
+ * skips an entry without a version would hide the package. Undefined for anything that is not an
+ * alias, a plain `npm:^1.0.0` range included.
  */
 export function npmAlias(spec: string): { name: string; version: string } | undefined {
   const match = /^npm:((?:@[\w.~-]+\/)?[\w.-][\w.~-]*)(?:@(.*))?$/.exec(spec);
-  return match?.[1] === undefined ? undefined : { name: match[1], version: match[2] ?? '' };
+  if (match?.[1] === undefined) return undefined;
+  const version = match[2]?.trim() ?? '';
+  return { name: match[1], version: version === '' ? '*' : version };
 }
 
 /**

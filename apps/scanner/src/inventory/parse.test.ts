@@ -153,6 +153,22 @@ describe('the other lockfiles', () => {
     expect(items[3]?.attrs?.dep_path).toBe('. > cliui > string-width-cjs');
   });
 
+  it('keeps an alias that names no version, never with an empty one', () => {
+    const lock = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        one: { version: 'npm:evil-pkg' },
+        two: { version: 'npm:evil-two@' },
+        three: { version: 'npm:@evil/three@ ' },
+      },
+    });
+    expect(tuples(cleanItems(parsePackageLock(lock)))).toEqual([
+      ['npm', 'dependency', 'evil-pkg', '*'],
+      ['npm', 'dependency', 'evil-two', '*'],
+      ['npm', 'dependency', '@evil/three', '*'],
+    ]);
+  });
+
   it('names the package a yarn classic alias installs, not the alias', () => {
     // yarn writes one block for descriptors that resolve to one tarball, the alias often first.
     const lock = [
