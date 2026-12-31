@@ -55,7 +55,9 @@ When a newer immutable digest exists on GHCR, `scripts/autoupdate.mjs` executes 
 
 A release that ends in `rolled_back`, `rollback_failed` or `migration_failed` goes on hold, so the timer does not install it again every 15 minutes. The updater retries the same digests after 6 hours, then once every 24 hours. While the hold lasts, each run logs `update_held` with the reason, failure time, next retry and backup path. It sends no webhook and does not touch images, backups, the database or services.
 
-After a clean rollback, a held run logs at `warn` level and exits `0`. If the rollback itself failed, the desk may be down, so each held run logs at `error` level and exits `1`. The hold does not repair the desk. Check the services and follow [manual rollback and forensics](#manual-rollback-and-forensics).
+After a clean rollback, a held run logs at `warn` level and exits `0`. If the rollback itself failed, the desk may be down, so each held run logs at `error` level and exits `1`. The hold does not repair the desk. Check the services and follow [manual rollback and forensics](#manual-rollback-and-forensics). Held runs keep exiting `1` until the next retry time, even after you repair the desk.
+
+A failed rollback can also leave the new containers in place. The digests then match the channel, so the next run logs `up_to_date` and exits `0` without reaching the hold. After any `rollback_failed` event, check the desk itself and do not rely on the exit code of later runs.
 
 The updater goes ahead before the next retry time when:
 
@@ -124,7 +126,7 @@ node scripts/autoupdate.mjs \
 
 The default health address uses `PANOPTES_PORT` from the environment, then from `<compose-dir>/.env`, then `58080`. A saved port that is not valid is skipped with a `saved_port_ignored` warning. `PANOPTES_AUTOUPDATE_HEALTH_URL` or `--health-url` replaces the whole address. Run `--check` with the same options to see the address an update will use.
 
-Timers that setup writes name no address, so they follow the port in `.env`. Timers from an earlier version of setup do name one. If you change the port, run setup again with `--autoupdate <channel>` to replace them.
+Timers that setup writes name no address, so they follow the port in `.env`. Timers from an earlier version of setup do name one, and it can be the wrong port. Run setup once with `--autoupdate <channel>` to replace them. On macOS, launchd keeps the arguments of an agent that is already loaded. Run `launchctl unload ~/Library/LaunchAgents/io.eventools.panoptes.autoupdate.plist` before the `launchctl load -w` command that setup prints.
 
 ## Install the hardened systemd timer
 
