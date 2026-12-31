@@ -126,13 +126,16 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   - Earlier versions stored sign-outs, disabled accounts and blocked actions as successful sign-ins,
     and refused app grants as new keys. Panoptes does not relabel records it already has. A Drive
     change from the ten minutes before the upgrade can appear twice.
-- Datadog reads up to 1,000 new rows from each of its two lists, then up to 500 from the ten minutes
-  before the checkpoint. When more remain, the checkpoint stops just before the last row read. Signals
-  are kept when the audit list does not answer:
-  - After a rate limit the checkpoint stays where it is until Datadog answers, and the feed shows
-    `rate_limited`.
+- Datadog has 20 seconds and up to 28 requests. Each poll reads up to 1,000 new rows from each of its
+  two lists, then up to 500 from the ten minutes before the checkpoint. When more remain, the
+  checkpoint stops just before the last row read. Signals are kept when the audit list does not
+  answer:
+  - When a rate limit stops the new audit rows, the checkpoint stays where it is until Datadog
+    answers, and the feed shows `rate_limited`.
   - After another temporary error it waits until it is 30 minutes old. Then it moves on by up to 30
     minutes per poll and stores a log gap for the audit time that was not read (see below).
+  - When any error cuts short the ten minutes of either list, the checkpoint waits until it is 30
+    minutes old. Then it moves on and stores a log gap for those ten minutes.
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider
@@ -147,7 +150,9 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   keeps the records it read, continues after that time and stores a log gap: an event with the
   action `provider_change`, the outcome `failure` and the target kind `audit_log`. Its detail names
   the log and the time that was not read in full. Check that time in the provider's own console. No
-  built-in detection opens an alert for a log gap.
+  built-in detection opens an alert for a log gap. When Google needs about two seconds or more for
+  each page, a poll that meets such a burst can fail with `unreachable`. A later poll reads only one
+  second of the log, so the feed still moves, but slowly.
 - Vercel and GitLab show the newest live production or staging deployment, even when previews or
   review apps are newer. A production deployment that failed, is still building or waits for
   promotion does not replace it. Without a release the feed shows the newest preview. Panoptes looks

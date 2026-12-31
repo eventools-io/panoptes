@@ -184,8 +184,12 @@ export async function collectGoogleWorkspace(
   // full. When one has too much, read a shorter range from the checkpoint instead.
   const began = performance.now();
   let reads = await Promise.all(STREAMS.map(readStream));
-  let [shorter, slow] = [false, false];
+  let shorter = false;
+  let before = 0;
   for (;;) {
+    const spent = performance.now() - began;
+    const [turn, left] = [spent - before, TIMEOUT_MS - spent];
+    before = spent;
     const events = reads.flatMap((read) => read.events);
     const full = reads.filter((read) => read.full);
     if (full.length === 0 && events.length <= MAX_EVENTS)
@@ -222,11 +226,13 @@ export async function collectGoogleWorkspace(
         // `until`. That is not documented: a wrong guess here only costs another turn.
         const oldest = full.map((read) => read.full!.oldest);
         const covered = (until - Math.max(...oldest)) * 0.8;
-        if (performance.now() - began > TIMEOUT_MS / 2) {
-          // There is no time left to look for the longest range.
-          next = slow ? SMALLEST_MS : Math.min(covered, range) / 4;
-          slow = true;
-        } else if (shorter) next = Math.min(range / 4, Math.max(covered, range / 16));
+        // A turn that runs out of time stores nothing, so keep enough for one that reads a second.
+        // When the first turn already leaves time for only one long one, take that every other
+        // minute: a burst can fail there, but without it a slow domain would never catch up.
+        const gamble = !shorter && left > turn && now.getUTCMinutes() % 2 === 0;
+        if (left < 2 * turn && !gamble) next = SMALLEST_MS;
+        else if (spent > TIMEOUT_MS / 2) next = Math.min(covered, range) / 4;
+        else if (shorter) next = Math.min(range / 4, Math.max(covered, range / 16));
         else if (covered >= range / 16) next = covered;
         // A short, dense burst says nothing about the rest. Try all that is older than it.
         else next = Math.max(range / 4, Math.min(...oldest) - 1 - start);

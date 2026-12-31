@@ -15,9 +15,11 @@ const MAX_REPLAY_PAGES = 2;
 // Asking again with a smaller page, down to one row, when an answer is too large.
 const SMALLER_PAGES = 4;
 const MAX_REQUESTS = 2 * (MAX_NEW_PAGES + MAX_REPLAY_PAGES) + 4 * SMALLER_PAGES;
-// How old the checkpoint may get while it waits for the audit list to answer, and how much of that
-// list the worker gives up at a time after that.
-const AUDIT_HOLD_MS = 30 * 60_000;
+// Both lists share this. A site that needs a few seconds per search must still reach the second one.
+const TIMEOUT_MS = 20_000;
+// How old the checkpoint may get while it waits for the audit list or for rows that arrived late,
+// and how much of the audit list the worker gives up at a time after that.
+const HOLD_MS = 30 * 60_000;
 
 const pageMeta = z.object({ page: z.object({ after: z.string().max(4096).nullish() }).nullish() });
 
@@ -110,7 +112,7 @@ interface ListRead<T> {
   readonly through: Date;
   readonly stopped?: ReadError;
   /** Set when the read had to move past rows that it could not read. */
-  readonly gap?: EventInput;
+  readonly gaps: EventInput[];
 }
 
 export async function collectDatadog(
@@ -131,6 +133,7 @@ export async function collectDatadog(
     now,
     fetcher,
     maxRequests: MAX_REQUESTS,
+    timeoutMs: TIMEOUT_MS,
     ...(signal ? { signal } : {}),
   });
 
@@ -193,7 +196,7 @@ export async function collectDatadog(
       MAX_NEW_PAGES
     );
     let through = range.until;
-    let gap: EventInput | undefined;
+    const gaps: EventInput[] = [];
     if (!fresh.complete) {
       const times = fresh.rows.map((row) => Date.parse(row.attributes.timestamp));
       const [firstMs, lastMs] = [Math.min(...times), Math.max(...times)];
@@ -203,7 +206,7 @@ export async function collectDatadog(
         if (fresh.stopped || times.length === 0)
           throw fresh.stopped ?? new ReadError('window_full');
         // That millisecond alone is more than the pages hold. Keep what was read, go on after it.
-        gap = logGap(feed, path, lastMs, lastMs);
+        gaps.push(logGap(feed, path, lastMs, lastMs));
         through = new Date(lastMs + 1);
       }
     }
@@ -211,8 +214,8 @@ export async function collectDatadog(
       return {
         rows: fresh.rows,
         through,
+        gaps,
         ...(fresh.stopped ? { stopped: fresh.stopped } : {}),
-        ...(gap ? { gap } : {}),
       };
     const replay = await readPages<T>(
       path,
@@ -222,11 +225,16 @@ export async function collectDatadog(
       '-timestamp',
       MAX_REPLAY_PAGES
     );
+    if (replay.stopped) {
+      // Keep the checkpoint, so the next poll reads the late rows, but not for long.
+      if (fresh.complete && now.getTime() - cursor.getTime() < HOLD_MS) through = cursor;
+      else gaps.push(logGap(feed, path, range.from.getTime(), cursor.getTime()));
+    }
     return {
       rows: [...fresh.rows, ...replay.rows],
       through,
+      gaps,
       ...(replay.stopped ? { stopped: replay.stopped } : {}),
-      ...(gap ? { gap } : {}),
     };
   };
 
@@ -258,7 +266,7 @@ export async function collectDatadog(
     });
   }
 
-  const gaps = signals.gap ? [signals.gap] : [];
+  const gaps = [...signals.gaps];
   let { through, stopped } = signals;
 
   // 2. Audit Logs
@@ -267,7 +275,7 @@ export async function collectDatadog(
     // Both lists share the checkpoint, so it stops where the shorter read did.
     if (audits.through < through) through = audits.through;
     stopped ??= audits.stopped;
-    if (audits.gap) gaps.push(audits.gap);
+    gaps.push(...audits.gaps);
     for (const row of audits.rows) {
       const inner = row.attributes.attributes;
       const evtName = inner?.evt?.name ?? 'audit';
@@ -296,13 +304,13 @@ export async function collectDatadog(
     // An account without access to audit logs still gets its signals.
     if (isTemporary(error)) {
       if (cursor === null) throw error;
-      if (error.kind === 'rate_limited' || now.getTime() - cursor.getTime() < AUDIT_HOLD_MS) {
+      if (error.kind === 'rate_limited' || now.getTime() - cursor.getTime() < HOLD_MS) {
         // Read the same time range again once the list answers. Signals are not stored twice.
         through = cursor;
       } else {
         // Signals cannot wait for good. Go on in short steps, because this may be a single error
         // while the feed catches up, and record what was not read.
-        through = new Date(Math.min(through.getTime(), cursor.getTime() + AUDIT_HOLD_MS));
+        through = new Date(Math.min(through.getTime(), cursor.getTime() + HOLD_MS));
         gaps.push(logGap(feed, 'audit/events/search', cursor.getTime(), through.getTime()));
       }
       stopped ??= error;

@@ -1,6 +1,6 @@
 import { ensureDetectionRows, evaluateNewEvents } from '@panoptes/capabilities';
 import { withRuntimeTestDb } from '@panoptes/db';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { collectProviders } from '../providers.js';
 import { collectOkta } from './okta.js';
 import { digest, type RemoteFeed } from './settings.js';
@@ -279,9 +279,12 @@ describe('Okta System Log reads', () => {
     }
   });
 
-  it('still checks the settings after a log read that used every page', async () => {
+  it('still checks the settings, on their own time, after a log read that used every page', async () => {
     const { asked, fetcher } = tenant(evenly(minute(-17), minute(-2), 500));
+    const limit = vi.spyOn(AbortSignal, 'timeout');
     await collectOkta(feed, NOW, minute(-7), minute(-60), fetcher);
+    expect(limit.mock.calls).toEqual([[20_000], [8_000]]);
+    limit.mockRestore();
     expect(asked.filter((path) => path === 'logs' || path === 'replay')).toHaveLength(15);
     expect(asked.slice(15)).toEqual(['/api/v1/policies', '/api/v1/users']);
   });

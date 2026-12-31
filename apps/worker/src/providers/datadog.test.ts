@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { collectDatadog } from './datadog.js';
 import { digest, type RemoteFeed } from './settings.js';
 
@@ -150,6 +150,51 @@ const refuseAudit =
           new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} })
         )
       : fetcher(input, init);
+
+it('gives both lists 20 seconds together', async () => {
+  const limit = vi.spyOn(AbortSignal, 'timeout');
+  await collectDatadog(feed, NOW, minute(-7), minute(-60), site({}).fetcher);
+  expect(limit.mock.calls).toEqual([[20_000]]);
+  limit.mockRestore();
+});
+
+it.each([
+  ['signals', 429, 7, true],
+  ['signals', 503, 7, true],
+  ['audit', 429, 29, true],
+  // Rows that arrived late must not stop the feed for good.
+  ['audit', 429, 120, false],
+  ['audit', 503, 30, false],
+] as const)(
+  'does not skip late rows silently when the overlap of %s answers %i, %i minutes behind',
+  async (list, status, behind, held) => {
+    const { asked, fetcher } = site({ signals: [{ id: 's1', at: minute(-4) }] });
+    const path = list === 'audit' ? 'audit/events/search' : 'security_monitoring/signals/search';
+    const result = await collectDatadog(feed, NOW, minute(-behind), minute(-600), (input, init) => {
+      const { sort } = JSON.parse(init!.body as string) as Search;
+      return sort === '-timestamp' && (input as URL).pathname.endsWith(path)
+        ? Promise.resolve(new Response(null, { status }))
+        : fetcher(input, init);
+    });
+    expect(asked).toContain(`${list} timestamp`);
+    expect(result.events[0]!.event_id).toBe(digest('datadog:signal:s1'));
+    expect(result.through).toEqual(minute(held ? -behind : -2));
+    expect(result.events.slice(1)).toMatchObject(
+      held
+        ? []
+        : [
+            {
+              detail: {
+                check: 'log_gap',
+                log: path,
+                from: minute(-behind - 10).toISOString(),
+                until: minute(-behind).toISOString(),
+              },
+            },
+          ]
+    );
+  }
+);
 
 it('reads old audit rows again after a rate limit, however old the checkpoint is', async () => {
   const { fetcher } = site({
