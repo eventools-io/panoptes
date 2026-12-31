@@ -4,6 +4,7 @@
 
 export interface IngressRule {
   readonly protocol: string;
+  /** Address ranges, Azure service tags and the IDs of AWS prefix lists. */
   readonly source_ranges: readonly string[];
   /** Single ports or ranges such as `20-25`. Empty for a protocol that has no ports. */
   readonly ports: readonly string[];
@@ -21,15 +22,22 @@ function covers(range: string, port: number): boolean {
   return !(port < from || port > to);
 }
 
-/** What the rules, taken together, open to the internet. */
+const isPublic = (source: string) => PUBLIC_SOURCES.has(source.trim().toLowerCase());
+/** A list of address ranges that AWS keeps elsewhere. It may hold every address. */
+const isPrefixList = (source: string) => source.startsWith('pl-');
+
+/** What the rules, taken together, open to the internet, and what they may open. */
 export function judgeIngress(rules: readonly IngressRule[]) {
-  const open = rules.filter((rule) =>
-    rule.source_ranges.some((source) => PUBLIC_SOURCES.has(source.trim().toLowerCase()))
-  );
+  const from = (matches: (source: string) => boolean) =>
+    rules.filter((rule) => rule.source_ranges.some(matches));
+  const sensitive = (rule: IngressRule) =>
+    rule.ports.some((range) => SENSITIVE_PORTS.some((port) => covers(range, port)));
+  const open = from(isPublic);
+  const unresolved = from(isPrefixList);
   return {
     openWorld: open.length > 0,
-    sensitivePort: open.some((rule) =>
-      rule.ports.some((range) => SENSITIVE_PORTS.some((port) => covers(range, port)))
-    ),
+    sensitivePort: open.some(sensitive),
+    unresolvedWorld: unresolved.length > 0,
+    unresolvedPort: unresolved.some(sensitive),
   };
 }

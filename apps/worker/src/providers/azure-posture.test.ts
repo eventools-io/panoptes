@@ -150,6 +150,8 @@ describe('Azure network security groups', () => {
       'window_full',
     ],
     ['fails', () => new Response('', { status: 503 }), 'http_error'],
+    ['is refused', () => new Response('', { status: 403 }), 'not_permitted'],
+    ['is limited', () => new Response('', { status: 429 }), 'rate_limited'],
     ['has a link without a token', () => Response.json({ value: [], nextLink: LIST }), 'malformed'],
   ])('says the list is partial when it %s', async (_name, answer, error) => {
     let page = 0;

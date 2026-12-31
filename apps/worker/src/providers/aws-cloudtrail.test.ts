@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { collectAws } from './aws.js';
 import { type PageClock, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
@@ -50,12 +50,12 @@ const account =
     );
   };
 
-const row = (name: string, record?: Record<string, unknown> | string) => ({
+const row = (name: string, record?: Record<string, unknown> | string, user = 'mallory') => ({
   EventId: `event-${name}`,
   EventName: name,
   EventSource: 'iam.amazonaws.com',
   EventTime: NOW.getTime() / 1000 - 1_200,
-  Username: 'mallory',
+  Username: user,
   ReadOnly: 'false',
   Resources: [{ ResourceType: 'AWS::IAM::User', ResourceName: 'mallory' }],
   ...(record === undefined
@@ -63,13 +63,13 @@ const row = (name: string, record?: Record<string, unknown> | string) => ({
     : { CloudTrailEvent: typeof record === 'string' ? record : JSON.stringify(record) }),
 });
 
-async function store(name: string, record?: Record<string, unknown> | string) {
+async function store(name: string, record?: Record<string, unknown> | string, user?: string) {
   const { events } = await collectAws(
     feed,
     NOW,
     null,
     NOW,
-    account(() => Response.json({ Events: [row(name, record)] })),
+    account(() => Response.json({ Events: [row(name, record, user)] })),
     undefined,
     fakeClock().clock
   );
@@ -123,6 +123,20 @@ describe('what CloudTrail recorded', () => {
     expect(
       await store('ConsoleLogin', { ...from, responseElements: { ConsoleLogin: 'Success' } })
     ).toMatchObject({ action: 'sign_in', outcome: 'success', target: user });
+  });
+
+  it('takes a user name AWS hides for no account, not for one that many attempts share', async () => {
+    const event = await store(
+      'ConsoleLogin',
+      { ...from, responseElements: { ConsoleLogin: 'Failure' } },
+      'HIDDEN_DUE_TO_SECURITY_REASONS'
+    );
+    expect(event).toMatchObject({
+      action: 'sign_in_failed',
+      actor: { kind: 'anonymous' },
+      ip: '203.0.113.9',
+    });
+    expect(event).not.toHaveProperty('target');
   });
 
   it.each([
@@ -195,11 +209,14 @@ describe('paging CloudTrail', () => {
     })).reverse();
   }
 
-  const serve = (log: readonly Entry[]) =>
+  /** `visible` is the newest entry that CloudTrail lists yet. */
+  const serve = (log: readonly Entry[], visible = Infinity, asked: Lookup[] = []) =>
     account((query) => {
+      asked.push(query);
       const only = query.LookupAttributes?.find(({ AttributeKey }) => AttributeKey === 'ReadOnly');
       const found = log.filter(
         (entry) =>
+          entry.at <= visible &&
           entry.at >= query.StartTime * 1_000 &&
           entry.at <= query.EndTime * 1_000 &&
           (only === undefined || String(entry.read) === only.AttributeValue)
@@ -217,9 +234,40 @@ describe('paging CloudTrail', () => {
       });
     });
 
+  /** Polls as the worker does. Returns the writes before the checkpoint that were not stored. */
+  async function follow(log: readonly Entry[], first: number, polls: number, delay = 0) {
+    const stored = new Set<string>();
+    let cursor = new Date(first);
+    let at = NOW.getTime();
+    for (let poll = 0; poll < polls; poll += 1) {
+      const { events, through } = await collectAws(
+        feed,
+        new Date(at),
+        cursor,
+        cursor,
+        serve(log, at - delay),
+        undefined,
+        fakeClock().clock
+      );
+      for (const event of events) stored.add(event.event_id);
+      expect(through.getTime()).toBeGreaterThan(cursor.getTime());
+      cursor = through;
+      // The worker polls again after a minute while a feed is more than ten minutes behind.
+      if (poll < polls - 1) at += at - through.getTime() > 10 * MINUTE ? MINUTE : 5 * MINUTE;
+    }
+    const missed = log.filter(
+      (entry) =>
+        !entry.read &&
+        entry.at > first &&
+        entry.at <= cursor.getTime() &&
+        !stored.has(digest(`aws:ct:${entry.id}`))
+    );
+    return { missed: missed.length, behind: (at - cursor.getTime()) / MINUTE, stored };
+  }
+
   it.each([
-    ['a steady account', 5, 45, 24, 7],
-    ['a busy account', 60, 0, 24, 7],
+    ['a steady account', 5, 45, 24, 12],
+    ['a busy account', 60, 0, 24, 12],
     ['a three hour outage', 10, 40, 24, 182],
   ])(
     'never moves the checkpoint past a write it did not read, for %s',
@@ -227,35 +275,42 @@ describe('paging CloudTrail', () => {
       const first = NOW.getTime() - behind * MINUTE;
       const end = NOW.getTime() + polls * 5 * MINUTE;
       const log = activity(first - 15 * MINUTE, end, writes, reads);
-      const stored = new Set<string>();
-      let cursor = new Date(first);
-      let at = NOW.getTime();
-      for (let poll = 0; poll < polls; poll += 1) {
-        const { events, through } = await collectAws(
-          feed,
-          new Date(at),
-          cursor,
-          cursor,
-          serve(log),
-          undefined,
-          fakeClock().clock
-        );
-        for (const event of events) stored.add(event.event_id);
-        expect(through.getTime()).toBeGreaterThan(cursor.getTime());
-        cursor = through;
-        // The worker polls again after a minute while a feed is more than ten minutes behind.
-        at += at - through.getTime() > 10 * MINUTE ? MINUTE : 5 * MINUTE;
-      }
-      const missed = log.filter(
-        (entry) =>
-          !entry.read &&
-          entry.at > first &&
-          entry.at <= cursor.getTime() &&
-          !stored.has(digest(`aws:ct:${entry.id}`))
-      );
-      expect(missed).toHaveLength(0);
+      expect((await follow(log, first, polls)).missed).toBe(0);
     }
   );
+
+  it.each([60, 100])(
+    'stores writes that are listed five minutes late, at %d a minute',
+    async (writes) => {
+      const first = NOW.getTime() - 12 * MINUTE;
+      const log = activity(first - 15 * MINUTE, NOW.getTime() + 150 * MINUTE, writes, 0);
+      expect((await follow(log, first, 30, 5 * MINUTE)).missed).toBe(0);
+    }
+  );
+
+  it.each([30, 100])('catches up from an hour behind, at %d writes a minute', async (writes) => {
+    const first = NOW.getTime() - 60 * MINUTE;
+    const log = activity(first - 15 * MINUTE, NOW.getTime() + 60 * MINUTE, writes, 0);
+    const { missed, behind } = await follow(log, first, 45);
+    expect(missed).toBe(0);
+    expect(behind).toBeLessThan(15);
+  });
+
+  it('reads the rest of the overlap when requests are left', async () => {
+    // 450 writes. The pages that hold the new ones are not enough for the ten minutes before them.
+    const start = NOW.getTime() - 5 * MINUTE;
+    const log = activity(start - 10 * MINUTE, NOW.getTime() - 2 * MINUTE, 34, 0);
+    const { events } = await collectAws(
+      feed,
+      NOW,
+      new Date(start),
+      NOW,
+      serve(log),
+      undefined,
+      fakeClock().clock
+    );
+    expect(events).toHaveLength(log.length);
+  });
 
   it('waits between pages, as AWS allows two lookups a second', async () => {
     const { clock, waits } = fakeClock();
@@ -265,45 +320,141 @@ describe('paging CloudTrail', () => {
     expect(waits.every((ms) => ms >= 500)).toBe(true);
   });
 
-  it('reports a minute with more writes than it can page through', async () => {
-    const start = NOW.getTime() - 7 * MINUTE;
-    const log = activity(start - 15 * MINUTE, NOW.getTime(), 2_000, 0);
-    await expect(
-      collectAws(feed, NOW, new Date(start), NOW, serve(log), undefined, fakeClock().clock)
-    ).rejects.toMatchObject({ kind: 'window_full' });
+  const collect = (fetcher: typeof fetch, cursor: number, now = NOW) =>
+    collectAws(feed, now, new Date(cursor), NOW, fetcher, undefined, fakeClock().clock);
+  const gapsIn = (events: readonly { detail?: Record<string, unknown> | undefined }[]) =>
+    events.flatMap(({ detail }) => (detail?.check === 'log_gap' ? [detail] : []));
+
+  it('uses every request to finish a busy minute', async () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const log = activity(start - 15 * MINUTE, NOW.getTime(), 900, 0);
+    const { events, through } = await collect(serve(log), start);
+    expect(through).toEqual(new Date(start + MINUTE));
+    expect(events.length).toBeGreaterThanOrEqual(900);
+    expect(gapsIn(events)).toEqual([]);
   });
 
-  it('keeps going after an empty page that has a token', async () => {
-    const answers = [{ Events: [], NextToken: 'more' }, { Events: [row('CreateAccessKey', from)] }];
-    const { events } = await collectAws(
-      feed,
-      NOW,
-      null,
-      NOW,
-      account(() => Response.json(answers.shift())),
-      undefined,
-      fakeClock().clock
+  it('moves past a minute with more writes than it can read, and records the gap', async () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    // 2,000 in the first minute after the checkpoint, then two a minute.
+    const log = [
+      ...activity(start + MINUTE, NOW.getTime() + 5 * MINUTE, 2, 0).map((entry) => ({
+        ...entry,
+        id: `later-${entry.id}`,
+      })),
+      ...activity(start, start + MINUTE, 2_000, 0),
+    ];
+    const first = await collect(serve(log), start);
+    expect(first.through).toEqual(new Date(start + MINUTE));
+    // The newest of that minute are kept.
+    expect(first.events.length).toBeGreaterThan(400);
+    const [gap, ...others] = gapsIn(first.events);
+    expect(others).toEqual([]);
+    expect(gap).toMatchObject({
+      severity: 'high',
+      log: 'cloudtrail',
+      from: new Date(start).toISOString(),
+    });
+    expect(Date.parse(String(gap?.until))).toBeGreaterThan(start);
+    expect(Date.parse(String(gap?.until))).toBeLessThan(start + MINUTE);
+    expect(first.events.find(({ detail }) => detail?.check === 'log_gap')).toMatchObject({
+      action: 'provider_change',
+      outcome: 'failure',
+      actor: { kind: 'system' },
+      target: { kind: 'audit_log' },
+    });
+
+    const next = await collect(
+      serve(log),
+      first.through.getTime(),
+      new Date(NOW.getTime() + MINUTE)
     );
-    expect(events).toHaveLength(1);
+    expect(gapsIn(next.events)).toEqual([]);
+    expect(next.through).toEqual(new Date(NOW.getTime() - 6 * MINUTE));
+    const ids = new Set(next.events.map((event) => event.event_id));
+    const later = log.filter(
+      (entry) => entry.id.startsWith('later-') && entry.at <= next.through.getTime()
+    );
+    expect(later.length).toBeGreaterThan(10);
+    expect(later.every((entry) => ids.has(digest(`aws:ct:${entry.id}`)))).toBe(true);
+  });
+
+  const huge = () => new Response('x', { headers: { 'content-length': '5000000' } });
+
+  it('asks for smaller pages when an answer is too large', async () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const log = activity(start - 10 * MINUTE, NOW.getTime(), 3, 0);
+    const asked: Lookup[] = [];
+    const small = serve(log, Infinity, asked);
+    const { events, through } = await collect((input, init) => {
+      const { hostname } = new URL(input instanceof Request ? input.url : input);
+      const tooLarge =
+        hostname.startsWith('cloudtrail.') &&
+        (JSON.parse(init?.body as string) as Lookup).MaxResults > 10;
+      return tooLarge ? Promise.resolve(huge()) : small(input, init);
+    }, start);
+    expect(asked.every(({ MaxResults }) => MaxResults === 10)).toBe(true);
+    expect(through).toEqual(new Date(NOW.getTime() - 7 * MINUTE));
+    expect(gapsIn(events)).toEqual([]);
+  });
+
+  it('moves past a minute whose answers are always too large, and records the gap', async () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const { events, through } = await collect(account(huge), start);
+    expect(through).toEqual(new Date(start + MINUTE));
+    expect(gapsIn(events)).toMatchObject([
+      { from: new Date(start).toISOString(), until: new Date(start + MINUTE).toISOString() },
+    ]);
+  });
+
+  it('gives the pages more time than they have to wait', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const { clock, waits } = fakeClock();
+      const log = activity(NOW.getTime() - 60 * MINUTE, NOW.getTime(), 900, 0);
+      await collectAws(feed, NOW, null, NOW, serve(log), undefined, clock);
+      const waited = waits.reduce((sum, ms) => sum + ms, 0);
+      expect(waited).toBeGreaterThan(8_000);
+      expect(timeout.mock.calls[0]?.[0]).toBeGreaterThan(waited);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it('keeps the pages it read when a later one fails, and holds the checkpoint', async () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const log = activity(start - 10 * MINUTE, NOW.getTime(), 20, 0);
+    const pages = serve(log);
+    let page = 0;
+    const { events, through, retryAfterMs } = await collect((input, init) => {
+      const { hostname } = new URL(input instanceof Request ? input.url : input);
+      return hostname.startsWith('cloudtrail.') && ++page > 1
+        ? Promise.resolve(new Response('', { status: 503 }))
+        : pages(input, init);
+    }, start);
+    expect(through).toEqual(new Date(start));
+    expect(retryAfterMs).toBe(5 * MINUTE);
+    expect(events).toHaveLength(51);
+    expect(events[0]).toMatchObject({
+      action: 'provider_change',
+      outcome: 'failure',
+      detail: {
+        check: 'log_unread',
+        severity: 'medium',
+        log: 'cloudtrail',
+        reason: 'http_error',
+      },
+    });
   });
 
   it('treats the throttling AWS answers as a 400 as a rate limit', async () => {
-    const refuse = (body: unknown) =>
-      collectAws(
-        feed,
-        NOW,
-        null,
-        NOW,
-        account(() => Response.json(body, { status: 400 })),
-        undefined,
-        fakeClock().clock
-      );
-    await expect(
-      refuse({ __type: 'ThrottlingException', message: 'Rate exceeded' })
-    ).rejects.toEqual(new ReadError('rate_limited', 900_000));
-    await expect(refuse({ __type: 'InvalidTimeRangeException' })).rejects.toMatchObject({
-      kind: 'http_error',
-      status: 400,
-    });
+    const start = NOW.getTime() - 12 * MINUTE;
+    const answer = (body: unknown) => account(() => Response.json(body, { status: 400 }));
+    expect(
+      await collect(answer({ __type: 'ThrottlingException', message: 'Rate exceeded' }), start)
+    ).toMatchObject({ events: [], through: new Date(start), retryAfterMs: 900_000 });
+    await expect(collect(answer({ __type: 'InvalidTimeRangeException' }), start)).rejects.toEqual(
+      new ReadError('http_error', 0, 400)
+    );
   });
 });

@@ -6,6 +6,7 @@ import { isAddress } from '@panoptes/capabilities';
 import type { EventAction, EventInput } from '@panoptes/core';
 import { z } from 'zod';
 import { EVERY_PORT, type IngressRule, judgeIngress } from './aws-azure-ingress.js';
+import { isRefusal, logNotes, pauseFor } from './aws-azure-log.js';
 import type {
   CloudPostureCheckSnapshot,
   CloudResourceSnapshot,
@@ -30,8 +31,9 @@ const ARM_ORIGIN = 'https://management.azure.com';
 
 // Graph answers one app five report requests in ten seconds for a tenant, across both logs. Each
 // log may use five, so a poll that needs them all waits once, well inside the worker's one minute.
-const LOG_TRIES = [2, 1, 2];
-const LOG_PAGE = 500;
+const LOG_REQUESTS = 5;
+// One poll is stored in one statement, which holds about 3,400 rows. Both logs together stay below.
+const LOG_PAGE = 300;
 const LOG_TIMEOUT_MS = 25_000;
 
 const azureCredsFileSchema = z.object({
@@ -168,12 +170,6 @@ const signInsSchema = z.object({
   '@odata.nextLink': optionalText,
 });
 
-/** A tenant without the licence or the permission is refused for good. Other errors pass. */
-const isRefusal = (error: unknown): error is ReadError =>
-  error instanceof ReadError &&
-  (['not_permitted', 'plan_required', 'not_found'].includes(error.kind) ||
-    (error.kind === 'http_error' && (error.status ?? 500) < 500));
-
 const roleAssignmentsSchema = z.object({
   value: z
     .array(
@@ -280,7 +276,7 @@ export async function collectAzure(
     allowedOrigins: [GRAPH_ORIGIN],
     now,
     fetcher,
-    maxRequests: 2 * LOG_TRIES.reduce((sum, pages) => sum + pages, 0),
+    maxRequests: 2 * LOG_REQUESTS,
     timeoutMs: LOG_TIMEOUT_MS,
     ...(signal ? { signal } : {}),
   });
@@ -291,18 +287,19 @@ export async function collectAzure(
     readonly timeField: string;
     readonly timeOf: (row: Row) => string;
     readonly params?: Readonly<Record<string, string>>;
-    readonly until: Date;
   }) =>
     readNewestFirst<Row>({
-      range: { from: range.from, until: log.until },
+      range,
       cursor,
-      tries: LOG_TRIES,
+      now,
+      requests: LOG_REQUESTS,
+      pageSize: LOG_PAGE,
       timeOf: (row) => Date.parse(log.timeOf(row)),
-      page: async ({ from, until }, token) => {
+      page: async ({ from, until }, size, token) => {
         await turn();
         const query = new URLSearchParams({
           $filter: `${log.timeField} ge ${from.toISOString()} and ${log.timeField} le ${until.toISOString()}`,
-          $top: String(LOG_PAGE),
+          $top: String(size),
           ...log.params,
           ...(token === undefined ? {} : { $skiptoken: token }),
         });
@@ -326,8 +323,12 @@ export async function collectAzure(
     timeField: 'activityDateTime',
     timeOf: (row) => row.activityDateTime,
     params: { $orderby: 'activityDateTime desc' },
-    until: range.until,
   });
+  // An application that may not read the audits is set up wrong, and the feed says so. After
+  // anything else the reads below still run, and the rows that were read are kept.
+  if (isRefusal(audits.failure)) throw audits.failure;
+  const failures: (ReadError | undefined)[] = [audits.failure];
+  events.push(...logNotes(feed, 'directory_audits', audits));
   for (const row of audits.rows) {
     const actorUser = row.initiatedBy?.user?.id;
     const ip = row.initiatedBy?.user?.ipAddress;
@@ -353,17 +354,16 @@ export async function collectAzure(
   }
 
   // 2. Entra ID Sign-in Logs: failures, and successes that no Conditional Access policy covered.
-  // They are read no further than the audits, and both logs share the checkpoint.
+  // Both logs share the checkpoint, so it stays at the one that was read less far.
   let through = audits.through;
-  try {
+  const graphRefused = () => failures.some((failure) => failure?.kind === 'rate_limited');
+  if (!graphRefused()) {
     const signIns = await readLog({
       name: 'signIns',
       schema: signInsSchema,
       timeField: 'createdDateTime',
       timeOf: (row) => row.createdDateTime,
-      until: audits.through,
     });
-    through = signIns.through;
     for (const row of signIns.rows) {
       const failed = (row.status?.errorCode ?? 0) !== 0;
       const caNotApplied = row.conditionalAccessStatus?.toLowerCase() === 'notapplied';
@@ -388,16 +388,23 @@ export async function collectAzure(
         },
       });
     }
-  } catch (error) {
-    // Any other failure keeps the checkpoint, or these sign-ins would never be asked for again.
-    if (!isRefusal(error)) throw error;
-    checks.push({
-      checkId: 'cspm.azure.entra_sign_in_log',
-      title: 'Entra ID sign-in log can be read',
-      severity: 'medium',
-      status: 'skipped',
-      evidence: { reason: error.kind },
-    });
+    if (isRefusal(signIns.failure)) {
+      // Without the licence or permission this log is never read, and the audits go on alone.
+      checks.push({
+        checkId: 'cspm.azure.entra_sign_in_log',
+        title: 'Entra ID sign-in log can be read',
+        severity: 'medium',
+        status: 'skipped',
+        evidence: { reason: signIns.failure.kind },
+      });
+    } else {
+      // Any other failure keeps the checkpoint, or these sign-ins would never be asked for again.
+      failures.push(signIns.failure);
+      events.push(...logNotes(feed, 'sign_ins', signIns));
+      if (signIns.through < through) through = signIns.through;
+    }
+  } else {
+    through = cursor ?? range.from;
   }
 
   // The posture reads below share one client.
@@ -408,8 +415,9 @@ export async function collectAzure(
     ...(signal ? { signal } : {}),
   });
 
-  // 3. Entra ID Privileged Role Assignments summary
+  // 3. Entra ID Privileged Role Assignments summary. Leave Graph alone once it asked for a pause.
   try {
+    if (graphRefused()) throw new ReadError('rate_limited');
     const roles = await client.requestJson(
       `${GRAPH_ORIGIN}/v1.0/roleManagement/directory/roleAssignments?$top=50`,
       { method: 'GET', headers: graphHeaders },
@@ -435,7 +443,7 @@ export async function collectAzure(
       evidence: { privileged_assignment_count: count },
     });
   } catch (error) {
-    if (error instanceof ReadError && error.kind === 'rate_limited') throw error;
+    if (error instanceof ReadError && error.kind === 'rate_limited') failures.push(error);
   }
 
   // 4. Optional Azure ARM Network Security Groups posture
@@ -494,25 +502,25 @@ export async function collectAzure(
         skipToken = skipTokenIn(page.nextLink);
       } while (skipToken !== undefined);
     } catch (error) {
-      const { kind } = error instanceof ReadError ? error : new ReadError('malformed');
-      if (kind === 'rate_limited') throw error;
-      // An identity that may not list groups never could. Any other failure left some unread.
-      if (kind !== 'not_permitted') {
-        sections = {
-          security_groups: {
-            status: 'partial',
-            error: kind,
-            items: groupsRead,
-            kinds: ['security_group'],
-          },
-        };
-      }
+      const failure = error instanceof ReadError ? error : new ReadError('malformed');
+      if (failure.kind === 'rate_limited') failures.push(failure);
+      // Some groups were not read, or none when the role is missing or was taken away. Only a list
+      // that says so keeps the groups stored before from reading as checked.
+      sections = {
+        security_groups: {
+          status: 'partial',
+          error: failure.kind,
+          items: groupsRead,
+          kinds: ['security_group'],
+        },
+      };
     }
   }
 
   return {
     events,
     through,
+    ...pauseFor(failures),
     cloudSnapshot: {
       provider: 'azure',
       accountKey: creds.tenantId,

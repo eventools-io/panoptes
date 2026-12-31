@@ -48,6 +48,8 @@ describe('the posture scan over what a collector stores', () => {
       `<item><ipProtocol>${protocol}</ipProtocol>${ports}<ipRanges><item><cidrIp>${cidr}</cidrIp></item></ipRanges></item>`;
     const ports = (from: number, to: number) =>
       `<fromPort>${from}</fromPort><toPort>${to}</toPort>`;
+    const prefixList = (port: number) =>
+      `<item><ipProtocol>tcp</ipProtocol>${ports(port, port)}<prefixListIds><item><prefixListId>pl-1</prefixListId></item></prefixListIds></item>`;
     const group = (name: string, ...rules: string[]) =>
       `<item><groupId>sg-${name}</groupId><groupName>${name}</groupName><ipPermissions>${rules.join('')}</ipPermissions></item>`;
     const groups = [
@@ -61,6 +63,9 @@ describe('the posture scan over what a collector stores', () => {
       group('ping', rule('icmp', ports(-1, -1), '0.0.0.0/0')),
       group('inside', rule('-1', '', '10.0.0.0/8')),
       group('no-inbound'),
+      group('prefix-list', prefixList(22)),
+      group('prefix-list-https', prefixList(443)),
+      group('prefix-list-and-open', prefixList(22), rule('tcp', ports(22, 22), '0.0.0.0/0')),
     ];
     const result = await collectAws(feed, NOW, null, NOW, (input) => {
       const { hostname } = new URL(input instanceof Request ? input.url : input);
@@ -86,6 +91,10 @@ describe('the posture scan over what a collector stores', () => {
       ping: 'pass',
       inside: 'pass',
       'no-inbound': 'pass',
+      // The list may hold every address, so the scan does not answer for the group.
+      'prefix-list': 'skipped',
+      'prefix-list-https': 'pass',
+      'prefix-list-and-open': 'fail',
     });
     // A missing bucket-level block does not show that the bucket is public.
     expect(scan('aws', 'cspm:aws:s3_public', result)).toEqual({ 'acme-ledger': 'skipped' });

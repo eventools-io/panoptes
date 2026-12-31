@@ -188,55 +188,136 @@ export function pacer(count: number, periodMs: number, clock: PageClock): () => 
   };
 }
 
+export interface TimeRange {
+  readonly from: Date;
+  readonly until: Date;
+}
+
+export interface LogRead<Row> {
+  readonly rows: readonly Row[];
+  /** The next checkpoint. All that lies before it was read, or is in `gap`. */
+  readonly through: Date;
+  /** Part of a minute that holds more than a poll can read, and was passed over. */
+  readonly gap?: TimeRange;
+  /** What ended the read early. The rows read before that are kept. */
+  readonly failure?: ReadError;
+}
+
+// A row can reach a log minutes after what it describes. AWS names five minutes as the average for
+// CloudTrail. The checkpoint stays this far behind, so a row that was late is still read as new.
+const SETTLED_MS = 7 * MINUTE;
+/** Asking again with this much less per page, when an answer is too large. */
+const SMALLER_PAGE = 5;
+
 /**
- * Reads a log that lists its newest rows first. When the pages of one try run out before the
- * checkpoint, only a shorter window that starts at the checkpoint can be finished, so each further
- * try asks for less and the last one for a minute. `through` says how far the rows really reach.
+ * Reads a log that lists its newest rows first. When there is more than the requests can page
+ * through, only a shorter window that starts at the checkpoint can be finished, so it asks for that
+ * and goes on from there while requests are left. A minute that can't be finished is passed over and
+ * returned as a gap, because a checkpoint that waited there would never move again.
  */
 export async function readNewestFirst<Row>(options: {
-  readonly range: { readonly from: Date; readonly until: Date };
+  readonly range: TimeRange;
   readonly cursor: Date | null;
-  /** How many pages each try may read. */
-  readonly tries: readonly number[];
+  readonly now: Date;
+  readonly requests: number;
+  readonly pageSize: number;
   readonly page: (
-    range: { readonly from: Date; readonly until: Date },
+    range: TimeRange,
+    size: number,
     token: string | undefined
   ) => Promise<{ readonly rows: readonly Row[]; readonly next: string | undefined }>;
   readonly timeOf: (row: Row) => number;
-}): Promise<{ rows: Row[]; through: Date }> {
-  const { range, tries, page, timeOf } = options;
-  const start = (options.cursor ?? range.from).getTime();
-  let from = range.from;
-  let until = range.until.getTime();
-  let failure = new ReadError('window_full');
-  for (const [index, pages] of tries.entries()) {
-    const rows: Row[] = [];
+}): Promise<LogRead<Row>> {
+  const { range, requests, page, timeOf } = options;
+  const checkpoint = (options.cursor ?? range.from).getTime();
+  const end = range.until.getTime();
+  const settled = Math.floor(options.now.getTime() / MINUTE) * MINUTE - SETTLED_MS;
+  const rows: Row[] = [];
+  let left = requests;
+  let size = options.pageSize;
+  // The window that is read now. All before `start` is done. Only the first window also asks for
+  // the overlap before the checkpoint.
+  let start = checkpoint;
+  let from = range.from.getTime();
+  let until = end;
+  const result = (extra: { gap?: TimeRange; failure?: ReadError } = {}): LogRead<Row> => ({
+    rows,
+    through: new Date(Math.max(checkpoint, Math.min(start, settled))),
+    ...extra,
+  });
+  const minutes = (ms: number) => Math.max(1, Math.floor(ms / MINUTE)) * MINUTE;
+
+  while (start < end) {
+    const smallest = until - start <= MINUTE;
+    // Until something was finished, keep enough requests for one minute.
+    const spare = smallest || start > checkpoint ? 0 : Math.floor(requests / 2);
+    const found: Row[] = [];
     const tokens = new Set<string>();
     let token: string | undefined;
-    // How much of the window this many pages cover. A guess until they have been read.
-    let covered = (until - start) / 4;
+    let oldest = until;
+    let pages = 0;
+    const goesOn = () => {
+      if (token === undefined) return false;
+      if (smallest || oldest < start) return left > 0;
+      // Whether the rest fits as well, if it is as busy as what was read.
+      const rest = pages * (oldest - start);
+      return left > spare && (oldest === until || rest <= (left - spare) * (until - oldest));
+    };
     try {
-      for (let count = 0; count < pages; count += 1) {
-        const answer = await page({ from, until: new Date(until) }, token);
-        rows.push(...answer.rows);
+      do {
+        if (left === 0) return result();
+        left -= 1;
+        const answer = await page({ from: new Date(from), until: new Date(until) }, size, token);
+        pages += 1;
+        found.push(...answer.rows);
+        oldest = answer.rows.reduce((least, row) => Math.min(least, timeOf(row)), oldest);
         token = answer.next;
-        if (token === undefined) return { rows, through: new Date(until) };
-        if (tokens.has(token)) throw new ReadError('malformed');
-        tokens.add(token);
-      }
-      const oldest = rows.reduce((least, row) => Math.min(least, timeOf(row)), until);
-      // All that is new was read. Only part of the overlap, which was read last time, was not.
-      if (oldest < start) return { rows, through: new Date(until) };
-      covered = until - oldest;
+        if (token !== undefined && tokens.has(token)) throw new ReadError('malformed');
+        if (token !== undefined) tokens.add(token);
+      } while (goesOn());
     } catch (error) {
-      if (!(error instanceof ReadError) || error.kind !== 'too_large') throw error;
-      failure = error;
+      if (!(error instanceof ReadError)) throw error;
+      if (oldest < start) {
+        // All that is new was read. Only a refusal matters, as it asks for a pause.
+        rows.push(...found);
+        start = until;
+        return result(error.kind === 'rate_limited' ? { failure: error } : {});
+      }
+      if (error.kind !== 'too_large') {
+        rows.push(...found);
+        return result({ failure: error });
+      }
+      if (left > 0) {
+        size = Math.max(1, Math.floor(size / SMALLER_PAGE));
+        if (left <= spare) {
+          from = start;
+          until = start + MINUTE;
+        }
+        continue;
+      }
     }
-    const share = index === tries.length - 2 ? 0 : Math.min(covered * 0.8, (until - start) / 2);
-    from = new Date(start);
-    until = start + Math.max(1, Math.floor(share / MINUTE)) * MINUTE;
+    if (token === undefined && pages > 0) {
+      rows.push(...found);
+      // Go on from here. The next window is as long as the requests should last for.
+      const next = until + minutes(((until - start) / pages) * 0.8 * left);
+      start = until;
+      from = start;
+      until = Math.min(end, next);
+    } else if (oldest < start) {
+      rows.push(...found);
+      start = until;
+    } else if (smallest) {
+      if (start > checkpoint) return result();
+      rows.push(...found);
+      start = until;
+      return result({ gap: { from: new Date(checkpoint), until: new Date(oldest) } });
+    } else {
+      const perPage = (until - oldest) / Math.max(1, pages);
+      from = start;
+      until = start + minutes(Math.min(perPage * 0.8 * (left - spare), (until - start) / 2));
+    }
   }
-  throw failure;
+  return result();
 }
 
 export interface ProviderRequestInit {

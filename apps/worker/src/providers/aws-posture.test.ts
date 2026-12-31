@@ -22,10 +22,11 @@ interface Rule {
   readonly v4?: readonly string[];
   readonly v6?: readonly string[];
   readonly groups?: readonly string[];
+  readonly lists?: readonly string[];
 }
 
 /** One rule, nested as in the EC2 API reference: every list is a run of <item>. */
-const permission = ({ protocol, ports, v4 = [], v6 = [], groups = [] }: Rule) => `
+const permission = ({ protocol, ports, v4 = [], v6 = [], groups = [], lists = [] }: Rule) => `
         <item>
           <ipProtocol>${protocol}</ipProtocol>${
             ports ? `<fromPort>${ports[0]}</fromPort><toPort>${ports[1]}</toPort>` : ''
@@ -37,7 +38,9 @@ const permission = ({ protocol, ports, v4 = [], v6 = [], groups = [] }: Rule) =>
           <ipv6Ranges>${v6
             .map((cidr) => `<item><cidrIpv6>${cidr}</cidrIpv6></item>`)
             .join('')}</ipv6Ranges>
-          <prefixListIds/>
+          <prefixListIds>${lists
+            .map((id) => `<item><prefixListId>${id}</prefixListId></item>`)
+            .join('')}</prefixListIds>
         </item>`;
 
 const group = (id: string, rules: readonly Rule[]) => `
@@ -63,12 +66,17 @@ const answer = (groups: readonly string[], next?: string) =>
 interface World {
   readonly ec2?: (form: URLSearchParams) => Response;
   readonly s3?: () => Response;
+  readonly trail?: () => Response;
+  readonly asked?: string[];
 }
 
 async function collect(world: World): Promise<CloudAccountSnapshot> {
   const stub = (input: string | URL | Request, init?: RequestInit) => {
     const { hostname } = new URL(input instanceof Request ? input.url : input);
-    if (hostname.startsWith('cloudtrail.')) return Promise.resolve(Response.json({ Events: [] }));
+    world.asked?.push(hostname.split('.')[0]!);
+    if (hostname.startsWith('cloudtrail.')) {
+      return Promise.resolve(world.trail?.() ?? Response.json({ Events: [] }));
+    }
     if (hostname.startsWith('ec2.') && world.ec2) {
       return Promise.resolve(world.ec2(new URLSearchParams(init?.body as string)));
     }
@@ -90,6 +98,7 @@ async function judge(rules: readonly Rule[]) {
     check: checks[0]?.status,
     exposure: stored?.exposure,
     ingress: stored?.postureAttrs.ingress_rules,
+    unresolved: stored?.postureAttrs.unresolved_ingress_rules,
   };
 }
 
@@ -147,6 +156,54 @@ describe('AWS security groups', () => {
     expect(await judge(rules)).toMatchObject({ check: 'pass', exposure });
   });
 
+  it('does not pass a group that opens SSH to a prefix list, which it cannot read', async () => {
+    expect(await judge([{ protocol: 'tcp', ports: ssh, lists: ['pl-1'] }])).toEqual({
+      check: 'warn',
+      exposure: 'unknown',
+      // The posture scan would pass a group whose `ingress_rules` name no public address.
+      ingress: undefined,
+      unresolved: [{ protocol: 'tcp', source_ranges: ['pl-1'], ports: ['22'] }],
+    });
+  });
+
+  it.each<[string, Rule[], string, string]>([
+    [
+      'fails one that also opens SSH to everybody',
+      [{ protocol: 'tcp', ports: ssh, v4: world, lists: ['pl-1'] }],
+      'fail',
+      'public',
+    ],
+    [
+      'passes one that opens only HTTPS to a prefix list',
+      [{ protocol: 'tcp', ports: [443, 443], lists: ['pl-1'] }],
+      'pass',
+      'unknown',
+    ],
+    ['passes one that names a group', [{ protocol: '-1', groups: ['sg-1'] }], 'pass', 'private'],
+  ])('%s', async (_name, rules, check, exposure) => {
+    const judged = await judge(rules);
+    expect(judged).toMatchObject({ check, exposure, unresolved: undefined });
+    expect(judged.ingress).toHaveLength(rules.length);
+  });
+
+  it('reads Security Hub before a list of groups that may use up the time', async () => {
+    const asked: string[] = [];
+    await collect({ asked, ec2: () => new Response(answer([])) });
+    expect(asked).toEqual(['cloudtrail', 'iam', 'acme-ledger', 'securityhub', 'ec2']);
+  });
+
+  it.each([
+    ['fails', () => new Response('', { status: 500 })],
+    ['asks for a pause', () => new Response('', { status: 429 })],
+  ])('checks the groups when CloudTrail %s', async (_name, trail) => {
+    const rules = [{ protocol: 'tcp', ports: ssh, v4: world }];
+    const { checks } = await collect({
+      trail,
+      ec2: () => new Response(answer([group('sg-1', rules)])),
+    });
+    expect(checks).toMatchObject([{ status: 'fail' }]);
+  });
+
   const typical = (id: string) =>
     group(id, [
       { protocol: 'tcp', ports: [443, 443], v4: world },
@@ -201,6 +258,8 @@ describe('AWS security groups', () => {
       () => new Response('<DescribeSecurityGroupsResponse><securityGroupInfo>'),
       'malformed',
     ],
+    ['is refused', () => new Response('', { status: 403 }), 'not_permitted'],
+    ['is limited', () => new Response('', { status: 429 }), 'rate_limited'],
   ])('says the list is partial when it %s', async (_name, respond, error) => {
     let page = 0;
     const snapshot = await collect({ ec2: () => respond(++page) });
@@ -221,7 +280,11 @@ describe('AWS security groups', () => {
         PANOPTES_PROVIDER_AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
         PANOPTES_PROVIDER_AWS_SECRET_ACCESS_KEY: 'synthetic-secret-access-key',
       };
-      const poll = async (minutes: number, secondPage: () => Response) => {
+      const poll = async (
+        minutes: number,
+        secondPage: () => Response,
+        firstPage = () => new Response(answer([typical('sg-1')], 'more'))
+      ) => {
         await collectProviders(
           db,
           new Date(NOW.getTime() + minutes * 60_000),
@@ -234,9 +297,7 @@ describe('AWS security groups', () => {
             if (!hostname.startsWith('ec2.'))
               return Promise.resolve(new Response('', { status: 403 }));
             const next = new URLSearchParams(init?.body as string).get('NextToken');
-            return Promise.resolve(
-              next === null ? new Response(answer([typical('sg-1')], 'more')) : secondPage()
-            );
+            return Promise.resolve(next === null ? firstPage() : secondPage());
           }
         );
         const accounts = await db`select last_status, collection_sections from cloud_accounts`;
@@ -268,6 +329,19 @@ describe('AWS security groups', () => {
       });
       expect(await poll(20, complete)).toEqual({
         accounts: [{ last_status: 'ok', collection_sections: {} }],
+        groups: both,
+      });
+      // The permission is taken away. What was stored before must not read as checked.
+      const refused = () => new Response('', { status: 403 });
+      expect(await poll(30, refused, refused)).toEqual({
+        accounts: [
+          {
+            last_status: 'partial',
+            collection_sections: {
+              security_groups: { status: 'partial', error: 'not_permitted', items: 0 },
+            },
+          },
+        ],
         groups: both,
       });
     }));

@@ -1,5 +1,5 @@
 import { withRuntimeTestDb } from '@panoptes/db';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { collectProviders } from '../providers.js';
 import { collectAzure } from './azure.js';
 import type { PageClock } from './read.js';
@@ -15,6 +15,24 @@ const feed: RemoteFeed = {
   configured: true,
   resource: TENANT,
   credential: 'synthetic-bearer-token',
+};
+const SUBSCRIPTION = '22222222-2222-4222-8222-222222222222';
+const openGroup = {
+  id: `/subscriptions/${SUBSCRIPTION}/resourceGroups/ledger/providers/Microsoft.Network/networkSecurityGroups/web`,
+  name: 'web',
+  properties: {
+    securityRules: [
+      {
+        properties: {
+          protocol: 'Tcp',
+          access: 'Allow',
+          direction: 'Inbound',
+          sourceAddressPrefix: 'Internet',
+          destinationPortRange: '22',
+        },
+      },
+    ],
+  },
 };
 const AUDITS = '/v1.0/auditLogs/directoryAudits';
 const SIGN_INS = '/v1.0/auditLogs/signIns';
@@ -139,58 +157,85 @@ describe('paging Entra logs', () => {
       });
     };
 
+  /** Polls as the worker does, for logs with so many rows a minute. */
+  async function follow(audits: number, signIns: number, polls: number, startBehind: number) {
+    const first = NOW.getTime() - startBehind * MINUTE;
+    const end = NOW.getTime() + polls * 5 * MINUTE;
+    const logs = {
+      audit: activity(first - 15 * MINUTE, end, audits),
+      signin: activity(first - 15 * MINUTE, end, signIns),
+    };
+    const fetcher = graph({
+      [AUDITS]: serve(logs.audit, audit),
+      [SIGN_INS]: serve(logs.signin, signIn),
+    });
+    const stored = new Set<string>();
+    let cursor = new Date(first);
+    let at = NOW.getTime();
+    let most = 0;
+    for (let poll = 0; poll < polls; poll += 1) {
+      const { events, through } = await collectAzure(
+        feed,
+        new Date(at),
+        cursor,
+        cursor,
+        fetcher,
+        undefined,
+        fakeClock().clock
+      );
+      most = Math.max(most, events.length);
+      for (const event of events) stored.add(event.event_id);
+      expect(through.getTime()).toBeGreaterThan(cursor.getTime());
+      cursor = through;
+      // The worker polls again after a minute while a feed is more than ten minutes behind.
+      if (poll < polls - 1) at += at - through.getTime() > 10 * MINUTE ? MINUTE : 5 * MINUTE;
+    }
+    const missed = (kind: 'audit' | 'signin') =>
+      logs[kind].filter(
+        (entry) =>
+          entry.at > first &&
+          entry.at <= cursor.getTime() &&
+          !stored.has(digest(`azure:${kind}:${entry.id}`))
+      ).length;
+    return {
+      missed: { audits: missed('audit'), signIns: missed('signin') },
+      behind: (at - cursor.getTime()) / MINUTE,
+      most,
+    };
+  }
+
   it.each([
-    ['a steady tenant', 12, 24, 7],
-    ['a busy tenant', 90, 24, 7],
-    ['a three hour outage', 12, 24, 182],
+    ['a steady tenant', 12, 12, 24, 12],
+    ['a busy tenant', 90, 90, 24, 12],
+    ['a tenant with few changes and many sign-ins', 1, 200, 24, 12],
+    ['a tenant with many changes and few sign-ins', 200, 1, 24, 12],
+    ['a three hour outage', 12, 12, 24, 182],
   ])(
     'never moves the checkpoint past a row it did not read, for %s',
-    async (_name, perMinute, polls, behind) => {
-      const first = NOW.getTime() - behind * MINUTE;
-      const log = activity(first - 15 * MINUTE, NOW.getTime() + polls * 5 * MINUTE, perMinute);
-      const fetcher = graph({
-        [AUDITS]: serve(log, audit),
-        [SIGN_INS]: serve(log, signIn),
-      });
-      const stored = new Set<string>();
-      let cursor = new Date(first);
-      let at = NOW.getTime();
-      for (let poll = 0; poll < polls; poll += 1) {
-        const { events, through } = await collectAzure(
-          feed,
-          new Date(at),
-          cursor,
-          cursor,
-          fetcher,
-          undefined,
-          fakeClock().clock
-        );
-        for (const event of events) stored.add(event.event_id);
-        expect(through.getTime()).toBeGreaterThan(cursor.getTime());
-        cursor = through;
-        // The worker polls again after a minute while a feed is more than ten minutes behind.
-        at += at - through.getTime() > 10 * MINUTE ? MINUTE : 5 * MINUTE;
-      }
-      const due = log.filter((entry) => entry.at > first && entry.at <= cursor.getTime());
-      const missed = (kind: string) =>
-        due.filter((entry) => !stored.has(digest(`azure:${kind}:${entry.id}`))).length;
-      expect({ audits: missed('audit'), signIns: missed('signin') }).toEqual({
-        audits: 0,
-        signIns: 0,
-      });
+    async (_name, audits, signIns, polls, startBehind) => {
+      const { missed, most } = await follow(audits, signIns, polls, startBehind);
+      expect(missed).toEqual({ audits: 0, signIns: 0 });
+      // More would not fit in the one statement that stores a poll.
+      expect(most).toBeLessThan(3_400);
     }
   );
 
+  it.each([30, 100])('catches up from an hour behind, at %d rows a minute', async (perMinute) => {
+    const { missed, behind } = await follow(perMinute, perMinute, 45, 60);
+    expect(missed).toEqual({ audits: 0, signIns: 0 });
+    expect(behind).toBeLessThan(15);
+  });
+
   it('asks for the next page itself instead of following the link', async () => {
     const asked: URL[] = [];
-    const log = activity(NOW.getTime() - 62 * MINUTE, NOW.getTime(), 12);
+    const log = activity(NOW.getTime() - 62 * MINUTE, NOW.getTime(), 8);
     const { events } = await collect({ [SIGN_INS]: serve(log, signIn, asked) });
-    expect(events.length).toBeGreaterThan(500);
+    expect(events.length).toBeGreaterThan(300);
     expect(asked.map((url) => url.origin + url.pathname)).toEqual([
       `https://graph.microsoft.com${SIGN_INS}`,
       `https://graph.microsoft.com${SIGN_INS}`,
     ]);
-    expect(asked[1]?.searchParams.get('$skiptoken')).toBe('500');
+    expect(asked[1]?.searchParams.get('$skiptoken')).toBe('300');
   });
 
   it('asks Graph for no more than five report pages in ten seconds', async () => {
@@ -217,11 +262,62 @@ describe('paging Entra logs', () => {
     }
   });
 
-  it('reports a minute with more rows than it can page through', async () => {
-    const log = activity(NOW.getTime() - 62 * MINUTE, NOW.getTime(), 5_000);
-    await expect(collect({ [SIGN_INS]: serve(log, signIn) })).rejects.toMatchObject({
-      kind: 'window_full',
-    });
+  it('gives the pages more time than they have to wait', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const { clock, elapsed } = fakeClock();
+      const log = activity(NOW.getTime() - 62 * MINUTE, NOW.getTime(), 600);
+      const logs = { [AUDITS]: serve(log, audit), [SIGN_INS]: serve(log, signIn) };
+      await collectAzure(feed, NOW, null, NOW, graph(logs), undefined, clock);
+      expect(elapsed()).toBeGreaterThan(8_000);
+      expect(timeout.mock.calls[0]?.[0]).toBeGreaterThan(elapsed());
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it('asks for smaller pages when an answer is too large', async () => {
+    const start = NOW.getTime() - 12 * MINUTE;
+    const log = activity(start - 10 * MINUTE, NOW.getTime(), 5);
+    const pages = serve(log, signIn);
+    const { events, through } = await collectAzure(
+      feed,
+      NOW,
+      new Date(start),
+      NOW,
+      graph({
+        [SIGN_INS]: (url) =>
+          Number(url.searchParams.get('$top')) > 100
+            ? new Response('x', { headers: { 'content-length': '5000000' } })
+            : pages(url),
+      }),
+      undefined,
+      fakeClock().clock
+    );
+    expect(through).toEqual(new Date(NOW.getTime() - 7 * MINUTE));
+    expect(events.length).toBeGreaterThan(50);
+    expect(events.every(({ action }) => action === 'sign_in_failed')).toBe(true);
+  });
+
+  it('moves past a minute with more sign-ins than it can read, and records the gap', async () => {
+    const start = NOW.getTime() - 62 * MINUTE;
+    const log = activity(start - 10 * MINUTE, NOW.getTime(), 5_000);
+    const { events, through } = await collect({ [SIGN_INS]: serve(log, signIn) });
+    expect(through).toEqual(new Date(start + MINUTE));
+    expect(events.filter(({ action }) => action === 'sign_in_failed').length).toBeGreaterThan(500);
+    expect(events.filter(({ action }) => action !== 'sign_in_failed')).toMatchObject([
+      {
+        action: 'provider_change',
+        outcome: 'failure',
+        target: { kind: 'audit_log' },
+        detail: {
+          check: 'log_gap',
+          severity: 'high',
+          log: 'sign_ins',
+          from: new Date(start).toISOString(),
+        },
+      },
+    ]);
   });
 });
 
@@ -232,8 +328,9 @@ describe('when the sign-in log does not answer', () => {
     PANOPTES_PROVIDER_AZURE_CLIENT_SECRET: 'synthetic-client-secret',
   };
 
-  it('keeps the checkpoint after a failure, and reads the sign-in on the next poll', () =>
+  it('keeps the checkpoint, the audits and the group checks, and reads it on the next poll', () =>
     withRuntimeTestDb(async (db) => {
+      const changed = audit('a-1', NOW.getTime() - 30 * MINUTE);
       const missed = signIn('s-1', NOW.getTime() - 40 * MINUTE);
       const inWindow = (url: URL) => {
         const [from, until] = [...url.searchParams.get('$filter')!.matchAll(/\d{4}-[^ ]+Z/g)].map(
@@ -242,29 +339,48 @@ describe('when the sign-in log does not answer', () => {
         const at = Date.parse(missed.createdDateTime);
         return Response.json({ value: at >= from! && at <= until! ? [missed] : [] });
       };
-      const state = async () => {
-        const [row] = await db<{ last_error: string | null; collected_through: Date | null }[]>`
+      const poll = async (minutes: number, signIns: (url: URL) => Response) => {
+        await collectProviders(
+          db,
+          new Date(NOW.getTime() + minutes * MINUTE),
+          { ...env, PANOPTES_PROVIDER_AZURE_TENANTS: `Corp=${TENANT}:${SUBSCRIPTION}` },
+          graph({
+            [AUDITS]: () => Response.json({ value: [changed] }),
+            [SIGN_INS]: signIns,
+            [`/subscriptions/${SUBSCRIPTION}/providers/Microsoft.Network/networkSecurityGroups`]:
+              () => Response.json({ value: [openGroup] }),
+          })
+        );
+        const [state] = await db<{ last_error: string | null; collected_through: Date | null }[]>`
           select last_error, collected_through from provider_feeds where provider = 'azure'`;
-        return row;
+        const events = await db<{ action: string; attrs: Record<string, unknown> }[]>`
+          select action, attrs from events order by action`;
+        const checks = await db`
+          select status from posture_checks where check_id = 'cspm.azure.nsg_open_admin_port'`;
+        return {
+          ...state,
+          events: events.map(({ action, attrs }) => attrs.reason ?? action),
+          checks: [...checks],
+        };
       };
-      await collectProviders(
-        db,
-        NOW,
-        env,
-        graph({ [SIGN_INS]: () => new Response('', { status: 500 }) })
-      );
-      expect(await state()).toEqual({ last_error: 'http_error', collected_through: null });
-
-      await collectProviders(
-        db,
-        new Date(NOW.getTime() + 10 * MINUTE),
-        env,
-        graph({ [SIGN_INS]: inWindow })
-      );
-      expect((await state())?.last_error).toBeNull();
-      expect(await db`select action, outcome from events`).toEqual([
-        { action: 'sign_in_failed', outcome: 'failure' },
-      ]);
+      const start = new Date(NOW.getTime() - 62 * MINUTE);
+      const down = () => new Response('', { status: 500 });
+      const held = {
+        // The worker has one way to keep rows and show a failure. The event gives the reason.
+        last_error: 'rate_limited',
+        collected_through: start,
+        events: ['http_error', 'role_change'],
+        checks: [{ status: 'fail' }],
+      };
+      expect(await poll(0, down)).toEqual(held);
+      // The same outage is recorded once.
+      expect(await poll(6, down)).toEqual(held);
+      expect(await poll(12, inWindow)).toEqual({
+        last_error: null,
+        collected_through: new Date(NOW.getTime() + 5 * MINUTE),
+        events: ['http_error', 'role_change', 'sign_in_failed'],
+        checks: [{ status: 'fail' }],
+      });
     }));
 
   it('still advances when the tenant may not read the log, and says it was not read', () =>
@@ -277,17 +393,53 @@ describe('when the sign-in log does not answer', () => {
       );
       expect(
         await db`select last_error, collected_through from provider_feeds where provider = 'azure'`
-      ).toEqual([{ last_error: null, collected_through: new Date(NOW.getTime() - 2 * MINUTE) }]);
+      ).toEqual([{ last_error: null, collected_through: new Date(NOW.getTime() - 7 * MINUTE) }]);
       expect(
         await db`select status, evidence from posture_checks
                  where check_id = 'cspm.azure.entra_sign_in_log'`
       ).toEqual([{ status: 'skipped', evidence: { reason: 'not_permitted' } }]);
     }));
 
+  it('holds the checkpoint and names the reason after an answer it cannot read', async () => {
+    const at = NOW.getTime() - 20 * MINUTE;
+    const { events, through, retryAfterMs } = await collect({
+      [AUDITS]: () => Response.json({ value: [audit('a-1', at)] }),
+      [SIGN_INS]: () => new Response('{'),
+    });
+    expect(through).toEqual(new Date(NOW.getTime() - 62 * MINUTE));
+    expect(retryAfterMs).toBe(5 * MINUTE);
+    expect(events).toMatchObject([
+      { action: 'role_change' },
+      { action: 'provider_change', detail: { log: 'sign_ins', reason: 'malformed' } },
+    ]);
+  });
+
   it.each([
-    ['an answer it cannot read', () => new Response('{'), 'malformed'],
-    ['a rate limit', () => new Response('', { status: 429 }), 'rate_limited'],
-  ])('does not advance after %s', async (_name, answer, kind) => {
-    await expect(collect({ [SIGN_INS]: answer })).rejects.toMatchObject({ kind });
+    ['sign-in log', SIGN_INS, ['role_change'], [AUDITS, SIGN_INS]],
+    ['audit log', AUDITS, [], [AUDITS]],
+  ])('leaves Graph alone after a rate limit on the %s', async (_name, limited, actions, asked) => {
+    const paths: string[] = [];
+    const answer = (path: string, body: unknown) => () => {
+      paths.push(path);
+      return path === limited
+        ? new Response('', { status: 429, headers: { 'retry-after': '1200' } })
+        : Response.json(body);
+    };
+    const roles = '/v1.0/roleManagement/directory/roleAssignments';
+    const { events, through, retryAfterMs } = await collect({
+      [AUDITS]: answer(AUDITS, { value: [audit('a-1', NOW.getTime() - 20 * MINUTE)] }),
+      [SIGN_INS]: answer(SIGN_INS, { value: [] }),
+      [roles]: answer(roles, { value: [] }),
+    });
+    expect(events.map(({ action }) => action)).toEqual(actions);
+    expect(paths).toEqual(asked);
+    expect(through).toEqual(new Date(NOW.getTime() - 62 * MINUTE));
+    expect(retryAfterMs).toBe(20 * MINUTE);
+  });
+
+  it('still reports an application that may not read the audit log', async () => {
+    await expect(
+      collect({ [AUDITS]: () => new Response('', { status: 403 }) })
+    ).rejects.toMatchObject({ kind: 'not_permitted' });
   });
 });

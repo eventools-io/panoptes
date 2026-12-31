@@ -7,6 +7,7 @@ import { isAddress } from '@panoptes/capabilities';
 import type { EventAction, EventInput } from '@panoptes/core';
 import { z } from 'zod';
 import { EVERY_PORT, type IngressRule, judgeIngress } from './aws-azure-ingress.js';
+import { isRefusal, logNotes, pauseFor } from './aws-azure-log.js';
 import { itemsOf, parseXml, textOf, type XmlElement } from './aws-xml.js';
 import type {
   CloudPostureCheckSnapshot,
@@ -231,6 +232,9 @@ const securityHubResponse = z.object({
     .optional(),
 });
 
+/** What CloudTrail writes instead of a user name that does not exist. It is nobody's name. */
+const HIDDEN_USER = 'HIDDEN_DUE_TO_SECURITY_REASONS';
+
 // Presence is what matters for an error, so a value of an unexpected type still counts as one.
 const cloudTrailRecord = z.object({
   errorCode: z.unknown().optional(),
@@ -336,7 +340,8 @@ const explainMissingBlock = (body: string) =>
 
 // AWS allows two lookups a second for an account and Region, and a page holds 50 events. The worker
 // holds a feed for one minute, so paging and the posture reads after it must end well before that.
-const TRAIL_TRIES = [5, 5, 10];
+const TRAIL_REQUESTS = 20;
+const TRAIL_PAGE = 50;
 const TRAIL_PAGE_MS = 500;
 const TRAIL_TIMEOUT_MS = 20_000;
 const POSTURE_REQUESTS = 12;
@@ -361,6 +366,7 @@ function ingressRules(group: XmlElement): IngressRule[] {
       source_ranges: [
         ...itemsOf(rule, 'ipRanges').map((range) => textOf(range, 'cidrIp')),
         ...itemsOf(rule, 'ipv6Ranges').map((range) => textOf(range, 'cidrIpv6')),
+        ...itemsOf(rule, 'prefixListIds').map((list) => textOf(list, 'prefixListId')),
       ].filter((range) => range !== undefined),
       ports: portsOf(rule, protocol),
     };
@@ -402,25 +408,27 @@ export async function collectAws(
     allowedOrigins: [cloudTrailOrigin],
     now,
     fetcher,
-    maxRequests: TRAIL_TRIES.reduce((sum, pages) => sum + pages, 0),
+    maxRequests: TRAIL_REQUESTS,
     timeoutMs: TRAIL_TIMEOUT_MS,
     explainStatus: { status: 400, explain: explainThrottling },
     ...(signal ? { signal } : {}),
   });
   const turn = pacer(1, TRAIL_PAGE_MS, clock);
-  const { rows, through } = await readNewestFirst<CloudTrailRow>({
+  const trailRead = await readNewestFirst<CloudTrailRow>({
     range,
     cursor,
-    tries: TRAIL_TRIES,
+    now,
+    requests: TRAIL_REQUESTS,
+    pageSize: TRAIL_PAGE,
     timeOf: (row) => Date.parse(parseEventTime(row.EventTime, range.until)),
-    page: async ({ from, until }, token) => {
+    page: async ({ from, until }, size, token) => {
       await turn();
       const body = JSON.stringify({
         StartTime: Math.floor(from.getTime() / 1000),
         EndTime: Math.floor(until.getTime() / 1000),
         // Only one attribute may be asked for. Reads would otherwise fill the pages.
         LookupAttributes: [{ AttributeKey: 'ReadOnly', AttributeValue: 'false' }],
-        MaxResults: 50,
+        MaxResults: size,
         ...(token ? { NextToken: token } : {}),
       });
       const signed = signAwsV4Request({
@@ -444,30 +452,34 @@ export async function collectAws(
       return { rows: res.Events ?? [], next: res.NextToken };
     },
   });
-  for (const item of rows) {
+  // A key that may not read CloudTrail is set up wrong, and the feed says so. After anything else
+  // the posture reads below still run, and the rows that were read are kept.
+  if (isRefusal(trailRead.failure)) throw trailRead.failure;
+  const failures: (ReadError | undefined)[] = [trailRead.failure];
+  events.push(...logNotes(feed, 'cloudtrail', trailRead));
+  for (const item of trailRead.rows) {
     if (item.ReadOnly === 'true') continue;
     const resourceName = item.Resources?.[0]?.ResourceName;
     const resourceType = item.Resources?.[0]?.ResourceType?.toLowerCase() ?? 'cloud_resource';
     const { outcome, ip, unreadable } = readCloudTrailRecord(item.CloudTrailEvent);
     const action = classifyCloudTrailAction(item.EventName, outcome === 'success');
-    const user = item.Username
-      ? { kind: 'user' as const, id: digest(feed.source + ':' + item.Username) }
-      : undefined;
+    const user =
+      item.Username && item.Username !== HIDDEN_USER
+        ? { kind: 'user' as const, id: digest(feed.source + ':' + item.Username) }
+        : undefined;
     const signIn = action === 'sign_in' || action === 'sign_in_failed';
+    const resource = {
+      kind: resourceType.slice(0, 64),
+      ...(resourceName ? { id: digest(resourceName) } : {}),
+    };
     events.push({
       source: feed.source,
       event_id: digest(`aws:ct:${item.EventId}`),
       at: parseEventTime(item.EventTime, range.until),
       action,
       outcome,
-      actor: user ?? { kind: 'system' },
-      target:
-        signIn && user
-          ? user
-          : {
-              kind: resourceType.slice(0, 64),
-              ...(resourceName ? { id: digest(resourceName) } : {}),
-            },
+      actor: user ?? { kind: signIn ? 'anonymous' : 'system' },
+      ...(signIn ? (user ? { target: user } : {}) : { target: resource }),
       ...(ip === undefined ? {} : { ip }),
       detail: {
         event_name: item.EventName.slice(0, 80),
@@ -478,7 +490,10 @@ export async function collectAws(
     });
   }
 
-  // The posture reads below share one client.
+  // The posture reads below share one client. One that is told to slow down does not stop the rest.
+  const keep = (error: unknown) => {
+    if (error instanceof ReadError && error.kind === 'rate_limited') failures.push(error);
+  };
   const client = createProviderHttpClient({
     allowedOrigins: [iamOrigin, ec2Origin, securityHubOrigin, ...s3Origins],
     now,
@@ -554,7 +569,7 @@ export async function collectAws(
       }
     }
   } catch (error) {
-    if (error instanceof ReadError && error.kind === 'rate_limited') throw error;
+    keep(error);
   }
 
   // 3. S3 Public Access Block per allowlisted bucket
@@ -616,90 +631,11 @@ export async function collectAws(
         },
       });
     } catch (error) {
-      if (error instanceof ReadError && error.kind === 'rate_limited') throw error;
+      keep(error);
     }
   }
 
-  // 4. EC2 security groups
-  // IAM, each bucket and Security Hub take one request each. The rest can list groups.
-  const groupPages = POSTURE_REQUESTS - 2 - s3Buckets.length;
-  let sections: Readonly<Record<string, SnapshotSection>> | undefined;
-  let groupsRead = 0;
-  try {
-    let nextToken: string | undefined;
-    for (let page = 1; page === 1 || nextToken !== undefined; page += 1) {
-      if (page > groupPages) throw new ReadError('window_full');
-      const sgBody = new URLSearchParams({
-        Action: 'DescribeSecurityGroups',
-        MaxResults: '200',
-        ...(nextToken === undefined ? {} : { NextToken: nextToken }),
-        Version: '2016-11-15',
-      }).toString();
-      const sgSigned = signAwsV4Request({
-        method: 'POST',
-        url: `${ec2Origin}/`,
-        service: 'ec2',
-        region,
-        body: sgBody,
-        headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-8' },
-        credentials,
-        now,
-      });
-      const answer = parseXml(
-        await client.requestText(sgSigned.url, {
-          method: 'POST',
-          headers: sgSigned.headers,
-          body: sgBody,
-        })
-      );
-      for (const group of itemsOf(answer, 'securityGroupInfo')) {
-        const groupId = textOf(group, 'groupId');
-        if (groupId === undefined) throw new ReadError('malformed');
-        const rules = ingressRules(group);
-        const { openWorld, sensitivePort } = judgeIngress(rules);
-        const uid = `arn:aws:ec2:${region}:${accountId}:security-group/${groupId}`;
-        groupsRead += 1;
-        resources.push({
-          resourceKind: 'security_group',
-          resourceUid: uid,
-          name: (textOf(group, 'groupName') ?? groupId).slice(0, 120),
-          region,
-          exposure: openWorld ? 'public' : 'private',
-          postureAttrs: {
-            open_world: openWorld,
-            sensitive_port_exposed: sensitivePort,
-            ingress_rules: rules,
-          },
-        });
-        checks.push({
-          resourceUid: uid,
-          checkId: 'cspm.aws.ec2_sg_open_admin_port',
-          title: 'EC2 security group restricts sensitive ports from the internet',
-          severity: 'high',
-          status: sensitivePort ? 'fail' : 'pass',
-          evidence: { group_id: groupId, open_world: openWorld, sensitive_port: sensitivePort },
-        });
-      }
-      nextToken = textOf(answer, 'nextToken');
-    }
-  } catch (error) {
-    const { kind } = error instanceof ReadError ? error : new ReadError('malformed');
-    if (kind === 'rate_limited') throw error;
-    // A key that may not list groups never could. Any other failure left some unread, and only a
-    // list that says so keeps the groups stored before from reading as checked.
-    if (kind !== 'not_permitted') {
-      sections = {
-        security_groups: {
-          status: 'partial',
-          error: kind,
-          items: groupsRead,
-          kinds: ['security_group'],
-        },
-      };
-    }
-  }
-
-  // 5. Security Hub active high/critical findings
+  // 4. Security Hub active high/critical findings
   try {
     const shBody = JSON.stringify({
       Filters: {
@@ -745,12 +681,101 @@ export async function collectAws(
       });
     }
   } catch (error) {
-    if (error instanceof ReadError && error.kind === 'rate_limited') throw error;
+    keep(error);
+  }
+
+  // 5. EC2 security groups. Last, because a long list can use up the time.
+  // IAM, each bucket and Security Hub take one request each. The rest can list groups.
+  const groupPages = POSTURE_REQUESTS - 2 - s3Buckets.length;
+  let sections: Readonly<Record<string, SnapshotSection>> | undefined;
+  let groupsRead = 0;
+  try {
+    let nextToken: string | undefined;
+    for (let page = 1; page === 1 || nextToken !== undefined; page += 1) {
+      if (page > groupPages) throw new ReadError('window_full');
+      const sgBody = new URLSearchParams({
+        Action: 'DescribeSecurityGroups',
+        MaxResults: '200',
+        ...(nextToken === undefined ? {} : { NextToken: nextToken }),
+        Version: '2016-11-15',
+      }).toString();
+      const sgSigned = signAwsV4Request({
+        method: 'POST',
+        url: `${ec2Origin}/`,
+        service: 'ec2',
+        region,
+        body: sgBody,
+        headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-8' },
+        credentials,
+        now,
+      });
+      const answer = parseXml(
+        await client.requestText(sgSigned.url, {
+          method: 'POST',
+          headers: sgSigned.headers,
+          body: sgBody,
+        })
+      );
+      for (const group of itemsOf(answer, 'securityGroupInfo')) {
+        const groupId = textOf(group, 'groupId');
+        if (groupId === undefined) throw new ReadError('malformed');
+        const rules = ingressRules(group);
+        const { openWorld, sensitivePort, unresolvedWorld, unresolvedPort } = judgeIngress(rules);
+        // A prefix list is not read, so a group may be open without a rule here that says so.
+        const unresolved = unresolvedPort && !sensitivePort;
+        const uid = `arn:aws:ec2:${region}:${accountId}:security-group/${groupId}`;
+        groupsRead += 1;
+        resources.push({
+          resourceKind: 'security_group',
+          resourceUid: uid,
+          name: (textOf(group, 'groupName') ?? groupId).slice(0, 120),
+          region,
+          exposure: openWorld ? 'public' : unresolvedWorld ? 'unknown' : 'private',
+          postureAttrs: {
+            open_world: openWorld,
+            sensitive_port_exposed: sensitivePort,
+            // The posture scan passes a group whose `ingress_rules` it finds closed, and skips one
+            // without them.
+            ...(unresolved ? { unresolved_ingress_rules: rules } : { ingress_rules: rules }),
+          },
+        });
+        checks.push({
+          resourceUid: uid,
+          checkId: 'cspm.aws.ec2_sg_open_admin_port',
+          title: 'EC2 security group restricts sensitive ports from the internet',
+          severity: 'high',
+          status: sensitivePort ? 'fail' : unresolved ? 'warn' : 'pass',
+          evidence: {
+            group_id: groupId,
+            open_world: openWorld,
+            sensitive_port: sensitivePort,
+            ...(unresolved
+              ? { note: 'A rule for a sensitive port names a prefix list, which was not read.' }
+              : {}),
+          },
+        });
+      }
+      nextToken = textOf(answer, 'nextToken');
+    }
+  } catch (error) {
+    const failure = error instanceof ReadError ? error : new ReadError('malformed');
+    keep(failure);
+    // Some groups were not read, or none when the permission is missing or was taken away. Only a
+    // list that says so keeps the groups stored before from reading as checked.
+    sections = {
+      security_groups: {
+        status: 'partial',
+        error: failure.kind,
+        items: groupsRead,
+        kinds: ['security_group'],
+      },
+    };
   }
 
   return {
     events,
-    through,
+    through: trailRead.through,
+    ...pauseFor(failures),
     cloudSnapshot: {
       provider: 'aws',
       accountKey: `${accountId}_${region}`.replace(/[^A-Za-z0-9._:/@+#~=-]/g, '_'),
