@@ -115,6 +115,8 @@ curl -fsS -o /dev/null 'https://ghcr.io/token?scope=repository:eventools-io/pano
 
 Each release publishes exact immutable digests, semantic tags (`vX.Y.Z`, `vX.Y`), CycloneDX SBOMs, SLSA Build Provenance attestations for both OCI images and release assets, and an immutable GitHub Release with attached `panoptes-release.sigstore.json` verifiable with `gh attestation verify`. In `Dockerfile` and `infra/actions/{build-guest.sh,toolchain.sh}`, standalone `pnpm` release archives are downloaded over HTTPS and verified against pinned SHA-256 digests (`PNPM_SHA256_AMD64`/`PNPM_SHA256_ARM64` and `infra/actions/versions.json`) with zero unpinned `npm install` commands.
 
+The release job writes the GitHub Release text itself: image digests, the chart address and the commands that verify provenance. To add upgrade steps or highlights, commit `.github/release-notes/vX.Y.Z.md` before you tag. The job places that file above the generated text. A major version must have one with a "Before you upgrade" section, and `scripts/maintenance.test.ts` fails without it.
+
 ### Self-hosted `panoptes-autoupdate` systemd lifecycle
 
 For self-hosted Linux servers running Docker Compose, Panoptes provides `pnpm run autoupdate` (`scripts/autoupdate.mjs`) and an opt-in `infra/systemd/panoptes-autoupdate.service` + `infra/systemd/panoptes-autoupdate.timer` systemd unit pair designed for safe, reversible upgrades:
