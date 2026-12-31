@@ -126,6 +126,12 @@ Repositories may include an optional `.panoptes-hndl.json` file at the repositor
 - `migrationLeadDefaults`: Keys must be valid lead surfaces (`tls`, `trust_root`, `backup_archive`, `application_code`, `symmetric`, `ephemeral`); values in `[0, 25]`.
 - `overrides`: Up to 200 entries; each requires `pattern` (path glob) or `hostPattern` (hostname glob) with no `..` path traversal. Glob matching uses linear-time segment dynamic programming with zero regular-expression compilation from untrusted input.
 
+## Read the PQC readiness screen
+
+`/pqc` reads up to 2,000 crypto assets and 2,000 TLS probes, newest first. The totals, milestones, HNDL tiers and CBOM download use the whole list. TLS counts use the newest probe of each hostname and port. The probe table keeps the history. HNDL tiles cover every listed asset, not only the last scanned repository.
+
+A longer inventory shows a **Partial list** notice such as `Showing 2,000 of 2,450 crypto assets`. The status totals then come from `pqc.summary_get`, **HNDL immediate** reads "At least", and HNDL readiness is withheld. The CBOM file name, its `partial` field and the download message all say that rows are left out. Use `pqc.inventory_list` with `next_cursor` to read every asset.
+
 ## Programmatic Integration, CBOM/TLS Bridge, and SARIF 2.1.0
 
 `assessHndlExposure` bridges directly from `scanPqcFiles` / `buildCbomDocument` (`apps/scanner/src/pqc/cbom.ts`) and `probeTlsEndpoint` / `evaluateTlsHandshake` (`apps/scanner/src/pqc/tls-probe.ts`):
