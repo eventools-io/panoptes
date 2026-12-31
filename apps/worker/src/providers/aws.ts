@@ -262,7 +262,9 @@ function readCloudTrailRecord(text: string | undefined): {
   }
   const { errorCode, errorMessage, sourceIPAddress, responseElements } = record;
   const denied =
-    typeof errorCode === 'string' && /^AccessDenied|UnauthorizedOperation$/.test(errorCode);
+    typeof errorCode === 'string' &&
+    // AccessDeniedException, Client.UnauthorizedOperation and the like.
+    (errorCode.startsWith('AccessDenied') || errorCode.endsWith('UnauthorizedOperation'));
   const failed =
     (errorCode ?? errorMessage ?? undefined) !== undefined ||
     // A console sign-in or role switch has no error code. Its answer says "Failure" instead.
