@@ -522,7 +522,12 @@ printf '%s\n' 'REPLACE_WITH_STRONG_PASSWORD' | kubectl -n panoptes exec -i deplo
 
 Before every upgrade, take a verified logical PostgreSQL backup per [backup and recovery](recovery.md), pin the exact GHCR digest (`image.digest` and `scanner.image.digest`), and run `helm upgrade` so the `pre-upgrade` migration hook completes before rolling pods.
 
-Charts before 2.0.0 put their version into the volume claim template of the built-in PostgreSQL (`postgresql.enabled=true`). Kubernetes refuses any change there, so `helm upgrade` to a new chart version failed after the migrations had run. From 2.0.0 on, the chart reads the live StatefulSet and keeps its labels, so `helm upgrade` works from any earlier chart. Tools that apply the output of `helm template`, such as Argo CD, cannot read the live object. With those, run this once before the first sync to chart 2.0.0 or later. It keeps the pod and the volume:
+Charts before 2.0.0 put their version into the volume claim template of the built-in PostgreSQL (`postgresql.enabled=true`). Kubernetes refuses any change there, so `helm upgrade` to a new chart version failed after the migrations had run. From 2.0.0 on, the chart reads the live StatefulSet and keeps its labels, so `helm upgrade` works from any earlier chart. Tools that apply the output of `helm template`, such as Argo CD, cannot read the live object. With those, delete the old StatefulSet once, for the first sync to chart 2.0.0 or later. This keeps the pod and the volume:
+
+1. Pause automated sync. With `selfHeal: true`, Argo CD can otherwise put the old StatefulSet back.
+2. Set the new chart version, `targetRevision` in Argo CD.
+3. Run the command below, then sync.
+4. Turn automated sync on again.
 
 ```sh
 kubectl -n panoptes delete statefulset panoptes-postgresql --cascade=orphan
