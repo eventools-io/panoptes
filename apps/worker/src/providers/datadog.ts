@@ -4,6 +4,7 @@
 import type { EventAction, EventInput } from '@panoptes/core';
 import { z } from 'zod';
 import type { ProviderCollectionResult, ProviderHealthResult } from './cloud-types.js';
+import { logGap } from './log-gap.js';
 import { collectionWindow, createProviderHttpClient, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
 
@@ -11,6 +12,9 @@ const PAGE_SIZE = 250;
 // For each of the two lists. Together they fill the 12 requests a poll gets.
 const MAX_NEW_PAGES = 4;
 const MAX_REPLAY_PAGES = 2;
+// Asking again with a smaller page, down to one row, when an answer is too large.
+const SMALLER_PAGES = 4;
+const MAX_REQUESTS = 2 * (MAX_NEW_PAGES + MAX_REPLAY_PAGES) + 4 * SMALLER_PAGES;
 // How old the checkpoint may get while it waits for the audit list to answer.
 const AUDIT_HOLD_MS = 30 * 60_000;
 
@@ -104,6 +108,8 @@ interface ListRead<T> {
   /** How far this list was read. */
   readonly through: Date;
   readonly stopped?: ReadError;
+  /** Set when the read had to move past rows that it could not read. */
+  readonly gap?: EventInput;
 }
 
 export async function collectDatadog(
@@ -123,6 +129,7 @@ export async function collectDatadog(
     allowedOrigins: [origin],
     now,
     fetcher,
+    maxRequests: MAX_REQUESTS,
     ...(signal ? { signal } : {}),
   });
 
@@ -136,7 +143,8 @@ export async function collectDatadog(
   ) => {
     const rows: T[] = [];
     let after: string | null | undefined;
-    for (let page = 0; page < maxPages; page += 1) {
+    let limit = PAGE_SIZE;
+    for (let page = 0; page < maxPages;) {
       const body = JSON.stringify({
         filter: {
           from: from.toISOString(),
@@ -144,7 +152,7 @@ export async function collectDatadog(
           ...(query ? { query } : {}),
         },
         sort,
-        page: { limit: PAGE_SIZE, ...(after ? { cursor: after } : {}) },
+        page: { limit, ...(after ? { cursor: after } : {}) },
       });
       try {
         const res = await client.requestJson(
@@ -155,9 +163,14 @@ export async function collectDatadog(
         rows.push(...(res.data ?? []));
         after = res.meta?.page?.after;
       } catch (error) {
+        if (error instanceof ReadError && error.kind === 'too_large' && limit > 1) {
+          limit = Math.ceil(limit / 4);
+          continue;
+        }
         if (!isTemporary(error)) throw error;
         return { rows, complete: false, stopped: error };
       }
+      page += 1;
       if (!after) return { rows, complete: true };
     }
     return { rows, complete: false };
@@ -179,14 +192,27 @@ export async function collectDatadog(
       MAX_NEW_PAGES
     );
     let through = range.until;
+    let gap: EventInput | undefined;
     if (!fresh.complete) {
       const times = fresh.rows.map((row) => Date.parse(row.attributes.timestamp));
+      const [firstMs, lastMs] = [Math.min(...times), Math.max(...times)];
       // Stop 1 ms before the last row, so the next poll reads all of that millisecond.
-      through = new Date(Math.min(Math.max(...times, 0) - 1, range.until.getTime()));
-      if (through <= start) throw fresh.stopped ?? new ReadError('window_full');
+      through = new Date(Math.min(lastMs - 1, range.until.getTime()));
+      if (!(through >= new Date(firstMs) && through > start)) {
+        if (fresh.stopped || times.length === 0)
+          throw fresh.stopped ?? new ReadError('window_full');
+        // That millisecond alone is more than the pages hold. Keep what was read, go on after it.
+        gap = logGap(feed, path, lastMs, lastMs);
+        through = new Date(lastMs + 1);
+      }
     }
     if (fresh.stopped || cursor === null)
-      return { rows: fresh.rows, through, ...(fresh.stopped ? { stopped: fresh.stopped } : {}) };
+      return {
+        rows: fresh.rows,
+        through,
+        ...(fresh.stopped ? { stopped: fresh.stopped } : {}),
+        ...(gap ? { gap } : {}),
+      };
     const replay = await readPages<T>(
       path,
       query,
@@ -199,6 +225,7 @@ export async function collectDatadog(
       rows: [...fresh.rows, ...replay.rows],
       through,
       ...(replay.stopped ? { stopped: replay.stopped } : {}),
+      ...(gap ? { gap } : {}),
     };
   };
 
@@ -230,6 +257,7 @@ export async function collectDatadog(
     });
   }
 
+  const gaps = signals.gap ? [signals.gap] : [];
   let { through, stopped } = signals;
 
   // 2. Audit Logs
@@ -238,6 +266,7 @@ export async function collectDatadog(
     // Both lists share the checkpoint, so it stops where the shorter read did.
     if (audits.through < through) through = audits.through;
     stopped ??= audits.stopped;
+    if (audits.gap) gaps.push(audits.gap);
     for (const row of audits.rows) {
       const inner = row.attributes.attributes;
       const evtName = inner?.evt?.name ?? 'audit';
@@ -272,6 +301,7 @@ export async function collectDatadog(
     }
   }
 
+  events.push(...gaps);
   return {
     events,
     through,

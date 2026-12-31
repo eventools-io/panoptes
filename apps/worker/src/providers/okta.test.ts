@@ -41,7 +41,7 @@ const urlOf = (input: Parameters<typeof fetch>[0]): URL =>
 /** Answers like the System Log: bounded, ordered by `published`, `limit` entries at a time. */
 function tenant(
   entries: readonly Entry[],
-  options: { mostPerPage?: number; exclusive?: boolean } = {}
+  options: { mostPerPage?: number; exclusive?: boolean; tooLargeAbove?: number } = {}
 ) {
   const asked: string[] = [];
   const fetcher: typeof fetch = (input) => {
@@ -52,6 +52,10 @@ function tenant(
     }
     const newestFirst = url.searchParams.get('sortOrder') === 'DESCENDING';
     asked.push(newestFirst ? 'replay' : 'logs');
+    if (Number(url.searchParams.get('limit')) > (options.tooLargeAbove ?? Infinity))
+      return Promise.resolve(
+        new Response('[]', { headers: { 'content-length': String(5 * 1024 * 1024) } })
+      );
     const edge = options.exclusive ? 1 : 0;
     const since = Date.parse(url.searchParams.get('since')!) + edge;
     const until = Date.parse(url.searchParams.get('until')!) - edge;
@@ -171,13 +175,40 @@ describe('Okta System Log reads', () => {
     }
   );
 
-  it('fails closed when one millisecond fills a page', async () => {
-    const log = Array.from({ length: 201 }, (_, i) =>
-      entry(`burst-${i}`, minute(-5), 'user.session.start')
+  it('moves past a millisecond that fills a page, and records the gap', async () => {
+    const log = [
+      ...Array.from({ length: 201 }, (_, i) =>
+        entry(`burst-${i}`, minute(-5), 'user.session.start')
+      ),
+      entry('after', minute(-4), 'user.session.start'),
+    ];
+    const { fetcher } = tenant(log);
+    const first = await collectOkta(feed, NOW, minute(-7), minute(-60), fetcher);
+    expect(first.through).toEqual(new Date(minute(-5).getTime() + 1));
+    expect(first.events).toHaveLength(201);
+    expect(first.events.at(-1)).toMatchObject({
+      action: 'provider_change',
+      target: { kind: 'audit_log' },
+      detail: {
+        check: 'log_gap',
+        severity: 'high',
+        log: 'system_log',
+        from: minute(-5).toISOString(),
+      },
+    });
+    const second = await collectOkta(feed, minute(1), first.through, minute(-60), fetcher);
+    expect(second.through).toEqual(minute(-1));
+    expect(second.events.map((event) => event.event_id)).toContain(digest('okta:log:after'));
+  });
+
+  it('reads smaller pages when 200 entries are too large for one answer', async () => {
+    const log = Array.from({ length: 60 }, (_, i) =>
+      entry(`large-${i}`, new Date(minute(-6).getTime() + i * 1_000), 'user.session.start')
     );
-    await expect(
-      collectOkta(feed, NOW, minute(-7), minute(-60), tenant(log).fetcher)
-    ).rejects.toMatchObject({ kind: 'window_full' });
+    const { fetcher } = tenant(log, { tooLargeAbove: 50 });
+    const result = await collectOkta(feed, NOW, minute(-7), minute(-60), fetcher);
+    expect(result.events).toHaveLength(60);
+    expect(result.through).toEqual(minute(-2));
   });
 
   it('reads new entries first and late ones, newest first, second', async () => {

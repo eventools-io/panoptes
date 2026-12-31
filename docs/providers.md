@@ -106,7 +106,7 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     busy tenants can therefore still miss some late entries. Entries that arrive on time are not
     affected.
   - An entry whose `user_name` or `user_agent` is not text is stored without that value.
-- Okta has 20 seconds and up to 15 requests for its log, then the usual eight seconds and five
+- Okta has 20 seconds and up to 23 requests for its log, then the usual eight seconds and five
   requests for the MFA and role settings. Each poll reads up to 2,000 entries after the checkpoint,
   then up to 1,000 from the ten minutes before it. When more remain, or Okta stops answering, it
   follows the Auth0 rules above.
@@ -114,12 +114,12 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
     stored. Refused ones are.
   - Earlier versions stored these steps as policy, MFA and key changes. Panoptes does not relabel
     records it already has.
-- Google Workspace has 20 seconds and up to 144 requests. A normal poll makes nine: the login log, the
+- Google Workspace has 20 seconds and up to 600 requests. A normal poll makes nine: the login log, the
   admin log, four kinds of app grant and three kinds of Drive sharing change. Google filters the last
   two groups, so document views and app API calls (`activity`) are neither read nor stored.
   - All of them share one checkpoint. When one holds more than 2,000 records, or all of them more
     than 3,000 events, the worker drops the overlap where needed and reads a shorter range from the
-    checkpoint, down to one minute.
+    checkpoint, down to one second.
   - Google can publish a token event a couple of hours late, so app grants are read again for three
     hours before the checkpoint.
   - Earlier versions stored sign-outs, disabled accounts and blocked actions as successful sign-ins,
@@ -131,11 +131,18 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider
-  limits. A full one-minute window leaves the checkpoint in place and records a capacity error.
+  limits. A full one-minute window leaves the checkpoint in place and records a capacity error,
+  except for the three feeds that store a log gap instead (see below).
 - A GitHub status is the provider's report about a request. Netlify supplies a snapshot of the
   current published deployment. A rollback can restore an earlier commit. The observed owner
   of the deployment may differ from the person selecting the rollback. Changes between snapshots
   can be missed.
+- A burst does not stop the Okta, Google Workspace or Datadog feed. When one second of a Google
+  Workspace log, or one millisecond of the other two, holds more than a poll can read, the worker
+  keeps the records it read, continues after that time and stores a log gap: an event with the
+  action `provider_change`, the outcome `failure` and the target kind `audit_log`. Its detail names
+  the log and the time that was not read in full. Check that time in the provider's own console. No
+  built-in detection opens an alert for a log gap.
 - Vercel and GitLab show the newest live production or staging deployment, even when previews or
   review apps are newer. A production deployment that failed, is still building or waits for
   promotion does not replace it. Without a release the feed shows the newest preview. Panoptes looks

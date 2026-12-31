@@ -99,11 +99,38 @@ it('stops the shared checkpoint where the shorter list ends', async () => {
   expect(through.getTime()).toBeLessThan(minute(-4).getTime());
 });
 
-it('fails closed when one millisecond holds more than a poll can read', async () => {
-  const signals = Array.from({ length: 1_001 }, (_, i) => ({ id: `s${i}`, at: minute(-7) }));
-  await expect(
-    collectDatadog(feed, NOW, minute(-7), minute(-60), site({ signals }).fetcher)
-  ).rejects.toMatchObject({ kind: 'window_full' });
+it.each(['signals', 'audit'] as const)(
+  'moves past a millisecond of %s that a poll cannot read, and records the gap',
+  async (list) => {
+    const burst = Array.from({ length: 1_001 }, (_, i) => ({ id: `r${i}`, at: minute(-5) }));
+    const { fetcher } = site({ [list]: [...burst, { id: 'after', at: minute(-4) }] });
+    const first = await collectDatadog(feed, NOW, minute(-7), minute(-60), fetcher);
+    expect(first.through).toEqual(new Date(minute(-5).getTime() + 1));
+    expect(first.events).toHaveLength(1_001);
+    expect(first.events.at(-1)).toMatchObject({
+      action: 'provider_change',
+      target: { kind: 'audit_log' },
+      detail: { check: 'log_gap', severity: 'high' },
+    });
+    const second = await collectDatadog(feed, minute(1), first.through, minute(-60), fetcher);
+    expect(second.through).toEqual(minute(-1));
+    const kind = list === 'audit' ? 'audit' : 'signal';
+    expect(second.events.map((event) => event.event_id)).toContain(digest(`datadog:${kind}:after`));
+  }
+);
+
+it('reads smaller pages when 250 rows are too large for one answer', async () => {
+  const { fetcher } = site({ signals: evenly(minute(-7), minute(-2), 20) });
+  const result = await collectDatadog(feed, NOW, minute(-7), minute(-60), (input, init) => {
+    const { page } = JSON.parse(init!.body as string) as Search;
+    return page.limit > 100
+      ? Promise.resolve(
+          new Response('{}', { headers: { 'content-length': String(5 * 1024 * 1024) } })
+        )
+      : fetcher(input, init);
+  });
+  expect(new Set(result.events.map((event) => event.event_id)).size).toBe(100);
+  expect(result.through).toEqual(minute(-2));
 });
 
 it.each([

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import type { EventInput } from '@panoptes/core';
+import { describe, expect, it, vi } from 'vitest';
 import { collectGoogleWorkspace } from './google-workspace.js';
 import { digest, type RemoteFeed } from './settings.js';
 
@@ -214,13 +215,71 @@ describe('Google Workspace log reads', () => {
     expect(through).toEqual(minute(-2));
   });
 
-  it('fails closed when one minute holds more than a poll can read', async () => {
-    const { asked, fetcher } = domain(
-      evenly('login', 'login_failure', minute(-7), minute(-2), 2_100)
+  /** Polls every minute until the checkpoint has passed `until`, or 30 times. */
+  async function drain(log: readonly Entry[], until: Date) {
+    const { fetcher } = domain(log);
+    const read = new Set<string>();
+    const gaps: EventInput[] = [];
+    let cursor = minute(-7);
+    let polls = 0;
+    while (cursor < until && polls < 30) {
+      const now = new Date(NOW.getTime() + polls * MINUTE);
+      const { events, through } = await collectGoogleWorkspace(
+        feed,
+        now,
+        cursor,
+        minute(-60),
+        fetcher
+      );
+      expect(events.length).toBeLessThanOrEqual(3_010);
+      expect(through.getTime()).toBeGreaterThan(cursor.getTime());
+      for (const event of events) {
+        read.add(event.event_id);
+        if (event.detail?.['check'] === 'log_gap') gaps.push(event);
+      }
+      cursor = through;
+      polls += 1;
+    }
+    expect(cursor.getTime()).toBeGreaterThanOrEqual(until.getTime());
+    return { gaps, missing: log.filter((row) => !read.has(digest(`gws:${row.app}:${row.id}:0`))) };
+  }
+
+  // Anybody can make failed sign-ins, so a burst must not stop the feed.
+  it('reads all of a burst of 5,000 failed sign-ins in one minute', async () => {
+    const burst = evenly('login', 'login_failure', minute(-5), minute(-4), 5_000);
+    const after = entry('admin', 'CREATE_USER', minute(-3));
+    const { gaps, missing } = await drain([...burst, after], minute(-2));
+    expect(missing).toHaveLength(0);
+    expect(gaps).toHaveLength(0);
+  });
+
+  it('moves past a second with more than a poll can read, and records the gap', async () => {
+    const burst = Array.from({ length: 2_600 }, (_, i) =>
+      entry('login', 'login_failure', minute(-5), `login-${i}`)
     );
-    await expect(
-      collectGoogleWorkspace(feed, NOW, minute(-7), minute(-60), fetcher)
-    ).rejects.toMatchObject({ kind: 'window_full' });
-    expect(asked.length).toBeLessThanOrEqual(144);
+    const after = entry('login', 'login_success', minute(-3), 'login-after');
+    const { gaps, missing } = await drain([...burst, after], minute(-2));
+    expect(missing).toHaveLength(600);
+    expect(missing).not.toContain(after);
+    expect(gaps).toMatchObject([
+      {
+        action: 'provider_change',
+        outcome: 'failure',
+        target: { kind: 'audit_log' },
+        detail: { check: 'log_gap', severity: 'high', log: 'login' },
+      },
+    ]);
+    const { from, until } = gaps[0]!.detail as { from: string; until: string };
+    expect(new Date(from) <= minute(-5) && new Date(until) >= minute(-5)).toBe(true);
+    expect(Date.parse(until) - Date.parse(from)).toBeLessThanOrEqual(1_000);
+  });
+
+  it('reads one second when the answers are too slow to look for the longest range', async () => {
+    let clock = 0;
+    const spy = vi.spyOn(performance, 'now').mockImplementation(() => (clock += 11_000));
+    const { fetcher } = domain(evenly('login', 'login_failure', minute(-7), minute(-2), 2_100));
+    const result = await collectGoogleWorkspace(feed, NOW, minute(-7), minute(-60), fetcher);
+    spy.mockRestore();
+    expect(result.through).toEqual(new Date(minute(-7).getTime() + 1_000));
   });
 });

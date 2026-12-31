@@ -4,6 +4,7 @@ import { isAddress } from '@panoptes/capabilities';
 import type { EventInput, ProviderError } from '@panoptes/core';
 import { z } from 'zod';
 import type { ProviderCollectionResult, ProviderHealthResult } from './cloud-types.js';
+import { logGap } from './log-gap.js';
 import { collectionWindow, createProviderHttpClient, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
 
@@ -11,6 +12,8 @@ const PAGE_SIZE = 200;
 // 3,000 entries at most. A poll is stored in one statement, which holds about 3,400 rows.
 const MAX_NEW_PAGES = 10;
 const MAX_REPLAY_PAGES = 5;
+// Asking again with a smaller page, down to one entry, when an answer is too large.
+const SMALLER_PAGES = 4;
 const LOG_TIMEOUT_MS = 20_000;
 // How old the checkpoint may get while it waits for a replay that was cut short.
 const REPLAY_HOLD_MS = 30 * 60_000;
@@ -161,7 +164,10 @@ export async function collectOkta(
   let linksNextPage = false;
   // The log has its own limits, so that a busy tenant still gets the settings checks below.
   const logClient = connect(
-    { maxRequests: MAX_NEW_PAGES + MAX_REPLAY_PAGES, timeoutMs: LOG_TIMEOUT_MS },
+    {
+      maxRequests: MAX_NEW_PAGES + MAX_REPLAY_PAGES + 2 * SMALLER_PAGES,
+      timeoutMs: LOG_TIMEOUT_MS,
+    },
     async (input, init) => {
       const response = await fetcher(input, init);
       linksNextPage = /\brel="?next\b/i.test(response.headers.get('link') ?? '');
@@ -179,8 +185,9 @@ export async function collectOkta(
   ): Promise<LogRead> => {
     const rows: OktaLogRow[] = [];
     let [since, until] = [from.toISOString(), to.toISOString()];
-    for (let page = 0; page < maxPages; page += 1) {
-      const params = new URLSearchParams({ since, until, limit: String(PAGE_SIZE), sortOrder });
+    let limit = PAGE_SIZE;
+    for (let page = 0; page < maxPages;) {
+      const params = new URLSearchParams({ since, until, limit: String(limit), sortOrder });
       let logs: OktaLogRow[];
       try {
         logs = await logClient.requestJson(
@@ -189,14 +196,19 @@ export async function collectOkta(
           oktaLogSchema
         );
       } catch (error) {
+        if (error instanceof ReadError && error.kind === 'too_large' && limit > 1) {
+          limit = Math.ceil(limit / 4);
+          continue;
+        }
         if (!(error instanceof ReadError) || !TEMPORARY.has(error.kind)) throw error;
         return { rows, complete: false, stopped: error };
       }
+      page += 1;
       const unseen = logs.filter((row) => !seen.has(row.uuid) && seen.add(row.uuid));
       rows.push(...unseen);
       const last = unseen.at(-1);
-      if (!last || (logs.length < PAGE_SIZE && !linksNextPage))
-        return { rows, complete: logs.length < PAGE_SIZE };
+      if (!last || (logs.length < limit && !linksNextPage))
+        return { rows, complete: logs.length < limit };
       // Overlap by 1 ms: Okta does not say whether these bounds include entries at that time.
       const lastMs = Date.parse(last.published);
       if (sortOrder === 'ASCENDING') since = new Date(lastMs - 1).toISOString();
@@ -210,12 +222,18 @@ export async function collectOkta(
   const fresh = await readLog(cursor ?? range.from, range.until, 'ASCENDING', MAX_NEW_PAGES);
   let { rows, stopped } = fresh;
   let through = range.until;
+  const gaps: EventInput[] = [];
   if (!fresh.complete) {
     const times = rows.map((row) => Date.parse(row.published));
+    const [firstMs, lastMs] = [Math.min(...times), Math.max(...times)];
     // Stop 1 ms before the last entry, so the next poll reads all of that millisecond.
-    const throughMs = Math.min(Math.max(...times) - 1, range.until.getTime());
-    if (throughMs < Math.min(...times) || throughMs <= (cursor?.getTime() ?? 0))
-      throw stopped ?? new ReadError('window_full');
+    let throughMs = Math.min(lastMs - 1, range.until.getTime());
+    if (throughMs < firstMs || throughMs <= (cursor?.getTime() ?? 0)) {
+      if (stopped || rows.length === 0) throw stopped ?? new ReadError('window_full');
+      // That millisecond alone is more than the pages hold. Keep what was read and go on after it.
+      gaps.push(logGap(feed, 'system_log', lastMs, lastMs));
+      throughMs = lastMs + 1;
+    }
     rows = rows.filter((row) => Date.parse(row.published) <= throughMs);
     through = new Date(throughMs);
   }
@@ -228,7 +246,7 @@ export async function collectOkta(
     if (stopped && fresh.complete && now.getTime() - cursor.getTime() < REPLAY_HOLD_MS)
       through = cursor;
   }
-  const events = rows.flatMap(toEvent);
+  const events = [...rows.flatMap(toEvent), ...gaps];
   if (!stopped) stopped = await checkSettings();
   return {
     events,

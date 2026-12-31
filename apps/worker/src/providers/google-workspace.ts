@@ -6,6 +6,7 @@ import type { EventInput } from '@panoptes/core';
 import { z } from 'zod';
 import type { ProviderCollectionResult, ProviderHealthResult } from './cloud-types.js';
 import { exchangeGoogleAccessToken } from './gcp.js';
+import { logGap } from './log-gap.js';
 import { collectionWindow, createProviderHttpClient, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
 
@@ -15,7 +16,9 @@ const GWORKSPACE_SCOPES = ['https://www.googleapis.com/auth/admin.reports.audit.
 const MINUTE = 60_000;
 const PAGE_SIZE = 500;
 const MAX_PAGES = 4;
-const MAX_ATTEMPTS = 4;
+// Enough to look for a range that can be read, from six hours down to one second.
+const MAX_REQUESTS = 600;
+const SMALLEST_MS = 1_000;
 const TIMEOUT_MS = 20_000;
 // A poll is stored in one statement, which holds about 3,400 rows.
 const MAX_EVENTS = 3_000;
@@ -139,8 +142,8 @@ function classifyWorkspaceEvent(app: WorkspaceApplication, event: ActivityEvent)
 interface StreamRead {
   readonly stream: Stream;
   readonly events: EventInput[];
-  /** Set when Google had more than a poll can read: how much time the pages did cover. */
-  readonly full?: { readonly spanMs: number; readonly error: ReadError };
+  /** Set when Google had more than a poll can read: the oldest record on the pages it gave. */
+  readonly full?: { readonly oldest: number };
 }
 
 export async function collectGoogleWorkspace(
@@ -167,7 +170,7 @@ export async function collectGoogleWorkspace(
     allowedOrigins: [ADMIN_ORIGIN],
     now,
     fetcher,
-    maxRequests: STREAMS.length * MAX_PAGES * MAX_ATTEMPTS,
+    maxRequests: MAX_REQUESTS,
     timeoutMs: TIMEOUT_MS,
     ...(signal ? { signal } : {}),
   });
@@ -179,37 +182,73 @@ export async function collectGoogleWorkspace(
 
   // One checkpoint covers every stream, so it only moves over a range that all of them read in
   // full. When one has too much, read a shorter range from the checkpoint instead.
-  for (let attempt = 1; ; attempt += 1) {
-    const reads = await Promise.all(STREAMS.map(readStream));
+  const began = performance.now();
+  let reads = await Promise.all(STREAMS.map(readStream));
+  for (let shorter = false; ;) {
     const events = reads.flatMap((read) => read.events);
-    const full = reads.flatMap((read) =>
-      read.full ? [{ stream: read.stream, ...read.full }] : []
-    );
+    const full = reads.filter((read) => read.full);
     if (full.length === 0 && events.length <= MAX_EVENTS)
       return { events, through: new Date(until) };
 
+    const fresh = events.filter((event) => Date.parse(event.at) >= start);
     const range = until - start;
-    let fits = Math.min(range, ...full.map((read) => read.spanMs * 0.8));
-    let dropped = full.filter((read) => replaying.delete(read.stream)).length;
-    if (events.length > MAX_EVENTS) {
-      const fresh = events.filter((event) => Date.parse(event.at) >= start).length;
-      if (fresh > MAX_EVENTS) fits = Math.min(fits, ((range * MAX_EVENTS) / fresh) * 0.8);
+    if (full.filter((read) => replaying.delete(read.stream)).length > 0) {
+      // Read those again without the overlap first.
+    } else if (full.length === 0 && fresh.length <= MAX_EVENTS) {
       // The three hours of app grants go first. Alone they can be more than a poll can store.
       const grants = [...replaying].filter((stream) => stream.app === 'token');
-      for (const stream of fresh <= MAX_EVENTS && grants.length > 0 ? grants : [...replaying])
-        if (replaying.delete(stream)) dropped += 1;
+      for (const stream of grants.length > 0 ? grants : [...replaying]) replaying.delete(stream);
+    } else if (range <= SMALLEST_MS) {
+      // Waiting here would stop the feed for good, and anybody can make failed sign-ins. Keep what
+      // was read, go on after this second and record the gap.
+      const logs = new Set(full.map((read) => read.stream.app));
+      return {
+        events: [
+          ...fresh.slice(0, MAX_EVENTS),
+          ...(logs.size > 0 ? [...logs] : ['all']).map((log) => logGap(feed, log, start, until)),
+        ],
+        through: new Date(until),
+      };
+    } else {
+      let next = range / 4;
+      if (full.length === 0) {
+        // Every record is here, so stop just before the first one that does not fit.
+        const times = fresh.map((event) => Date.parse(event.at)).sort((a, b) => a - b);
+        next = times[MAX_EVENTS]! - 1 - start;
+      } else if (performance.now() - began > TIMEOUT_MS / 2) {
+        next = SMALLEST_MS;
+      } else if (!shorter) {
+        // Google gives the newest first, so what is left is older than the pages it gave. That is
+        // not documented: a wrong guess here only costs another turn.
+        next = Math.max(next, Math.min(...full.map((read) => read.full!.oldest)) - 1 - start);
+      }
+      shorter = true;
+      until = Math.min(until, start + Math.max(SMALLEST_MS, Math.floor(next)));
     }
-    if (attempt === MAX_ATTEMPTS || (range <= MINUTE && dropped === 0))
-      throw full[0]?.error ?? new ReadError('window_full');
-    const minutes = attempt === MAX_ATTEMPTS - 1 ? 1 : Math.max(1, Math.floor(fits / MINUTE));
-    until = Math.min(until, start + minutes * MINUTE);
+    reads = await Promise.all(
+      reads.map((read) =>
+        read.full ? readStream(read.stream) : Promise.resolve(withinRange(read))
+      )
+    );
+  }
+
+  /** What a stream that was read in full holds of the range as it is now. */
+  function withinRange({ stream, events }: StreamRead): StreamRead {
+    const from = replaying.has(stream) ? 0 : start;
+    return {
+      stream,
+      events: events.filter((event) => {
+        const at = Date.parse(event.at);
+        return at >= from && at <= until;
+      }),
+    };
   }
 
   async function readStream(stream: Stream): Promise<StreamRead> {
     const overlap = stream.app === 'token' ? TOKEN_OVERLAP_MS : OVERLAP_MS;
     const from = replaying.has(stream) ? start - overlap : start;
     const events: EventInput[] = [];
-    const times: number[] = [];
+    let oldest = until;
     let pageToken: string | undefined;
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const params = new URLSearchParams({
@@ -229,17 +268,16 @@ export async function collectGoogleWorkspace(
         );
       } catch (error) {
         if (!(error instanceof ReadError) || error.kind !== 'too_large') throw error;
-        return { stream, events: [], full: { spanMs: (until - start) / 2, error } };
+        return { stream, events, full: { oldest } };
       }
       for (const item of res.items ?? []) {
-        times.push(Date.parse(item.id.time));
+        oldest = Math.min(oldest, Date.parse(item.id.time));
         events.push(...toEvents(stream, item));
       }
       pageToken = res.nextPageToken;
       if (!pageToken) return { stream, events };
     }
-    const spanMs = Math.max(...times) - Math.min(...times);
-    return { stream, events, full: { spanMs, error: new ReadError('window_full') } };
+    return { stream, events, full: { oldest } };
   }
 
   function toEvents({ app, eventName }: Stream, item: Activity): EventInput[] {
