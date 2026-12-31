@@ -910,16 +910,18 @@ export function App({
   // The page to reopen if the session survives a change in another tab. Held in memory only, so a
   // sign-out there leaves nothing behind.
   const interrupted = useRef<string | null>(null);
-  const lastAccount = useRef<string | null>(null);
+  const lastAccount = useRef<Pick<Account, 'id' | 'role'> | null>(null);
   const enter = useCallback((account: Account) => {
     const next = interrupted.current ?? keptPage();
-    // Someone else on this tab starts at Rundown, not on the previous person's page.
-    const samePerson = lastAccount.current === null || lastAccount.current === account.id;
+    // Someone else on this tab, or the same person with another role, starts at Rundown and not on
+    // the previous page.
+    const last = lastAccount.current;
+    const unchanged = last === null || (last.id === account.id && last.role === account.role);
     interrupted.current = null;
-    lastAccount.current = account.id;
+    lastAccount.current = account;
     setSession(account);
     if (window.location.pathname === '/signin')
-      navigate(samePerson ? returnPath(next, account.role === 'admin') : '/', { replace: true });
+      navigate(unchanged ? returnPath(next, account.role === 'admin') : '/', { replace: true });
   }, []);
   const invalidate = useCallback(
     (problem: AccessProblem) => {
