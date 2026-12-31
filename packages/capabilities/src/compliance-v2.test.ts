@@ -1117,6 +1117,58 @@ describe('Repeated drills', () => {
       }
     }));
 
+  it('never lets a drill dated ahead hide the result of today', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const { admin, readToken } = await setupActors(owner);
+      const at = (iso: string) => new Date(iso);
+      const record = (now: string, extra: Record<string, unknown>) =>
+        call(app, admin, 'controls.drills_record', drill(extra), at(now));
+      const read = async (now: string) => {
+        const [scorecard] = complianceScorecardGet.output.parse(
+          await call(app, readToken, 'compliance.scorecard_get', { framework: 'soc2' }, at(now))
+        ).frameworks;
+        return (id: string) => scorecard!.controls.find((c) => c.control_id === id)!;
+      };
+
+      // A mistyped year. Drills are append-only, so nobody can remove the row.
+      await record('2026-12-04T18:00:00Z', { control_id: 'CC7.4', performed_date: '2027-06-01' });
+      const ahead = (await read('2026-12-05T07:00:00Z'))('CC7.4');
+      expect(ahead).toMatchObject({ status: 'not_run', evidence_count: 0, drill_count: 1 });
+      expect(ahead.latest_drill).toBeNull();
+      await record('2026-12-05T08:00:00Z', {
+        control_id: 'CC7.4',
+        outcome: 'issues_found',
+        performed_date: '2026-12-05',
+      });
+
+      // A dated drill is stored at 12:00 UTC and an undated one at the time of the request. On one
+      // day the one recorded last decides, whichever way round that puts the stored times.
+      await record('2026-12-05T08:00:00Z', { control_id: 'CC8.1', performed_date: '2026-12-05' });
+      expect((await read('2026-12-05T09:00:00Z'))('CC8.1').status).toBe('pass');
+      await record('2026-12-05T10:00:00Z', { control_id: 'CC8.1', outcome: 'issues_found' });
+      await record('2026-12-05T14:00:00Z', { control_id: 'CC9.1', outcome: 'issues_found' });
+      await record('2026-12-05T15:00:00Z', { control_id: 'CC9.1', performed_date: '2026-12-05' });
+
+      const control = await read('2026-12-08T09:00:00Z');
+      expect(control('CC7.4')).toMatchObject({
+        status: 'warn',
+        evidence_count: 1,
+        drill_count: 2,
+        latest_drill: { outcome: 'issues_found' },
+      });
+      expect(control('CC8.1')).toMatchObject({
+        status: 'warn',
+        latest_drill: { outcome: 'issues_found' },
+      });
+      expect(control('CC9.1')).toMatchObject({
+        status: 'pass',
+        latest_drill: { outcome: 'passed' },
+      });
+
+      // The drill counts from the day it names.
+      expect((await read('2027-06-01T01:00:00Z'))('CC7.4').status).toBe('pass');
+    }));
+
   it('replaces only a drill of the same control, kind and service, and ignores a scheduled one', () =>
     withRuntimeTestDb(async (app, owner) => {
       const { admin, readToken } = await setupActors(owner);
@@ -1301,31 +1353,53 @@ describe('All-framework evidence bundles', () => {
       await owner`
         update accounts set display_name = '=HYPERLINK("https://example.com/x","open")'
         where id = ${member.id}`;
-      const [service] = await owner<{ id: string }[]>`
+      // The third name would open a quoted cell that swallows the rows below it.
+      const names = ['Ledger,=1+1', 'Ledger,"=1+1",x', 'Ledger, "=1+1', 'Ledger\n=1+1'];
+      const services = await owner<{ id: string }[]>`
         insert into services (name, owner_account_id, criticality, sensitivity, created_at, changed_at, changed_by)
-        values ('Ledger,=1+1', ${admin.id}, 'high', 'internal', ${NOW}, ${NOW}, ${admin.id})
+        select name, ${admin.id}, 'high', 'internal', ${NOW}, ${NOW}, ${admin.id}
+        from unnest(${names}::text[]) as name
         returning id`;
-      await call(app, admin, 'controls.drills_record', {
-        framework: 'soc2',
-        control_id: 'CC7.4',
-        service_id: service!.id,
-        drill_kind: 'incident_response',
-        title: 'Northwind Ledger exercise',
-        owner_account_id: member.id,
-        outcome: 'passed',
-        performed_date: '2026-12-01',
-      });
-      const csv = complianceEvidenceExport.output.parse(
-        await call(app, member, 'compliance.evidence_export', {
+      const exports: string[] = [];
+      for (const { id } of services) {
+        await call(app, admin, 'controls.drills_record', {
           framework: 'soc2',
-          format: 'csv',
-          service_id: service!.id,
-        })
-      ).content.text;
-      expect(csv).toContain(`,"'=HYPERLINK(""https://example.com/x"",""open"")",`);
-      // The scope line is a comment, but a spreadsheet still splits it at each comma.
-      expect(csv).toContain('"Ledger,');
-      expect(csv).not.toMatch(/,\s*[=+@-]/);
+          control_id: 'CC7.4',
+          service_id: id,
+          drill_kind: 'incident_response',
+          title: 'Northwind Ledger exercise',
+          owner_account_id: member.id,
+          outcome: 'passed',
+          performed_date: '2026-12-01',
+        });
+        const { content } = complianceEvidenceExport.output.parse(
+          await call(app, member, 'compliance.evidence_export', {
+            framework: 'soc2',
+            format: 'csv',
+            service_id: id,
+          })
+        );
+        exports.push(content.text);
+      }
+      // Read cells as a lenient spreadsheet does: spaces may come before a quoted cell, and that cell
+      // may hold commas, quotes and newlines.
+      const read = exports.map((csv) =>
+        [...csv.matchAll(/(?:^|[,\n])[^\S\n]*(?:"((?:[^"]|"")*)"|([^,\n]*))/g)].map((match) =>
+          (match[1]?.replaceAll('""', '"') ?? match[2] ?? '').trim()
+        )
+      );
+      expect(read.map((cells) => cells.filter((cell) => /^[=+@-]/.test(cell)))).toEqual(
+        names.map(() => [])
+      );
+      for (const [index, cells] of read.entries()) {
+        expect(cells).toContain(`'=HYPERLINK("https://example.com/x","open")`);
+        // A reader that skips comment lines must reach the header, whatever the name holds.
+        const lines = exports[index]!.split('\n');
+        const header = lines.findIndex((line) => !line.startsWith('# '));
+        expect(lines[header]).toMatch(/^framework,/);
+        expect(lines.slice(0, header).join('\n')).toMatch(/# Scope: .*=1\+1/);
+      }
+      const csv = exports[0]!;
       const row = csv.split('\n').find((line) => line.startsWith('soc2,CC7.4,'))!;
       expect(row).toMatch(/^soc2,CC7\.4,[^']*,pass,0,0,0,0,1,/);
     }));

@@ -491,6 +491,11 @@ interface ControlDrillSummaryRow {
   expires_at: Date | null;
 }
 
+/** A completed drill dated after the evaluation day is no result yet, so it counts from that day. */
+const drillCounts = (drill: ControlDrillSummaryRow, asOf: Date): boolean =>
+  drill.outcome === 'scheduled' ||
+  drill.performed_at.toISOString().slice(0, 10) <= asOf.toISOString().slice(0, 10);
+
 /**
  * The drills of one control that decide its status: the newest completed one of each kind and
  * service. A renewal or retest replaces the result and expiry of an older drill, which stays in the
@@ -629,7 +634,8 @@ async function evaluateScorecards(
       left join accounts o on o.id = d.owner_account_id and o.disabled_at is null
       where d.framework = any(${[...targetFrameworks]}::text[])
         ${isServiceScoped ? db`and d.service_id = ${scope.serviceId}::uuid` : db``}
-      order by d.performed_at desc, d.created_at desc, d.id desc`,
+      -- A dated drill is stored at 12:00 UTC, so on one day only the recording time gives the order.
+      order by (d.performed_at at time zone 'UTC')::date desc, d.created_at desc, d.id desc`,
     isServiceScoped
       ? serviceRepos.length === 0
         ? Promise.resolve<
@@ -1032,7 +1038,8 @@ async function evaluateScorecards(
       }
 
       // Control drill records for (framework, controlId).
-      const controlDrills = drillsByFwControl.get(`${framework}\0${controlId}`) ?? [];
+      const loggedDrills = drillsByFwControl.get(`${framework}\0${controlId}`) ?? [];
+      const controlDrills = loggedDrills.filter((drill) => drillCounts(drill, asOf));
       let passedValidDrills = 0;
       let drillIssues = 0;
       let drillExpired = 0;
@@ -1040,8 +1047,8 @@ async function evaluateScorecards(
       let evaluatedDrills = 0;
       let latestDrillReviewedAt: Date | null = null;
       let earliestDrillExpiry: Date | null = null;
+      for (const drill of loggedDrills) fwMatchedDrills.set(drill.id, drill);
       for (const drill of controlDrills) {
-        fwMatchedDrills.set(drill.id, drill);
         if (drill.outcome !== 'scheduled') evaluatedDrills += 1;
         if (
           drill.reviewed_at &&
@@ -1174,7 +1181,7 @@ async function evaluateScorecards(
         earliest_expiry_at: earliestExpiryAt,
         expiring_soon_count: expiringSoonCount,
         expired_evidence_count: expiredEvidenceCount,
-        drill_count: controlDrills.length,
+        drill_count: loggedDrills.length,
         latest_drill: latestDrill,
         evidence_count: totalEvidence,
         open_findings: openFindings,
@@ -1248,7 +1255,7 @@ async function evaluateScorecards(
       fwExpired += meta.expired;
     }
     for (const drill of fwMatchedDrills.values()) {
-      if (drill.outcome !== 'scheduled') fwUniqueEvidence += 1;
+      if (drill.outcome !== 'scheduled' && drillCounts(drill, asOf)) fwUniqueEvidence += 1;
     }
 
     const fwHasAccessReviewControls = controls.some((c) =>
@@ -1317,8 +1324,12 @@ async function evaluateScorecards(
 const csvValue = (value: string | number | null): string =>
   typeof value === 'number' ? String(value) : csvCell(value ?? '');
 
-/** A spreadsheet splits a comment line at its commas too, so no part may start as a formula. */
-const csvComment = (text: string): string => `# ${text.replace(/,(?=\s*[=+\-@])/g, ",'")}\n`;
+/**
+ * Readers skip lines that start with `#`, so a comment is not quoted as a whole. A spreadsheet still
+ * splits it at its commas, so no part may start as a formula or open a quoted cell.
+ */
+const csvComment = (text: string): string =>
+  `# ${text.replace(/[\r\n]+/g, ' ').replace(/,(?=\s*["=+\-@])/g, ",'")}\n`;
 
 function renderEvidenceBundle(
   format: ComplianceExportFormat,
