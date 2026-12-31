@@ -232,7 +232,10 @@ const securityHubResponse = z.object({
     .optional(),
 });
 
-/** What CloudTrail writes instead of a user name that does not exist. It is nobody's name. */
+/**
+ * What CloudTrail writes for a failed console sign-in when no user has that name. IAM also allows
+ * this text as a real user name, so it means nothing on any other event.
+ */
 const HIDDEN_USER = 'HIDDEN_DUE_TO_SECURITY_REASONS';
 
 // Presence is what matters for an error, so a value of an unexpected type still counts as one.
@@ -463,8 +466,9 @@ export async function collectAws(
     const resourceType = item.Resources?.[0]?.ResourceType?.toLowerCase() ?? 'cloud_resource';
     const { outcome, ip, unreadable } = readCloudTrailRecord(item.CloudTrailEvent);
     const action = classifyCloudTrailAction(item.EventName, outcome === 'success');
+    const hidden = action === 'sign_in_failed' && item.Username === HIDDEN_USER;
     const user =
-      item.Username && item.Username !== HIDDEN_USER
+      item.Username && !hidden
         ? { kind: 'user' as const, id: digest(feed.source + ':' + item.Username) }
         : undefined;
     const signIn = action === 'sign_in' || action === 'sign_in_failed';

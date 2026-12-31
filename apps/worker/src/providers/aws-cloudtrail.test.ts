@@ -139,6 +139,17 @@ describe('what CloudTrail recorded', () => {
     expect(event).not.toHaveProperty('target');
   });
 
+  it.each<[string, Record<string, unknown>]>([
+    ['CreateAccessKey', from],
+    ['ConsoleLogin', { ...from, responseElements: { ConsoleLogin: 'Success' } }],
+  ])('stores the user for %s, as IAM allows that text as a real name', async (name, record) => {
+    const event = await store(name, record, 'HIDDEN_DUE_TO_SECURITY_REASONS');
+    expect(event?.actor).toEqual({
+      kind: 'user',
+      id: digest(`${feed.source}:HIDDEN_DUE_TO_SECURITY_REASONS`),
+    });
+  });
+
   it.each([
     ['CreateAccessKey', 'key_created'],
     ['UpdateAccessKey', 'cloud_config_changed'],
