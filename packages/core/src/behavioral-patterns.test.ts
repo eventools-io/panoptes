@@ -811,6 +811,37 @@ describe('cross-actor behavioral campaign correlator', () => {
     expect(camp?.confidence).toBeCloseTo(0.5163, 3);
   });
 
+  describe('with accounts used from thousands of browsers and network operators', () => {
+    const sprayed = (subject_id: string, asns: number, browsers: number) => ({
+      source: 'northwind-app',
+      subject_kind: 'user' as const,
+      subject_id,
+      anomaly_score: 90,
+      pattern_class: 'credential_stuffing_spray' as const,
+      first_seen_at: new Date(BASE_TS),
+      last_seen_at: new Date(BASE_TS),
+      asns: Array.from({ length: asns }, (_, i) => 64512 + i),
+      user_agents: Array.from({ length: browsers }, (_, i) => `spray-cli/${i}`),
+    });
+
+    it('names only the browser and operator that two accounts share', () => {
+      const campaigns = correlateBehavioralCampaigns([
+        sprayed('alice', 4200, 4000),
+        sprayed('bob', 1, 1),
+      ]);
+      expect(campaigns).toHaveLength(1);
+      expect(campaigns[0]?.shared_indicators.asn_user_agents).toEqual(['AS64512|spray-cli/0']);
+    });
+
+    it('lists at most 10,000 of the pairs they share', () => {
+      const [camp] = correlateBehavioralCampaigns([
+        sprayed('alice', 50, 1000),
+        sprayed('bob', 50, 1000),
+      ]);
+      expect(camp?.shared_indicators.asn_user_agents).toHaveLength(10_000);
+    });
+  });
+
   describe('with thousands of actors on one browser and network operator', () => {
     const actors = (count: number) =>
       Array.from({ length: count }, (_, i) => ({
@@ -841,7 +872,7 @@ describe('cross-actor behavioral campaign correlator', () => {
         handedBack += 1;
         step = steps.next();
       }
-      expect(handedBack).toBe(200);
+      expect(handedBack).toBeGreaterThanOrEqual(200);
       expect(step.value).toEqual(correlateBehavioralCampaigns(actors(200)));
     });
   });

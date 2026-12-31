@@ -1884,7 +1884,7 @@ function windowsOverlap(
 }
 
 /** Counts values in both sets and stops at `enough`, because callers only compare with it. */
-function countShared(a: ReadonlySet<string>, b: ReadonlySet<string>, enough: number): number {
+function countShared<T>(a: ReadonlySet<T>, b: ReadonlySet<T>, enough: number): number {
   const [small, large] = a.size <= b.size ? [a, b] : [b, a];
   let shared = 0;
   for (const val of small) {
@@ -1892,6 +1892,19 @@ function countShared(a: ReadonlySet<string>, b: ReadonlySet<string>, enough: num
   }
   return shared;
 }
+
+/** The values that at least two of the sets hold, sorted. */
+function heldByTwo<T>(sets: readonly ReadonlySet<T>[]): T[] {
+  const once = new Set<T>();
+  const twice = new Set<T>();
+  for (const set of sets) {
+    for (const val of set) (once.has(val) ? twice : once).add(val);
+  }
+  return [...twice].sort();
+}
+
+/** How many shared pairs of network operator and browser a campaign names. */
+const SHARED_ASN_UA_MAX = 10_000;
 
 function deriveCampaignSeverity(
   maxAnomalyScore: number,
@@ -1934,9 +1947,9 @@ export function correlateBehavioralCampaigns(
 }
 
 /**
- * The same correlation in steps. It compares every pair of actors in a source, which takes seconds
- * for tens of thousands of them, so it yields after each actor. A server can then let other work
- * run between steps.
+ * The same correlation in steps. It compares every pair of actors in a source, which can take more
+ * than a minute for tens of thousands of them, so it yields after each actor. A server can then let
+ * other work run between steps.
  */
 export function* behavioralCampaignSteps(
   actorWindows: readonly ActorBehavioralSummary[],
@@ -1972,12 +1985,13 @@ export function* behavioralCampaignSteps(
       const networks = new Set(
         (actor.networks ?? []).map((n) => n.trim()).filter((n) => n.length > 0)
       );
-      const asnUas = new Set<string>();
-      const asns = (actor.asns ?? []).filter((a) => Number.isFinite(a));
-      const uas = (actor.user_agents ?? []).map((u) => u.trim()).filter((u) => u.length > 0);
-      for (const asn of asns) {
-        for (const ua of uas) asnUas.add(`AS${asn}|${ua.slice(0, 120)}`);
-      }
+      const asns = new Set((actor.asns ?? []).filter((a) => Number.isFinite(a)));
+      const userAgents = new Set(
+        (actor.user_agents ?? [])
+          .map((u) => u.trim())
+          .filter((u) => u.length > 0)
+          .map((u) => u.slice(0, 120))
+      );
       const targets = new Set(
         (actor.targets ?? []).map((t) => t.trim()).filter((t) => t.length > 0)
       );
@@ -1990,7 +2004,8 @@ export function* behavioralCampaignSteps(
         actor,
         key: actorKeyOf(actor),
         networks,
-        asnUas,
+        asns,
+        userAgents,
         targets,
         countries,
         firstMs,
@@ -2035,7 +2050,9 @@ export function* behavioralCampaignSteps(
 
         let pairWeight = 0;
         if (countShared(a.networks, b.networks, 1) > 0) pairWeight += 0.5;
-        if (countShared(a.asnUas, b.asnUas, 1) > 0) pairWeight += 0.35;
+        if (countShared(a.asns, b.asns, 1) > 0 && countShared(a.userAgents, b.userAgents, 1) > 0) {
+          pairWeight += 0.35;
+        }
         if (sharedTargets >= 2) pairWeight += 0.35;
         else if (
           sharedTargets === 1 &&
@@ -2074,13 +2091,11 @@ export function* behavioralCampaignSteps(
 
       // Collect indicators shared by at least 2 actors in this cluster.
       const netFreq = new Map<string, number>();
-      const asnUaFreq = new Map<string, number>();
       const targetFreq = new Map<string, number>();
       const countryFreq = new Map<string, number>();
 
       for (const m of members) {
         for (const n of m.networks) netFreq.set(n, (netFreq.get(n) ?? 0) + 1);
-        for (const au of m.asnUas) asnUaFreq.set(au, (asnUaFreq.get(au) ?? 0) + 1);
         for (const t of m.targets) targetFreq.set(t, (targetFreq.get(t) ?? 0) + 1);
         for (const c of m.countries) countryFreq.set(c, (countryFreq.get(c) ?? 0) + 1);
       }
@@ -2089,6 +2104,26 @@ export function* behavioralCampaignSteps(
         .filter(([, count]) => count >= 2)
         .map(([val]) => val)
         .sort();
+
+      // Build pairs only from values that two actors hold. An attacker picks the user agents, so
+      // every browser of an actor times every operator could fill the memory.
+      const asnsHeldByTwo = heldByTwo(members.map((m) => m.asns));
+      const uasHeldByTwo = heldByTwo(members.map((m) => m.userAgents));
+      const uasPerAsn = Math.max(1, Math.floor(SHARED_ASN_UA_MAX / asnsHeldByTwo.length));
+      const asnsToName = new Set(asnsHeldByTwo);
+      const uasToName = new Set(uasHeldByTwo.slice(0, uasPerAsn));
+      const asnUaFreq = new Map<string, number>();
+      for (const m of members) {
+        const uas = [...m.userAgents].filter((ua) => uasToName.has(ua));
+        for (const asn of m.asns) {
+          if (!asnsToName.has(asn)) continue;
+          for (const ua of uas) {
+            const pair = `AS${asn}|${ua}`;
+            asnUaFreq.set(pair, (asnUaFreq.get(pair) ?? 0) + 1);
+          }
+        }
+        yield;
+      }
       const sharedAsnUas = [...asnUaFreq.entries()]
         .filter(([, count]) => count >= 2)
         .map(([val]) => val)
