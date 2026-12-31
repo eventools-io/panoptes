@@ -227,9 +227,10 @@ export async function collectGoogleWorkspace(
         const oldest = full.map((read) => read.full!.oldest);
         const covered = (until - Math.max(...oldest)) * 0.8;
         // A turn that runs out of time stores nothing, so keep enough for one that reads a second.
-        // When the first turn already leaves time for only one long one, take that every other
-        // minute: a burst can fail there, but without it a slow domain would never catch up.
-        const gamble = !shorter && left > turn && now.getUTCMinutes() % 2 === 0;
+        // When the first turn leaves too little for that, read a quarter of what it covered every
+        // other minute, which should fit on one or two pages. A burst can fail there, but without it
+        // a slow domain would never catch up.
+        const gamble = !shorter && left > turn / 2 && now.getUTCMinutes() % 2 === 0;
         if (left < 2 * turn && !gamble) next = SMALLEST_MS;
         else if (spent > TIMEOUT_MS / 2) next = Math.min(covered, range) / 4;
         else if (shorter) next = Math.min(range / 4, Math.max(covered, range / 16));
@@ -264,6 +265,7 @@ export async function collectGoogleWorkspace(
     const from = replaying.has(stream) ? start - overlap : start;
     const events: EventInput[] = [];
     let oldest = until;
+    let slowest = 0;
     let pageToken: string | undefined;
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const params = new URLSearchParams({
@@ -275,6 +277,11 @@ export async function collectGoogleWorkspace(
         ...(feed.resource !== 'my_customer' ? { customerId: feed.resource.toUpperCase() } : {}),
       });
       let res: z.infer<typeof reportsActivitySchema>;
+      const asked = performance.now();
+      // No shorter range is left to try. Stop in time and record a gap, or a burst that Google
+      // answers slowly would end every poll with nothing stored.
+      if (page > 0 && until - start <= SMALLEST_MS && asked - began + slowest > TIMEOUT_MS)
+        return { stream, events, full: { oldest } };
       try {
         res = await client.requestJson(
           `${ADMIN_ORIGIN}/admin/reports/v1/activity/users/all/applications/${stream.app}?${params.toString()}`,
@@ -285,6 +292,7 @@ export async function collectGoogleWorkspace(
         if (!(error instanceof ReadError) || error.kind !== 'too_large') throw error;
         return { stream, events, full: { oldest } };
       }
+      slowest = Math.max(slowest, performance.now() - asked);
       for (const item of res.items ?? []) {
         oldest = Math.min(oldest, Date.parse(item.id.time));
         events.push(...toEvents(stream, item));

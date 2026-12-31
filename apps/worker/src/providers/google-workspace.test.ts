@@ -322,21 +322,32 @@ describe('Google Workspace log reads', () => {
 
   /**
    * Polls in which every page of the login log takes `perPage` milliseconds, and the time is up
-   * after 20 seconds. Returns the seconds the checkpoint moved, or 0 when the poll failed.
+   * after 20 seconds. Returns the seconds the checkpoint moved, or 0 when the poll failed, and
+   * whether the poll stored a log gap.
    */
   async function slowPoll(log: readonly Entry[], cursor: Date, perPage: number, now = NOW) {
     const { asked, fetcher } = domain(log);
     const spent = () => asked.filter((url) => url.pathname.endsWith('/login')).length * perPage;
     const spy = vi.spyOn(performance, 'now').mockImplementation(spent);
-    const through = await collectGoogleWorkspace(feed, now, cursor, minute(-600), (input, init) =>
-      spent() > 20_000 ? Promise.reject(new Error('timeout')) : fetcher(input, init)
+    const failed = { events: [], through: cursor };
+    const { events, through } = await collectGoogleWorkspace(
+      feed,
+      now,
+      cursor,
+      minute(-600),
+      (input, init) =>
+        spent() > 20_000 ? Promise.reject(new Error('timeout')) : fetcher(input, init)
     )
-      .then((result) => (spent() > 20_000 ? cursor : result.through))
-      .catch(() => cursor);
+      .then((result) => (spent() > 20_000 ? failed : result))
+      .catch(() => failed);
     spy.mockRestore();
-    return { seconds: (through.getTime() - cursor.getTime()) / 1_000 };
+    return {
+      seconds: (through.getTime() - cursor.getTime()) / 1_000,
+      gap: events.some((event) => event.detail?.['check'] === 'log_gap'),
+    };
   }
   const pageTimes = [700, 900, 1_100, 1_300, 1_500, 1_700, 2_000];
+  const slowPageTimes = [2_500, 2_900, 3_300];
 
   it.each([
     ['three hours', 182],
@@ -349,6 +360,23 @@ describe('Google Workspace log reads', () => {
         const { seconds } = await slowPoll(log, minute(-behind), perPage);
         expect(seconds, `${perPage} ms`).toBeGreaterThan(15 * 60);
       }
+    },
+    30_000
+  );
+
+  it.each(slowPageTimes)(
+    'still catches up after six hours when a page takes %d ms',
+    async (perPage) => {
+      const log = evenly('login', 'login_success', minute(-372), minute(20), 60);
+      let cursor = minute(-362);
+      for (let poll = 0; poll < 20; poll += 1) {
+        const { seconds } = await slowPoll(log, cursor, perPage, minute(poll));
+        // Every poll moves on, or a feed that is asked again five minutes later would stand still.
+        expect(seconds, `poll ${poll}`).toBeGreaterThanOrEqual(1);
+        cursor = new Date(cursor.getTime() + seconds * 1_000);
+      }
+      // Twice as fast as new records arrive.
+      expect((cursor.getTime() - minute(-362).getTime()) / MINUTE).toBeGreaterThan(40);
     },
     30_000
   );
@@ -366,12 +394,14 @@ describe('Google Workspace log reads', () => {
         ...burst,
         ...evenly('login', 'login_success', minute(behind + 1), minute(-2), 60),
       ];
-      for (const perPage of pageTimes) {
+      for (const perPage of [...pageTimes, ...slowPageTimes]) {
         // A failed poll is repeated after five minutes, and then the minute is odd.
         const even = await slowPoll(log, minute(behind), perPage);
         const odd = await slowPoll(log, minute(behind), perPage, minute(5));
         if (perPage < 1_700) expect(even.seconds, `${perPage} ms`).toBeGreaterThanOrEqual(1);
         expect(odd.seconds, `${perPage} ms`).toBeGreaterThanOrEqual(1);
+        // Only two of the three pages of that second fit, so what is missing must be on record.
+        if (perPage >= 2_900) expect(odd.gap, `${perPage} ms`).toBe(true);
       }
     },
     30_000
