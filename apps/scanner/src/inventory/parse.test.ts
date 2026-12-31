@@ -358,6 +358,41 @@ describe('the other lockfiles', () => {
     expect(requirements('requirements/local.txt', ['pytest'])).toEqual([]);
   });
 
+  it('reads a specifier in parentheses as the same one without them', () => {
+    for (const file of ['requirements/base.txt', 'requirements.txt']) {
+      // Alone in the file, so the pin in parentheses is also what shows it to be a pip file.
+      expect({ file, found: requirements(file, ['Django (==3.2.0)']) }).toEqual({
+        file,
+        found: [['Django', '3.2.0']],
+      });
+      const found = requirements(file, [
+        'Flask(===2.0.1)',
+        'psycopg[binary] ( == 3.1.0 ) ; python_version >= "3.9"',
+        'gunicorn (==20.1.0) --hash=sha256:aaaa',
+        'celery (>=5.3,<6)  # any recent one',
+      ]);
+      expect({ file, found }).toEqual({
+        file,
+        found: [
+          ['Flask', '2.0.1'],
+          ['psycopg', '3.1.0'],
+          ['gunicorn', '20.1.0'],
+          ['celery', '>=5.3,<6'],
+        ],
+      });
+    }
+    // A pin is recorded as one, not as a range.
+    expect(parserFor('requirements.txt')?.('Django (==3.2.0)')[0]?.attrs).toBeUndefined();
+    // Words or a measure in parentheses are still no version.
+    expect(
+      requirements('requirements/notes.txt', [
+        'django==3.2.0',
+        'latency (< 200ms)',
+        'uptime (high)',
+      ])
+    ).toEqual([['django', '3.2.0']]);
+  });
+
   it('keeps the pins of a requirements folder beside lines that name no package', () => {
     expect(
       requirements('requirements/base.txt', [

@@ -315,6 +315,37 @@ packages:
       'scheduler@0.20.2': ['prod', false, ['.'], '. > react-dom > scheduler'],
     });
   });
+
+  it('calls a package prod when any of its peer variants is', () => {
+    const items = parsePnpmLock(`lockfileVersion: 5.4
+
+dependencies:
+  ledger-form: 1.0.0_react@17.0.2
+
+devDependencies:
+  storybook: 6.5.0
+
+packages:
+
+  /ledger-form/1.0.0_react@16.14.0:
+    resolution: {integrity: sha512-AAAA}
+    dev: true
+
+  /ledger-form/1.0.0_react@17.0.2:
+    resolution: {integrity: sha512-AAAA}
+
+  /storybook/6.5.0:
+    resolution: {integrity: sha512-BBBB}
+    dependencies:
+      ledger-form: 1.0.0_react@16.14.0
+    dev: true
+`);
+    expect(items.map((item) => [item.package, item.scope])).toEqual([
+      ['ledger-form', 'prod'],
+      ['ledger-form', 'prod'],
+      ['storybook', 'dev'],
+    ]);
+  });
 });
 
 describe('package-lock.json scope', () => {

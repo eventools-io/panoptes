@@ -1230,7 +1230,10 @@ function requirementItems(text: string, strict: boolean): ParsedItem[] {
     if (line === '' || line.startsWith('-') || line.includes('://')) continue;
     const match = REQUIREMENT.exec(line);
     if (match?.[1] === undefined) continue;
-    const spec = (match[3] ?? '').split(';')[0]?.split(/\s--/)[0]?.trim() ?? '';
+    const written = (match[3] ?? '').split(';')[0]?.split(/\s--/)[0]?.trim() ?? '';
+    // pip also takes the specifier in parentheses: `Django (==3.2.0)`.
+    const inner = /^\(.*\)$/s.test(written) ? written.slice(1, -1).trim() : '';
+    const spec = /^[<>=!~]/.test(inner) ? inner : written;
     if (strict) {
       const clauses = spec === '' ? [] : spec.split(',');
       if (!clauses.every((clause) => VERSION_CLAUSE.test(clause.trim()))) continue;
