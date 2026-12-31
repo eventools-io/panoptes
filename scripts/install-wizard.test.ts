@@ -2688,11 +2688,13 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
     /** Every system tool except the HTTP clients, so a test decides which client exists. */
     function systemToolsWithoutHttpClient(): string {
       const bin = makeTempDir('panoptes-tools-');
+      // On most Linux hosts both folders are the same one, and it can hold links to missing files.
+      const seen = new Set(['curl', 'wget', 'node']);
       for (const source of ['/usr/bin', '/bin']) {
         for (const name of readdirSync(source)) {
-          const link = join(bin, name);
-          if (name === 'curl' || name === 'wget' || name === 'node' || existsSync(link)) continue;
-          symlinkSync(join(source, name), link);
+          if (seen.has(name)) continue;
+          seen.add(name);
+          symlinkSync(join(source, name), join(bin, name));
         }
       }
       return bin;
