@@ -5,10 +5,12 @@ import type { EventAction, EventInput } from '@panoptes/core';
 import { z } from 'zod';
 import type { ProviderCollectionResult, ProviderHealthResult } from './cloud-types.js';
 import type { Deployment } from './deployment.js';
+import { currentDeployment } from './deployment-snapshot.js';
 import { collectionWindow, createProviderHttpClient, ReadError } from './read.js';
 import { digest, type RemoteFeed } from './settings.js';
 
 const VERCEL_ORIGIN = 'https://api.vercel.com';
+const DEPLOYMENTS = 10;
 
 const shaSchema = z
   .string()
@@ -27,6 +29,7 @@ const vercelDeploymentsSchema = z.object({
         uid: z.string().min(1).max(160),
         state: z.string().optional(),
         readyState: z.string().optional(),
+        readySubstate: z.string().optional(),
         target: z.string().nullish(),
         created: z.number().int().positive(),
         ready: z.number().int().positive().optional(),
@@ -67,10 +70,16 @@ const vercelEventsSchema = z.object({
     .max(100),
 });
 
-function mapVercelState(raw: string | undefined): NonNullable<Deployment['deployment_state']> {
-  switch (raw?.toUpperCase()) {
+type VercelDeployment = z.infer<typeof vercelDeploymentsSchema>['deployments'][number];
+
+function mapVercelState(row: VercelDeployment): NonNullable<Deployment['deployment_state']> {
+  switch ((row.readyState ?? row.state)?.toUpperCase()) {
     case 'READY':
-      return 'published';
+      // A production build can be ready long before it is promoted to serve the domain.
+      return row.target?.toLowerCase() === 'production' &&
+        (row.readySubstate ?? 'PROMOTED').toUpperCase() !== 'PROMOTED'
+        ? 'pending'
+        : 'published';
     case 'ERROR':
     case 'CANCELED':
       return 'failure';
@@ -132,12 +141,6 @@ export async function collectVercel(
   });
 
   const events: EventInput[] = [];
-  let deployment: Deployment = {
-    deployment_at: null,
-    deployment_state: null,
-    deployment_environment: null,
-    commit_sha: null,
-  };
 
   // 1. Project verification
   const project = await client.requestJson(
@@ -147,26 +150,34 @@ export async function collectVercel(
   );
 
   // 2. Deployments
-  const deploys = await client.requestJson(
-    `${VERCEL_ORIGIN}/v6/deployments?projectId=${encodeURIComponent(project.id)}&limit=10${teamParam}`,
-    { method: 'GET', headers },
-    vercelDeploymentsSchema
+  const listDeployments = async (filter = '') =>
+    (
+      await client.requestJson(
+        `${VERCEL_ORIGIN}/v6/deployments?projectId=${encodeURIComponent(project.id)}&limit=${DEPLOYMENTS}${filter}${teamParam}`,
+        { method: 'GET', headers },
+        vercelDeploymentsSchema
+      )
+    ).deployments;
+  const recent = await listDeployments();
+  // A full page can hold nothing but previews, so ask for production by name as well.
+  const released = recent.length < DEPLOYMENTS ? [] : await listDeployments('&target=production');
+  const deploys = [...new Map([...recent, ...released].map((row) => [row.uid, row])).values()].sort(
+    (a, b) => b.created - a.created
   );
-  for (const [index, row] of deploys.deployments.entries()) {
-    const state = mapVercelState(row.readyState ?? row.state);
+  const snapshots: Deployment[] = [];
+  for (const row of deploys) {
+    const state = mapVercelState(row);
     const envTier = mapVercelEnv(row.target);
     const rawSha = row.meta?.githubCommitSha ?? row.meta?.gitlabCommitSha;
     const parsedSha = rawSha ? shaSchema.safeParse(rawSha) : null;
     const commitSha = parsedSha?.success ? parsedSha.data : null;
     const atMs = row.ready ?? row.created;
-    if (index === 0) {
-      deployment = {
-        deployment_at: new Date(atMs),
-        deployment_state: state,
-        deployment_environment: envTier,
-        commit_sha: commitSha,
-      };
-    }
+    snapshots.push({
+      deployment_at: new Date(atMs),
+      deployment_state: state,
+      deployment_environment: envTier,
+      commit_sha: commitSha,
+    });
     events.push({
       source: feed.source,
       event_id: digest(`vercel:deploy:${row.uid}:${state}`),
@@ -235,7 +246,7 @@ export async function collectVercel(
     if (error instanceof ReadError && error.kind === 'rate_limited') throw error;
   }
 
-  return { events, through: range.until, deployment };
+  return { events, through: range.until, deployment: currentDeployment(snapshots) };
 }
 
 export async function checkVercelHealth(

@@ -136,6 +136,10 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   current published deployment. A rollback can restore an earlier commit. The observed owner
   of the deployment may differ from the person selecting the rollback. Changes between snapshots
   can be missed.
+- Vercel and GitLab show the newest live production or staging deployment, even when previews or
+  review apps are newer. A production deployment that failed, is still building or waits for
+  promotion does not replace it. Without a release the feed shows the newest preview. Panoptes looks
+  through the last 10 production deployments on Vercel and the last 100 of any kind on GitLab.
 - The report count matches a complete commit digest across submitted reports. It can include
   multiple uploads for a single workspace. It cannot establish repository coverage or release
   approval. See [report intake](report-intake.md).
