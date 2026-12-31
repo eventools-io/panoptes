@@ -306,10 +306,10 @@ const STOPWORDS = new Set(
     'everything event events exist exists few find finding findings for found from get give got ' +
     'had happened happening has have having hello here hey highest hi hours how if in incident ' +
     'incidents include including into is issue issues it its just know last latest let lets like ' +
-    'list login logins longer look looking many marked me month months more most much my need new ' +
+    'list login logins longer look looking many marked me month months more most much my need needs new ' +
     'newest now number of on one ones only or other others our ours out over past please problem ' +
     'problems recent recently related repo reported repositories repository right search security ' +
-    'see seen severity should show signin since so some status still summarize summary tell than ' +
+    'see seen severity should show signin since so some soon status still summarize summary tell than ' +
     'thanks that the their them then there these they this those to too top total up us ' +
     'vulnerabilities vulnerability want was we week weeks were what when where which who whose why ' +
     'will with within worst would yet you your'
@@ -375,6 +375,10 @@ const SPOKEN_VALUES = new RegExp(
     ')(?:e?s)?(?!\\.?[\\w/@-])',
   'g'
 );
+// Statuses and verdicts that work arrives at. `open` is where it starts, so "still open" is reached.
+const REACHED_VALUES: ReadonlySet<string> = new Set(
+  [...FINDING_STATUSES, ...CASE_STATUSES, ...CASE_VERDICTS].filter((value) => value !== 'open')
+);
 const STATUS_WORDS = [...FINDING_STATUSES, ...CASE_STATUSES].join('|');
 const STATUS_LIST = new RegExp(`\\b(${STATUS_WORDS})/(?=(?:${STATUS_WORDS})\\b)`, 'g');
 
@@ -417,12 +421,91 @@ function normalizeQuestion(question: string): string {
     .replaceAll('\u2019', "'")
     .replace(/\b(?:can'?t|cannot)\b/g, 'can not')
     .replace(/\bwon't\b/g, 'will not')
-    .replace(/\b(are|could|did|do|does|had|has|have|is|should|was|were|would)n'?t\b/g, '$1 not')
+    .replace(
+      /\b(are|could|did|do|does|had|has|have|is|must|need|should|was|were|would)n'?t\b/g,
+      '$1 not'
+    )
     .replace(/'(?:s|ve|re|ll|d|m)\b/g, '')
     .replace(/\b(non|not)-/g, '$1 ')
+    .replace(/\bnothing but\b/g, 'only')
     .replace(/\b(?:other than|apart from|aside from|(?:all|anything|everything) but)\b/g, 'except')
     .replace(/\b(?:kind|severity|source|status|verdict)\s*[:=]\s*/g, ' ')
     .replace(STATUS_LIST, '$1 or ');
+}
+
+// Phrases are found in text whose spoken values are already marked as <value>. The alternatives in
+// each repeated group never overlap, so a long question cannot make the patterns backtrack.
+const FILLER = 'already|also|even|ever|now|quite|soon|still|yet';
+const ADVERB = `[a-z]+ly|${FILLER}`;
+const MODAL = 'should|must|can|could|will|would|shall|may|might|ought';
+const PRONOUN = 'i|it|they|we|you';
+const LEAD =
+  `${MODAL}|${PRONOUN}|wants?|wanted|needs?|needed|has|have|had|required?|requires|waiting|left|remains?|remaining|` +
+  `supposed|due|scheduled|expected|going|to|actually|really|${FILLER}`;
+const LITERALS = [...SEVERITIES, ...EVENT_OUTCOMES, 'failed', 'successful', 'overdue'].join('|');
+const ANY_VALUE = `(?:<[a-z]|(?:${LITERALS})\\b)`;
+const REACHED_VALUE = `<(?:${[...REACHED_VALUES].join('|')})\\*?>`;
+const NOT_THEN_ADVERB = new RegExp(
+  `\\b(not|never)\\s+(?:(?:${ADVERB}|been|be|being)\\s+)+(?=${ANY_VALUE})`,
+  'g'
+);
+const TO_HAVE_BEEN = new RegExp(
+  `\\b(${MODAL}|needs?|needed|supposed|wants?|wanted)\\s+(?:(?:to|${PRONOUN}|${ADVERB})\\s+)*have\\s+` +
+    `(?:(?:${ADVERB})\\s+)*(been\\s+)?(?:(?:${ADVERB})\\s+)*(?=${REACHED_VALUE})`,
+  'g'
+);
+// "To be reviewed and fixed" keeps "reviewed" as a keyword and still reaches "fixed".
+const TO_BE = new RegExp(
+  `\\b((?:(?:${LEAD})\\s+)*)(be|being|get|getting)\\s+` +
+    `(?:(?:${ADVERB}|a|an|as|marked|set|the|to)\\s+)*` +
+    `((?:[a-z]+ed(?:\\s+(?:at|into))?(?:\\s*,\\s*|\\s+(?:and|or)\\s+))*)(?=${ANY_VALUE})`,
+  'g'
+);
+const ASKS_FOR = new RegExp(`\\b(?:${MODAL}|needs?|needed|wants?|wanted|to)\\b`);
+const NEED_VALUE = new RegExp(
+  `\\b(${MODAL}|needs?|needed|wants?|wanted|waiting|left|yet)\\s+(?:(?:to|${ADVERB})\\s+)*(?=${REACHED_VALUE})`,
+  'g'
+);
+const BUT_THE_VALUE = new RegExp(
+  '\\bbut\\s+(?=(?:for\\s+)?(?:any|ones?|the|these|those)\\s+' +
+    '(?:(?:already|are|as|cases?|findings?|is|marked|never|not|ones?|that|the|were|which)\\s+)*' +
+    `(?:<~|${ANY_VALUE}))`,
+  'g'
+);
+const BUT_VALUE = new RegExp(`(\\S+)\\s+but\\s+(?=${ANY_VALUE})(<[a-z_]+\\*>)?`, 'g');
+
+/**
+ * Marks the phrases that say a value is still to be reached ("need to be fixed"), so the reader
+ * leaves it out like "not fixed". Every marker except `<~to_be>` and `<~need_to_be>` stands for
+ * wording that can be read both ways, so the value after it never becomes a filter.
+ */
+function markPhrases(marked: string): string {
+  return marked
+    .replace(/\bnot\s+(?:exactly|merely|necessarily|only|simply)\b/g, 'not just')
+    .replace(NOT_THEN_ADVERB, '$1 ')
+    .replace(
+      TO_HAVE_BEEN,
+      (_match, modal: string, been: string | undefined) =>
+        `<~${modal}_have${been === undefined ? '' : '_been'}> `
+    )
+    .replace(TO_BE, (match, lead: string, verb: string, before: string) => {
+      if (verb === 'be') return `${before}<~${/^(?:to\s+)?$/.test(lead) ? '' : 'need_'}to_be> `;
+      // "Do we get fixed findings" asks for them, "should we get fixed" does not.
+      if (verb === 'get') return ASKS_FOR.test(lead) ? `${before}<~to_get> ` : match;
+      return `${before}<~${verb}> `;
+    })
+    .replace(NEED_VALUE, '<~$1> ')
+    .replace(/\b(?:left|remains?|remaining)\s+(?=<open>)/g, '')
+    .replace(BUT_THE_VALUE, 'except ')
+    .replace(BUT_VALUE, (match, before: string, plural: string | undefined) => {
+      const word = before.replace(/[,;.?!]+$/, '');
+      // "Findings but false positives" leaves them out, "critical but open" asks for both.
+      if (plural !== undefined || isRecordNoun(word)) return `${before} except ${plural ?? ''}`;
+      return word.startsWith('<') || LITERAL_VALUES.has(namedValue(word))
+        ? match
+        : `${before} <~but> `;
+    })
+    .replaceAll('*>', '>');
 }
 
 const NEGATIONS = new Set(
@@ -441,6 +524,8 @@ const UNCLEAR_AFTER = new Set([
   'have',
   'i',
   'just',
+  'need',
+  'needs',
   'only',
   'there',
   'we',
@@ -477,6 +562,8 @@ function readQuestion(text: string): QuestionWords {
   let negation: {
     word: string;
     clear: boolean;
+    /** Set when the values after it are still to be reached rather than denied. */
+    pending: boolean;
     noun: string | null;
     last: string | null;
     link: 'and' | 'or' | null;
@@ -486,31 +573,59 @@ function readQuestion(text: string): QuestionWords {
     negation = null;
   };
 
-  const marked = text.replace(SPOKEN_VALUES, (_match, value: string) => ` <${namedValue(value)}> `);
-  for (const [token, spoken] of marked.matchAll(/<([a-z0-9_]+)>|[a-z0-9_]+|[,;.?!](?=\s|$)/g)) {
+  // The star tells "but false positives" from "but fixed" and is gone after markPhrases.
+  const marked = markPhrases(
+    text.replace(
+      SPOKEN_VALUES,
+      (match, value: string) => ` <${namedValue(value)}${match === value ? '' : '*'}> `
+    )
+  );
+  for (const [token, phrase, spoken] of marked.matchAll(
+    /<~([a-z_]+)>|<([a-z0-9_]+)>|[a-z0-9_]+|[,;.?!](?=\s|$)/g
+  )) {
     const value: string = spoken ?? namedValue(token);
-    if (spoken !== undefined || LITERAL_VALUES.has(value)) {
+    if (phrase !== undefined) {
+      if (negation && negation.last === null) {
+        // "Should not be fixed" is a plain negation, "do not need to be fixed" is not.
+        if (phrase !== 'to_be' || !/^(?:not|never)$/.test(negation.word)) negation.clear = false;
+      } else {
+        const clear = phrase === 'to_be' || phrase === 'need_to_be';
+        negation = {
+          word: clear ? 'to_be' : phrase,
+          clear,
+          pending: true,
+          noun: null,
+          last: null,
+          link: null,
+        };
+      }
+    } else if (spoken !== undefined || LITERAL_VALUES.has(value)) {
       named.add(value);
       if (negation && negation.last !== null) {
-        const { last, link } = negation;
-        const listed =
-          link === 'or' ||
-          (link === 'and' &&
-            VOCABULARIES.some((values) => values.includes(last) && values.includes(value)));
+        const { last, link, pending } = negation;
+        const listed = pending
+          ? link !== null && REACHED_VALUES.has(value)
+          : link === 'or' ||
+            (link === 'and' &&
+              VOCABULARIES.some((values) => values.includes(last) && values.includes(value)));
         if (!listed) endNegation();
       }
       if (!negation) asked.add(value);
       else {
-        if (negation.clear) excluded.set(value, negation.word);
+        if (negation.clear && (!negation.pending || REACHED_VALUES.has(value)))
+          excluded.set(value, negation.word);
         else notRead(negation.word, value);
         negation.last = value;
         negation.link = null;
       }
     } else if (NEGATIONS.has(token)) {
+      // A negation inside another ("except those not fixed") would turn the answer around.
+      const twice: boolean = negation !== null && negation.last === null;
       endNegation();
       negation = {
         word: token,
-        clear: !UNCLEAR_NEGATIONS.has(token),
+        clear: !twice && !UNCLEAR_NEGATIONS.has(token),
+        pending: false,
         noun: null,
         last: null,
         link: null,
@@ -540,14 +655,15 @@ function readQuestion(text: string): QuestionWords {
 /**
  * Picks the record types to search. A type named in the question wins, together with any type its
  * filters belong to. With keywords and no named type, every type that has text is searched too.
- * Requested types only limit the choice, as they do for a model-made plan.
+ * Requested types only limit the choice, as they do for a model-made plan. When none of the chosen
+ * types was requested, all requested types are searched and the chosen ones come back unselected.
  */
 function inferTargets(
   nouns: ReadonlySet<SearchTarget>,
   words: QuestionWords,
   hints: { readonly signIn: boolean; readonly range: boolean },
   requested: readonly SearchTarget[] | null | undefined
-): SearchTarget[] {
+): { targets: SearchTarget[]; unselected: SearchTarget[] } {
   const names = (values: readonly string[]) => values.some((value) => words.named.has(value));
   const chosen = new Set<SearchTarget>(nouns);
   if (
@@ -568,7 +684,9 @@ function inferTargets(
   }
   const allowed = requested && requested.length > 0 ? [...new Set(requested)] : SEARCH_TARGETS;
   const targets = allowed.filter((target) => chosen.has(target));
-  return targets.length > 0 ? targets : [...allowed];
+  return targets.length > 0
+    ? { targets, unselected: [] }
+    : { targets: [...allowed], unselected: SEARCH_TARGETS.filter((target) => chosen.has(target)) };
 }
 
 const EXPLANATION_LIST_MAX = 4;
@@ -613,15 +731,23 @@ export function buildFallbackSearchPlan(
     return outcome ?? ' ';
   });
   const words = readQuestion(text);
-  const targets = inferTargets(nouns, words, { signIn, range: since !== null }, options.targets);
+  const { targets, unselected } = inferTargets(
+    nouns,
+    words,
+    { signIn, range: since !== null },
+    options.targets
+  );
   const keywordQuery = words.keywords.slice(0, 6).join(' ').slice(0, 120).trim() || null;
 
   const applied = new Set<string>();
+  /** Values asked for that a filter holds. */
+  const reached = new Set<string>();
   /** The values asked for, or everything in the vocabulary except the ones left out. */
   const several = <T extends string>(values: readonly T[]): T[] | null => {
     const left = values.filter((value) => !words.excluded.has(value));
     const wanted = left.filter((value) => words.asked.has(value));
     const kept = wanted.length > 0 ? wanted : left;
+    for (const value of wanted) reached.add(value);
     if (kept.length === 0 || kept.length === values.length) return null;
     for (const value of values) if (words.excluded.has(value)) applied.add(value);
     return kept;
@@ -630,12 +756,16 @@ export function buildFallbackSearchPlan(
   const single = <T extends string>(values: readonly T[]): T | null => {
     const kept = several(values);
     const first = kept?.[0];
+    for (const value of kept?.slice(1) ?? []) reached.delete(value);
     if (first === undefined || kept?.length === 1 || words.asked.has(first)) return first ?? null;
     for (const value of values) applied.delete(value);
     return null;
   };
   const overdue = (): boolean | null => {
-    if (words.asked.has('overdue')) return true;
+    if (words.asked.has('overdue')) {
+      reached.add('overdue');
+      return true;
+    }
     if (!words.excluded.has('overdue')) return null;
     applied.add('overdue');
     return false;
@@ -683,6 +813,11 @@ export function buildFallbackSearchPlan(
   });
 
   const recordTargets = targets.filter((target) => target !== 'events');
+  if (targets.includes('events')) for (const action of actions) reached.add(action);
+  const unused = [...words.asked].filter(
+    (value) => !reached.has(value) && !words.excluded.has(value)
+  );
+  if (signIn && !targets.includes('events')) unused.push('sign-in');
   const notApplied = new Map([...words.unclear].map(([word, after]) => [word, new Set(after)]));
   for (const [value, word] of words.excluded)
     if (!applied.has(value))
@@ -690,14 +825,16 @@ export function buildFallbackSearchPlan(
 
   // What was not applied comes first, so nothing after it can push it out of the text.
   const notes: string[] = [];
-  if (notApplied.size > 0)
+  const missed = [...notApplied].map(([word, after]) => (word + ' ' + firstFew([...after])).trim());
+  if (unused.length > 0) missed.unshift(firstFew(unused));
+  if (missed.length > 0) notes.push('Not applied: ' + firstFew(missed, '; ') + '.');
+  if (unselected.length > 0)
     notes.push(
-      'Not applied: ' +
-        firstFew(
-          [...notApplied].map(([word, after]) => (word + ' ' + firstFew([...after])).trim()),
-          '; '
-        ) +
-        '.'
+      'The question points to ' +
+        unselected.join(', ') +
+        ', which ' +
+        (unselected.length > 1 ? 'are' : 'is') +
+        ' not selected.'
     );
   if (applied.size > 0) notes.push('Excluded: ' + firstFew([...applied]) + '.');
   if (keywordQuery !== null && recordTargets.length > 0) {
@@ -705,12 +842,16 @@ export function buildFallbackSearchPlan(
     notes.push(
       'Keywords required in ' + recordTargets.join(', ') + ': ' + required.join(', ') + '.'
     );
+    if (keywordQuery !== words.keywords.join(' '))
+      notes.push('Only the first ' + String(required.length) + ' keywords are used.');
     const asText = required.filter((word) => words.asText.has(word));
     if (asText.length > 0)
       notes.push(
         '"' + firstFew([...new Set(asText)]) + '" is matched as text and excludes nothing.'
       );
   }
+  if (keywordQuery !== null && targets.includes('events'))
+    notes.push('Keywords are not looked up in events.');
   const skipped = (options.targets ?? []).filter((target) => !targets.includes(target));
   if (skipped.length > 0) notes.push('Not searched: ' + skipped.join(', ') + '.');
   if (
@@ -718,6 +859,12 @@ export function buildFallbackSearchPlan(
     (targets.includes('findings') || targets.includes('cases'))
   )
     notes.push('The asset kind applies to assets only.');
+  if (
+    recordTargets.length > 0 &&
+    targets.includes('events') &&
+    (signIn || [...EVENT_ACTIONS, ...EVENT_OUTCOMES].some((value) => words.named.has(value)))
+  )
+    notes.push('Sign-in words, event actions and outcomes filter events only.');
   if (since === null && /\b(?:hours?|days|weeks?|months?)\b/.test(range.rest))
     notes.push('The time range was not understood and was not applied.');
   else if (since !== null && recordTargets.length > 0)

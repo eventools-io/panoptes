@@ -362,6 +362,153 @@ describe('plain-language security search contracts', () => {
       });
     });
 
+    it('leaves out a status the question says is still to be reached', () => {
+      const statusOf = (question: string) => plan(question).plan.findings?.status;
+      const without = (...gone: string[]) =>
+        FINDING_STATUSES.filter((status) => !gone.includes(status));
+      for (const [question, status] of [
+        ['What critical findings still need to be fixed?', ['fixed']],
+        ['Critical findings yet to be fixed', ['fixed']],
+        ['Which critical findings have to be fixed?', ['fixed']],
+        ['Which critical findings ought to be fixed?', ['fixed']],
+        ['Critical findings waiting to be triaged', ['triaged']],
+        ['Critical findings left to be triaged', ['triaged']],
+        ['Which critical findings should be triaged?', ['triaged']],
+        ['Which critical findings must be properly fixed?', ['fixed']],
+        ['Critical findings that will be retired', ['retired']],
+        ['Which critical findings need to be triaged or fixed?', ['triaged', 'fixed']],
+        ['Which critical findings can not be fixed?', ['fixed']],
+        ['Critical findings that are not really fixed', ['fixed']],
+        ['Critical findings not yet fixed', ['fixed']],
+        ['Critical findings that are not actually fixed', ['fixed']],
+        ['Critical findings that have not been fully fixed', ['fixed']],
+        ['Critical findings never fixed', ['fixed']],
+        ['Show all critical findings but the false positives', ['false_positive']],
+        ['Critical findings but false positives', ['false_positive']],
+        ['Critical findings but those that are fixed', ['fixed']],
+      ] as const) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings, question).toMatchObject({
+          severity: ['critical'],
+          status: without(...status),
+          q: null,
+        });
+        expect(explanation, question).toContain('Excluded:');
+        expect(explanation, question).not.toContain('Not applied:');
+      }
+      expect(plan('What needs to be fixed?').plan).toMatchObject({
+        targets: ['findings'],
+        findings: { status: without('fixed'), q: null },
+      });
+      expect(statusOf('Which findings need to be reviewed and fixed?')).toEqual(without('fixed'));
+      expect(plan('Which cases still need to be closed?').plan.cases).toMatchObject({
+        status: 'open',
+        q: null,
+      });
+      // Other words of the question stay required, and the explanation names them.
+      expect(plan('findings to be fixed first')).toMatchObject({
+        plan: { findings: { status: without('fixed'), q: 'first' } },
+        explanation: expect.stringContaining('Keywords required in findings: first.') as string,
+      });
+      expect(plan('Findings about keys that must be left to expire').plan.findings).toMatchObject({
+        status: null,
+        q: 'keys must left expire',
+      });
+    });
+
+    it('sets no status filter when it cannot tell whether the status was reached', () => {
+      for (const [question, word] of [
+        ['Findings that should have been fixed', 'should have been fixed'],
+        ['Which findings should we have fixed by now?', 'should have fixed'],
+        ['Findings that must have been fixed', 'must have been fixed'],
+        ['Which findings do not need to be fixed?', 'not fixed'],
+        ['Findings that need fixed', 'need fixed'],
+        ['Findings that still need to get fixed', 'to get fixed'],
+        ['Findings being fixed', 'being fixed'],
+        ['Which findings should we get fixed?', 'to get fixed'],
+        ['Findings we want fixed', 'want fixed'],
+        ['Do not hide fixed findings', 'hide fixed'],
+        ['Which findings should be open?', 'to be open'],
+        ['Findings except those to be fixed', 'except fixed'],
+        ['All findings but those that are not fixed', 'not fixed'],
+        ['Findings that are not necessarily fixed', 'not fixed'],
+        ['Findings in checkout but fixed', 'but fixed'],
+      ] as const) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings?.status, question).toBeNull();
+        expect(explanation, question).toMatch(new RegExp('Not applied: [^.]*' + word));
+      }
+      const late = plan('Cases that should have been closed');
+      expect(late.plan.cases).toMatchObject({ status: null, q: null });
+      expect(late.explanation).toContain('Not applied: should have been closed.');
+      // The plan holds one verdict, so "still to be confirmed" cannot be asked for.
+      const verdict = plan('Which cases need to be confirmed?');
+      expect(verdict.plan.cases).toMatchObject({ verdict: null, q: null });
+      expect(verdict.explanation).toContain('Not applied: to be confirmed.');
+    });
+
+    it('still reads a status that was reached as a filter', () => {
+      for (const [question, status] of [
+        ['Which critical findings are fixed?', ['fixed']],
+        ['Findings fixed this week', ['fixed']],
+        ['Which findings has been fixed?', ['fixed']],
+        ['Which findings have been triaged?', ['triaged']],
+        ['Which findings have we fixed?', ['fixed']],
+        ['Do we have fixed findings?', ['fixed']],
+        ['Can you list the fixed findings?', ['fixed']],
+        ['Which findings are still open?', ['open']],
+        ['Findings left open', ['open']],
+        ['Findings that are critical but fixed', ['fixed']],
+        ['Nothing but fixed findings', ['fixed']],
+        ['Get fixed findings', ['fixed']],
+      ] as const) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings, question).toMatchObject({ status, q: null });
+        expect(explanation, question).not.toContain('Not applied:');
+      }
+      expect(plan('Which cases were closed?').plan.cases?.status).toBe('closed');
+      expect(plan('Which cases have been closed?').plan.cases?.status).toBe('closed');
+    });
+
+    it('names every value that reached no filter', () => {
+      for (const [question, note] of [
+        ['Which assets are critical?', 'Not applied: critical.'],
+        ['Critical events today', 'Not applied: critical.'],
+        ['Scanner and posture findings', 'Not applied: posture.'],
+        ['Benign and suspicious cases', 'Not applied: suspicious.'],
+        ['Failed and denied sign-in events', 'Not applied: denied.'],
+      ] as const)
+        expect(plan(question).explanation, question).toContain(note);
+      // Sign-in words are not looked up in the other record types that are searched.
+      const mixed = plan('Are there any cases about failed sign-ins?');
+      expect(mixed.plan).toMatchObject({
+        targets: ['cases', 'events'],
+        events: { outcome: 'failure' },
+      });
+      expect(mixed.explanation).toContain(
+        'Sign-in words, event actions and outcomes filter events only.'
+      );
+      expect(plan('Failed sign-in events').explanation).not.toContain('filter events only');
+      expect(plan('Which critical findings are fixed?').explanation).not.toContain('Not applied');
+    });
+
+    it('says when a keyword is not used', () => {
+      const long = plan('findings about alpha bravo delta gamma kappa omega sigma');
+      expect(long.plan.findings?.q).toBe('alpha bravo delta gamma kappa omega');
+      expect(long.explanation).toContain('Only the first 6 keywords are used.');
+      expect(plan('Failed sign-in events for mallory').explanation).toContain(
+        'Keywords are not looked up in events.'
+      );
+      expect(plan('sql findings').explanation).not.toMatch(/Only the first|not looked up/);
+    });
+
+    it('says when none of the record types the question points to was selected', () => {
+      const note = 'The question points to events, which is not selected.';
+      expect(plan('Failed sign-in events', ['findings', 'assets']).explanation).toContain(note);
+      expect(plan('Failed sign-in events', ['events']).explanation).not.toContain('not selected');
+      expect(plan('Critical findings', null).explanation).not.toContain('not selected');
+    });
+
     it('ignores request, ranking and recency words', () => {
       for (const question of [
         'Give me all critical findings',
@@ -468,6 +615,14 @@ describe('plain-language security search contracts', () => {
       });
       // Text shaped like the reader's own markers is only text.
       expect(plan('findings about <bogus> tags').plan.findings?.q).toBe('bogus tags');
+    });
+
+    it('reads repeated filler words in a long question without backtracking', () => {
+      for (const words of ['not actually ', 'should still yet ', 'be reviewed and ', 'but the ']) {
+        const started = performance.now();
+        plan(words.repeat(500).slice(0, 500));
+        expect(performance.now() - started, words).toBeLessThan(500);
+      }
     });
 
     it('keeps the explanation within its column and still says what was not applied', () => {

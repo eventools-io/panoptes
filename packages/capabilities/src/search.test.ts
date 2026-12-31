@@ -416,6 +416,37 @@ describe('plain-language security search capabilities', () => {
       });
     }));
 
+  it('answers a question about unfinished work with the open finding, not the fixed one', () =>
+    withRuntimeTestDb(async (db) => {
+      const adminId = await insertAccount(db, { role: 'admin' });
+      const admin = { kind: 'account' as const, id: adminId, scopes: scopesForRole('admin') };
+      await invoke(ctxFor(db, admin), 'assets.upsert', {
+        kind: 'repo',
+        key: 'repo:acme/checkout',
+        name: 'acme/checkout',
+      });
+      for (const rule of ['still-open', 'already-fixed'])
+        await invoke(ctxFor(db, SYSTEM), 'findings.file', {
+          source: 'scanner',
+          rule_id: rule,
+          asset_key: 'repo:acme/checkout',
+          severity: 'critical',
+          title: 'Unsanitized SQL query in ' + rule,
+        });
+      await db`update findings set status='fixed' where rule_id='already-fixed'`;
+      const ask = async (question: string) =>
+        searchAsk.output
+          .parse(
+            await invoke(ctxFor(db, admin), 'search.ask', {
+              question,
+              targets: [...SEARCH_TARGETS],
+            })
+          )
+          .results?.findings?.items.map((item) => item.rule_id);
+      expect(await ask('What critical findings still need to be fixed?')).toEqual(['still-open']);
+      expect(await ask('Which critical findings are fixed?')).toEqual(['already-fixed']);
+    }));
+
   it('finishes the longest fallback explanation when models are off and after a provider error', () =>
     withRuntimeTestDb(async (db) => {
       const memberId = await insertAccount(db, { role: 'member' });
