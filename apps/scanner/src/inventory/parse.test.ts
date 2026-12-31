@@ -344,6 +344,18 @@ describe('the other lockfiles', () => {
         '    # via -r requirements/production.in',
       ])
     ).toEqual([['django', '3.2.0']]);
+    // The same with the hashes indented by a tab, in a file of either kind of name.
+    for (const file of ['requirements/production.txt', 'requirements.txt']) {
+      const found = requirements(file, ['django==3.2.0 \\', '\t--hash=sha256:aaaa']);
+      expect({ file, found }).toEqual({ file, found: [['django', '3.2.0']] });
+    }
+  });
+
+  it('takes a pip option alone as the sign of a requirements file', () => {
+    expect(requirements('requirements/local.txt', ['-r base.txt', 'pytest'])).toEqual([
+      ['pytest', '*'],
+    ]);
+    expect(requirements('requirements/local.txt', ['pytest'])).toEqual([]);
   });
 
   it('keeps the pins of a requirements folder beside lines that name no package', () => {
@@ -380,6 +392,20 @@ describe('the other lockfiles', () => {
         file,
         found: [],
       });
+      // A note on what a system needs is written like version ranges, so ranges alone are no sign
+      // of a pip file. No advisory matches a range, so a pip file of ranges only loses no match.
+      expect({
+        file,
+        found: requirements(file, [
+          'System requirements',
+          'Python >= 3.8',
+          'Node.js >= 18',
+          'Docker',
+          'PostgreSQL >= 14, < 19',
+          'Linux',
+          'RAM >= 8',
+        ]),
+      }).toEqual({ file, found: [] });
     }
   });
 

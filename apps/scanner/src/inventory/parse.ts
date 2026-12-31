@@ -1212,8 +1212,9 @@ const ARCHIVE = /\.(?:whl|egg|zip|tar|t?[gbx]z2?)$/i;
 /**
  * The requirements of a pip requirements file, one per line: see parseRequirements. With `strict`,
  * for a file whose name does not say for certain that it is one, a line counts only when the whole
- * of it is a requirement, and the file only when it holds a version clause or a pip option: else
- * its words are taken for prose.
+ * of it is a requirement, and the file only when it holds a `==` pin or a pip option: else its
+ * words are taken for prose. A range is no sign, because a note on what a system needs is written
+ * the same way (`Python >= 3.8`, `Docker`).
  */
 function requirementItems(text: string, strict: boolean): ParsedItem[] {
   const backslash = String.fromCharCode(92);
@@ -1229,12 +1230,12 @@ function requirementItems(text: string, strict: boolean): ParsedItem[] {
     if (line === '' || line.startsWith('-') || line.includes('://')) continue;
     const match = REQUIREMENT.exec(line);
     if (match?.[1] === undefined) continue;
-    const spec = (match[3] ?? '').split(';')[0]?.split(' --')[0]?.trim() ?? '';
+    const spec = (match[3] ?? '').split(';')[0]?.split(/\s--/)[0]?.trim() ?? '';
     if (strict) {
       const clauses = spec === '' ? [] : spec.split(',');
       if (!clauses.every((clause) => VERSION_CLAUSE.test(clause.trim()))) continue;
       if (!/[A-Za-z0-9]$/.test(match[1]) || ARCHIVE.test(match[1])) continue;
-      if (clauses.length > 0) evidence = true;
+      if (clauses.some((clause) => clause.trim().startsWith('=='))) evidence = true;
     }
     const pin = /^===?\s*([^\s,]+)$/.exec(spec);
     items.push(

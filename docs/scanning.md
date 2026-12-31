@@ -125,7 +125,7 @@ The site shows the channel on every receipt and does not show who filed it, so t
 
 ### Requirements files, aliases and corrected names
 
-Pip requirements are read from files named `requirements*.txt` or `requirements*.lock`, from `.txt` files whose name ends in `requirements` after a separator (`dev-requirements.txt`, `test_requirements.txt`), and from `.txt` files directly inside a folder named `requirements` (`requirements/base.txt`). Files in the last two groups can also hold prose, so there the scanner takes only lines that are one complete requirement. It takes no package from such a file when the file has no version specifier and no pip option such as `-r`. A `.in` file is not read. The packages of `requirements/base.txt` belong to the workspace `requirements`.
+Pip requirements are read from files named `requirements*.txt` or `requirements*.lock`, from `.txt` files whose name ends in `requirements` after a separator (`dev-requirements.txt`, `test_requirements.txt`), and from `.txt` files directly inside a folder named `requirements` (`requirements/base.txt`). Files in the last two groups can also hold prose, so there the scanner takes only lines that are one complete requirement. It takes no package from such a file when the file has no `==` pin and no pip option such as `-r`: a file of ranges or bare names only lists nothing, and no coverage gap is reported for it. A `.in` file is not read. The packages of `requirements/base.txt` belong to the workspace `requirements`.
 
 An npm alias is listed under the package it installs: `"lodash-old": "npm:lodash@4.17.20"` is `lodash` 4.17.20.
 
