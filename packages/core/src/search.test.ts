@@ -470,6 +470,88 @@ describe('plain-language security search contracts', () => {
       expect(plan('Which cases have been closed?').plan.cases?.status).toBe('closed');
     });
 
+    it('leaves nothing out when a report or a list only sounds like it', () => {
+      const without = (...gone: string[]) =>
+        FINDING_STATUSES.filter((status) => !gone.includes(status));
+      // "Found to be" reports a state, and nothing in it says that work is left.
+      for (const [question, note] of [
+        ['Which findings were found to be false positives?', 'be false positive'],
+        ['Which critical findings were reported to be fixed?', 'be fixed'],
+        ['Findings reported to actually be fixed', 'be fixed'],
+        ['Findings that turned out to be false positives', 'be false positive'],
+        ['Which findings are supposed to be fixed?', 'supposed to be fixed'],
+        ['Which findings might be false positives?', 'might be false positive'],
+        ['Which findings may be fixed already?', 'may be fixed'],
+        ['Findings expected to be false positives', 'expected to be false positive'],
+        ['I want all critical findings fixed', 'want fixed'],
+        ['We need these findings closed and fixed', 'fixed'],
+      ] as const) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings?.status, question).toBeNull();
+        expect(explanation, question).toMatch(new RegExp('Not applied: [^.]*' + note));
+        expect(explanation, question).not.toContain('Excluded:');
+      }
+      for (const [question, severity, status] of [
+        ['Show me findings but critical only', ['critical'], null],
+        ['Findings but critical and high only', ['high', 'critical'], null],
+        ['Findings but the critical ones only', ['critical'], null],
+        ['Findings but false positives only', null, ['false_positive']],
+        ['Which critical findings are not fixed and open?', ['critical'], ['open']],
+        ['Critical findings not fixed, open', ['critical'], ['open']],
+        ['Hide false positives, open only', null, ['open']],
+        ['Hide medium, critical only', ['critical'], null],
+        ['Findings, critical only', ['critical'], null],
+        ['Exclude low, open only', ['info', 'medium', 'high', 'critical'], ['open']],
+      ] as const) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings?.severity, question).toEqual(severity);
+        expect(read.findings?.status, question).toEqual(status);
+        expect(explanation, question).not.toContain('Not applied:');
+      }
+      // "Open" after another word for leaving out could be meant either way.
+      const listed = plan('Exclude fixed and open findings');
+      expect(listed.plan.findings?.status).toEqual(without('fixed'));
+      expect(listed.explanation).toContain('Not applied: exclude open.');
+      const mixed = plan('Show everything except low, medium and open').plan.findings;
+      expect(mixed).toMatchObject({ status: null, severity: ['info', 'high', 'critical'] });
+      expect(plan('Findings except low and fixed').plan.findings?.status).toBeNull();
+      expect(plan('Findings that are not open or fixed').plan.findings?.status).toEqual(
+        without('open', 'fixed')
+      );
+      expect(plan('Findings not critical only').plan.findings?.severity).toBeNull();
+    });
+
+    it('reads the short signs for leaving a value out', () => {
+      const without = <T extends string>(values: readonly T[], ...gone: T[]) =>
+        values.filter((value) => !gone.includes(value));
+      for (const question of [
+        'Critical findings w/o false positives',
+        'Critical findings status != false_positive',
+        'Critical findings status!=false_positive',
+        'Critical findings status <> false_positive',
+        'Critical findings -false_positive',
+        'Critical findings -status:false_positive',
+        'Critical findings !false_positive',
+        'Critical findings status:!false_positive',
+        'Critical findings status:-false_positive',
+      ]) {
+        const { plan: read, explanation } = plan(question);
+        expect(read.findings, question).toMatchObject({
+          severity: ['critical'],
+          status: without(FINDING_STATUSES, 'false_positive'),
+          q: null,
+        });
+        expect(explanation, question).toContain('Excluded: false positive.');
+      }
+      expect(plan('findings severity!=low').plan.findings?.severity).toEqual(
+        without(SEVERITIES, 'low')
+      );
+      // A list mark or a hyphen inside a name is no such sign.
+      expect(plan('- critical findings').plan.findings?.severity).toEqual(['critical']);
+      expect(plan('findings in pre-fixed-build').plan.findings?.status).toBeNull();
+      expect(plan('findings -checkout').plan.findings?.q).toBe('checkout');
+    });
+
     it('names every value that reached no filter', () => {
       for (const [question, note] of [
         ['Which assets are critical?', 'Not applied: critical.'],
@@ -618,7 +700,16 @@ describe('plain-language security search contracts', () => {
     });
 
     it('reads repeated filler words in a long question without backtracking', () => {
-      for (const words of ['not actually ', 'should still yet ', 'be reviewed and ', 'but the ']) {
+      for (const words of [
+        'not actually ',
+        'should still yet ',
+        'be reviewed and ',
+        'but the ',
+        'i want all ',
+        'but critical and ',
+        'findings to be ',
+        ', low ',
+      ]) {
         const started = performance.now();
         plan(words.repeat(500).slice(0, 500));
         expect(performance.now() - started, words).toBeLessThan(500);

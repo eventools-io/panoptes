@@ -382,6 +382,22 @@ const REACHED_VALUES: ReadonlySet<string> = new Set(
 const STATUS_WORDS = [...FINDING_STATUSES, ...CASE_STATUSES].join('|');
 const STATUS_LIST = new RegExp(`\\b(${STATUS_WORDS})/(?=(?:${STATUS_WORDS})\\b)`, 'g');
 
+const FIELD = '(?:kind|severity|source|status|verdict)';
+const FIELD_PREFIX = new RegExp(`\\b${FIELD}\\s*[:=]\\s*`, 'g');
+const NOT_EQUAL = new RegExp(
+  `(?:\\b${FIELD}\\s*)?(?:!=|<>)\\s*|\\b${FIELD}\\s*[:=]\\s*[-!]\\s*`,
+  'g'
+);
+// "-low" and "!status:fixed" leave a value out, as in other search boxes. "- low" is a list mark.
+const NOT_SIGN = new RegExp(
+  `(^|\\s)[-!](?=(?:${FIELD}\\s*[:=]\\s*)?(?:` +
+    [...new Set([...LITERAL_VALUES, ...VOCABULARIES.flat(), ...Object.keys(VALUE_ALIASES)])]
+      .map((value) => value.replaceAll('_', '[\\s_-]+'))
+      .join('|') +
+    ')(?:e?s)?(?![\\w/@-]))',
+  'g'
+);
+
 const SIGN_IN = /\b((?:failed|denied|successful)\s+)?sign(?:ed|ing)?[\s-]?(?:in|on|out)s?\b/g;
 
 const RANGE =
@@ -417,6 +433,8 @@ function takeRange(text: string): { hours: number | null; rest: string } {
 function normalizeQuestion(question: string): string {
   return question
     .toLowerCase()
+    .replace(NOT_EQUAL, ' not ')
+    .replace(NOT_SIGN, '$1not ')
     .replace(/[<>]/g, ' ')
     .replaceAll('\u2019', "'")
     .replace(/\b(?:can'?t|cannot)\b/g, 'can not')
@@ -426,10 +444,11 @@ function normalizeQuestion(question: string): string {
       '$1 not'
     )
     .replace(/'(?:s|ve|re|ll|d|m)\b/g, '')
+    .replace(/\bw\/o\b/g, 'without')
     .replace(/\b(non|not)-/g, '$1 ')
     .replace(/\bnothing but\b/g, 'only')
     .replace(/\b(?:other than|apart from|aside from|(?:all|anything|everything) but)\b/g, 'except')
-    .replace(/\b(?:kind|severity|source|status|verdict)\s*[:=]\s*/g, ' ')
+    .replace(FIELD_PREFIX, ' ')
     .replace(STATUS_LIST, '$1 or ');
 }
 
@@ -461,11 +480,36 @@ const TO_BE = new RegExp(
     `((?:[a-z]+ed(?:\\s+(?:at|into))?(?:\\s*,\\s*|\\s+(?:and|or)\\s+))*)(?=${ANY_VALUE})`,
   'g'
 );
+// Words that say work is left. Without one of them "to be" may only report a state ("found to be
+// fixed"), unless it follows the records themselves ("findings to be fixed") or a negation.
+const OBLIGES = new RegExp(
+  `\\b(?:${MODAL}|wants?|wanted|needs?|needed|has|have|had|required?|requires|waiting|left|remains?|` +
+    'remaining|due|scheduled|going|yet|still\\s+to)\\b'
+);
+const SUPPOSES = /\b(could|expected|may|might|supposed|would)\b/;
+const TO_BE_FOLLOWS = new RegExp(
+  '(?:^|[,;.?!]|(?:^|\\s)(?:never|not|anything|everything|ones|something|those|' +
+    `${SEARCH_TARGETS.flatMap((target) => [...RECORD_NOUNS[target]]).join('|')}))\\s*$`
+);
 const ASKS_FOR = new RegExp(`\\b(?:${MODAL}|needs?|needed|wants?|wanted|to)\\b`);
 const NEED_VALUE = new RegExp(
   `\\b(${MODAL}|needs?|needed|wants?|wanted|waiting|left|yet)\\s+(?:(?:to|${ADVERB})\\s+)*(?=${REACHED_VALUE})`,
   'g'
 );
+// "I want all findings fixed" asks for work, or for the fixed ones. The gap is short on purpose.
+const WANT_RECORDS_VALUE = new RegExp(
+  '\\b(wants?|wanted|needs?|needed)((?:\\s+[^\\s,;.?!]+){0,8}?\\s+(?:cases?|findings?|issues?|' +
+    `incidents?|them|vulnerabilit(?:y|ies)))\\s+(?=${REACHED_VALUE})`,
+  'g'
+);
+const VALUE = `(?:<[a-z0-9_]+\\*?>|(?:${LITERALS})\\b)`;
+const VALUES_ONLY =
+  `(?:(?:the|any|those|these)\\s+)?${VALUE}(?:\\s*(?:,|and\\b|or\\b)\\s*${VALUE}){0,8}` +
+  '\\s+(?:(?:cases?|findings?|ones?)\\s+)?only\\b';
+// "Findings but critical only" and "hide low, critical only" ask for the critical ones.
+const BUT_VALUES_ONLY = new RegExp(`\\bbut\\s+(?=${VALUES_ONLY})`, 'g');
+const COMMA_VALUES_ONLY = new RegExp(`,\\s*(?=${VALUES_ONLY})`, 'g');
+const NOT_VALUES_ONLY = new RegExp(`\\b(not|never)\\s+(?=${VALUES_ONLY})`, 'g');
 const BUT_THE_VALUE = new RegExp(
   '\\bbut\\s+(?=(?:for\\s+)?(?:any|ones?|the|these|those)\\s+' +
     '(?:(?:already|are|as|cases?|findings?|is|marked|never|not|ones?|that|the|were|which)\\s+)*' +
@@ -482,19 +526,33 @@ const BUT_VALUE = new RegExp(`(\\S+)\\s+but\\s+(?=${ANY_VALUE})(<[a-z_]+\\*>)?`,
 function markPhrases(marked: string): string {
   return marked
     .replace(/\bnot\s+(?:exactly|merely|necessarily|only|simply)\b/g, 'not just')
+    .replace(NOT_VALUES_ONLY, '$1 just ')
+    .replace(BUT_VALUES_ONLY, '')
+    .replace(COMMA_VALUES_ONLY, '; ')
     .replace(NOT_THEN_ADVERB, '$1 ')
     .replace(
       TO_HAVE_BEEN,
       (_match, modal: string, been: string | undefined) =>
         `<~${modal}_have${been === undefined ? '' : '_been'}> `
     )
-    .replace(TO_BE, (match, lead: string, verb: string, before: string) => {
-      if (verb === 'be') return `${before}<~${/^(?:to\s+)?$/.test(lead) ? '' : 'need_'}to_be> `;
-      // "Do we get fixed findings" asks for them, "should we get fixed" does not.
-      if (verb === 'get') return ASKS_FOR.test(lead) ? `${before}<~to_get> ` : match;
-      return `${before}<~${verb}> `;
-    })
+    .replace(
+      TO_BE,
+      (match, lead: string, verb: string, before: string, at: number, all: string) => {
+        if (verb === 'be') {
+          const supposes = SUPPOSES.exec(lead)?.[1];
+          const to = /\bto\b/.test(lead) ? 'to_' : '';
+          if (supposes !== undefined) return `${before}<~${supposes}_${to}be> `;
+          if (OBLIGES.test(lead)) return `${before}<~need_to_be> `;
+          const plain = TO_BE_FOLLOWS.test(all.slice(Math.max(0, at - 40), at));
+          return `${before}<~${plain && /^(?:to\s+)?$/.test(lead) ? 'to_be' : 'be'}> `;
+        }
+        // "Do we get fixed findings" asks for them, "should we get fixed" does not.
+        if (verb === 'get') return ASKS_FOR.test(lead) ? `${before}<~to_get> ` : match;
+        return `${before}<~${verb}> `;
+      }
+    )
     .replace(NEED_VALUE, '<~$1> ')
+    .replace(WANT_RECORDS_VALUE, '$2 <~$1> ')
     .replace(/\b(?:left|remains?|remaining)\s+(?=<open>)/g, '')
     .replace(BUT_THE_VALUE, 'except ')
     .replace(BUT_VALUE, (match, before: string, plural: string | undefined) => {
@@ -566,7 +624,7 @@ function readQuestion(text: string): QuestionWords {
     pending: boolean;
     noun: string | null;
     last: string | null;
-    link: 'and' | 'or' | null;
+    link: 'and' | 'or' | ',' | null;
   } | null = null;
   const endNegation = () => {
     if (negation && negation.last === null) notRead(negation.word, negation.noun);
@@ -603,12 +661,19 @@ function readQuestion(text: string): QuestionWords {
       named.add(value);
       if (negation && negation.last !== null) {
         const { last, link, pending } = negation;
+        const alike = VOCABULARIES.some(
+          (values) => values.includes(last) && values.includes(value)
+        );
+        const denies = /^(?:not|never)$/.test(negation.word);
         const listed = pending
           ? link !== null && REACHED_VALUES.has(value)
-          : link === 'or' ||
-            (link === 'and' &&
-              VOCABULARIES.some((values) => values.includes(last) && values.includes(value)));
-        if (!listed) endNegation();
+          : link === 'or' || (link !== null && alike && !(denies && value === 'open'));
+        // "Not fixed and open" asks for the open ones. "Except low and fixed" or "exclude fixed and
+        // open" could be meant either way.
+        if (!pending && !denies && link !== 'or' && link !== null && (!alike || value === 'open')) {
+          if (link === 'and') negation.clear = false;
+          else endNegation();
+        } else if (!listed) endNegation();
       }
       if (!negation) asked.add(value);
       else {
@@ -631,7 +696,7 @@ function readQuestion(text: string): QuestionWords {
         link: null,
       };
     } else if (/^[,;.?!]$/.test(token)) {
-      if (token === ',' && negation && negation.last !== null) negation.link ??= 'and';
+      if (token === ',' && negation && negation.last !== null) negation.link ??= ',';
       else endNegation();
     } else if (token.length >= 2 && !STOPWORDS.has(token)) {
       if (negation && negation.last === null) {
