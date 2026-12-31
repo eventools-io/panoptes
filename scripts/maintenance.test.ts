@@ -280,10 +280,12 @@ it('tests, publishes and promotes one single commit in a nightly run', () => {
   const job = z.object({
     needs: z.union([z.string().transform((name) => [name]), z.array(z.string())]).default([]),
     if: z.string().optional(),
+    permissions: z.record(z.string(), z.string()),
     steps: z.array(
       z.object({
         uses: z.string().optional(),
         run: z.string().optional(),
+        env: z.record(z.string(), z.unknown()).optional(),
         with: z.record(z.string(), z.unknown()).optional(),
       })
     ),
@@ -292,25 +294,34 @@ it('tests, publishes and promotes one single commit in a nightly run', () => {
     .object({ jobs: z.record(z.string(), job) })
     .parse(parse(read('.github/workflows/nightly.yml')));
 
-  // A branch name here would let each job start from whatever was pushed in the meantime.
-  for (const [name, { needs, steps }] of Object.entries(jobs)) {
-    const checkouts = steps.filter(({ uses }) => uses?.startsWith('actions/checkout@'));
-    for (const { with: options } of checkouts) {
-      expect(options?.ref, name).toBe('${{ needs.commit.outputs.sha }}');
-      expect(needs, name).toContain('commit');
+  // A scheduled run belongs to main. It only starts a run on nightly, where GitHub gives every job
+  // the same commit.
+  const { 'start-on-nightly': start, ...onNightly } = jobs;
+  expect(start?.if).toBe("${{ github.ref != 'refs/heads/nightly' }}");
+  expect(start?.permissions).toEqual({ actions: 'write' });
+  expect(start?.steps.map(({ run }) => run).join('\n')).toContain('--ref nightly');
+  for (const [name, { needs, if: condition, steps }] of Object.entries(onNightly)) {
+    if (needs.length === 0) {
+      expect(condition, name).toBe("${{ github.ref == 'refs/heads/nightly' }}");
+    }
+    // With a branch name here, each job would start from whatever was pushed in the meantime.
+    for (const { with: options } of steps.filter(({ uses }) =>
+      uses?.startsWith('actions/checkout@')
+    )) {
+      expect(options, name).not.toHaveProperty('ref');
     }
   }
 
   // Running an old run again must not put an older image back on the channel.
   const tests = ['verify', 'e2e-and-recovery', 'buttonmash', 'scanner-live-compat'];
-  expect(jobs['still-current']?.needs.sort()).toEqual(['commit', ...tests].sort());
+  expect(jobs['still-current']?.needs.sort()).toEqual([...tests].sort());
   expect(jobs['publish-nightly']?.needs).toEqual(
     expect.arrayContaining(['still-current', ...tests])
   );
   expect(jobs['publish-nightly']?.if).toBe("${{ needs.still-current.outputs.answer == 'true' }}");
   expect(jobs['promote-pr']?.needs).toContain('publish-nightly');
   expect(jobs['promote-pr']?.steps.map(({ run }) => run).join('\n')).toContain(
-    '--commit "$QUALIFIED_COMMIT"'
+    '--commit "$GITHUB_SHA"'
   );
 });
 
