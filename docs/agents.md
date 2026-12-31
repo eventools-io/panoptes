@@ -199,15 +199,15 @@ Every evaluation creates a new decision. After an interruption, have a signed-in
 
 REST capability failures use `error.code` and `error.message`. An MCP tool failure can carry the same code in text even when HTTP succeeds. Keep error bodies private. Use the [runbook](operations-runbook.md) for installation problems.
 
-| Status and code                            | Next step                                                                                                      |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| 400 `invalid_input`                        | Check the current input schema, required pairs, content type and limits. Some rules depend on current state.   |
-| 401 `unauthenticated`                      | Stop. Ask the credential owner to verify expiry, revocation and account status privately.                      |
-| 403 `forbidden`                            | Check purpose, scope, exact source and account requirements. Hand the task to the authorized person if needed. |
-| 404 `not_found`                            | Recheck the operation list and approved record ID. Report the missing record if unresolved.                    |
-| 409 `conflict`                             | Reload the record and compare state, capacity and revision. Review any changed effect before proceeding.       |
-| 429 `rate_limited`                         | Pause. Honor any retry delay and use bounded retries for reads.                                                |
-| 500 `internal`, timeout or lost connection | Treat a write as unconfirmed. Check state, receipts or history before any retry. Escalate unresolved outcomes. |
+| Status and code                            | Next step                                                                                                                                                       |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400 `invalid_input`                        | Correct the fields named in the message. If it names none, check the input schema, required pairs, content type and limits. Some rules depend on current state. |
+| 401 `unauthenticated`                      | Stop. Ask the credential owner to verify expiry, revocation and account status privately.                                                                       |
+| 403 `forbidden`                            | Check purpose, scope, exact source and account requirements. Hand the task to the authorized person if needed.                                                  |
+| 404 `not_found`                            | Recheck the operation list and approved record ID. Report the missing record if unresolved.                                                                     |
+| 409 `conflict`                             | Reload the record and compare state, capacity and revision. Review any changed effect before proceeding.                                                        |
+| 429 `rate_limited`                         | Pause. Wait the seconds in `Retry-After` if present, and use bounded retries for reads.                                                                         |
+| 500 `internal`, timeout or lost connection | Treat a write as unconfirmed. Check state, receipts or history before any retry. Escalate unresolved outcomes.                                                  |
 
 An administrator can check **Audit log** by actor, capability, time and outcome. Token calls have a distinct actor. Routine successful reads leave no audit entry. Absence of an entry alone cannot prove the outcome.
 
@@ -227,7 +227,7 @@ An administrator can check **Audit log** by actor, capability, time and outcome.
 - For completed and failed historical reviews, use `finished_at` in `hunts.get` for the 90-day retention window. Time spent waiting or processing does not count. The worker removes expired runs and their matches in batches. A failed or limited read cannot rule out matches beyond the events checked. Open a case before expiry to keep cited samples. Held events survive expiry and case closure. Saved filters remain independent. Administrators can check `audit.search` for removal counts under `retention.hunts`.
 - A cleanup warning can affect one local Codex profile while the API stays available. Keep profile contents out of agent context. Report persistent storage errors to the installation operator.
 - Exercise [team delivery](inbox.md) through a synthetic receiver. Test a grouped 429 response, resolve or mute one member, then confirm the retry counts only eligible notices. An unknown acknowledgement ends automatic retries.
-- [Alert sinks](inbox.md#optional-alert-and-ticketing-sinks-6-supported-destinations) retry a failed notice for up to a day. Jira and Linear are not retried after a lost connection, or Linear after an unclear reply, because the ticket may already exist. If `sinks.deliveries` shows `unreachable` or `malformed` for one of them, check the tracker before anyone creates the ticket by hand.
+- [Alert sinks](inbox.md#optional-alert-and-ticketing-sinks-6-supported-destinations) retry a failed notice for up to a day. Jira and Linear are retried when the connection never opened (`not_connected`), but not after a connection lost later, or Linear after an unclear reply, because the ticket may already exist. If `sinks.deliveries` shows `unreachable` or `malformed` for one of them, check the tracker before anyone creates the ticket by hand.
 - An **Unanswered work** notice means no person has taken high or critical work. Report the oldest and most severe items to the operator. Don't assign a case or change a detection's status only to stop the reminder.
 
 ## Change Panoptes
