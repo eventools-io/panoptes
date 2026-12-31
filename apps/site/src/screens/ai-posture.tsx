@@ -21,7 +21,7 @@ import {
   useApp,
 } from '../ui.js';
 import { outside, useAction } from './workflow-ui.js';
-import { KpiStrip, StatusPill, type Tone } from './parity-ui.js';
+import { KpiStrip, StatusPill, type Tone, kpi } from './parity-ui.js';
 import {
   PARITY_V2_CAPABILITIES,
   type LlmGuardrailCheck,
@@ -200,21 +200,24 @@ export function AiPostureScreen(): ReactNode {
       <KpiStrip
         label="AI surface inventory"
         items={[
-          { term: 'Model callers', value: data?.counts.functions ?? 0 },
-          { term: 'Model keys', value: data?.counts.keys ?? 0 },
-          { term: 'Read tools', value: data?.counts.tools_read ?? 0 },
+          { term: 'Model callers', ...kpi(data !== null, data?.counts.functions) },
+          { term: 'Model keys', ...kpi(data !== null, data?.counts.keys) },
+          { term: 'Read tools', ...kpi(data !== null, data?.counts.tools_read) },
           {
             term: 'Write tools',
-            value: data?.counts.tools_write ?? 0,
-            tone: (data?.counts.tools_write ?? 0) > 0 ? 'warn' : 'neutral',
+            ...kpi(
+              data !== null,
+              data?.counts.tools_write,
+              (data?.counts.tools_write ?? 0) > 0 ? 'warn' : 'neutral'
+            ),
           },
-          { term: 'MCP tools', value: data?.counts.mcp_tools ?? mcpRows.length },
-          { term: 'Kill switches', value: data?.counts.switches ?? 0 },
+          { term: 'MCP tools', ...kpi(data !== null, data?.counts.mcp_tools ?? mcpRows.length) },
+          { term: 'Kill switches', ...kpi(data !== null, data?.counts.switches) },
         ]}
       />
 
       <section className="parity-panel" aria-label="AI posture findings">
-        <h2>AI posture findings ({data?.findings.length ?? 0})</h2>
+        <h2>AI posture findings ({kpi(data !== null, data?.findings.length).value})</h2>
         <TableFrame label="AI posture findings">
           <thead>
             <tr>

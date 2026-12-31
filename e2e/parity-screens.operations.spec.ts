@@ -806,3 +806,53 @@ test('Round 3 suppressions, deployment pills, advisory remediation brief, target
   await expectNoAxeViolations(page, 'detections-target-subject');
   await fits(page);
 });
+
+test('a registry read that did not run says so and is never shown as Clean', async ({
+  page,
+  desk,
+}) => {
+  await desk.owner`
+    insert into registry_versions(ecosystem,package,version,checked_at,outcome,not_run_class)
+    values('npm','unread-demo','1.0.0',now(),'not_run','unreachable'),
+          ('npm','private-demo','1.0.0',now(),'not_run','not_found')`;
+  await desk.owner`
+    insert into registry_versions(ecosystem,package,version,checked_at,outcome,install_script)
+    values('npm','checked-demo','1.0.0',now(),'ok',false)`;
+  await page.goto(desk.origin + '/advisories');
+  await button(page, 'Supply chain registry').click();
+  const row = (name: string) => page.getByRole('row').filter({ hasText: name });
+
+  await expect(row('checked-demo').getByText('Clean', { exact: true })).toBeVisible();
+  await expect(row('unread-demo').getByText('Not run', { exact: true })).toBeVisible();
+  await expect(row('unread-demo')).toContainText('Registry unreachable');
+  await expect(row('unread-demo')).toContainText('Tried ');
+  await expect(row('unread-demo').getByText('Clean', { exact: true })).toHaveCount(0);
+  await expect(row('private-demo')).toContainText('Not found in the registry');
+  await expect(row('private-demo').getByText('Clean', { exact: true })).toHaveCount(0);
+  await expectNoAxeViolations(page, 'supply-not-run');
+  await fits(page);
+});
+
+test('a screen whose reads fail shows no zero and no green in its summary', async ({
+  page,
+  desk,
+}) => {
+  await page.route('**/api/v1/capabilities/**', (route) =>
+    route.fulfill({ status: 500, json: { error: { code: 'internal' } } })
+  );
+  for (const [path, title] of [
+    ['/access-data', 'Access & data'],
+    ['/attack-paths', 'Attack paths'],
+    ['/domains', 'Domains & hosts'],
+  ] as const) {
+    await page.goto(desk.origin + path);
+    await expect(heading(page, title)).toBeVisible();
+    await expect(page.getByRole('alert').first()).toBeVisible();
+    const values = page.locator('dl.parity-kpis dd');
+    await expect(values.first()).toHaveText('-');
+    expect(await values.allTextContents(), path).not.toContain('0');
+    await expect(page.locator('dl.parity-kpis dd[data-tone="go"]'), path).toHaveCount(0);
+    await fits(page);
+  }
+  await expectNoAxeViolations(page, 'failed-summary');
+});

@@ -44,6 +44,7 @@ import {
   StatusPill,
   type Tone,
   downloadTextFile,
+  kpi,
   loadAllRepos,
   onSelectableRowKeyDown,
 } from './parity-ui.js';
@@ -924,15 +925,24 @@ export function RepositoriesScreen(): ReactNode {
       <KpiStrip
         label="Repository summary"
         items={[
-          { term: 'Watched', value: repoList.length },
-          { term: 'Active', value: activeCount, tone: activeCount > 0 ? 'go' : 'neutral' },
-          { term: 'Paused', value: pausedCount, tone: pausedCount > 0 ? 'warn' : 'neutral' },
+          { term: 'Watched', ...kpi(repos.data !== null, repoList.length) },
+          {
+            term: 'Active',
+            ...kpi(repos.data !== null, activeCount, activeCount > 0 ? 'go' : 'neutral'),
+          },
+          {
+            term: 'Paused',
+            ...kpi(repos.data !== null, pausedCount, pausedCount > 0 ? 'warn' : 'neutral'),
+          },
           {
             term: 'Scanner engines',
-            value: enginesNotWired
-              ? `0 / ${TEN_SCANNER_ENGINES.length}`
-              : `${enabledEnginesCount} / ${TEN_SCANNER_ENGINES.length}`,
-            tone: enginesNotWired ? 'neutral' : enginesHeadlineTone,
+            ...(enginesNotWired
+              ? { value: `0 / ${TEN_SCANNER_ENGINES.length}`, tone: 'neutral' as const }
+              : kpi(
+                  enginesLoad.data !== null,
+                  `${enabledEnginesCount} / ${TEN_SCANNER_ENGINES.length}`,
+                  enginesHeadlineTone
+                )),
           },
           { term: 'Discovered', value: discovered.data?.items.length ?? '-' },
         ]}

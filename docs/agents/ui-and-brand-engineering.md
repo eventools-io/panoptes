@@ -59,6 +59,8 @@ Check these invariants on every frontend PR:
 27. **Fleet, advisory and Jira forms:** Protect edits while a save is pending. Retain the draft after a failed save. Show fleet coverage beside counts and distinguish a Jira preview from a confirmed write. Verify administrator actions and read-only views separately.
 28. **Alert sink topics (`apps/site/src/screens/alert-sinks-panel.tsx`):** New sinks start with `finding`, `alert`, `case_opened`, `overdue` and `unanswered` selected. Jira and Linear can't take `unanswered`, because each reminder would open a ticket. Hide it for them, and leave it out of both validation and the request.
 29. **Names for controls without a visible label:** Point `aria-labelledby` at the visible text beside the control, or set `aria-label`. Don't add a `<label className="sr-only">`: Buttonmash clicks labels, and a click on a clipped one times out and fails the check at random.
+30. **Summary strips (`apps/site/src/screens/parity-ui.tsx`):** Pass each `KpiStrip` count through `kpi(loaded, value, tone)` with that item's own read. Until the read has data, because it is loading or it failed, the item is a neutral `-`, never `0` and never `go`. Show a registry read that did not run as **Not run** with its reason, never **Clean**.
+31. **Return after sign-in (`apps/site/src/navigation.ts`):** Open Sign in with `openSignin`. It keeps the interrupted page's path in that history entry only. Keep it out of the address, browser storage and tab messages, and check it with `returnPath` before use.
 
 ## Playwright viewport, accessibility, and handbook verification
 

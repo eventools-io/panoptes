@@ -427,3 +427,51 @@ test('Upgraded Alert Sinks (/providers), Multi-LLM (/models), 7-Framework Scorec
 
   assertCleanBrowser();
 });
+
+test('Attack paths counts findings that reach a crown jewel from CTEM scores, and says when none are scored', async ({
+  page,
+  desk,
+}) => {
+  const [asset] = await desk.owner<{ id: string }[]>`
+    insert into assets(key, kind, name)
+    values ('repo:demo/api-service', 'repo', 'demo/api-service')
+    returning id`;
+  if (!asset) throw new Error('Asset fixture failed');
+  const findings = await desk.owner<{ id: string }[]>`
+    insert into findings(asset_id, fingerprint, source, rule_id, severity, title, status, first_seen_at, last_seen_at)
+    select ${asset.id}, 'fp-v2-crown-' || n, 'scanner', 'opengrep:sql-inj', 'critical',
+           'Unparameterized billing query ' || n, 'open', now(), now()
+    from generate_series(1, 2) n
+    returning id`;
+  const [reaching, breached] = findings;
+  if (!reaching || !breached) throw new Error('Finding fixture failed');
+  const kpi = (term: string) =>
+    page.locator('dl.parity-kpis > div').filter({ has: page.getByText(term, { exact: true }) });
+
+  // The chokepoints panel has its own Refresh, so use the page's.
+  const refresh = page
+    .locator('.page-actions')
+    .getByRole('button', { name: 'Refresh', exact: true });
+
+  await page.goto(desk.origin + '/attack-paths');
+  await expect(kpi('Findings reaching crown jewels').locator('dd')).toHaveText('Not scored');
+  await expect(kpi('Findings past SLA').locator('dd')).toHaveText('Not scored');
+  await fits(page);
+
+  await desk.owner`
+    insert into ctem_risk_scores(finding_id, composite_score, blast_radius_nodes, reachable_crown_jewels, sla_breached)
+    values (${reaching.id}, 91.5, 4, 1, false), (${breached.id}, 40, 0, 0, true)`;
+  await refresh.click();
+  await expect(kpi('Findings reaching crown jewels').locator('dd')).toHaveText('1');
+  await expect(kpi('Findings past SLA').locator('dd')).toHaveText('1');
+  await expectNoAxeViolations(page, 'attack-paths-scored');
+
+  // The counts come from their own read, so its failure is shown and never becomes a zero.
+  await page.route('**/api/v1/capabilities/ctem.crown_jewels_summary', (route) =>
+    route.fulfill({ status: 500, json: { error: { code: 'internal' } } })
+  );
+  await refresh.click();
+  await expect(page.getByText(/Crown-jewel and SLA counts could not be loaded/)).toBeVisible();
+  await expect(kpi('Findings reaching crown jewels').locator('dd')).toHaveText('-');
+  await expect(kpi('Findings past SLA').locator('dd')).toHaveText('-');
+});
