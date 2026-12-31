@@ -43,7 +43,7 @@ import {
 import { OwnerConflict, inactiveOwnerLabel } from './ticket-owner.js';
 import { ErrorLine, ack, outside as word, useAction, useListState } from './workflow-ui.js';
 import { PathChips, StatusPill, SteppedAttackPath } from './parity-ui.js';
-import { applyInTurn, bulkMessage, noteSince } from './rundown-bulk.js';
+import { applyInTurn, bulkMessage, reviewRecorded } from './rundown-bulk.js';
 import './rundown.css';
 
 const REPO_PATTERN = /^[A-Za-z0-9._:/@+#~=-]{1,295}$/;
@@ -185,6 +185,7 @@ const ownerOptionSchema = z.object({
 
 /** What a finding's own record says about a review whose reply was lost. */
 const reviewedSchema = z.object({
+  status: z.string(),
   owner_account_id: z.guid().nullable(),
   comments: z.array(z.object({ body: word, created_at: z.iso.datetime() })),
 });
@@ -831,7 +832,6 @@ export function RundownScreen(): ReactNode {
             { id: target.id, owner_account_id: owner },
             z.object({ id: z.guid(), owner_account_id: z.guid().nullable() })
           );
-    // Each status decision leaves this note on the finding.
     const decision = isStatusAction ? bulkAction + ' - ' + trimmedReason : 'owner ' + owner;
     const mayBeSaved = (target: Item) => lostReplies.current.get(target.id)?.decision === decision;
     // A note from the first try is older than a list read after it, so keep the first list's time.
@@ -842,7 +842,7 @@ export function RundownScreen(): ReactNode {
     const wasSaved = async (target: Item) => {
       const finding = await api.call('findings.get', { id: target.id }, reviewedSchema);
       return isStatusAction
-        ? noteSince(finding.comments, decision, sinceOf(target.id))
+        ? reviewRecorded(finding, bulkAction, trimmedReason, sinceOf(target.id))
         : finding.owner_account_id === owner;
     };
     bulk.run(async () => {

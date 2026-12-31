@@ -63,14 +63,23 @@ export async function applyInTurn<T extends { id: string }>(
   return { updated, skipped, remaining: [], error: null, lost: null, unconfirmed: false };
 }
 
-/** Whether a finding holds this review note from `since` or later. An older one is another review. */
-export function noteSince(
-  notes: readonly { body: { text: string }; created_at: string }[],
-  text: string,
+/**
+ * Whether a finding shows this status decision: its status, and the note the decision left at
+ * `since` or later. An older identical note belongs to another review.
+ */
+export function reviewRecorded(
+  finding: { status: string; comments: readonly { body: { text: string }; created_at: string }[] },
+  status: string,
+  reason: string,
   since: string
 ): boolean {
-  return notes.some(
-    (note) => note.body.text === text && Date.parse(note.created_at) >= Date.parse(since)
+  return (
+    finding.status === status &&
+    finding.comments.some(
+      (note) =>
+        note.body.text === `${status} - ${reason}` &&
+        Date.parse(note.created_at) >= Date.parse(since)
+    )
   );
 }
 

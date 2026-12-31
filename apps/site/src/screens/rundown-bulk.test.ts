@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api.js';
-import { applyInTurn, bulkMessage, noteSince } from './rundown-bulk.js';
+import { applyInTurn, bulkMessage, reviewRecorded } from './rundown-bulk.js';
 
 const targets = ['one', 'two', 'three', 'four'].map((id) => ({ id }));
 const refused = (code: string, status: number) => new ApiError(code, status);
@@ -187,22 +187,30 @@ describe('applyInTurn', () => {
   });
 });
 
-describe('noteSince', () => {
-  const note = 'triaged - Confirmed by the ledger team';
-  const at = (created_at: string, text = note) => ({ body: { text }, created_at });
+describe('reviewRecorded', () => {
+  const since = '2026-03-02T09:00:00.000Z';
+  const reason = 'Confirmed by the ledger team';
+  const finding = (created_at: string, status = 'triaged', text = `triaged - ${reason}`) => ({
+    status,
+    comments: [{ body: { text }, created_at }],
+  });
+  const recorded = (record: ReturnType<typeof finding>) =>
+    reviewRecorded(record, 'triaged', reason, since);
 
   it('finds the note this decision left', () => {
-    const since = '2026-03-02T09:00:00.000Z';
-    expect(noteSince([at('2026-03-02T09:00:04.120Z')], note, since)).toBe(true);
-    expect(noteSince([at(since)], note, since)).toBe(true);
+    expect(recorded(finding('2026-03-02T09:00:04.120Z'))).toBe(true);
+    expect(recorded(finding(since))).toBe(true);
   });
 
   it('does not take an older identical note or another note for it', () => {
-    const since = '2026-03-02T09:00:00.000Z';
-    expect(noteSince([at('2026-02-23T09:00:00.000Z')], note, since)).toBe(false);
-    expect(noteSince([at('2026-03-02T09:00:04.120Z', 'open - Looked again')], note, since)).toBe(
+    expect(recorded(finding('2026-02-23T09:00:00.000Z'))).toBe(false);
+    expect(recorded(finding('2026-03-02T09:00:04.120Z', 'triaged', 'triaged - Looked again'))).toBe(
       false
     );
-    expect(noteSince([], note, since)).toBe(false);
+    expect(recorded({ status: 'triaged', comments: [] })).toBe(false);
+  });
+
+  it('does not claim a decision that someone changed since', () => {
+    expect(recorded(finding('2026-03-02T09:00:04.120Z', 'open'))).toBe(false);
   });
 });
