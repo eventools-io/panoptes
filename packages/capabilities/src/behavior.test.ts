@@ -1553,6 +1553,83 @@ describe('behavioral intelligence capabilities', () => {
       }));
   });
 
+  it('opens no insight for a routine user only because a suspicious one shares the browser', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T23:30:00Z');
+      // 'quiet' only failed to sign in a few times. Alone that is little, but it is not routine.
+      await db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, asn, user_agent, ingest_key
+        )
+        select 'northwind-app', 'user', actor, ${now}::timestamptz - n * interval '1 second', action,
+               case action when 'read' then 'success' else 'failure' end,
+               64512, 'Mozilla/5.0 Chrome/140', actor || '-' || n
+        from (
+          select 'user-' || lpad(i::text, 3, '0') as actor, i as n, 'read' as action
+          from generate_series(1, 150) as x(i)
+          union all select 'zoe', i, 'sign_in_failed' from generate_series(1, 40) as x(i)
+          union all select 'quiet', i, 'sign_in_failed' from generate_series(1, 6) as x(i)
+        ) as rows`;
+      await runBehavioralAnalysis({ db, now: () => now }, { window: '24h' });
+
+      const insights = await db<{ subject_id: string; pattern_class: string }[]>`
+        select subject_id, pattern_class from behavioral_insights order by subject_id`;
+      expect(insights.map((row) => row.subject_id)).toEqual(['quiet', 'zoe']);
+      expect(insights.map((row) => row.pattern_class)).not.toContain('benign_routine');
+      const [routine] = await db<{ highest: number }[]>`
+        select max(anomaly_score)::float8 as highest from behavioral_profiles
+        where subject_id like 'user-%'`;
+      expect(routine?.highest).toBeLessThan(45);
+
+      // The campaign still counts every member, and names the most unusual ones first.
+      const { items } = behaviorCampaignsList.output.parse(
+        await invokeWith(
+          behaviorCapabilities,
+          ctxFor(db, tokenActor(randomUUID(), ['read']), now),
+          'behavior.campaigns_list',
+          {}
+        )
+      );
+      expect(items).toHaveLength(1);
+      expect(items[0]?.actor_count).toBe(152);
+      expect(items[0]?.actor_keys).toHaveLength(100);
+      expect(items[0]?.actor_keys.slice(0, 3).map((key) => key.text)).toEqual([
+        'user:zoe',
+        'user:quiet',
+        'user:user-001',
+      ]);
+    }));
+
+  it('limits how many shared indicators a campaign in the list names', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T23:30:00Z');
+      const numbered = (count: number) =>
+        Array.from({ length: count }, (_, i) => `/api/v1/orders/${String(i).padStart(5, '0')}`);
+      await db`
+        insert into behavioral_campaigns (
+          campaign_key, source, pattern_class, severity, status, title, summary, confidence,
+          shared_indicators, actor_keys, insight_count, first_seen_at, last_seen_at
+        )
+        values ('camp_northwind_1', 'northwind-app', 'credential_stuffing_spray', 'high', 'active',
+                'Synthetic campaign', 'Synthetic campaign', 0.8,
+                ${db.json({ targets: numbered(10_000), networks: ['198.51.100.0/24'] })},
+                ${['user:alice', 'user:bob']}, 2, ${now}, ${now})`;
+      const { items } = behaviorCampaignsList.output.parse(
+        await invokeWith(
+          behaviorCapabilities,
+          ctxFor(db, tokenActor(randomUUID(), ['read']), now),
+          'behavior.campaigns_list',
+          {}
+        )
+      );
+      const text = items[0]?.shared_indicators.text ?? '';
+      expect(items[0]?.actor_count).toBe(2);
+      expect(text).toContain('/api/v1/orders/00049');
+      expect(text).not.toContain('/api/v1/orders/00050');
+      expect(text).toContain('9950 more');
+      expect(text).toContain('198.51.100.0/24');
+    }));
+
   describe('with thousands of users on one browser and operator', () => {
     const now = new Date('2026-12-20T23:30:00Z');
 

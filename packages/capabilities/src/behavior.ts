@@ -341,6 +341,10 @@ export const behavioralProfileViewSchema = z.object({
 });
 export type BehavioralProfileView = z.output<typeof behavioralProfileViewSchema>;
 
+// A campaign can hold thousands of members and shared indicators. The list names only the first.
+const CAMPAIGN_ACTORS_MAX = 100;
+const CAMPAIGN_INDICATORS_MAX = 50;
+
 export const behavioralCampaignViewSchema = z.object({
   id: z.guid(),
   campaign_key: z.string(),
@@ -352,7 +356,9 @@ export const behavioralCampaignViewSchema = z.object({
   summary: untrustedTextSchema,
   confidence: z.number(),
   shared_indicators: untrustedTextSchema,
-  actor_keys: z.array(untrustedTextSchema),
+  /** The most unusual members, at most 100. `actor_count` is the number of all members. */
+  actor_keys: z.array(untrustedTextSchema).max(CAMPAIGN_ACTORS_MAX),
+  actor_count: z.int().min(0),
   insight_count: z.int().min(0),
   first_seen_at: z.date(),
   last_seen_at: z.date(),
@@ -564,6 +570,7 @@ const rawCampaignRowSchema = z.object({
   confidence: z.number(),
   shared_indicators: z.record(z.string(), z.unknown()),
   actor_keys: z.array(z.string()),
+  actor_count: z.int(),
   insight_count: z.int(),
   first_seen_at: z.date(),
   last_seen_at: z.date(),
@@ -657,6 +664,7 @@ function toCampaignView(raw: unknown): BehavioralCampaignView {
     confidence: row.confidence,
     shared_indicators: untrustedJson(row.shared_indicators),
     actor_keys: row.actor_keys.map(untrusted),
+    actor_count: row.actor_count,
     insight_count: row.insight_count,
     first_seen_at: row.first_seen_at,
     last_seen_at: row.last_seen_at,
@@ -769,6 +777,13 @@ function medianNumber(values: readonly number[]): number {
   const mid = Math.floor(sorted.length / 2);
   if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
   return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
+function isAnomalous(prediction: BehavioralMlPrediction): boolean {
+  return (
+    prediction.anomaly_score >= 45 ||
+    (prediction.predicted_class !== 'benign_routine' && prediction.confidence >= 0.6)
+  );
 }
 
 function deriveInsightSeverity(
@@ -1937,9 +1952,8 @@ export async function runBehavioralAnalysis(
       const actorRef = `${group.source}\0${group.subject_kind}:${group.subject_id}`;
       const campaignSignal = actorCampaignSignal.get(actorRef) ?? 0;
       const peerActionCentroid = computeRobustPeerCentroid(group);
-      let { extracted, prediction } = item;
-
-      if (campaignSignal > 0 || peerActionCentroid !== null) {
+      const rescore = (signal: number): Pick<typeof item, 'extracted' | 'prediction'> => {
+        if (signal <= 0 && peerActionCentroid === null) return item;
         const updatedCross =
           peerActionCentroid === null
             ? item.crossLayer
@@ -1951,7 +1965,7 @@ export async function runBehavioralAnalysis(
                 ...(peerActionCentroid ? { peer_action_centroid: peerActionCentroid } : {}),
               }
             : null;
-        extracted = extractBehavioralFeatures({
+        const rescored = extractBehavioralFeatures({
           source: group.source,
           subject_kind: group.subject_kind,
           subject_id: group.subject_id,
@@ -1962,13 +1976,20 @@ export async function runBehavioralAnalysis(
           baseline: item.baseline,
           peer: updatedPeer,
           crossLayer: updatedCross,
-          ...(campaignSignal > 0
-            ? { cross_actor: { shared_indicator_signal: campaignSignal } }
-            : {}),
+          ...(signal > 0 ? { cross_actor: { shared_indicator_signal: signal } } : {}),
           is_team_admin: item.isTeamAdmin,
         });
-        prediction = scoreBehavioralFeatures(extracted.vector);
+        return { extracted: rescored, prediction: scoreBehavioralFeatures(rescored.vector) };
+      };
+      let scored = rescore(campaignSignal);
+      if (campaignSignal > 0 && scored.prediction.predicted_class === 'benign_routine') {
+        // Whole offices share a browser and an operator, so one suspicious user can link all of
+        // them. Someone with routine activity of their own keeps the score of that activity. The
+        // campaign still lists them.
+        const own = rescore(0);
+        if (!isAnomalous(own.prediction)) scored = own;
       }
+      const { extracted, prediction } = scored;
 
       const mappedAttributions = mapMlAttributions(
         prediction.top_attributions,
@@ -2019,10 +2040,7 @@ export async function runBehavioralAnalysis(
           computed_at = excluded.computed_at`;
       profilesUpdated += 1;
 
-      const isAnomalous =
-        prediction.anomaly_score >= 45 ||
-        (prediction.predicted_class !== 'benign_routine' && prediction.confidence >= 0.6);
-      if (!isAnomalous) continue;
+      if (!isAnomalous(prediction)) continue;
 
       const firstSeenAt = extracted.firstEventAt ?? group.events[0]?.at ?? now;
       const lastSeenAt = extracted.lastEventAt ?? group.events.at(-1)?.at ?? firstSeenAt;
@@ -2759,8 +2777,17 @@ export const behaviorCampaignsList = defineCapability({
     const { db } = ctx;
     const rows = await db`
       select id, campaign_key, source, pattern_class, severity, status, title, summary,
-             confidence, shared_indicators, actor_keys, insight_count,
-             first_seen_at, last_seen_at
+             confidence, insight_count, first_seen_at, last_seen_at,
+             cardinality(actor_keys) as actor_count,
+             actor_keys[1:${CAMPAIGN_ACTORS_MAX}::int] as actor_keys,
+             (select coalesce(jsonb_object_agg(kind, case
+                  when jsonb_typeof(found) <> 'array'
+                    or jsonb_array_length(found) <= ${CAMPAIGN_INDICATORS_MAX}::int then found
+                  else jsonb_path_query_array(found, ${`$[0 to ${CAMPAIGN_INDICATORS_MAX - 1}]`}::jsonpath)
+                    || to_jsonb('and ' || jsonb_array_length(found) - ${CAMPAIGN_INDICATORS_MAX}::int
+                                || ' more')
+                end), '{}')
+              from jsonb_each(shared_indicators) as x(kind, found)) as shared_indicators
       from behavioral_campaigns
       where true
         ${input.status === undefined ? db`` : db`and status = ${input.status}`}

@@ -2216,7 +2216,10 @@ export function* behavioralCampaignSteps(
           targets: sharedTargets,
           countries: sharedCountries,
         },
-        actor_keys: actorKeys,
+        // The most unusual members first, because a list shows only the start of a large campaign.
+        actor_keys: [...members]
+          .sort((a, b) => b.actor.anomaly_score - a.actor.anomaly_score || (a.key < b.key ? -1 : 1))
+          .map((m) => m.key),
         insight_count: members.length,
         first_seen_at: new Date(firstMs),
         last_seen_at: new Date(lastMs),
