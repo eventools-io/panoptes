@@ -1823,6 +1823,34 @@ describe('behavioral intelligence capabilities', () => {
         expect(await insightSubjects(db)).toEqual(['mallory']);
       }));
 
+    it('opens no insight for people who set up their account, and one for a stranger who does it', () =>
+      withRuntimeTestDb(async (db) => {
+        const newcomer = async (id: string, actions: readonly string[], stranger: boolean) => {
+          for (const [n, action] of actions.entries()) {
+            const away = stranger && n >= 2;
+            await db`
+              insert into events (
+                source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent,
+                target_kind, target_id, ingest_key
+              )
+              values ('northwind-ledger', 'user', ${id},
+                      ${new Date(now.getTime() - (actions.length - n) * 240_000)}, ${action}, 'success',
+                      ${away ? '203.0.113.9' : '192.0.2.10'}, ${away ? 64999 : 64500}, 'US',
+                      ${away ? 'python-requests/2.32' : 'Mozilla/5.0 Chrome/140'}, 'account', ${id},
+                      ${id + '-' + String(n)})`;
+          }
+        };
+        await newcomer('ana', ['sign_in', 'read', 'password_changed'], false);
+        await newcomer(
+          'ben',
+          ['account_created', 'password_changed', 'mfa_changed', 'read'],
+          false
+        );
+        await newcomer('cleo', ['sign_in', 'read', 'export', 'read', 'export', 'read'], false);
+        await newcomer('dora', ['sign_in', 'read', 'mfa_changed', 'key_created'], true);
+        expect(await insightSubjects(db)).toEqual(['dora']);
+      }));
+
     it('reports a password spray from many networks as one campaign', () =>
       withRuntimeTestDb(async (db) => {
         for (let n = 0; n < 12; n += 1) {

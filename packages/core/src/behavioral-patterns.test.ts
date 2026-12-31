@@ -26,6 +26,7 @@ import {
   detectBeaconingCadence,
   detectImpossibleTravel,
   extractBehavioralFeatures,
+  hasEnoughBehavioralEvidence,
   type BehavioralBaselineStats,
   type BehavioralEventInput,
 } from './behavioral-patterns.js';
@@ -1311,6 +1312,76 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
       const features = extract({ bulk_read: 30 }, exportsDaily);
       expect(features.exfil_action_ratio).toBe(1);
       expect(features.peer_group_cosine_distance).toBe(1);
+    });
+  });
+
+  describe('a few sensitive actions', () => {
+    const home = { user_agent: 'Mozilla/5.0 Chrome/140', asn: 64500, country: 'US' };
+    const stranger = { user_agent: 'python-requests/2.32', asn: 64999, country: 'VN' };
+    const history: BehavioralBaselineStats = {
+      active_days: 20,
+      enough_history: true,
+      usual_user_agents: [home.user_agent],
+      network_numbers: [home.asn],
+      countries: [home.country],
+    };
+    const extract = (
+      reads: number,
+      actions: readonly string[],
+      from: typeof home = home,
+      baseline: BehavioralBaselineStats | null = history
+    ) =>
+      extractBehavioralFeatures({
+        source: 'northwind-ledger',
+        subject_kind: 'user',
+        subject_id: 'person-1',
+        events: [
+          ...Array.from({ length: reads }, () => ({ ...home, action: 'read' })),
+          ...actions.map((action) => ({ ...from, action })),
+        ].map((event, n) => ({
+          ...event,
+          at: Date.UTC(2026, 11, 15, 9, n * 7),
+          outcome: 'success',
+        })),
+        baseline,
+      });
+    const enough = (...input: Parameters<typeof extract>) =>
+      hasEnoughBehavioralEvidence(extract(...input));
+
+    it('make no pattern when there is only one, and one when there are two', () => {
+      expect(extract(19, ['export']).features.exfil_action_ratio).toBe(0);
+      expect(extract(19, ['password_changed'], home, null).features.persistence_action_ratio).toBe(
+        0
+      );
+      expect(extract(18, ['export', 'export']).features.exfil_action_ratio).toBe(0.1);
+      const mixed = extract(18, ['export', 'role_change']).features;
+      expect([mixed.exfil_action_ratio, mixed.priv_action_ratio]).toEqual([0.05, 0.05]);
+    });
+
+    it('count from the first one when it turns off a protection or comes from a stranger', () => {
+      expect(extract(19, ['idp_mfa_bypassed']).features.evasion_destructive_ratio).toBe(0.05);
+      expect(extract(19, ['export'], stranger).features.exfil_action_ratio).toBe(0.05);
+    });
+
+    it('are too little to judge someone who sets up an account or exports a report', () => {
+      expect(enough(2, ['password_changed'], home, null)).toBe(false);
+      expect(enough(1, ['account_created', 'password_changed', 'mfa_changed'], home, null)).toBe(
+        false
+      );
+      expect(enough(4, ['export', 'export'])).toBe(false);
+      expect(enough(9, [])).toBe(false);
+      expect(enough(10, [])).toBe(true);
+    });
+
+    it('are enough when they are of two kinds, turn off a protection, or come from a stranger', () => {
+      expect(enough(0, ['role_change', 'key_created'], home, null)).toBe(true);
+      expect(enough(2, ['idp_mfa_bypassed'], home, null)).toBe(true);
+      expect(enough(2, ['export'], stranger)).toBe(true);
+      expect(enough(0, ['read', 'read', 'read', 'read', 'read'], stranger)).toBe(true);
+      expect(enough(0, ['read', 'read'], stranger)).toBe(false);
+      const failures = (count: number) => Array<string>(count).fill('sign_in_failed');
+      expect(enough(0, failures(5), home, null)).toBe(true);
+      expect(enough(2, failures(4), home, null)).toBe(false);
     });
   });
 

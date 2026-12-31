@@ -69,17 +69,26 @@ Panoptes ships **39 built-in YAML detection rules** (`rules/detections/*.yaml`, 
 The model gives every active subject a score, and its profile keeps that score. An insight asks a person to look, so it needs both of these:
 
 - **An unusual rating:** a score of 45 or more, or a pattern class other than `benign_routine` with a confidence of 60% or more.
-- **Enough activity:** at least five events, or one strong sign. Strong signs are privileged, destructive, persistence or data export actions beyond the subject's routine, a threat list or IOC match, impossible travel, a WAF bypass, and EDR, Kubernetes or cloud admin signals. One mistyped password makes 100% failures, which says nothing about a person.
+- **Enough activity:** at least ten events, or one of the signs below. With fewer events every share is extreme: one mistyped password makes 100% failures, which says nothing about a person.
+  - A threat list or IOC match, impossible travel, a WAF bypass, or an EDR, Kubernetes or cloud admin signal.
+  - An action that turns off a protection for others, such as row-level security or MFA at the identity provider.
+  - Sensitive actions of two kinds. The kinds are privileged, data export, persistence, and destructive actions.
+  - Five failed sign-ins.
+  - A sensitive action, or any five events, together with a country, network operator or browser that the subject does not use.
+
+A single sensitive action does not count as sensitive activity, because everybody shares a file or changes a password now and then. It does count when it turns off a protection or comes together with an unknown country, operator or browser. Without a history, it can still get a high score because the order of the actions is unusual.
 
 A subject has a history after three active days. From then on, its own past decides what is unusual:
 
 - **Routine actions:** An action is routine when the subject did it on at least three days and on at least half of its active days. It counts as privileged, destructive, persistence or data export activity only from the point where it exceeds the usual daily amount. A sync key that exports every day stays quiet, and the same key with far more exports does not.
-- **Known devices:** Moving between a usual laptop and phone is not session drift, and neither is a browser update. A move to or from an unknown browser counts, and so does the usual browser at a network operator that is new for the subject.
+- **Known devices:** Moving between a usual laptop and phone is not session drift, and neither is a browser update. A move to or from an unknown browser counts, and so does the usual browser at a network operator that is new for the subject. Without a history, every change of browser counts.
 - **Peers:** The distance to peers counts only beyond the distance that is normal among them, and only as far as the subject also moved away from its own usual mix of actions. API keys that each do another job are not suspicious for that reason.
 
 Know these limits when you review:
 
-- **The first days are noisier.** In simulations of a company with about 190 people, keys and links, hourly runs over two days opened 9 to 16 false insights when all subjects had a history, and 72 to 100 when none had one. About a dozen service and CI keys alone caused around 30 of the latter. These numbers come from synthetic events, so expect others in your workspace.
+- **The first days are noisier.** In four simulations of a company with about 190 people and 18 API keys, hourly runs over two days opened 11 to 16 false insights when people and keys had a history, and 67 to 102 when none had one. The keys alone caused about 30 of the latter. A quarter to half of the new employees who set up an account got one. These numbers come from synthetic events, so expect others in your workspace.
+- **A quiet takeover can go unseen.** Someone who only reads records, from a new device and after the owner stopped working, opened no insight for an account without a history, and was missed in a quarter of the cases with one.
+- **A campaign can name a whole company.** One unusual member is enough to list everybody who shares the office network and browser.
 - **History can be taught.** The history covers 90 days and is refreshed every day, including activity that nobody has reviewed. The browser, network and amounts of an intruder who stays unnoticed become usual over time.
 - **Severity does not separate true from false.** Most insights are rated critical, also false ones. Read the attributions and the counterfactuals first.
 

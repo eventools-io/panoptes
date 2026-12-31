@@ -1105,6 +1105,21 @@ const EVASION_DESTRUCTIVE_ACTIONS = new Set([
   'session_revoked',
 ]);
 
+/** The four kinds of sensitive actions, in the order of features 30 to 33. */
+const SENSITIVE_ACTION_KINDS = [
+  PRIV_ACTIONS,
+  EXFIL_ACTIONS,
+  PERSISTENCE_ACTIONS,
+  EVASION_DESTRUCTIVE_ACTIONS,
+] as const;
+
+/** Each of these turns off a protection for others, so one is worth a look. */
+const PROTECTION_OFF_ACTIONS = new Set([
+  'catalog_rls_disabled',
+  'catalog_definer_unpinned',
+  'idp_mfa_bypassed',
+]);
+
 const INITIAL_ACCESS_ACTIONS = new Set([
   'sign_in',
   'invite_accepted',
@@ -2092,10 +2107,7 @@ export function* behavioralCampaignSteps(
       const leads = members.filter((m) => m.actor.anomaly_score >= minLeadScore);
       // Many networks that each fail once or twice are a spray. Two strangers are not.
       const leadEvents = leads.reduce((sum, m) => sum + (m.actor.event_count ?? 0), 0);
-      if (
-        !leads.some((m) => m.actor.enough_evidence !== false) &&
-        leadEvents < BEHAVIORAL_MIN_EVENTS
-      ) {
+      if (!leads.some((m) => m.actor.enough_evidence !== false) && leadEvents < FEW_EVENTS) {
         continue;
       }
 
@@ -2361,6 +2373,10 @@ export interface ExtractedBehavioralFeatures {
   readonly windowDurationHours: number;
   readonly firstEventAt: Date | null;
   readonly lastEventAt: Date | null;
+  /** The subject turned off a protection for others, such as row-level security. */
+  readonly disabledProtection: boolean;
+  /** Some events came from a country, operator or client that the subject does not use. */
+  readonly fromStranger: boolean;
 }
 
 const CLOUD_OR_K8S_ADMIN_ACTIONS = new Set([
@@ -2510,15 +2526,14 @@ function routineAmounts(
   return amounts;
 }
 
-/** With fewer events, shares and entropies are extreme: one mistyped password is 100% failures. */
-export const BEHAVIORAL_MIN_EVENTS = 5;
+/** With fewer events, shares and entropies are extreme, whatever the subject does. */
+export const BEHAVIORAL_MIN_EVENTS = 10;
+
+/** Fewer are enough for failed sign-ins, a stranger, or all members of a campaign together. */
+const FEW_EVENTS = 5;
 
 /** One event of these kinds is worth a look, however little else the subject did. */
 const STRONG_EVIDENCE_FEATURES = [
-  'priv_action_ratio',
-  'exfil_action_ratio',
-  'persistence_action_ratio',
-  'evasion_destructive_ratio',
   'threat_list_hit_ratio',
   'impossible_travel_score',
   'waf_block_to_bypass_ratio',
@@ -2528,14 +2543,27 @@ const STRONG_EVIDENCE_FEATURES = [
   'siem_k8s_or_cloud_admin_ratio',
 ] as const satisfies readonly BehavioralFeatureName[];
 
+const SENSITIVE_ACTION_FEATURES = [
+  'priv_action_ratio',
+  'exfil_action_ratio',
+  'persistence_action_ratio',
+  'evasion_destructive_ratio',
+] as const satisfies readonly BehavioralFeatureName[];
+
 /** Whether a subject did enough in the window for its score to mean something. */
 export function hasEnoughBehavioralEvidence(
-  extracted: Pick<ExtractedBehavioralFeatures, 'eventCount' | 'features'>
+  extracted: Pick<
+    ExtractedBehavioralFeatures,
+    'eventCount' | 'features' | 'disabledProtection' | 'fromStranger'
+  >
 ): boolean {
-  return (
-    extracted.eventCount >= BEHAVIORAL_MIN_EVENTS ||
-    STRONG_EVIDENCE_FEATURES.some((name) => extracted.features[name] > 0)
-  );
+  const { eventCount, features, disabledProtection, fromStranger } = extracted;
+  if (eventCount >= BEHAVIORAL_MIN_EVENTS || disabledProtection) return true;
+  if (STRONG_EVIDENCE_FEATURES.some((name) => features[name] > 0)) return true;
+  if (Math.round(Math.expm1(features.auth_failure_count_log1p)) >= FEW_EVENTS) return true;
+  // Setting up an account is several actions of one kind. Taking one over needs more kinds.
+  const kinds = SENSITIVE_ACTION_FEATURES.filter((name) => features[name] > 0).length;
+  return kinds >= 2 || (fromStranger && (kinds === 1 || eventCount >= FEW_EVENTS));
 }
 
 /**
@@ -2844,20 +2872,6 @@ export function extractBehavioralFeatures(
   const markov = analyzeMarkovKillChain(ordered);
   const impossibleTravel = detectImpossibleTravel(ordered);
 
-  // Sensitive actions count from the point where they exceed what the subject does every day.
-  const routine =
-    hasBaselineHistory && baseline ? routineAmounts(baseline, actualDurationHours) : null;
-  const shareBeyondRoutine = (actions: ReadonlySet<string>): number => {
-    let beyond = 0;
-    for (const [action, count] of actionCounts) {
-      if (actions.has(action)) beyond += Math.max(0, count - (routine?.get(action) ?? 0));
-    }
-    return clamp(beyond / denom, 0, 1);
-  };
-  const privActionRatio = shareBeyondRoutine(PRIV_ACTIONS);
-  const exfilActionRatio = shareBeyondRoutine(EXFIL_ACTIONS);
-  const persistenceActionRatio = shareBeyondRoutine(PERSISTENCE_ACTIONS);
-  const evasionDestructiveRatio = shareBeyondRoutine(EVASION_DESTRUCTIVE_ACTIONS);
   const isPrivilegedActor = resolvePrivilegedActorScore(input);
   const crossActorCampaignSignal = resolveCrossActorSignal(input.cross_actor);
 
@@ -2882,6 +2896,28 @@ export function extractBehavioralFeatures(
     const changes = countFingerprintChanges(seen, hasBaselineHistory ? baseline : null);
     sessionJa3UaDrift = seen.length >= 2 ? clamp(changes / (seen.length - 1), 0, 1) : 0;
   }
+
+  // 30-33: Sensitive actions count from the point where they exceed what the subject does every day.
+  const routine =
+    hasBaselineHistory && baseline ? routineAmounts(baseline, actualDurationHours) : null;
+  const beyondRoutine = new Map<string, number>();
+  let sensitiveCount = 0;
+  for (const [action, count] of actionCounts) {
+    const beyond = Math.max(0, count - (routine?.get(action) ?? 0));
+    if (beyond === 0 || !SENSITIVE_ACTION_KINDS.some((kind) => kind.has(action))) continue;
+    beyondRoutine.set(action, beyond);
+    sensitiveCount += beyond;
+  }
+  // Everybody shares a file or changes a password now and then, so a single action makes no pattern.
+  const disabledProtection = [...PROTECTION_OFF_ACTIONS].some((action) => actionCounts.has(action));
+  const fromStranger = novelCountryRatio > 0 || novelAsnRatio > 0 || sessionJa3UaDrift > 0;
+  if (sensitiveCount <= 1 && !disabledProtection && !fromStranger) beyondRoutine.clear();
+  const [privActionRatio, exfilActionRatio, persistenceActionRatio, evasionDestructiveRatio] =
+    SENSITIVE_ACTION_KINDS.map((kind) => {
+      let beyond = 0;
+      for (const [action, count] of beyondRoutine) if (kind.has(action)) beyond += count;
+      return clamp(beyond / denom, 0, 1);
+    }) as [number, number, number, number];
 
   // 40: waf_block_to_bypass_ratio [0, 1]
   const wafBlocks = nonNegativeFinite(cross?.wafBlockCount);
@@ -3164,6 +3200,8 @@ export function extractBehavioralFeatures(
     windowDurationHours: round4(actualDurationHours),
     firstEventAt: firstMs !== null ? new Date(firstMs) : null,
     lastEventAt: lastMs !== null ? new Date(lastMs) : null,
+    disabledProtection,
+    fromStranger,
   };
 }
 
