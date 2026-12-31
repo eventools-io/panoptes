@@ -131,16 +131,63 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   checkpoint stops just before the last row read. Signals are kept when the audit list does not
   answer:
   - When a rate limit stops the new audit rows, the checkpoint stays where it is until Datadog
-    answers, and the feed shows `rate_limited`.
+    answers, and the feed shows `rate_limited`. The feed does not count as updated in that time, so
+    the [stale feed notice](inbox.md) is sent after 30 minutes.
   - After another temporary error it waits until it is 30 minutes old. Then it moves on by up to 30
     minutes per poll and stores a log gap for the audit time that was not read (see below).
   - When any error cuts short the ten minutes of either list, the checkpoint waits until it is 30
     minutes old. Then it moves on and stores a log gap for those ten minutes.
+- CloudTrail has 20 seconds and up to 20 requests, and starts at most two a second, the most AWS
+  allows for an account and Region. The other AWS reads share eight seconds and twelve requests.
+  - The worker asks for write events only. When there are more than it can page through, it reads a
+    shorter window from the checkpoint, down to one minute.
+  - If one minute holds more than the requests or the time can read, the worker keeps the newest
+    events it read, moves on and stores a high severity **log_gap** event with the start and end of the part it did
+    not read. The worker does not read that part again, and no built-in rule raises an alert for the
+    event. A flood of calls can hide others in the same minute, so look that part up in CloudTrail.
+  - The checkpoint stays at least seven minutes behind, because events reach CloudTrail late.
+  - If CloudTrail does not answer or limits requests, the checkpoint stays, the events that were
+    read are kept and the other checks still run. The feed shows **Needs attention** with the rate
+    limit message for every such failure. A **log_unread** event gives the reason when it was not a
+    rate limit. A key without permission for CloudTrail stops the whole read.
+  - While CloudTrail fails and the checkpoint does not move, the feed does not count as updated, so
+    the [stale feed notice](inbox.md) is sent after 30 minutes. A log that needs more than about nine
+    seconds for one page is treated the same way.
+  - A call AWS refused is stored as denied, and one that failed as a failure, with the caller's IP
+    address. If the CloudTrail record cannot be read, the event is stored as a failure and marked
+    `record_unreadable`.
+  - AWS hides the user name of a failed console sign-in when no such user exists. The worker stores
+    that sign-in as anonymous with its IP address, so attempts on unknown names are not counted for
+    any account.
+  - Each feed reads one Region. AWS can record console sign-ins in other Regions, depending on the
+    user type and the sign-in address, so add a target for each Region you use.
+- Entra directory audits and sign-ins have 25 seconds and up to five requests each, at most five in
+  ten seconds. The audits can use the first half of that time and the sign-ins the rest. Shorter
+  windows, **log_gap** and **log_unread** events, the seven minutes and the stale feed notice work as
+  they do for CloudTrail, but a log is treated as down when a page takes more than about six seconds.
+  - Both logs share one checkpoint, which stays at the log that was read less far. If one fails, the
+    rows of the other are kept and the network checks still run. The feed shows **Needs attention**.
+  - A sign-in log that keeps failing holds the audits back too, once the checkpoint is six hours old.
+  - If the tenant has no licence or permission for the sign-in log, the audits still move the
+    checkpoint. The check **Entra ID sign-in log can be read** shows as skipped.
+- AWS security groups and Azure network security groups fail their check when any inbound rule lets
+  every address reach SSH, RDP, PostgreSQL, MySQL, Redis, MongoDB, Elasticsearch or SQL Server. A
+  port range or a rule for all traffic counts.
+  - AWS prefix lists are not read. A group that opens one of these ports to a prefix list shows a
+    warning, not a pass, and its exposure is unknown. A rule that names another security group does
+    not count as open.
+  - An Azure deny rule with a higher priority is not weighed, so the result means that a rule allows
+    the traffic, not that it gets through.
+  - If the worker cannot read every group, or may not list them, the account shows **Collected in
+    part**.
+- An S3 bucket with no public access block of its own fails its check. The account's own block can
+  still protect the bucket and is not read, so its exposure shows as unknown.
 - While the checkpoint is more than ten minutes behind, a successful feed is eligible again
   in one minute, unless the provider refused a request. Compare the checkpoint with the current
   time across polls. If the gap stays level or grows, check the feed volume, retention and provider
   limits. A full one-minute window leaves the checkpoint in place and records a capacity error,
-  except for the three feeds that store a log gap instead (see below).
+  except for Okta, Google Workspace, Datadog, CloudTrail and Entra, which move on and store a log gap
+  instead (see below).
 - A GitHub status is the provider's report about a request. Netlify supplies a snapshot of the
   current published deployment. A rollback can restore an earlier commit. The observed owner
   of the deployment may differ from the person selecting the rollback. Changes between snapshots
@@ -152,7 +199,9 @@ The [local reader](provider-sync.md#storage-and-recovery) has separate limits. T
   the log and the time that was not read in full. Check that time in the provider's own console. No
   built-in detection opens an alert for a log gap. When Google needs about two seconds or more for
   each page, a poll that meets such a burst can fail with `unreachable`. A later poll reads only one
-  second of the log, so the feed still moves, but slowly.
+  second of the log, keeps what fits in its time and stores the log gap. From about 3.3 seconds a
+  page, every poll with more than 2,000 unread records in one log reads only one second of it, so the
+  feed falls behind.
 - Vercel and GitLab show the newest live production or staging deployment, even when previews or
   review apps are newer. A production deployment that failed, is still building or waits for
   promotion does not replace it. Without a release the feed shows the newest preview. Panoptes looks

@@ -268,6 +268,7 @@ export async function collectDatadog(
 
   const gaps = [...signals.gaps];
   let { through, stopped } = signals;
+  let logUnread = false;
 
   // 2. Audit Logs
   try {
@@ -304,6 +305,7 @@ export async function collectDatadog(
     // An account without access to audit logs still gets its signals.
     if (isTemporary(error)) {
       if (cursor === null) throw error;
+      logUnread = true;
       if (error.kind === 'rate_limited' || now.getTime() - cursor.getTime() < HOLD_MS) {
         // Read the same time range again once the list answers. Signals are not stored twice.
         through = cursor;
@@ -322,6 +324,7 @@ export async function collectDatadog(
     events,
     through,
     ...(stopped && stopped.retryMs > 0 ? { retryAfterMs: stopped.retryMs } : {}),
+    ...(logUnread ? { logUnread } : {}),
   };
 }
 

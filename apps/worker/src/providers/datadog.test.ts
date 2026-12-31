@@ -179,6 +179,8 @@ it.each([
     expect(asked).toContain(`${list} timestamp`);
     expect(result.events[0]!.event_id).toBe(digest('datadog:signal:s1'));
     expect(result.through).toEqual(minute(held ? -behind : -2));
+    // All new rows were read, so the feed still counts as updated.
+    expect(result.logUnread).toBeUndefined();
     expect(result.events.slice(1)).toMatchObject(
       held
         ? []
@@ -204,10 +206,12 @@ it('reads old audit rows again after a rate limit, however old the checkpoint is
   const limited = refuseAudit(fetcher, 429);
   const first = await collectDatadog(feed, NOW, minute(-120), minute(-600), limited);
   expect(first.events).toHaveLength(1);
-  expect(first).toMatchObject({ through: minute(-120), retryAfterMs: 600_000 });
+  // `poll()` then reports the feed as stale, although its signals are stored.
+  expect(first).toMatchObject({ through: minute(-120), retryAfterMs: 600_000, logUnread: true });
   const second = await collectDatadog(feed, minute(10), first.through, minute(-600), fetcher);
   expect(second.events.map((event) => event.event_id)).toContain(digest('datadog:audit:a1'));
   expect(second.through).toEqual(minute(8));
+  expect(second.logUnread).toBeUndefined();
 });
 
 it('gives up half an hour of audit logs at most for one server error, and records it', async () => {
@@ -252,5 +256,7 @@ it.each([
     ]);
     expect(result.through).toEqual(minute(held ? -behind : -2));
     expect(result.retryAfterMs).toBe(wait);
+    // An account that may not read audit logs has none to wait for.
+    expect(result.logUnread).toBe(held || gaps > 0 ? true : undefined);
   }
 );
