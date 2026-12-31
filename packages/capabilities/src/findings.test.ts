@@ -798,7 +798,7 @@ describe('accepted risk and a later report at another severity', () => {
       expect(found.due_at).not.toBeNull();
       expect(found.comments[0]).toMatchObject({ author_kind: 'system' });
       expect(found.comments[0]?.body.text).toBe(
-        'open - Risk acceptance ended: severity was low at the last report and is now critical.'
+        'open - Risk acceptance ended: severity was low and is now critical.'
       );
       const open = findingsSearch.output.parse(
         await invoke(ctxFor(db, admin, later), 'findings.search', { status: 'open' })
@@ -806,16 +806,29 @@ describe('accepted risk and a later report at another severity', () => {
       expect(open.items.map((row) => row.id)).toEqual([id]);
     }));
 
-  it.each(['medium', 'low'])('keeps a bulk acceptance at medium when it is seen at %s', (next) =>
+  it('keeps a bulk acceptance until a report exceeds the severity that was accepted', () =>
     withRuntimeTestDb(async (db) => {
       const { admin } = await actors(db);
-      const id = await accepted(db, admin, 'medium', 'bulk');
-      expect((await report(db, next)).status).toBe('accepted_risk');
+      const id = await accepted(db, admin, 'high', 'bulk');
+      // Two branches can report the same finding at different severities on every upload.
+      for (const next of ['high', 'medium', 'high', 'low', 'high']) {
+        expect((await report(db, next)).status, next).toBe('accepted_risk');
+        const found = await read(db, admin, id);
+        // The accepted severity stays on record, because the next report is compared with it.
+        expect(found, next).toMatchObject({ severity: 'high', comments_total: 1 });
+        expect(found.suppressed_reason?.text).toBe('Accepted in review');
+      }
+      expect((await report(db, 'low')).status).toBe('accepted_risk');
+      expect((await report(db, 'critical')).status).toBe('open');
       const found = await read(db, admin, id);
-      expect(found).toMatchObject({ status: 'accepted_risk', severity: next, comments_total: 1 });
-      expect(found.suppressed_reason?.text).toBe('Accepted in review');
-    })
-  );
+      expect(found).toMatchObject({ severity: 'critical', comments_total: 2 });
+      expect(found.comments[0]?.body.text).toBe(
+        'open - Risk acceptance ended: severity was high and is now critical.'
+      );
+      // Once the acceptance is over, a lower report counts again.
+      await report(db, 'low');
+      expect(await read(db, admin, id)).toMatchObject({ status: 'open', severity: 'low' });
+    }));
 
   it.each(['high', 'low'])('says why a formal exception at medium ended at %s', (next) =>
     withRuntimeTestDb(async (db) => {
@@ -835,7 +848,7 @@ describe('accepted risk and a later report at another severity', () => {
       expect(found).toMatchObject({ status: 'triaged', request_state: null, comments_total: 3 });
       expect(found.comments[0]).toMatchObject({ author_kind: 'system' });
       expect(found.comments[0]?.body.text).toBe(
-        `Risk exception ended: severity was medium at the last report and is now ${next}.`
+        `Risk exception ended: severity was medium and is now ${next}.`
       );
     })
   );
@@ -854,15 +867,24 @@ describe('accepted risk and a later report at another severity', () => {
       expect(found.comments[0]?.body.text).not.toContain('Risk');
     }));
 
-  it('files under the scanner role, which cannot read exceptions or history', () =>
-    withScannerTestDb(async (scanner, owner) => {
-      const { admin } = await actors(owner);
-      const id = await accepted(owner, admin, 'low', 'bulk');
-      const result = await scanner.begin((tx) =>
-        fileFinding(tx, later, item(rule, { severity: 'critical' }), true)
-      );
-      expect(result.filed).toMatchObject({ id, status: 'open' });
-    }));
+  it.each([
+    ['bulk', 'critical', 'open', 'critical'],
+    ['bulk', 'info', 'accepted_risk', 'low'],
+    ['exception', 'critical', 'open', 'critical'],
+    ['exception', 'info', 'open', 'info'],
+  ] as const)(
+    'settles a low %s acceptance under the scanner role when it reports %s',
+    (how, next, status, severity) =>
+      withScannerTestDb(async (scanner, owner) => {
+        const { admin } = await actors(owner);
+        const id = await accepted(owner, admin, 'low', how);
+        const result = await scanner.begin((tx) =>
+          fileFinding(tx, later, item(rule, { severity: next }), true)
+        );
+        expect(result.filed).toMatchObject({ id, status });
+        expect(await read(owner, admin, id)).toMatchObject({ status, severity });
+      })
+  );
 });
 
 describe('scanner family filter', () => {

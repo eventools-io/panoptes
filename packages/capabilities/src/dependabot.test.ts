@@ -4,6 +4,7 @@ import { type DependabotAlert, untrusted } from '@panoptes/core';
 import { type Sql, withRuntimeTestDb } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { setStatus } from './findings.js';
 import {
   type Actor,
   DEPENDABOT_RULE,
@@ -830,22 +831,61 @@ describe('saved Dependabot alerts', () => {
         });
         expect(found.comments[0]).toMatchObject({
           author_kind: 'system',
-          body: untrusted(
-            'open - Risk acceptance ended: severity was medium at the last report and is now critical.'
-          ),
+          body: untrusted('open - Risk acceptance ended: severity was medium and is now critical.'),
         });
       }));
 
-    it('keeps a bulk acceptance when GitHub lowers the severity', () =>
+    it('keeps a bulk acceptance until GitHub exceeds the severity that was accepted', () =>
       withRuntimeTestDb(async (db, owner) => {
         await feed(db);
         await save(db, 0, [alert(1)]);
         const detail = await accept(db, owner, 'bulk');
+        for (const [minute, severity] of [
+          [3, 'low'],
+          [5, 'medium'],
+          [7, 'low'],
+        ] as const) {
+          await save(db, minute, [{ ...alert(1, 'open', minute - 1), severity }]);
+          // The accepted severity stays on record, because the next report is compared with it.
+          expect(await detail(), severity).toMatchObject({
+            status: 'accepted_risk',
+            severity: 'medium',
+            comments_total: 1,
+          });
+        }
+        await save(db, 9, [{ ...alert(1, 'open', 8), severity: 'high' }]);
+        expect(await detail()).toMatchObject({
+          status: 'open',
+          severity: 'high',
+          comments_total: 2,
+        });
+      }));
+
+    it('shows the lower GitHub severity again once someone reopens the finding', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await save(db, 0, [alert(1)]);
+        const detail = await accept(db, owner, 'bulk');
+        const lowered = later('low');
+        await save(db, 3, [lowered]);
+        const { id } = await detail();
+        await owner.begin((tx) =>
+          setStatus(tx, [id], 'open', 'Look at it again', { kind: 'system' }, at(4))
+        );
+        await save(db, 5, [lowered]);
+        expect(await detail()).toMatchObject({ status: 'open', severity: 'low' });
+      }));
+
+    it('ends a formal exception when GitHub lowers the severity', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        await feed(db);
+        await save(db, 0, [alert(1)]);
+        const detail = await accept(db, owner, 'exception');
         await save(db, 3, [later('low')]);
         expect(await detail()).toMatchObject({
-          status: 'accepted_risk',
+          status: 'open',
           severity: 'low',
-          comments_total: 1,
+          comments_total: 2,
         });
       }));
 
@@ -859,9 +899,7 @@ describe('saved Dependabot alerts', () => {
         expect(found).toMatchObject({ status: 'open', request_state: null, comments_total: 2 });
         expect(found.comments[0]).toMatchObject({
           author_kind: 'system',
-          body: untrusted(
-            'Risk exception ended: severity was medium at the last report and is now critical.'
-          ),
+          body: untrusted('Risk exception ended: severity was medium and is now critical.'),
         });
       }));
 
@@ -886,9 +924,7 @@ describe('saved Dependabot alerts', () => {
           await save(db, 5, [{ ...alert(1, 'open', 4), severity: 'critical' }]);
           const found = await detail();
           expect(found).toMatchObject({ status: 'open', severity: 'critical', comments_total: 2 });
-          expect(found.comments[0]?.body.text).toContain(
-            'severity was low at the last report and is now critical.'
-          );
+          expect(found.comments[0]?.body.text).toContain('severity was low and is now critical.');
         })
     );
 

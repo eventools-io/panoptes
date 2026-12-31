@@ -221,6 +221,10 @@ export async function fileFinding(
   const waiverEnded =
     prior?.status === 'accepted_risk' && prior.evidence?.suppressed_by === LICENSE_POLICY_MARK;
   const reopens = prior?.status === 'fixed' || waiverEnded;
+  const severity =
+    prior?.status === 'accepted_risk' && !waiverEnded
+      ? await acceptedSeverity(db, { id: prior.id, before: prior.severity, after: item.severity })
+      : item.severity;
   let freshReviewRequired = prior?.fresh_review_required ?? false;
   let freshReviewReason: string | null = prior?.fresh_review_reason ?? null;
   if (prior?.status === 'false_positive') {
@@ -238,7 +242,7 @@ export async function fileFinding(
   const [row] =
     await db`insert into findings as f(asset_id,fingerprint,source,rule_id,title,severity,
   description,remediation,location,evidence,seen_on,first_seen_at,last_seen_at)
-  values(${uuid.parse(asset.id)},${key},${item.source},${item.rule_id},${item.title},${item.severity},
+  values(${uuid.parse(asset.id)},${key},${item.source},${item.rule_id},${item.title},${severity},
    ${item.description ?? null},${item.remediation ?? null},${item.location ? db.json(item.location) : null},
    ${item.evidence ? db.json(item.evidence) : null},${db.json(refs)},${at},${at})
   on conflict(fingerprint) do update set
@@ -269,19 +273,34 @@ export async function fileFinding(
   if (prior?.status === 'accepted_risk' && !waiverEnded)
     filed.status = await reviewAcceptance(
       db,
-      { id: filed.id, status: filed.status, before: prior.severity, after: item.severity },
+      { id: filed.id, status: filed.status, before: prior.severity, after: severity },
       at
     );
   return { filed };
 }
 
 /**
- * Applies a new severity to a finding that was accepted_risk before a report stored it, and returns
- * the status the finding now has. An approved exception has already ended in the database
+ * The severity to store when a report covers an accepted_risk finding. An acceptance recorded without
+ * an approved exception keeps the severity that was accepted while reports stay at or below it.
+ * Storing a lower one would make the next report at the accepted severity look like a rise.
+ */
+export async function acceptedSeverity(
+  db: TransactionSql,
+  finding: { id: string; before: Severity; after: Severity }
+): Promise<Severity> {
+  const { id, before, after } = finding;
+  if (SEVERITIES.indexOf(after) >= SEVERITIES.indexOf(before)) return after;
+  const [exception] = await db`select 1 from workflow_exceptions
+    where finding_id=${id} and state='approved'`;
+  return exception ? after : before;
+}
+
+/**
+ * Settles an acceptance after a report stored a severity on a finding that was accepted_risk, and
+ * returns the status the finding now has. An approved exception has already ended in the database
  * (`workflow_end_review`), whichever way the severity moved, so only the reason is missing. An
  * acceptance recorded without one has nothing to end it, so a higher severity reopens the finding.
- * A lower severity stays within the risk that was accepted. The scanner role calls this and cannot
- * read the exceptions, so `status` must be the one stored after the report.
+ * `after` comes from `acceptedSeverity`, and `status` is the one stored after the report.
  */
 export async function reviewAcceptance(
   db: TransactionSql,
@@ -291,12 +310,11 @@ export async function reviewAcceptance(
   const { id, status, before, after } = finding;
   if (before === after) return status;
   const system = { kind: 'system' } as const;
-  const change = `severity was ${before} at the last report and is now ${after}.`;
+  const change = `severity was ${before} and is now ${after}.`;
   if (status !== 'accepted_risk') {
     await addComment(db, id, system, `Risk exception ended: ${change}`, at);
     return status;
   }
-  if (SEVERITIES.indexOf(after) < SEVERITIES.indexOf(before)) return status;
   await setStatus(db, [id], 'open', `Risk acceptance ended: ${change}`, system, at);
   return 'open';
 }
