@@ -1194,6 +1194,64 @@ describe('behavioral intelligence capabilities', () => {
       ]);
     }));
 
+  it('gives every subject behind a shared address the firewall rows that name no actor', () =>
+    withRuntimeTestDb(async (db) => {
+      const now = new Date('2026-12-20T21:30:00Z');
+      const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+      const event = (actor: string | null, ip: string, minutes: number) => db`
+        insert into events (source, actor_kind, actor_id, at, action, outcome, ip, country, user_agent, ingest_key)
+        values ('northwind-nat', ${actor === null ? 'anonymous' : 'user'}, ${actor}, ${minutesAgo(minutes)},
+                'read', 'success', ${ip}, 'US', 'NorthwindClient/1.0', ${randomUUID()})`;
+      const firewall = (
+        ip: string,
+        minutes: number,
+        blocked: boolean,
+        ja3: string,
+        actor: string | null = null
+      ) => db`
+        insert into public.siem_events (
+          observed_at, source_type, source_name, category, action, outcome, severity,
+          actor, src_ip, http_status, waf_action, attrs, raw_digest
+        )
+        values (${minutesAgo(minutes)}, 'waf_http', 'edge-gateway', 'http', 'request',
+                ${blocked ? 'blocked' : 'success'}, 'info', ${actor}, ${ip}::inet,
+                ${blocked ? 403 : 200}, ${blocked ? 'block' : 'allow'}, ${db.json({ ja3 })},
+                ${randomUUID().replaceAll('-', '').padStart(64, '0')})`;
+
+      // alice and bob share both addresses, carol only the second. The events with no actor make
+      // the network itself a subject.
+      for (const minutes of [50, 40, 30, 20]) {
+        for (const actor of ['alice', 'bob']) {
+          await event(actor, '192.0.2.10', minutes);
+          await event(actor, '198.51.100.10', minutes);
+        }
+        await event('carol', '198.51.100.10', minutes);
+        await event('dave', '203.0.113.10', minutes);
+        await event(null, '192.0.2.10', minutes);
+      }
+      // Only bob is named here, so only his later requests count as following a block.
+      await firewall('192.0.2.10', 45, true, 'a'.repeat(32), 'user:bob');
+      await firewall('192.0.2.10', 44, false, 'b'.repeat(32));
+      for (const minutes of [35, 34, 33, 32]) {
+        await firewall('198.51.100.10', minutes, true, 'c'.repeat(32));
+      }
+      await firewall('192.0.2.10', 25, false, 'a'.repeat(32));
+      await firewall('198.51.100.10', 24, false, 'c'.repeat(32));
+
+      await runBehavioralAnalysis({ db, now: () => now }, { window: '24h' });
+      const rows = await db<{ subject_id: string; bypass: number }[]>`
+        select subject_id, (feature_vector->>'waf_block_to_bypass_ratio')::float8 as bypass
+        from behavioral_profiles`;
+      // Requests let through after the first block, for each blocked request, up to 1.
+      expect(Object.fromEntries(rows.map((row) => [row.subject_id, row.bypass]))).toEqual({
+        alice: 2 / 4,
+        bob: 3 / 5,
+        carol: 1 / 4,
+        dave: 0,
+        '192.0.2.0/24': 1,
+      });
+    }));
+
   it('computes uncapped peer rates on 30d and 90d windows so identical-volume peers get peer_velocity_ratio 1.0', () =>
     withRuntimeTestDb(async (db) => {
       const now = new Date('2026-12-20T22:00:00Z');
@@ -1495,51 +1553,99 @@ describe('behavioral intelligence capabilities', () => {
       }));
   });
 
-  it(
-    'lets other work run while it scores and correlates 12,000 users on one browser and operator',
-    () =>
-      withTestDb(async (db) => {
-        const now = new Date('2026-12-20T23:30:00Z');
-        await db`
+  describe('with thousands of users on one browser and operator', () => {
+    const now = new Date('2026-12-20T23:30:00Z');
+
+    /** The first campaign write ends the run, because what follows is one statement at a time. */
+    async function usersOnOneBrowser(db: Sql, count: number, ip: string | null = null) {
+      await db`
         insert into events (
-          source, actor_kind, actor_id, at, action, outcome, asn, user_agent, ingest_key
+          source, actor_kind, actor_id, at, action, outcome, ip, asn, user_agent, ingest_key
         )
         select 'northwind-app', 'user', 'user-' || i, ${now}::timestamptz - i * interval '1 second',
-               'read', 'success', 64512, 'Mozilla/5.0 Chrome/140', 'shared-' || i
-        from generate_series(1, 12000) as x(i)`;
-        // One user stands out, so the group is stored as a campaign.
-        await db`
+               'read', 'success', ${ip}::inet, 64512, 'Mozilla/5.0 Chrome/140', 'shared-' || i
+        from generate_series(1, ${count}::int) as x(i)`;
+      // One user stands out, so the group is stored as a campaign.
+      await db`
         insert into events (
           source, actor_kind, actor_id, at, action, outcome, asn, user_agent, ingest_key
         )
         select 'northwind-app', 'user', 'user-1', ${now}::timestamptz - i * interval '1 second',
                'sign_in_failed', 'failure', 64512, 'Mozilla/5.0 Chrome/140', 'failed-' || i
         from generate_series(1, 40) as x(i)`;
-        // The first campaign write ends the run. What follows is one statement at a time.
-        await db.unsafe(`
+      await db.unsafe(`
         create function stop_here() returns trigger language plpgsql as
           $$ begin raise exception 'correlated % actors', cardinality(new.actor_keys); end $$;
         create trigger stop_here before insert on behavioral_campaigns
           for each row execute function stop_here();`);
+    }
 
-        let longest = 0;
-        let last = performance.now();
-        const timer = setInterval(() => {
-          const tick = performance.now();
-          longest = Math.max(longest, tick - last);
-          last = tick;
-        }, 5);
-        try {
+    /** Runs the analysis to the first campaign write and returns its longest pause in milliseconds. */
+    async function longestPause(db: Sql, count: number) {
+      let longest = 0;
+      let last = performance.now();
+      const timer = setInterval(() => {
+        const tick = performance.now();
+        longest = Math.max(longest, tick - last);
+        last = tick;
+      }, 5);
+      try {
+        await expect(
+          runBehavioralAnalysis({ db, now: () => now }, { window: '24h' })
+        ).rejects.toThrow(`correlated ${count} actors`);
+      } finally {
+        clearInterval(timer);
+      }
+      return longest;
+    }
+
+    it(
+      'lets other work run while it scores and correlates 12,000 of them',
+      () =>
+        withTestDb(async (db) => {
+          await usersOnOneBrowser(db, 12_000);
+          expect(await longestPause(db, 12_000)).toBeLessThan(1000);
+        }),
+      120_000
+    );
+
+    it(
+      'lets other work run while it matches 8,000 firewall rows to 2,000 of them on one address',
+      () =>
+        withTestDb(async (db) => {
+          await usersOnOneBrowser(db, 2_000, '192.0.2.10');
+          await db`
+            insert into public.siem_events (
+              observed_at, source_type, source_name, category, action, outcome, severity,
+              host, src_ip, http_path, http_status, waf_action, user_agent, attrs, raw_digest
+            )
+            select ${now}::timestamptz - i * interval '1 second', 'waf_http', 'edge-gateway', 'http',
+                   'request', 'success', 'info', 'app.example.com', '192.0.2.10', '/api/v1/orders',
+                   200, 'allow', 'Mozilla/5.0 Chrome/140', '{}', encode(sha256(i::text::bytea), 'hex')
+            from generate_series(1, 8000) as x(i)`;
+          expect(await longestPause(db, 2_000)).toBeLessThan(1000);
+        }),
+      120_000
+    );
+
+    it(
+      'stops scoring once the caller has gone',
+      () =>
+        withTestDb(async (db) => {
+          await usersOnOneBrowser(db, 2_000);
+          let checks = 0;
+          const assertActive = () => {
+            checks += 1;
+            // The first four checks are around the reads that come before scoring.
+            if (checks === 5) throw new Error('the caller has gone');
+          };
           await expect(
-            runBehavioralAnalysis({ db, now: () => now }, { window: '24h' })
-          ).rejects.toThrow('correlated 12000 actors');
-        } finally {
-          clearInterval(timer);
-        }
-        expect(longest).toBeLessThan(1000);
-      }),
-    120_000
-  );
+            runBehavioralAnalysis({ db, now: () => now, assertActive }, { window: '24h' })
+          ).rejects.toThrow('the caller has gone');
+        }),
+      60_000
+    );
+  });
 
   it('aborts cleanly before returning from the transaction callback when cancelled during the final profile/insight write', () =>
     withRuntimeTestDb(async (db) => {

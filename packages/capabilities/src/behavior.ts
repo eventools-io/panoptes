@@ -73,7 +73,7 @@ const WINDOW_MS: Readonly<Record<BehavioralWindow, number>> = {
 };
 
 const ANALYSIS_EVENT_LIMIT = 50_000;
-/** How long, in milliseconds, scoring or correlation may hold the process before other work runs. */
+/** How long, in milliseconds, one stretch of analysis may hold the process before other work runs. */
 const ANALYSIS_SLICE_MS = 25;
 const CROSS_LAYER_SIEM_LIMIT = 10_000;
 const CROSS_LAYER_EDR_LIMIT = 500;
@@ -1167,6 +1167,17 @@ export async function runBehavioralAnalysis(
     ctx.signal?.throwIfAborted();
     ctx.assertActive?.();
 
+    // Matching, scoring and correlation never wait for I/O, and `behavior.analyze` runs them inside
+    // the API process. After each slice, let other requests run and stop if this call was abandoned.
+    let sliceStart = performance.now();
+    const letOtherWorkRun = async (): Promise<void> => {
+      if (performance.now() - sliceStart < ANALYSIS_SLICE_MS) return;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      ctx.signal?.throwIfAborted();
+      ctx.assertActive?.();
+      sliceStart = performance.now();
+    };
+
     // Index subjects for O(1) cross-layer matching without cross-contaminating shared office /24s.
     const groupsByActor = new Map<string, SubjectGroup[]>();
     const groupsByIp = new Map<string, SubjectGroup[]>();
@@ -1177,13 +1188,15 @@ export async function runBehavioralAnalysis(
       if (!k) return;
       const list = map.get(k);
       if (list) {
-        if (!list.includes(grp)) list.push(grp);
+        // One subject is indexed at a time, so if it is in the list already it is the last one.
+        if (list.at(-1) !== grp) list.push(grp);
       } else {
         map.set(k, [grp]);
       }
     };
 
     for (const group of groups.values()) {
+      await letOtherWorkRun();
       if (
         group.subject_kind === 'user' ||
         group.subject_kind === 'api_key' ||
@@ -1248,47 +1261,57 @@ export async function runBehavioralAnalysis(
       }
     }
 
-    interface SubjectCrossAccum {
+    /**
+     * What the matched SIEM rows say about one subject. Rows from a shared address that name no
+     * actor count for every subject behind it, so they are kept once for the address: a copy for
+     * each subject would take an entry for every pair of subject and row.
+     */
+    interface SiemMatches {
+      members: readonly SubjectGroup[];
+      rowCount: number;
       wafBlockCount: number;
-      wafPostBlockSuccessCount: number;
-      edrDetectionIds: Set<string>;
-      edrHasPrivOrEscape: boolean;
-      siemTotalCount: number;
-      siemIocHitCount: number;
-      siemK8sOrCloudAdminCount: number;
+      /** Position of the first blocked row, or infinity. */
+      firstWafBlock: number;
+      /** Positions of the WAF rows that were let through. */
+      wafSuccesses: number[];
+      iocHitCount: number;
+      k8sOrCloudAdminCount: number;
       fingerprints: Array<{ ms: number; seq: number; ja3: string | null; ua: string | null }>;
-      hasSiemFingerprint: boolean;
-      suspiciousSiemHosts: Set<string>;
-      siemTargets: Set<string>;
+      targets: Set<string>;
     }
 
-    const crossAccumByGroup = new Map<string, SubjectCrossAccum>();
-    const getAccum = (groupKey: string): SubjectCrossAccum => {
-      let acc = crossAccumByGroup.get(groupKey);
-      if (!acc) {
-        acc = {
+    const siemByGroup = new Map<string, SiemMatches>();
+    const siemBySharedIp = new Map<string, SiemMatches>();
+    const matchesIn = (
+      map: Map<string, SiemMatches>,
+      key: string,
+      members: readonly SubjectGroup[]
+    ): SiemMatches => {
+      let matches = map.get(key);
+      if (!matches) {
+        matches = {
+          members,
+          rowCount: 0,
           wafBlockCount: 0,
-          wafPostBlockSuccessCount: 0,
-          edrDetectionIds: new Set<string>(),
-          edrHasPrivOrEscape: false,
-          siemTotalCount: 0,
-          siemIocHitCount: 0,
-          siemK8sOrCloudAdminCount: 0,
+          firstWafBlock: Infinity,
+          wafSuccesses: [],
+          iocHitCount: 0,
+          k8sOrCloudAdminCount: 0,
           fingerprints: [],
-          hasSiemFingerprint: false,
-          suspiciousSiemHosts: new Set<string>(),
-          siemTargets: new Set<string>(),
+          targets: new Set<string>(),
         };
-        crossAccumByGroup.set(groupKey, acc);
+        map.set(key, matches);
       }
-      return acc;
+      return matches;
     };
+    const siemBySuspiciousHost = new Map<string, Set<SiemMatches>>();
 
     const TYPED_ACTOR_PREFIXES = new Set(['user', 'admin', 'api_key', 'share_link']);
-    let fpSeq = 0;
 
-    for (const row of siemRows) {
+    for (const [position, row] of siemRows.entries()) {
+      await letOtherWorkRun();
       const matched = new Set<SubjectGroup>();
+      let shared: SiemMatches | null = null;
       if (row.actor) {
         const actorLower = row.actor.trim().toLowerCase();
         const exactMatches = groupsByActor.get(actorLower);
@@ -1313,18 +1336,18 @@ export async function runBehavioralAnalysis(
           const ipGroups = groupsByIp.get(normIp) ?? [];
           if (ipGroups.length === 1 && ipGroups[0]) {
             matched.add(ipGroups[0]);
-          } else if (!row.actor) {
-            for (const g of ipGroups) matched.add(g);
+          } else if (!row.actor && ipGroups.length > 1) {
+            shared = matchesIn(siemBySharedIp, normIp, ipGroups);
           }
           const netPrefix = deriveNetworkPrefix(normIp);
           if (netPrefix) {
             for (const g of groupsByNetworkSubject.get(netPrefix.toLowerCase()) ?? []) {
-              matched.add(g);
+              if (shared === null || !g.ips.has(normIp)) matched.add(g);
             }
           }
         }
       }
-      if (matched.size === 0) {
+      if (matched.size === 0 && shared === null) {
         const targetCandidates = [row.host, row.target, row.http_path]
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .map((v) => v.trim().toLowerCase());
@@ -1334,7 +1357,7 @@ export async function runBehavioralAnalysis(
           }
         }
       }
-      if (matched.size === 0) continue;
+      if (matched.size === 0 && shared === null) continue;
 
       const isWaf = row.source_type === 'waf_http';
       const isWafBlocked =
@@ -1369,53 +1392,51 @@ export async function runBehavioralAnalysis(
         row.severity === 'high' ||
         row.severity === 'critical';
 
-      for (const group of matched) {
-        const acc = getAccum(group.groupKey);
-        acc.siemTotalCount += 1;
+      const receivers = [...matched].map((g) => matchesIn(siemByGroup, g.groupKey, [g]));
+      if (shared !== null) receivers.push(shared);
+      for (const matches of receivers) {
+        matches.rowCount += 1;
         if (isWafBlocked) {
-          acc.wafBlockCount += 1;
-        } else if (isWafSuccess && acc.wafBlockCount > 0) {
-          acc.wafPostBlockSuccessCount += 1;
+          matches.wafBlockCount += 1;
+          matches.firstWafBlock = Math.min(matches.firstWafBlock, position);
+        } else if (isWafSuccess) {
+          matches.wafSuccesses.push(position);
         }
-        if (isIocHit) acc.siemIocHitCount += 1;
-        if (isCloudK8sAdmin) acc.siemK8sOrCloudAdminCount += 1;
+        if (isIocHit) matches.iocHitCount += 1;
+        if (isCloudK8sAdmin) matches.k8sOrCloudAdminCount += 1;
         if (hasFp) {
-          acc.hasSiemFingerprint = true;
-          acc.fingerprints.push({ ms: row.observed_at.getTime(), seq: ++fpSeq, ja3, ua });
+          matches.fingerprints.push({ ms: row.observed_at.getTime(), seq: position, ja3, ua });
         }
         if (row.host) {
           const hostLower = row.host.trim().toLowerCase();
           if (hostLower) {
-            acc.siemTargets.add(hostLower);
-            if (isSuspiciousSiem) acc.suspiciousSiemHosts.add(hostLower);
+            matches.targets.add(hostLower);
+            if (isSuspiciousSiem) {
+              const seen = siemBySuspiciousHost.get(hostLower);
+              if (seen) seen.add(matches);
+              else siemBySuspiciousHost.set(hostLower, new Set([matches]));
+            }
           }
         }
         if (row.target) {
           const tgtLower = row.target.trim().toLowerCase();
-          if (tgtLower) acc.siemTargets.add(tgtLower);
+          if (tgtLower) matches.targets.add(tgtLower);
         }
         if (row.http_path) {
           const qIdx = row.http_path.indexOf('?');
           const basePath = (qIdx >= 0 ? row.http_path.slice(0, qIdx) : row.http_path)
             .trim()
             .toLowerCase();
-          if (basePath.length > 1) acc.siemTargets.add(basePath);
+          if (basePath.length > 1) matches.targets.add(basePath);
         }
       }
     }
 
-    // Build reverse index of suspicious SIEM hosts -> subjects for WAF/SIEM -> EDR correlation.
-    const groupsBySuspiciousHost = new Map<string, SubjectGroup[]>();
-    for (const group of groups.values()) {
-      const acc = crossAccumByGroup.get(group.groupKey);
-      if (!acc) continue;
-      for (const host of acc.suspiciousSiemHosts) {
-        pushIdx(groupsBySuspiciousHost, host, group);
-      }
-    }
+    const edrByGroup = new Map<string, { alertCount: number; hasPrivOrEscape: boolean }>();
 
     // Correlate recent open/investigating eBPF EDR detections to subjects.
     for (const det of edrRows) {
+      await letOtherWorkRun();
       const matched = new Set<SubjectGroup>();
       const evActor = pickJsonStr(det.runtime_evidence, ['actor', 'user', 'actor_id']);
       if (evActor) {
@@ -1437,7 +1458,9 @@ export async function runBehavioralAnalysis(
       const hostLower = det.hostname.trim().toLowerCase();
       if (hostLower) {
         for (const g of groupsByTarget.get(hostLower) ?? []) matched.add(g);
-        for (const g of groupsBySuspiciousHost.get(hostLower) ?? []) matched.add(g);
+        for (const matches of siemBySuspiciousHost.get(hostLower) ?? []) {
+          for (const g of matches.members) matched.add(g);
+        }
       }
       if (det.container_id) {
         for (const g of groupsByTarget.get(det.container_id.trim().toLowerCase()) ?? []) {
@@ -1448,9 +1471,10 @@ export async function runBehavioralAnalysis(
 
       const privOrEscape = isEdrPrivOrEscapeDetection(det);
       for (const group of matched) {
-        const acc = getAccum(group.groupKey);
-        acc.edrDetectionIds.add(det.id);
-        if (privOrEscape) acc.edrHasPrivOrEscape = true;
+        const edr = edrByGroup.get(group.groupKey) ?? { alertCount: 0, hasPrivOrEscape: false };
+        edr.alertCount += 1;
+        if (privOrEscape) edr.hasPrivOrEscape = true;
+        edrByGroup.set(group.groupKey, edr);
       }
     }
 
@@ -1522,18 +1546,40 @@ export async function runBehavioralAnalysis(
 
     // Build per-subject CrossLayerBehavioralSignals object + summary counters.
     const buildCrossLayerForGroup = (
-      group: SubjectGroup,
-      peerActionCentroid: Map<string, number> | null
+      group: SubjectGroup
     ): {
       signals: CrossLayerBehavioralSignals | null;
       enriched: boolean;
       meta: Record<string, number | boolean>;
     } => {
-      const acc = crossAccumByGroup.get(group.groupKey);
+      const edr = edrByGroup.get(group.groupKey);
+      const siem: SiemMatches[] = [];
+      const own = siemByGroup.get(group.groupKey);
+      if (own) siem.push(own);
+      for (const ip of group.ips) {
+        const shared = siemBySharedIp.get(ip);
+        if (shared) siem.push(shared);
+      }
+      let siemRowCount = 0;
+      let wafBlockCount = 0;
+      let firstWafBlock = Infinity;
+      let wafPostBlockSuccessCount = 0;
+      let siemIocHitCount = 0;
+      let siemK8sOrCloudAdminCount = 0;
       let findingSensitiveHits = 0;
       const allTargetTokens = new Set<string>(group.targetTokens);
-      if (acc) {
-        for (const t of acc.siemTargets) allTargetTokens.add(t);
+      for (const matches of siem) {
+        siemRowCount += matches.rowCount;
+        wafBlockCount += matches.wafBlockCount;
+        firstWafBlock = Math.min(firstWafBlock, matches.firstWafBlock);
+        siemIocHitCount += matches.iocHitCount;
+        siemK8sOrCloudAdminCount += matches.k8sOrCloudAdminCount;
+        for (const t of matches.targets) allTargetTokens.add(t);
+      }
+      for (const { wafSuccesses } of siem) {
+        for (const position of wafSuccesses) {
+          if (position > firstWafBlock) wafPostBlockSuccessCount += 1;
+        }
       }
       if (sensitiveFindingTargets.size > 0) {
         for (const tok of allTargetTokens) {
@@ -1548,10 +1594,9 @@ export async function runBehavioralAnalysis(
 
       let sessionTransitions: number | undefined;
       let sessionTotal: number | undefined;
-      if (acc?.hasSiemFingerprint) {
-        const timeline: Array<{ ms: number; seq: number; ja3: string | null; ua: string | null }> =
-          [...acc.fingerprints];
-        let actSeq = fpSeq;
+      const timeline = siem.flatMap((matches) => matches.fingerprints);
+      if (timeline.length > 0) {
+        let actSeq = siemRows.length;
         for (const ev of group.events) {
           const ua = ev.user_agent?.trim() ?? '';
           if (ua.length > 0) {
@@ -1573,14 +1618,11 @@ export async function runBehavioralAnalysis(
         sessionTotal = timeline.length;
       }
 
-      const hasSiem = (acc?.siemTotalCount ?? 0) > 0;
-      const hasEdr = (acc?.edrDetectionIds.size ?? 0) > 0;
+      const hasSiem = siemRowCount > 0;
       const hasFindings = findingSensitiveHits > 0;
-      const enriched = hasSiem || hasEdr || hasFindings;
+      const enriched = hasSiem || edr !== undefined || hasFindings;
 
-      if (!enriched && peerActionCentroid === null) {
-        return { signals: null, enriched: false, meta: {} };
-      }
+      if (!enriched) return { signals: null, enriched: false, meta: {} };
 
       const combinedCrownJewelCount = findingSensitiveHits + group.sensitiveTargetKindsCount;
       const combinedTotalTargets = Math.max(
@@ -1592,19 +1634,14 @@ export async function runBehavioralAnalysis(
       const signals: CrossLayerBehavioralSignals = {
         ...(hasSiem
           ? {
-              wafBlockCount: acc!.wafBlockCount,
-              wafPostBlockSuccessCount: acc!.wafPostBlockSuccessCount,
-              siemTotalCount: acc!.siemTotalCount,
-              siemIocHitCount: acc!.siemIocHitCount,
-              siemK8sOrCloudAdminCount: acc!.siemK8sOrCloudAdminCount,
+              wafBlockCount,
+              wafPostBlockSuccessCount,
+              siemTotalCount: siemRowCount,
+              siemIocHitCount,
+              siemK8sOrCloudAdminCount,
             }
           : {}),
-        ...(hasEdr
-          ? {
-              edrAlertCount: acc!.edrDetectionIds.size,
-              edrHasPrivOrEscape: acc!.edrHasPrivOrEscape,
-            }
-          : {}),
+        ...(edr ? { edrAlertCount: edr.alertCount, edrHasPrivOrEscape: edr.hasPrivOrEscape } : {}),
         ...(sessionTransitions !== undefined && sessionTotal !== undefined
           ? {
               sessionFingerprintTransitions: sessionTransitions,
@@ -1617,17 +1654,16 @@ export async function runBehavioralAnalysis(
               totalTargetCount: combinedTotalTargets,
             }
           : {}),
-        ...(peerActionCentroid !== null ? { peerActionCentroid } : {}),
       };
 
       const meta: Record<string, number | boolean> = {
-        waf_blocks: acc?.wafBlockCount ?? 0,
-        waf_post_block_successes: acc?.wafPostBlockSuccessCount ?? 0,
-        edr_alerts: acc?.edrDetectionIds.size ?? 0,
-        edr_priv_or_escape: acc?.edrHasPrivOrEscape ?? false,
-        siem_events: acc?.siemTotalCount ?? 0,
-        siem_ioc_hits: acc?.siemIocHitCount ?? 0,
-        siem_k8s_cloud_admin: acc?.siemK8sOrCloudAdminCount ?? 0,
+        waf_blocks: wafBlockCount,
+        waf_post_block_successes: wafPostBlockSuccessCount,
+        edr_alerts: edr?.alertCount ?? 0,
+        edr_priv_or_escape: edr?.hasPrivOrEscape ?? false,
+        siem_events: siemRowCount,
+        siem_ioc_hits: siemIocHitCount,
+        siem_k8s_cloud_admin: siemK8sOrCloudAdminCount,
         crown_jewel_targets: findingSensitiveHits,
       };
 
@@ -1658,17 +1694,6 @@ export async function runBehavioralAnalysis(
     const campaignInputs: ActorBehavioralSummary[] = [];
     let crossLayerEnrichedCount = 0;
 
-    // Scoring and correlation never wait for I/O, and `behavior.analyze` runs them inside the API
-    // process. After each slice, let other requests run and stop if this call was abandoned.
-    let sliceStart = performance.now();
-    const letOtherWorkRun = async (): Promise<void> => {
-      if (performance.now() - sliceStart < ANALYSIS_SLICE_MS) return;
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      ctx.signal?.throwIfAborted();
-      ctx.assertActive?.();
-      sliceStart = performance.now();
-    };
-
     for (const [groupKey, group] of groups) {
       await letOtherWorkRun();
       const subjectRef = `${group.subject_kind}:${group.subject_id}`;
@@ -1681,7 +1706,7 @@ export async function runBehavioralAnalysis(
         signals: crossLayer,
         enriched,
         meta: crossLayerMeta,
-      } = buildCrossLayerForGroup(group, null);
+      } = buildCrossLayerForGroup(group);
       if (enriched) crossLayerEnrichedCount += 1;
       const isTeamAdmin = teamAdminSet.has(subjectRef);
 
@@ -1915,7 +1940,10 @@ export async function runBehavioralAnalysis(
       let { extracted, prediction } = item;
 
       if (campaignSignal > 0 || peerActionCentroid !== null) {
-        const updatedCross = buildCrossLayerForGroup(group, peerActionCentroid).signals;
+        const updatedCross =
+          peerActionCentroid === null
+            ? item.crossLayer
+            : { ...item.crossLayer, peerActionCentroid };
         const updatedPeer =
           item.peer || peerActionCentroid
             ? {
