@@ -126,7 +126,7 @@ node scripts/autoupdate.mjs \
 
 The default health address uses `PANOPTES_PORT` from the environment, then from `<compose-dir>/.env`, then `58080`. A saved port that is not valid is skipped with a `saved_port_ignored` warning. `PANOPTES_AUTOUPDATE_HEALTH_URL` or `--health-url` replaces the whole address. Run `--check` with the same options to see the address an update will use.
 
-Timers that setup writes name no address, so they follow the port in `.env`. Timers from an earlier version of setup do name one, and it can be the wrong port. Run setup once with `--autoupdate <channel>` to replace them. On macOS, launchd keeps the arguments of an agent that is already loaded. Run `launchctl unload ~/Library/LaunchAgents/io.eventools.panoptes.autoupdate.plist` before the `launchctl load -w` command that setup prints.
+Timers that setup writes name no address, so they follow the port in `.env`. Timers from an earlier version of setup do name one, and it can be the wrong port. Run setup once with `--autoupdate <channel>` to replace them. On macOS, launchd keeps the arguments of an agent that is already loaded. Before the `launchctl load -w` command that setup prints, run `launchctl unload` with the path of the plist you loaded earlier, usually `~/Library/LaunchAgents/io.eventools.panoptes.autoupdate.plist`.
 
 ## Install the hardened systemd timer
 
