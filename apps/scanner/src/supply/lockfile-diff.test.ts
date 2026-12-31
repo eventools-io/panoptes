@@ -381,6 +381,18 @@ describe('a changed copy behind an alias', () => {
     expect(changes(kind, lock(clean), lock(clean, clean))).toEqual(expected);
   });
 
+  it('calls a crate of one version from a second source added', () => {
+    const crate = (source: string, checksum = '') =>
+      `[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "${source}"\n${checksum}\n`;
+    const registry = crate(
+      'registry+https://github.com/rust-lang/crates.io-index',
+      `checksum = "${'a'.repeat(64)}"`
+    );
+    const git = crate('git+https://example.com/serde#0a1b2c3d');
+    const deltas = diffLockfiles('cargo-lock', registry, registry + git, 'Cargo.lock');
+    expect(deltas.map((delta) => delta.kind)).toEqual(['added']);
+  });
+
   it('calls a copy with only a stronger digest, or with none and no address, added', () => {
     const sha1 = entry('sha1-aaaa');
     expect(changes('package-lock', npm(sha1), npm(sha1, clean))).toEqual(['added']);

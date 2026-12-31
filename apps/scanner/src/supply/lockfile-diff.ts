@@ -1703,8 +1703,7 @@ function digestAlgorithm(integrity: string): string {
 }
 
 /**
- * Finds the entry a further copy of a known version changed from. The files of one version never
- * differ, so a digest that no old entry of it has is a change, and so is a new address without one.
+ * Finds the entry a further copy of a known npm version changed from. That version has one tarball, so a digest that no old entry of it has is a change, and so is a new address without one.
  * A digest of another algorithm cannot be compared.
  */
 function changedCopyOf(
@@ -2012,7 +2011,7 @@ export function diffParsedLockfiles(
     // Pass 2: Same-version mutations (CRITICAL: integrity or tarball changed on identical version!).
     // A copy left over, such as one behind an npm alias, is compared with every old copy.
     const takeSameVersion = lowestUnused(bList, usedB, (pkg) => pkg.version);
-    const changedCopy = changedCopyOf(bList);
+    const changedCopy = changedCopyOf(ecosystem === 'npm' ? bList : []);
     for (let ai = 0; ai < aList.length; ai += 1) {
       if (usedA.has(ai)) continue;
       const a = aList[ai];
