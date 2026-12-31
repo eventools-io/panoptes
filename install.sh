@@ -1438,7 +1438,7 @@ warn_admin_not_created() {
 }
 
 # Prints one value from the .env in the install directory, or nothing. Like Compose, it accepts an
-# export prefix and a trailing comment, and the last line wins.
+# export prefix, a quoted value and a trailing comment, and the last line wins.
 saved_env_value() {
   awk -v key="$1" '
     { sub(/\r$/, ""); sub(/^[ \t]*(export[ \t]+)?/, "") }
@@ -1447,10 +1447,17 @@ saved_env_value() {
       sub(/[ \t]+$/, "", name)
       if (name != key) next
       value = substr($0, index($0, "=") + 1)
-      sub(/[ \t]+#.*$/, "", value)
-      sub(/^[ \t]+/, "", value)
-      sub(/[ \t]+$/, "", value)
-      gsub(/["\047]/, "", value)
+      trimmed = value
+      sub(/^[ \t]+/, "", trimmed)
+      quote = substr(trimmed, 1, 1)
+      rest = substr(trimmed, 2)
+      if ((quote == "\"" || quote == "\047") && index(rest, quote) > 0) {
+        value = substr(rest, 1, index(rest, quote) - 1)
+      } else {
+        sub(/[ \t]+#.*$/, "", value)
+        sub(/^[ \t]+/, "", value)
+        sub(/[ \t]+$/, "", value)
+      }
     }
     END { print value }
   ' "${OPT_DIR}/.env" 2>/dev/null || true

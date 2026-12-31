@@ -2377,6 +2377,21 @@ describe('re-running setup on an existing installation', () => {
     expect(text).toContain('cloudflare-access (kept from .env)');
   });
 
+  it.each(['missing.yml:compose.local.yaml', 'docker-compose.yml:missing.yml'])(
+    'hands a saved list with a missing file to Compose, which refuses it (%s)',
+    async (list) => {
+      const desk = deskOn('9090');
+      await desk.setup(cloudflare);
+      const envPath = join(desk.dir, '.env');
+      writeFileSync(
+        envPath,
+        readFileSync(envPath, 'utf8').replace(/^COMPOSE_FILE=.*$/m, `COMPOSE_FILE=${list}`)
+      );
+      await desk.setup(['--mode', 'docker']);
+      expect(desk.up()).toContain('-f missing.yml');
+    }
+  );
+
   it('recognizes every saved access mode without asking for its settings again', async () => {
     const secret = join(makeTempDir(), 'oidc-secret');
     writeFileSync(secret, 'synthetic-oidc-client-secret\n', { mode: 0o600 });
@@ -2822,6 +2837,21 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
       expect(run.calls).toContain(
         'docker compose -f docker-compose.yml -f compose.access.yaml -f compose.local.yaml -f compose.models.yaml --profile scanner --profile extra up -d --wait'
       );
+    });
+
+    it('keeps quotes and # inside a quoted value, and drops the comment behind it', () => {
+      const lists: Array<[string, string]> = [
+        ['"docker-compose.yml:owner\\047s.yaml"', "-f docker-compose.yml -f owner's.yaml"],
+        ['"docker-compose.yml:local #1.yaml" # mine', '-f docker-compose.yml -f local #1.yaml'],
+        ['\\047docker-compose.yml:a"b.yaml\\047', '-f docker-compose.yml -f a"b.yaml'],
+        ['docker-compose.yml:c.yaml # mine', '-f docker-compose.yml -f c.yaml'],
+      ];
+      for (const [saved, files] of lists) {
+        const run = installWithoutNode({ savedEnv: `COMPOSE_FILE=${saved}\\n` });
+        expect(run.calls, run.text).toContain(
+          `docker compose ${files} -f compose.local.yaml up -d --wait`
+        );
+      }
     });
 
     it('uses the POSIX setup only when the wizard image cannot be pulled', () => {

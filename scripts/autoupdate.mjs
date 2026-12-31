@@ -503,6 +503,11 @@ function describeHealthUrl(rawUrl) {
   return `${url.origin}${url.pathname}`;
 }
 
+/** Tells two health addresses apart without storing the parts that describeHealthUrl drops. */
+function healthUrlFingerprint(rawUrl) {
+  return createHash('sha256').update(new URL(rawUrl).href).digest('hex');
+}
+
 export function parseArgs(argv, env = process.env) {
   const envPort = isUsablePort(env.PANOPTES_PORT) ? env.PANOPTES_PORT : '';
   const options = {
@@ -1346,7 +1351,7 @@ function retryDelayMs(failureCount) {
  * Reads what the last run recorded about this same release, checked at this same health address.
  * Anything missing, unreadable or about another release is null, so it can never block an update.
  */
-async function readPreviousAttempt(statePath, { targetDigests, healthUrl }) {
+async function readPreviousAttempt(statePath, { targetDigests, healthUrlHash }) {
   let state;
   try {
     state = JSON.parse(await readFile(statePath, 'utf8'));
@@ -1359,7 +1364,7 @@ async function readPreviousAttempt(statePath, { targetDigests, healthUrl }) {
     // The scanner digest is only known while its container runs, so a missing one proves nothing.
     (attempted.scanner && targetDigests.scanner && attempted.scanner !== targetDigests.scanner) ||
     // A wrong health address fails a good release, so correcting it earns a new attempt.
-    state.healthUrl !== healthUrl ||
+    state.healthUrlHash !== healthUrlHash ||
     state.status === 'healthy'
   ) {
     return null;
@@ -1532,6 +1537,7 @@ export async function runAutoupdate(options, deps = {}) {
       ? localHealthUrl(savedPort)
       : options.healthUrl;
     const healthUrl = describeHealthUrl(effectiveHealthUrl);
+    const healthUrlHash = healthUrlFingerprint(effectiveHealthUrl);
     if (savedPort && !isUsablePort(savedPort)) {
       log(
         'saved_port_ignored',
@@ -1600,7 +1606,10 @@ export async function runAutoupdate(options, deps = {}) {
       },
       healthUrl,
     };
-    const previousAttempt = await readPreviousAttempt(statePath, plan);
+    const previousAttempt = await readPreviousAttempt(statePath, {
+      targetDigests: plan.targetDigests,
+      healthUrlHash,
+    });
     const hold = options.retryFailed ? null : activeHold(previousAttempt, nowMs());
     if (hold) plan.hold = hold;
 
@@ -1930,6 +1939,7 @@ export async function runAutoupdate(options, deps = {}) {
         scanner: remoteScannerDigest || null,
       },
       healthUrl,
+      healthUrlHash,
       failureCount: previousAttempt?.failureCount ?? 0,
       schemaHeadBefore,
       backupPath,

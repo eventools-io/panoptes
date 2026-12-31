@@ -6833,8 +6833,7 @@ export async function runWizard(rawOptions, deps = {}) {
     const allComposeFilesPresent =
       mode !== 'bare-metal' &&
       composeBaseFiles.every(
-        (file, index) =>
-          (index > 0 && savedFiles.includes(file)) || existsSync(resolve(installDir, file))
+        (file) => savedFiles.includes(file) || existsSync(resolve(installDir, file))
       );
 
     if (mode !== 'bare-metal' && allComposeFilesPresent && runtime.composeBinary) {

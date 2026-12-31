@@ -1123,6 +1123,21 @@ describe('hold after a failed release', () => {
     expect(await statusAt('2026-12-21T19:15:00Z')).toBe('rolled_back');
   });
 
+  it('goes ahead when only the hidden part of the health address was corrected', async () => {
+    const address = (key: string) => `http://127.0.0.1:58080/healthz?key=${key}`;
+    const fixture = await createHostFixture();
+    const wrong = { healthUrl: address('SyntheticOldKey') };
+    await runAt(fixture, '2026-12-19T12:00:00Z', badRelease, wrong);
+    const same = await runAt(fixture, '2026-12-19T12:15:00Z', badRelease, wrong);
+    expect(same.result.status).toBe('update_held');
+    expect(await readFile(stateFile(fixture), 'utf8')).not.toContain('SyntheticOldKey');
+
+    const good: SimulatorConfig = { advanceSchemaOnMigrate: true };
+    const right = { healthUrl: address('SyntheticNewKey') };
+    const next = await runAt(fixture, '2026-12-19T12:30:00Z', good, right);
+    expect(next.result.status).toBe('updated');
+  });
+
   it('goes ahead for a new release, for --retry-failed, and for another health address', async () => {
     const good: SimulatorConfig = { advanceSchemaOnMigrate: true };
     const cases: Array<[string, SimulatorConfig, Partial<AutoupdateOptions>]> = [
