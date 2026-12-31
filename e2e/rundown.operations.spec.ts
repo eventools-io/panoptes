@@ -30,12 +30,12 @@ const notes = (db: Sql) => db<{ title: string; status: string; notes: number }[]
   left join finding_comments c on c.finding_id=f.id group by f.id order by f.first_seen_at`;
 const selectAll = (page: Page) =>
   page.getByRole('checkbox', { name: 'Select all visible findings for bulk review' }).check();
-/** Selects every finding and starts one status review. */
-async function review(page: Page, action: string, reason: string): Promise<void> {
+/** Selects every listed finding and starts one status review. */
+async function review(page: Page, action: string, reason: string, count = 4): Promise<void> {
   await selectAll(page);
   await page.getByLabel('Action', { exact: true }).selectOption({ label: action });
   await page.getByLabel('Review reason (required)').fill(reason);
-  await button(page, 'Apply to 4').click();
+  await button(page, `Apply to ${count}`).click();
 }
 
 test('rank open work, move by keyboard, read the details and take an unassigned item', async ({
@@ -326,7 +326,7 @@ test('never save a bulk decision twice when the reply to it is lost', async ({ p
   await page.route('**/capabilities/rundown.list', (route) => route.abort(), { times: 1 });
   await review(page, 'Mark fixed', 'Verified the parameterized query');
   const problem = page.getByRole('alert').filter({ hasText: 'Updated 2 of 4 findings.' });
-  await expect(problem).toContainText('2 could not be confirmed');
+  await expect(problem).toContainText('1 could not be confirmed and 1 was not saved');
   await button(page, 'Retry').click();
   // The third decision had landed, so only the fourth finding is left to apply.
   await expect(rows(page)).toHaveCount(1);
@@ -337,6 +337,94 @@ test('never save a bulk decision twice when the reply to it is lost', async ({ p
   expect((await notes(desk.app)).map((row) => [row.status, row.notes])).toEqual(
     Array(4).fill(['fixed', 2])
   );
+});
+
+test('read a decision again before the next try when nobody could say whether it was saved', async ({
+  page,
+  desk,
+}) => {
+  test.skip((page.viewportSize()?.width ?? 0) < 640, 'Stacked rows have no bulk selection');
+  await findings(desk.app, 'high', ['Route one', 'Route two', 'Route three', 'Route four']);
+  // The same decision was made on the last finding a week ago. It says nothing about this review.
+  await desk.app`insert into finding_comments(finding_id,author_kind,author_id,body,created_at)
+    select id,'account',${desk.accountId}::uuid,'triaged - Confirmed by the ledger team',
+      now()-interval '7 days' from findings where title='Route four'`;
+  await desk.app`update findings set status='triaged' where title='Route four'`;
+  await page.goto(desk.origin);
+  await expect(rows(page)).toHaveCount(4);
+  let calls = 0;
+  await page.route('**/capabilities/findings.triage', async (route) => {
+    calls += 1;
+    // The third save lands without its reply. The fourth never reaches the server.
+    if (calls === 3) await route.fetch();
+    return calls === 3 || calls === 4 ? route.abort() : route.continue();
+  });
+  await page.route('**/capabilities/findings.get', (route) => route.abort(), { times: 1 });
+  await review(page, 'Mark triaged', 'Confirmed by the ledger team');
+  const problem = page.getByRole('alert');
+  await expect(problem).toContainText(
+    'Updated 2 of 4 findings. 1 could not be confirmed and 1 was not saved.'
+  );
+  // Triaged findings stay in the list, so the one in doubt is still there and still selected.
+  await expect(rows(page)).toHaveCount(4);
+  await button(page, 'Apply to 2').click();
+  await expect(problem).toContainText('Updated 1 of 2 findings. 1 was not saved');
+  expect(calls).toBe(4);
+  await button(page, 'Apply to 1').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Updated 1 finding.' })).toBeVisible();
+  expect(calls).toBe(5);
+  expect((await notes(desk.app)).map((row) => [row.title, row.status, row.notes])).toEqual([
+    ['Route one', 'triaged', 1],
+    ['Route two', 'triaged', 1],
+    ['Route three', 'triaged', 1],
+    ['Route four', 'triaged', 2],
+  ]);
+});
+
+test('keep unsaved findings from a later page selected after a review stops', async ({
+  page,
+  desk,
+}) => {
+  test.skip((page.viewportSize()?.width ?? 0) < 640, 'Stacked rows have no bulk selection');
+  await findings(
+    desk.app,
+    'high',
+    Array.from({ length: 55 }, (_, at) => `Route ${at + 1}`)
+  );
+  await page.goto(desk.origin);
+  await expect(rows(page)).toHaveCount(50);
+  await button(page, 'Show more').click();
+  await expect(rows(page)).toHaveCount(55);
+  let calls = 0;
+  await page.route('**/capabilities/findings.triage', (route) => {
+    calls += 1;
+    return calls === 3 ? route.abort() : route.continue();
+  });
+  await review(page, 'Mark fixed', 'Verified the parameterized query', 55);
+  await expect(page.getByRole('alert')).toContainText(
+    'Updated 2 of 55 findings. 53 were not saved and stay selected.'
+  );
+  // The list starts again at its first page. Three of the unsaved findings are on the next one.
+  await expect(rows(page)).toHaveCount(50);
+  const waiting = page.getByRole('status').filter({ hasText: 'not loaded' });
+  await expect(waiting).toHaveText(
+    '3 more selected findings are not loaded. Choose Show more to see them.'
+  );
+  await fits(page);
+  await button(page, 'Apply to 50').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Updated 50 findings.' })).toBeVisible();
+  // They come into view with the reason kept, so nothing is left behind unnoticed.
+  await expect(rows(page)).toHaveCount(3);
+  await expect(waiting).toHaveCount(0);
+  await expect(page.getByLabel('Review reason (required)')).toHaveValue(
+    'Verified the parameterized query'
+  );
+  await button(page, 'Apply to 3').click();
+  await expect(rows(page)).toHaveCount(0);
+  expect(calls).toBe(56);
+  const saved = await notes(desk.app);
+  expect(saved).toHaveLength(55);
+  expect(saved.filter((row) => row.status !== 'fixed' || row.notes !== 1)).toEqual([]);
 });
 
 test('keep the deadline text clear of the severity badge when the two clocks differ', async ({

@@ -43,7 +43,7 @@ import {
 import { OwnerConflict, inactiveOwnerLabel } from './ticket-owner.js';
 import { ErrorLine, ack, outside as word, useAction, useListState } from './workflow-ui.js';
 import { PathChips, StatusPill, SteppedAttackPath } from './parity-ui.js';
-import { applyInTurn, bulkMessage } from './rundown-bulk.js';
+import { applyInTurn, bulkMessage, noteSince } from './rundown-bulk.js';
 import './rundown.css';
 
 const REPO_PATTERN = /^[A-Za-z0-9._:/@+#~=-]{1,295}$/;
@@ -185,9 +185,8 @@ const ownerOptionSchema = z.object({
 
 /** What a finding's own record says about a review whose reply was lost. */
 const reviewedSchema = z.object({
-  status: z.string(),
   owner_account_id: z.guid().nullable(),
-  comments: z.array(z.object({ body: word })),
+  comments: z.array(z.object({ body: word, created_at: z.iso.datetime() })),
 });
 
 const SEGMENTS = [
@@ -721,6 +720,9 @@ export function RundownScreen(): ReactNode {
   const [bulkValidation, setBulkValidation] = useState<string>('');
   // What a bulk review that stopped part way saved, and what it left selected.
   const [bulkStopped, setBulkStopped] = useState<string>('');
+  // Decisions whose reply was lost, by finding, with the time of the list they were made from.
+  // They outlive the selection, so the same decision is never sent again without a look.
+  const lostReplies = useRef(new Map<string, { decision: string; since: string }>());
 
   const body = useRef<HTMLTableElement>(null);
   // The table adapts to the room the document has, whatever the sidebar and inspector take.
@@ -739,6 +741,9 @@ export function RundownScreen(): ReactNode {
   const visibleFindings = items.filter((entry) => entry.kind === 'finding');
   const visibleFindingIds = new Set(visibleFindings.map((entry) => entry.id));
   const selectedFindingIds = checkedIds.filter((id) => visibleFindingIds.has(id));
+  // The list loads again from its first page, so a selected finding can wait on a later one.
+  // Once every page is loaded, a selected finding that is not there has left the list.
+  const waitingIds = next === null ? [] : checkedIds.filter((id) => !visibleFindingIds.has(id));
   const allVisibleFindingsChecked =
     visibleFindings.length > 0 && selectedFindingIds.length === visibleFindings.length;
 
@@ -756,11 +761,7 @@ export function RundownScreen(): ReactNode {
   function toggleAllVisibleFindings(): void {
     setBulkValidation('');
     setBulkStopped('');
-    if (allVisibleFindingsChecked) {
-      setCheckedIds([]);
-    } else {
-      setCheckedIds(visibleFindings.map((entry) => entry.id));
-    }
+    setCheckedIds(allVisibleFindingsChecked ? waitingIds : [...waitingIds, ...visibleFindingIds]);
   }
 
   /** Where the keyboard goes when the control that was pressed leaves the page. */
@@ -797,7 +798,7 @@ export function RundownScreen(): ReactNode {
   }
   function applyBulkReview(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (!canTriage || bulk.busy || selectedFindingIds.length === 0) return;
+    if (!base || !canTriage || bulk.busy || selectedFindingIds.length === 0) return;
     const isStatusAction = BULK_STATUS_OPTIONS.some(([code]) => code === bulkAction);
     const trimmedReason = bulkReason.trim();
     if (isStatusAction && trimmedReason.length === 0) {
@@ -830,23 +831,32 @@ export function RundownScreen(): ReactNode {
             { id: target.id, owner_account_id: owner },
             z.object({ id: z.guid(), owner_account_id: z.guid().nullable() })
           );
+    // Each status decision leaves this note on the finding.
+    const decision = isStatusAction ? bulkAction + ' - ' + trimmedReason : 'owner ' + owner;
+    const mayBeSaved = (target: Item) => lostReplies.current.get(target.id)?.decision === decision;
+    // A note from the first try is older than a list read after it, so keep the first list's time.
+    const sinceOf = (id: string) => {
+      const earlier = lostReplies.current.get(id);
+      return earlier?.decision === decision ? earlier.since : base.at;
+    };
     const wasSaved = async (target: Item) => {
       const finding = await api.call('findings.get', { id: target.id }, reviewedSchema);
-      if (!isStatusAction) return finding.owner_account_id === owner;
-      // Each status decision leaves its reason on the finding as a comment.
-      const decision = bulkAction + ' - ' + trimmedReason;
-      return (
-        finding.status === bulkAction &&
-        finding.comments.some((comment) => comment.body.text === decision)
-      );
+      return isStatusAction
+        ? noteSince(finding.comments, decision, sinceOf(target.id))
+        : finding.owner_account_id === owner;
     };
     bulk.run(async () => {
-      const outcome = await applyInTurn(targets, save, wasSaved);
+      const outcome = await applyInTurn(targets, save, wasSaved, mayBeSaved);
       const message = bulkMessage(outcome);
-      setCheckedIds(outcome.remaining);
+      const unsaved = new Set(outcome.remaining);
+      const settled = new Set(targets.map((entry) => entry.id).filter((id) => !unsaved.has(id)));
+      const lost = outcome.lost;
+      if (lost !== null) lostReplies.current.set(lost, { decision, since: sinceOf(lost) });
+      for (const id of settled) lostReplies.current.delete(id);
+      setCheckedIds((prev) => prev.filter((id) => !settled.has(id)));
       first.reload();
       if (outcome.error === null) {
-        setBulkReason('');
+        if (waitingIds.length === 0) setBulkReason('');
         return message;
       }
       setBulkStopped(message);
@@ -1160,6 +1170,14 @@ export function RundownScreen(): ReactNode {
             </p>
           ) : null}
           {bulk.feedback}
+          {canTriage && waitingIds.length > 0 ? (
+            <p role="status" className="text-sm text-ink">
+              {num(waitingIds.length)}
+              {selectedFindingIds.length > 0 ? ' more' : ''} selected{' '}
+              {waitingIds.length === 1 ? 'finding is' : 'findings are'} not loaded. Choose Show more
+              to see {waitingIds.length === 1 ? 'it' : 'them'}.
+            </p>
+          ) : null}
           {sheet || docked ? null : feedback}
         </div>
         {first.error ? (

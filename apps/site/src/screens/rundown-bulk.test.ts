@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api.js';
-import { applyInTurn, bulkMessage } from './rundown-bulk.js';
+import { applyInTurn, bulkMessage, noteSince } from './rundown-bulk.js';
 
 const targets = ['one', 'two', 'three', 'four'].map((id) => ({ id }));
 const refused = (code: string, status: number) => new ApiError(code, status);
@@ -25,6 +25,7 @@ describe('applyInTurn', () => {
       skipped: 0,
       remaining: [],
       error: null,
+      lost: null,
       unconfirmed: false,
     });
     expect(bulkMessage(outcome)).toBe('Updated 4 findings.');
@@ -42,6 +43,7 @@ describe('applyInTurn', () => {
       skipped: 0,
       remaining: ['three', 'four'],
       error: 'internal',
+      lost: null,
       unconfirmed: false,
     });
     expect(bulkMessage(outcome)).toBe(
@@ -89,6 +91,8 @@ describe('applyInTurn', () => {
       skipped: 0,
       remaining: ['three', 'four'],
       error: 'internal',
+      // The server may still be saving it, so it is read once more before the next try.
+      lost: 'three',
       unconfirmed: false,
     });
   });
@@ -110,10 +114,95 @@ describe('applyInTurn', () => {
       updated: 2,
       remaining: ['three', 'four'],
       error: 'internal',
+      lost: 'three',
       unconfirmed: true,
     });
     expect(bulkMessage(outcome)).toBe(
-      'Updated 2 of 4 findings. The request failed and 2 could not be confirmed. Check any that are still selected before you try again.'
+      'Updated 2 of 4 findings. 1 could not be confirmed and 1 was not saved. The request failed. Check your connection and try again. A saved decision is not sent twice.'
     );
+    const larger = { ...outcome, remaining: Array.from({ length: 38 }, (_, at) => `${at}`) };
+    expect(bulkMessage(larger)).toContain(
+      'Updated 2 of 40 findings. 1 could not be confirmed and 37 were not saved.'
+    );
+  });
+
+  it('says only what is in doubt when the last save has no known outcome', async () => {
+    const outcome = await applyInTurn(targets, saves({ four: lost }), unread);
+    expect(bulkMessage(outcome)).toBe(
+      'Updated 3 of 4 findings. 1 could not be confirmed. The request failed. Check your connection and try again. A saved decision is not sent twice.'
+    );
+  });
+
+  describe('on the next try', () => {
+    const left = targets.slice(2);
+    const isLost = ({ id }: { id: string }) => id === 'three';
+
+    it('does not send a decision again once the record shows it', async () => {
+      const save = saves({});
+      const wasSaved = vi.fn(() => Promise.resolve(true));
+      const outcome = await applyInTurn(left, save, wasSaved, isLost);
+      expect(wasSaved.mock.calls).toEqual([[{ id: 'three' }]]);
+      expect(save.mock.calls).toEqual([[{ id: 'four' }]]);
+      expect(outcome).toMatchObject({ updated: 2, remaining: [], lost: null });
+    });
+
+    it('sends the decision when the record does not show it', async () => {
+      const save = saves({});
+      const outcome = await applyInTurn(left, save, () => Promise.resolve(false), isLost);
+      expect(save.mock.calls).toEqual(left.map((target) => [target]));
+      expect(outcome).toMatchObject({ updated: 2, remaining: [], lost: null });
+    });
+
+    it('sends nothing while the record still cannot be read', async () => {
+      for (const failure of [lost(), refused('internal', 500)]) {
+        const save = saves({});
+        const outcome = await applyInTurn(left, save, () => Promise.reject(failure), isLost);
+        expect(save).not.toHaveBeenCalled();
+        expect(outcome).toMatchObject({
+          updated: 0,
+          remaining: ['three', 'four'],
+          error: 'internal',
+          lost: 'three',
+          unconfirmed: true,
+        });
+      }
+    });
+
+    it('reports a refusal of the second send as not saved', async () => {
+      const save = saves({ three: () => refused('internal', 500) });
+      const outcome = await applyInTurn(left, save, () => Promise.resolve(false), isLost);
+      expect(outcome).toMatchObject({
+        updated: 0,
+        remaining: ['three', 'four'],
+        lost: null,
+        unconfirmed: false,
+      });
+    });
+
+    it('skips a finding that was removed in between', async () => {
+      const gone = () => Promise.reject(refused('not_found', 404));
+      const outcome = await applyInTurn(left, saves({}), gone, isLost);
+      expect(outcome).toMatchObject({ updated: 1, skipped: 1, remaining: [], lost: null });
+    });
+  });
+});
+
+describe('noteSince', () => {
+  const note = 'triaged - Confirmed by the ledger team';
+  const at = (created_at: string, text = note) => ({ body: { text }, created_at });
+
+  it('finds the note this decision left', () => {
+    const since = '2026-03-02T09:00:00.000Z';
+    expect(noteSince([at('2026-03-02T09:00:04.120Z')], note, since)).toBe(true);
+    expect(noteSince([at(since)], note, since)).toBe(true);
+  });
+
+  it('does not take an older identical note or another note for it', () => {
+    const since = '2026-03-02T09:00:00.000Z';
+    expect(noteSince([at('2026-02-23T09:00:00.000Z')], note, since)).toBe(false);
+    expect(noteSince([at('2026-03-02T09:00:04.120Z', 'open - Looked again')], note, since)).toBe(
+      false
+    );
+    expect(noteSince([], note, since)).toBe(false);
   });
 });
