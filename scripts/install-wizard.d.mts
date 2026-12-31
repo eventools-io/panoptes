@@ -383,7 +383,6 @@ export function renderComposeLocalYaml(plan: Record<string, unknown>): string;
 export function renderLinuxAutoupdateUnits(input: {
   installDir: string;
   channel: string;
-  port: number;
   nodePath?: string;
 }): { service: string; timer: string };
 export function renderLinuxBackupUnits(input: {
@@ -394,7 +393,6 @@ export function renderLinuxBackupUnits(input: {
 export function renderMacLaunchAgentAutoupdate(input: {
   installDir: string;
   channel: string;
-  port: number;
   nodePath?: string;
 }): string;
 export function renderMacLaunchAgentBackup(input: {

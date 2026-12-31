@@ -21,6 +21,7 @@ import { isIP } from 'node:net';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseEnv } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { UPGRADE_CHECK, UPGRADE_NEEDED } from './db-upgrade.mjs';
 import { isCommand } from './entrypoint.mjs';
@@ -1289,7 +1290,8 @@ async function waitForHealthy({
     await sleepFn(pollIntervalMs);
   }
 
-  return { ok: false, reason: lastReason };
+  // This reason is logged, stored and sent, so it must not repeat credentials or query text.
+  return { ok: false, reason: lastReason.replaceAll(healthUrl, describeHealthUrl(healthUrl)) };
 }
 
 async function readEnvFileValue(filePath, key) {
@@ -1322,6 +1324,15 @@ async function readDotEnvValue(composeDir, key) {
   return readEnvFileValue(join(composeDir, '.env'), key);
 }
 
+/** Reads the port as Compose does, so a comment or an export prefix cannot hide it. */
+async function readSavedPort(composeDir) {
+  try {
+    return parseEnv(await readFile(join(composeDir, '.env'), 'utf8')).PANOPTES_PORT ?? '';
+  } catch {
+    return '';
+  }
+}
+
 const HOUR_MS = 60 * 60 * 1000;
 // Wait after the first failure of a release, then after each later one.
 const RETRY_DELAYS_MS = [6 * HOUR_MS, 24 * HOUR_MS];
@@ -1342,9 +1353,11 @@ async function readPreviousAttempt(statePath, { targetDigests, healthUrl }) {
   } catch {
     return null;
   }
+  const attempted = state?.targetDigests;
   if (
-    state?.targetDigests?.desk !== targetDigests.desk ||
-    (state.targetDigests.scanner ?? null) !== targetDigests.scanner ||
+    attempted?.desk !== targetDigests.desk ||
+    // The scanner digest is only known while its container runs, so a missing one proves nothing.
+    (attempted.scanner && targetDigests.scanner && attempted.scanner !== targetDigests.scanner) ||
     // A wrong health address fails a good release, so correcting it earns a new attempt.
     state.healthUrl !== healthUrl ||
     state.status === 'healthy'
@@ -1369,6 +1382,7 @@ function activeHold(attempt, nowMs) {
     failureCount: attempt.failureCount,
     nextRetryAt: attempt.nextRetryAt,
     reason: sanitizeAutoupdateText(attempt.failureReason ?? attempt.error ?? ''),
+    rollbackError: attempt.rollbackError ? sanitizeAutoupdateText(attempt.rollbackError) : null,
     backupPath: typeof attempt.backupPath === 'string' ? attempt.backupPath : null,
   };
 }
@@ -1513,13 +1527,18 @@ export async function runAutoupdate(options, deps = {}) {
         ? dotEnvDbName
         : options.dbName;
 
-    const dotEnvPort = options.healthUrlIsDefault
-      ? await readDotEnvValue(options.composeDir, 'PANOPTES_PORT')
-      : '';
-    const effectiveHealthUrl = isUsablePort(dotEnvPort)
-      ? localHealthUrl(dotEnvPort)
+    const savedPort = options.healthUrlIsDefault ? await readSavedPort(options.composeDir) : '';
+    const effectiveHealthUrl = isUsablePort(savedPort)
+      ? localHealthUrl(savedPort)
       : options.healthUrl;
     const healthUrl = describeHealthUrl(effectiveHealthUrl);
+    if (savedPort && !isUsablePort(savedPort)) {
+      log(
+        'saved_port_ignored',
+        { reason: 'PANOPTES_PORT in .env is not a port from 1 to 65535.', healthUrl },
+        'warn'
+      );
+    }
 
     const composeFiles = await discoverComposeFiles(
       options.composeDir,
@@ -1598,12 +1617,14 @@ export async function runAutoupdate(options, deps = {}) {
     // The timer runs every few minutes. Without this stop, one bad release would take the desk
     // down, restore the database and copy it again on every run until a new image is published.
     if (hold) {
+      // A failed rollback can leave the desk down, so the timer must not go back to success.
+      const mayBeDown = Boolean(hold.rollbackError);
       log(
         'update_held',
         { ...hold, targetDigests: plan.targetDigests, retryNow: '--retry-failed' },
-        'warn'
+        mayBeDown ? 'error' : 'warn'
       );
-      return { exitCode: 0, status: 'update_held', ...plan, events };
+      return { exitCode: mayBeDown ? 1 : 0, status: 'update_held', ...plan, events };
     }
 
     const emitSummaryAndNotify = async ({

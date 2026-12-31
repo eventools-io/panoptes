@@ -1437,9 +1437,23 @@ warn_admin_not_created() {
   log_warn "  $(compose_command_text) exec -T api node /opt/desk/api/bin/admin-create.js --email $(shell_quote "${OPT_ADMIN_EMAIL:-owner@example.com}") --name $(shell_quote "${OPT_ADMIN_NAME:-Desk owner}") --password-stdin < $(shell_quote "$ADMIN_PASSWORD_PATH")"
 }
 
-# Prints one value from the .env in the install directory, or nothing.
+# Prints one value from the .env in the install directory, or nothing. Like Compose, it accepts an
+# export prefix and a trailing comment, and the last line wins.
 saved_env_value() {
-  awk -F= -v key="$1" '$1 == key { gsub(/["\047\r]/, "", $2); print $2; exit }' "${OPT_DIR}/.env" 2>/dev/null || true
+  awk -v key="$1" '
+    { sub(/\r$/, ""); sub(/^[ \t]*(export[ \t]+)?/, "") }
+    index($0, "=") > 0 {
+      name = substr($0, 1, index($0, "=") - 1)
+      sub(/[ \t]+$/, "", name)
+      if (name != key) next
+      value = substr($0, index($0, "=") + 1)
+      sub(/[ \t]+#.*$/, "", value)
+      sub(/^[ \t]+/, "", value)
+      sub(/[ \t]+$/, "", value)
+      gsub(/["\047]/, "", value)
+    }
+    END { print value }
+  ' "${OPT_DIR}/.env" 2>/dev/null || true
 }
 
 # Call this as a plain command. POSIX sh ignores set -e inside an if condition and beside && or ||,
@@ -1449,6 +1463,9 @@ host_compose_finish() {
   FINISH_PORT="$2"
   # An existing .env is never rewritten, so its settings are the ones the desk uses.
   SAVED_PORT=$(saved_env_value PANOPTES_PORT)
+  case "$SAVED_PORT" in
+    *[!0-9]*) SAVED_PORT='' ;;
+  esac
   SAVED_FILES=$(saved_env_value COMPOSE_FILE)
   SAVED_PROFILES=$(saved_env_value COMPOSE_PROFILES)
   FINISH_HEALTH_URL="http://127.0.0.1:${SAVED_PORT:-$FINISH_PORT}/healthz"

@@ -136,6 +136,8 @@ interface SimulatorConfig {
   currentDeskDigest?: string;
   remoteDeskDigest?: string;
   scannerActive?: boolean;
+  /** What `docker compose ps` says about the scanner container. */
+  scannerState?: string;
   currentScannerDigest?: string;
   remoteScannerDigest?: string;
   failPull?: boolean;
@@ -265,7 +267,7 @@ function createSimulator(config: SimulatorConfig = {}) {
         rows.push({
           ID: 'cid-scanner',
           Service: 'scanner',
-          State: 'running',
+          State: config.scannerState ?? 'running',
           Health: health,
           Image: `${DEFAULT_SCANNER_IMAGE}:${swappedOnce && !rolledBack ? 'new' : 'old'}`,
         });
@@ -926,6 +928,49 @@ describe('health check address', () => {
       expect(await check([]), saved).toBe('http://127.0.0.1:58080/healthz');
     }
   });
+
+  it('reads the saved port the way Compose does, and says when it cannot use it', async () => {
+    const fixture = await createHostFixture();
+    const check = async (saved: string) => {
+      await writeFile(join(fixture.dir, '.env'), saved, 'utf8');
+      const { healthUrl, events } = await runAutoupdate(
+        parseFor(fixture, ['--check']),
+        createSimulator().deps
+      );
+      return { healthUrl, ignored: events.find((entry) => entry.event === 'saved_port_ignored') };
+    };
+    for (const saved of [
+      'PANOPTES_PORT=8080 # browser port\n',
+      'export PANOPTES_PORT=8080\n',
+      'PANOPTES_PORT = 8080\r\n',
+      'PANOPTES_PORT=9000\nPANOPTES_PORT=8080\n',
+    ]) {
+      expect(await check(saved), saved).toEqual({
+        healthUrl: 'http://127.0.0.1:8080/healthz',
+        ignored: undefined,
+      });
+    }
+    expect((await check('PANOPTES_PORT=80800\n')).ignored).toMatchObject({
+      level: 'warn',
+      healthUrl: 'http://127.0.0.1:58080/healthz',
+    });
+    expect((await check('PANOPTES_PORT=\n')).ignored).toBeUndefined();
+  });
+
+  it('keeps credentials and query text in the health address out of logs and files', async () => {
+    const fixture = await createHostFixture();
+    const sim = createSimulator({ healthSequence: [{ status: 503 }] });
+    const healthUrl = 'https://owner:SyntheticPw99@desk.example.com/healthz?key=SyntheticKey42';
+    const result = await runAutoupdate(parseFor(fixture, ['--health-url', healthUrl]), sim.deps);
+    const state = await readFile(join(fixture.stateDir, ROLLBACK_STATE_FILENAME), 'utf8');
+
+    expect(result.status).toBe('rolled_back');
+    expect(result.healthUrl).toBe('https://desk.example.com/healthz');
+    for (const text of [JSON.stringify(result), state]) {
+      expect(text).toContain('https://desk.example.com/healthz returned HTTP 503');
+      expect(text).not.toMatch(/SyntheticPw99|SyntheticKey42/);
+    }
+  });
 });
 
 describe('hold after a failed release', () => {
@@ -986,19 +1031,64 @@ describe('hold after a failed release', () => {
   });
 
   it('holds a release whose migration failed, and one whose rollback failed', async () => {
-    const failures: Array<[string, SimulatorConfig]> = [
-      ['migration_failed', { failMigrate: true }],
-      ['rollback_failed', { ...badRelease, rollbackRecoversHealth: false }],
+    // A failed rollback can leave the desk down, so the timer must keep reporting a failure.
+    const failures: Array<[string, SimulatorConfig, number]> = [
+      ['migration_failed', { failMigrate: true }, 0],
+      ['rollback_failed', { ...badRelease, rollbackRecoversHealth: false }, 1],
     ];
-    for (const [status, config] of failures) {
+    for (const [status, config, exitCode] of failures) {
       const fixture = await createHostFixture();
       const first = await runAt(fixture, '2026-12-19T12:00:00Z', config);
       expect(first.result.status).toBe(status);
       const second = await runAt(fixture, '2026-12-19T12:15:00Z', config);
       expect(second.result.status, status).toBe('update_held');
+      expect(second.result.exitCode, status).toBe(exitCode);
+      const held = second.result.events.find((entry) => entry.event === 'update_held');
+      expect(held?.level, status).toBe(exitCode === 0 ? 'warn' : 'error');
+      expect(Boolean(second.result.hold?.rollbackError), status).toBe(exitCode === 1);
       expect(second.result.hold?.reason, status).toBeTruthy();
+      expect(second.webhookRequests, status).toEqual([]);
       expect(changesAnything(second.calls), status).toEqual([]);
     }
+  });
+
+  it('exits non-zero while it holds a failed migration that could not be undone', async () => {
+    const fixture = await createHostFixture();
+    await runAt(fixture, '2026-12-19T12:00:00Z', { failMigrate: true });
+    const state = { ...(await readState(fixture)), rollbackError: 'restore failed' };
+    await writeFile(stateFile(fixture), JSON.stringify(state), 'utf8');
+    const held = await runAt(fixture, '2026-12-19T12:15:00Z', { failMigrate: true });
+    expect(held.result).toMatchObject({
+      status: 'update_held',
+      exitCode: 1,
+      hold: { failedStatus: 'migration_failed', rollbackError: 'restore failed' },
+    });
+  });
+
+  it('keeps holding the desk release while the scanner is stopped', async () => {
+    const fixture = await createHostFixture(true);
+    const withScanner: SimulatorConfig = { ...badRelease, scannerActive: true };
+    expect((await runAt(fixture, '2026-12-19T12:00:00Z', withScanner)).result.status).toBe(
+      'rolled_back'
+    );
+    for (const scannerState of ['exited', 'restarting']) {
+      const run = await runAt(fixture, '2026-12-19T12:15:00Z', { ...withScanner, scannerState });
+      expect(run.result.status, scannerState).toBe('update_held');
+      expect(changesAnything(run.calls), scannerState).toEqual([]);
+    }
+    const later = { ...withScanner, scannerState: 'exited' };
+    await runAt(fixture, '2026-12-19T18:15:00Z', later);
+    expect((await readState(fixture))['failureCount']).toBe(2);
+  });
+
+  it('goes ahead when only the scanner has a new release', async () => {
+    const fixture = await createHostFixture(true);
+    await runAt(fixture, '2026-12-19T12:00:00Z', { ...badRelease, scannerActive: true });
+    const next = await runAt(fixture, '2026-12-19T12:15:00Z', {
+      scannerActive: true,
+      remoteScannerDigest: 'sha256:' + '9'.repeat(64),
+    });
+    expect(next.result.status).toBe('updated');
   });
 
   it('redacts secrets in the reason it repeats', async () => {

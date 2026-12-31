@@ -2001,7 +2001,6 @@ describe('auto-update, daily backup units (Linux systemd + macOS launchd), and r
     const au = renderLinuxAutoupdateUnits({
       installDir: '/home/operator/.local/share/panoptes',
       channel: 'latest',
-      port: 8080,
       nodePath: '/usr/bin/node',
     });
     expect(au.service).toContain('UMask=0077');
@@ -2055,7 +2054,6 @@ describe('auto-update, daily backup units (Linux systemd + macOS launchd), and r
     const auPlist = renderMacLaunchAgentAutoupdate({
       installDir: '/Users/demo/.local/share/panoptes',
       channel: 'nightly',
-      port: 8080,
       nodePath: '/opt/homebrew/bin/node',
     });
     expect(auPlist).toContain('<string>io.eventools.panoptes.autoupdate</string>');
@@ -2063,6 +2061,7 @@ describe('auto-update, daily backup units (Linux systemd + macOS launchd), and r
     expect(auPlist).toContain('<key>Umask</key>\n  <integer>63</integer>');
     expect(auPlist).toContain('<string>nightly</string>');
     expect(auPlist).not.toContain('<string>--channel</string>');
+    expect(auPlist).not.toMatch(/health/i);
 
     const bkPlist = renderMacLaunchAgentBackup({
       installDir: '/Users/demo/.local/share/panoptes',
@@ -2266,7 +2265,8 @@ describe('re-running setup on an existing installation', () => {
       '--mcp-config',
     ];
     expect((await desk.setup(first)).result.exitCode).toBe(0);
-    expect(desk.unit()).toContain('http://127.0.0.1:9090/healthz');
+    // The updater reads the port from .env on every run. A unit that names one would go stale.
+    expect(desk.unit()).not.toMatch(/health|9090/i);
 
     const { result, text } = await desk.setup([
       '--mode',
@@ -2278,8 +2278,7 @@ describe('re-running setup on an existing installation', () => {
     expect(result.doctor?.health, result.doctor?.healthDetail).toBe('pass');
     expect(result.exitCode).toBe(0);
     expect(new Set(desk.probes)).toEqual(new Set(['http://127.0.0.1:9090/healthz']));
-    expect(desk.unit()).toContain('http://127.0.0.1:9090/healthz');
-    expect(desk.unit()).not.toContain('8080');
+    expect(desk.unit()).not.toMatch(/health|9090|8080/i);
     expect(readFileSync(join(desk.dir, 'mcp-quickstart.json'), 'utf8')).toContain(
       'http://127.0.0.1:9090/mcp'
     );
@@ -2342,7 +2341,7 @@ describe('re-running setup on an existing installation', () => {
       accessMode: 'cloudflare-access',
     });
     expect(accepted.text).not.toContain('Access mode [1-7]');
-    expect(desk.unit()).toContain('http://127.0.0.1:9090/healthz');
+    expect(new Set(desk.probes)).toEqual(new Set(['http://127.0.0.1:9090/healthz']));
     expect(desk.up()).toContain('-f compose.access.yaml');
 
     const before = desk.files();
@@ -2799,6 +2798,13 @@ describe('install.sh syntax, shellcheck, end-to-end dry-run, and hygiene', () =>
         expect(healthy.status, healthy.text).toBe(0);
         expect(healthy.text).toContain('is healthy at http://127.0.0.1:9090/healthz');
       }
+      // Compose accepts these forms in a hand-edited .env. The last line wins.
+      const edited = installWithoutNode({
+        savedEnv: 'export PANOPTES_PORT=9191 # browser port\\n',
+      });
+      expect(edited.text).toContain('is healthy at http://127.0.0.1:9191/healthz');
+      const unusable = installWithoutNode({ savedEnv: 'PANOPTES_PORT=desk\\n' });
+      expect(unusable.text).toContain('is healthy at http://127.0.0.1:8080/healthz');
       const unknown = installWithoutNode({ health: null });
       expect(unknown.status, unknown.text).toBe(0);
       expect(unknown.text).toContain('Health was not checked');

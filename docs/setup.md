@@ -64,14 +64,16 @@ When invoked over a pipe (`curl ... | sh`), `install.sh` re-attaches interactive
 
 On a host without Node.js 24, `install.sh` checks the Compose files, pulls the images and starts the services itself after the wizard finishes. It exits non-zero when the wizard, that check, the pull or the start fails, or when `/healthz` does not answer in time. Two things need Node.js 24 on the host:
 
-- **Update and backup timers:** the wizard writes them but reports `warn`. Install Node.js 24, then run `install.sh` again to enable them.
+- **Update and backup timers:** the wizard writes them but reports `warn`. Install Node.js 24, then run `install.sh` again with the same `--autoupdate` and `--daily-backup` options to enable them.
 - **`--bootstrap-admin`:** `install.sh` creates no administrator. It prints the command to run instead.
 
 ### Run setup again
 
 Setup never rewrites `.env`, `compose.local.yaml` or the files under `secrets/`. When it finds an `.env`, it uses the ports, database name, project name, public URL, access mode, `COMPOSE_FILE` and `COMPOSE_PROFILES` saved there, so you do not need to repeat those options.
 
-If an option or an answer differs from the saved value, setup stops before it changes your configuration and names the key. To change a saved value, edit it in `.env` and in the matching lines of `compose.local.yaml`, then run setup again to refresh the timers and the MCP config. Setup does not compare the settings within an access mode, such as an OIDC issuer or an email allowlist, so change those in the files too.
+If you give a port, name, public URL or access mode that differs from the saved one, the wizard stops before it changes your configuration and names the key. To change a saved value, edit it in `.env` and in the matching lines of `compose.local.yaml`. The update timer reads the port from `.env` on every run. To refresh the MCP config, run setup again with `--mcp-config`. A non-interactive run writes timers and the MCP config only when you repeat `--autoupdate`, `--daily-backup` and `--mcp-config`.
+
+The wizard does not compare anything else. `--channel`, `--enable-scanner` and the settings within an access mode, such as an OIDC issuer or an email allowlist, do not change `.env` or `compose.local.yaml`, so edit those files instead. The POSIX setup flow compares no options at all and keeps the saved values.
 
 ### Interactive wizard steps and security contract
 

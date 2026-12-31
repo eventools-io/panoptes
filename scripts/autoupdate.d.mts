@@ -126,6 +126,7 @@ export interface AutoupdateHold {
   failureCount: number;
   nextRetryAt: string;
   reason: string;
+  rollbackError: string | null;
   backupPath: string | null;
 }
 

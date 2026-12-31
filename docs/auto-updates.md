@@ -53,13 +53,13 @@ When a newer immutable digest exists on GHCR, `scripts/autoupdate.mjs` executes 
 
 ### Hold after a failed release
 
-A release that ends in `rolled_back`, `rollback_failed` or `migration_failed` goes on hold, so the timer does not install it again every 15 minutes. The updater retries the same digests after 6 hours, then once every 24 hours. While the hold lasts, each run logs `update_held` at `warn` level with the reason, failure time, next retry and backup path. It exits `0`, sends no webhook, and does not touch images, backups, the database or services.
+A release that ends in `rolled_back`, `rollback_failed` or `migration_failed` goes on hold, so the timer does not install it again every 15 minutes. The updater retries the same digests after 6 hours, then once every 24 hours. While the hold lasts, each run logs `update_held` with the reason, failure time, next retry and backup path. It sends no webhook and does not touch images, backups, the database or services.
 
-The hold does not fix a desk that is already down. After `rollback_failed`, check the services and follow [manual rollback and forensics](#manual-rollback-and-forensics).
+After a clean rollback, a held run logs at `warn` level and exits `0`. If the rollback itself failed, the desk may be down, so each held run logs at `error` level and exits `1`. The hold does not repair the desk. Check the services and follow [manual rollback and forensics](#manual-rollback-and-forensics).
 
 The updater goes ahead before the next retry time when:
 
-- the channel points to a new digest
+- the channel points to a new desk or scanner digest
 - the health address differs from the one that failed
 - you pass `--retry-failed`
 - `rollback-state.json` is missing, unreadable, or was written before holds existed
@@ -122,7 +122,9 @@ node scripts/autoupdate.mjs \
 | `--webhook-url <url>`    | _(unset)_                               | Optional HTTPS webhook URL for sanitized update/rollback summaries.     |
 | `--json`                 | `false`                                 | Emit structured JSON event lines for journald or log shippers.          |
 
-The default health address uses `PANOPTES_PORT` from the environment, then from `<compose-dir>/.env`, then `58080`. `PANOPTES_AUTOUPDATE_HEALTH_URL` or `--health-url` replaces the whole address. Run `--check` to see the address the next update will use.
+The default health address uses `PANOPTES_PORT` from the environment, then from `<compose-dir>/.env`, then `58080`. A saved port that is not valid is skipped with a `saved_port_ignored` warning. `PANOPTES_AUTOUPDATE_HEALTH_URL` or `--health-url` replaces the whole address. Run `--check` with the same options to see the address an update will use.
+
+Timers that setup writes name no address, so they follow the port in `.env`. Timers from an earlier version of setup do name one. If you change the port, run setup again with `--autoupdate <channel>` to replace them.
 
 ## Install the hardened systemd timer
 

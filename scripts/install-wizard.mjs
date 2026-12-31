@@ -2907,12 +2907,9 @@ function xmlEscape(value) {
     .replaceAll("'", '&apos;');
 }
 
-export function renderLinuxAutoupdateUnits({
-  installDir,
-  channel,
-  port,
-  nodePath = '/usr/bin/node',
-}) {
+// The units name no health address. The updater reads the port from .env on every run, so a unit
+// that repeated it would go stale when the port changes, and the next update would be rolled back.
+export function renderLinuxAutoupdateUnits({ installDir, channel, nodePath = '/usr/bin/node' }) {
   const safeDir = assertSingleLine(installDir, 'installDir');
   const safeChannel = assertSingleLine(channel, 'channel');
   const safeNode = assertSingleLine(nodePath, 'nodePath');
@@ -2930,10 +2927,9 @@ export function renderLinuxAutoupdateUnits({
     `Environment=PANOPTES_AUTOUPDATE_STATE_DIR=${safeDir}/backups/autoupdate`,
     `Environment=PANOPTES_AUTOUPDATE_BACKUP_DIR=${safeDir}/backups/autoupdate`,
     `Environment=PANOPTES_AUTOUPDATE_LOCK_FILE=${safeDir}/backups/autoupdate/panoptes-autoupdate.lock`,
-    `Environment=PANOPTES_AUTOUPDATE_HEALTH_URL=http://127.0.0.1:${port}/healthz`,
     `EnvironmentFile=-${safeDir}/.env`,
     `EnvironmentFile=-${safeDir}/autoupdate.env`,
-    `ExecStart=${safeNode} ${safeDir}/scripts/autoupdate.mjs --compose-dir ${safeDir} --channel \${PANOPTES_AUTOUPDATE_CHANNEL} --health-url http://127.0.0.1:${port}/healthz --json`,
+    `ExecStart=${safeNode} ${safeDir}/scripts/autoupdate.mjs --compose-dir ${safeDir} --channel \${PANOPTES_AUTOUPDATE_CHANNEL} --json`,
     'TimeoutStartSec=600',
     'UMask=0077',
     'NoNewPrivileges=yes',
@@ -3014,13 +3010,11 @@ export function renderLinuxBackupUnits({
 export function renderMacLaunchAgentAutoupdate({
   installDir,
   channel,
-  port,
   nodePath = '/opt/homebrew/bin/node',
 }) {
   const safeDir = assertSingleLine(installDir, 'installDir');
   const safeChannel = assertSingleLine(channel, 'channel');
   const safeNode = assertSingleLine(nodePath, 'nodePath');
-  const healthUrl = `http://127.0.0.1:${port}/healthz`;
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -3036,8 +3030,6 @@ export function renderMacLaunchAgentAutoupdate({
     `    <string>${xmlEscape(join(safeDir, 'scripts', 'autoupdate.mjs'))}</string>`,
     '    <string>--compose-dir</string>',
     `    <string>${xmlEscape(safeDir)}</string>`,
-    '    <string>--health-url</string>',
-    `    <string>${xmlEscape(healthUrl)}</string>`,
     '    <string>--json</string>',
     '  </array>',
     '  <key>EnvironmentVariables</key>',
@@ -6719,7 +6711,6 @@ export async function runWizard(rawOptions, deps = {}) {
         const units = renderLinuxAutoupdateUnits({
           installDir: plan.hostDir,
           channel: autoupdate,
-          port,
           nodePath,
         });
         const svcFile = join(targetDir, 'panoptes-autoupdate.service');
@@ -6755,7 +6746,6 @@ export async function runWizard(rawOptions, deps = {}) {
           renderMacLaunchAgentAutoupdate({
             installDir: plan.hostDir,
             channel: autoupdate,
-            port,
             nodePath,
           }),
           0o644
@@ -7098,7 +7088,7 @@ export async function runWizard(rawOptions, deps = {}) {
       serviceCommands,
       ...(inContainer && serviceCommands.length > 0
         ? {
-            timerNote: `These timers need Node.js 24 on this host. Install it, then run install.sh again to write and enable them. The files below expect node at ${nodePath}.`,
+            timerNote: `These timers need Node.js 24 on this host. Install it, then run install.sh again with the same update and backup choices to enable them. The files below expect node at ${nodePath}.`,
           }
         : {}),
       mcpQuickstartPath,
