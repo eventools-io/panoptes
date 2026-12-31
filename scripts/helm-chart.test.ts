@@ -545,6 +545,11 @@ describe('Panoptes Kubernetes Helm chart', () => {
     expect(api).toContain('PANOPTES_TRUSTED_PROXY_PRESET');
     expect(api).toContain('PANOPTES_GATEWAY_JWT_PROVIDER');
     expect(api).toContain('include "panoptes.hasAccessMode"');
+    // The API refuses a directory that others can open, and the root of a volume always is one.
+    const planMount = /name: plan\s+mountPath: (\S+)/.exec(api)?.[1];
+    const planDirectory = /name: PANOPTES_CHATGPT_LOCAL_DIR\s+value: (\S+)/.exec(api)?.[1];
+    expect(planMount).toBe('/var/lib/panoptes/plan');
+    expect(planDirectory).toBe(`${planMount}/private`);
 
     const worker = readChart('templates/deployment-worker.yaml');
     expect(worker).toContain('defaultMode: 288');
