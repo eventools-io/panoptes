@@ -1598,6 +1598,22 @@ function awsPartition(region: unknown): string {
   return region.startsWith('cn-') ? 'aws-cn' : 'aws';
 }
 
+/**
+ * The IAM user behind a console sign-in, named the same whether it failed or not. A failed one has
+ * no ARN, and doesn't say under which path IAM keeps the user.
+ */
+function awsConsoleUser(
+  userId: Record<string, unknown> | undefined,
+  region: unknown
+): string | undefined {
+  const accountId = cleanText(userId?.accountId, 20) ?? '';
+  const userName = cleanText(userId?.userName, 200) ?? '';
+  if (userId?.type !== 'IAMUser' || !/^[0-9]{12}$/.test(accountId)) return undefined;
+  return /^[\w+=,.@-]+$/.test(userName)
+    ? `${awsPartition(region)}:${accountId}:${userName}`
+    : undefined;
+}
+
 function parseCloudAuditObject(
   obj: Record<string, unknown>,
   rawLine: string,
@@ -1611,18 +1627,8 @@ function parseCloudAuditObject(
     const eventSource = cleanText(obj.eventSource, 120) ?? 'aws.cloudtrail';
     const userId = isRecord(obj.userIdentity) ? obj.userIdentity : undefined;
     const identityType = cleanText(userId?.type, 40) ?? '';
-    const accountId = cleanText(userId?.accountId, 12);
-    const userName = cleanText(userId?.userName, 200);
-    // A failed console sign-in has no `arn`. Without this, the same user has two names.
-    const userArn =
-      identityType === 'IAMUser' &&
-      /^[0-9]{12}$/.test(accountId ?? '') &&
-      /^[\w+=,.@-]+$/.test(userName ?? '')
-        ? `arn:${awsPartition(obj.awsRegion)}:iam::${accountId}:user/${userName}`
-        : undefined;
     const actor =
       cleanText(userId?.arn, 300) ??
-      userArn ??
       cleanText(userId?.userName, 300) ??
       cleanText(userId?.principalId, 300) ??
       (identityType || undefined);
@@ -1726,6 +1732,9 @@ function parseCloudAuditObject(
     // How AWS records a request without credentials, such as one to a public bucket.
     if (userId?.accountId === 'anonymous') attrs.anonymous_caller = true;
     if (errorCode) attrs.error_code = errorCode;
+    const consoleUser =
+      eventName === 'ConsoleLogin' ? awsConsoleUser(userId, obj.awsRegion) : undefined;
+    if (consoleUser) attrs.console_user = consoleUser;
 
     return {
       ok: true,
@@ -3819,11 +3828,30 @@ function isVaultMachineIdentity(
   return false;
 }
 
+/** Each answer of a versioned mount under `config`, `metadata` or `subkeys` has one of these. */
+const VAULT_VERSIONED_MOUNT_FIELDS = ['cas_required', 'current_version', 'subkeys'];
+
+/**
+ * Only a versioned mount has endpoints such as `metadata`. On any other, a secret can have that
+ * name. Vault logs the field names of each answer, and those tell the two apart. Without them, a
+ * `generic` mount counts as unversioned, because it is nearly always an old one.
+ */
+function isVaultVersionedMountEndpoint(
+  mountType: string | undefined,
+  responseData: unknown
+): boolean {
+  if (!isRecord(responseData) || Object.keys(responseData).length === 0) {
+    return mountType !== 'generic';
+  }
+  return VAULT_VERSIONED_MOUNT_FIELDS.some((field) => Object.hasOwn(responseData, field));
+}
+
 function isVaultKvSecretRead(
   relativePath: string,
   operation: string,
   mountType: string | undefined,
-  mountPoint: string | undefined
+  mountPoint: string | undefined,
+  responseData: unknown
 ): boolean {
   if (operation !== 'read') return false;
   const isKvMount =
@@ -3862,7 +3890,7 @@ function isVaultKvSecretRead(
     cleanSub.startsWith('destroy/') ||
     cleanSub === 'data'
   ) {
-    return false;
+    return !isVaultVersionedMountEndpoint(mountType, responseData);
   }
   return true;
 }
@@ -4033,7 +4061,7 @@ function parseVaultAuditObject(
       mitre.push('T1078');
     }
 
-    if (isVaultKvSecretRead(relativePath, operation, mountType, relMountPoint)) {
+    if (isVaultKvSecretRead(relativePath, operation, mountType, relMountPoint, resp?.data)) {
       tags.push('vault_secret_read');
     }
   }
@@ -5517,10 +5545,49 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
       group_by: ['src_ip', 'actor'],
       window_seconds: 1800,
       steps: [
-        { where: [{ field: 'tags', equals: 'auth_failure' }], min_count: 10 },
+        {
+          where: [
+            { field: 'tags', equals: 'auth_failure' },
+            { field: 'attrs.console_user', exists: false },
+          ],
+          min_count: 10,
+        },
         {
           where: [
             { field: 'tags', equals: 'auth' },
+            { field: 'outcome', equals: 'success' },
+            { field: 'attrs.console_user', exists: false },
+          ],
+          min_count: 1,
+        },
+      ],
+    },
+  },
+  {
+    // A failed console sign-in has another `actor` than a successful one, so this needs its own rule.
+    rule_key: 'siem:aws_sign_in_after_guessing',
+    title: 'AWS console sign-in succeeded after many wrong passwords',
+    description:
+      'Detects 10 or more failed AWS console sign-ins of one IAM user from one address, then a successful one from the same address, within 30 minutes.',
+    severity: 'high',
+    enabled: true,
+    builtin: true,
+    mitre_techniques: ['T1110.001', 'T1078.004'],
+    definition: {
+      mode: 'sequence',
+      group_by: ['src_ip', 'attrs.console_user'],
+      window_seconds: 1800,
+      steps: [
+        {
+          where: [
+            { field: 'action', equals: 'ConsoleLogin' },
+            { field: 'tags', equals: 'auth_failure' },
+          ],
+          min_count: 10,
+        },
+        {
+          where: [
+            { field: 'action', equals: 'ConsoleLogin' },
             { field: 'outcome', equals: 'success' },
           ],
           min_count: 1,

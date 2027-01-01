@@ -256,7 +256,7 @@ Panoptes includes a native high-volume SIEM ingestion and correlation pipeline b
   1. **OCSF (`ocsf`)** -- Open Cybersecurity Schema Framework JSON records. An Authentication logon (class 3002) counts as a sign-in. Its actor is the account in `user`, or `actor.user` when `user` names nobody. A record that the source denied (`action_id` 2) or blocked, dropped, reset or rejected (`disposition_id` 2, 6, 21 or 25) gets the outcome `denied` or `blocked`, whatever its status says.
   2. **ArcSight CEF (`cef`)** -- Common Event Format key-value lines with escape handling. An `act` that says blocked, dropped, reset or rejected gives the outcome `blocked`.
   3. **RFC 5424 / RFC 3164 Syslog (`syslog`)** -- Structured and traditional syslog lines. The traditional form can start with `Dec 31 23:59:58` or with an RFC 3339 time such as `2026-12-31T23:59:58.123456+00:00`. Without a `<PRI>` prefix, an RFC 3339 line also needs a host and a `tag:` or `tag[pid]:`, unless you set `format=syslog`. A time without a year gets the latest year that puts it no more than 7 days after the line arrived. Lines that `sshd` writes about a client that never signed in get the outcome `denied`. Only failed passwords and unknown users count towards the brute force rules.
-  4. **Cloud Audit (`cloud_audit`)** -- AWS CloudTrail (`{ "Records": [...] }` or individual records), GCP Audit Logs, and Azure Activity logs. The outcome of an AWS `ConsoleLogin` or `CheckMfa` comes from `responseElements`, because a failed sign-in has no `errorCode`. Microsoft Entra sign-in logs aren't supported.
+  4. **Cloud Audit (`cloud_audit`)** -- AWS CloudTrail (`{ "Records": [...] }` or individual records), GCP Audit Logs, and Azure Activity logs. The outcome of an AWS `ConsoleLogin` or `CheckMfa` comes from `responseElements`, because a failed sign-in has no `errorCode`. A failed sign-in of an IAM user has no ARN either, so its `actor` is only the user name. `attrs.console_user`, such as `aws:000000000000:alice`, is the same for both. Microsoft Entra sign-in logs aren't supported.
   5. **WAF / HTTP Edge (`waf_http`)** -- Cloudflare, AWS WAFv2, ModSecurity, NGINX, Cloud Armor, Fastly VCL, and Envoy HTTP/WAF logs (directly powering live `mitigations.telemetry` hit verification).
   6. **Kubernetes Audit (`k8s_audit`)** -- Kubernetes API server `audit.k8s.io/v1` events, and the same events from GKE, which arrive as Google Cloud Audit entries with the service name `k8s.io`. Other Google Cloud entries stay `cloud_audit`. Earlier releases stored the GKE events as `cloud_audit` too, with actions such as `io.k8s.core.v1.secrets.list`. When you upgrade, change custom rules that match those values to `k8s_audit` and actions such as `list:secrets`.
   7. **DNS Query (`dns_query`)** -- Structured DNS resolver logs with deterministic linear-time Shannon-entropy subdomain tunneling and DGA/NXDOMAIN scoring. IPv6 reverse lookups (one hex digit per label under `ip6.arpa`) aren't scored.
@@ -320,7 +320,8 @@ These rules look for someone who already has a working key, password or token, s
 | `siem:internal_port_sweep`                 | One internal host contacts 20 others within 10 minutes on the same port for remote access, cluster control or monitoring agents (9100 to 9999) | Network flow logs              |
 | `siem:outside_client_reads_many_databases` | One public address gets 10 KB or more from each of 5 servers within an hour, on the usual database and cache ports                             | Network flow logs              |
 | `siem:outside_client_reads_many_ports`     | The same from 10 different ports, as when every database has a port of its own                                                                 | Network flow logs              |
-| `siem:sign_in_after_guessing`              | 10 failed sign-ins to one account, then a successful one from the same address                                                                 | SSH, OCSF or AWS sign-in logs  |
+| `siem:sign_in_after_guessing`              | 10 failed sign-ins to one account, then a successful one from the same address                                                                 | SSH or OCSF sign-in logs       |
+| `siem:aws_sign_in_after_guessing`          | The same for an IAM user and the AWS console                                                                                                   | AWS CloudTrail                 |
 | `siem:ssh_sign_in_to_many_accounts`        | One address signs in to 20 accounts over SSH within an hour                                                                                    | SSH server logs                |
 | `siem:k8s_service_account_from_outside`    | A Kubernetes service account is used from a public address                                                                                     | Kubernetes audit logs          |
 | `siem:scm_access_key_burst`                | One account creates 5 SSH keys, deploy keys or tokens within an hour                                                                           | GitHub or GitLab audit logs    |
@@ -339,16 +340,22 @@ What to know before you use them:
   AND (
     jsonPayload.connection.dest_port=(22 OR 135 OR 139 OR 445 OR 2375 OR 2376 OR 2379 OR 3389 OR 5900 OR 5985 OR 5986 OR 6443 OR 8200 OR 10250 OR 10255)
     OR (jsonPayload.connection.dest_port>=9100 AND jsonPayload.connection.dest_port<=9999)
+    OR jsonPayload.connection.src_port=(22 OR 135 OR 139 OR 445 OR 2375 OR 2376 OR 2379 OR 3389 OR 5900 OR 5985 OR 5986 OR 6443 OR 8200 OR 10250 OR 10255)
+    OR (jsonPayload.connection.src_port>=9100 AND jsonPayload.connection.src_port<=9999)
     OR (
       jsonPayload.reporter="SRC"
-      AND jsonPayload.connection.src_port=(1433 OR 1521 OR 3306 OR 5432 OR 5984 OR 6379 OR 8086 OR 9042 OR 9200 OR 9300 OR 11211 OR 26257 OR 27017 OR 27018)
-      AND NOT jsonPayload.dest_instance.vm_name:*
-    )
-    OR (
-      jsonPayload.reporter="SRC"
-      AND jsonPayload.connection.dest_port>=32768
-      AND NOT jsonPayload.connection.src_port=(22 OR 80 OR 443 OR 8080 OR 8443)
-      AND NOT jsonPayload.dest_instance.vm_name:*
+      AND (
+        jsonPayload.connection.src_port=(1433 OR 1521 OR 3306 OR 5432 OR 5984 OR 6379 OR 8086 OR 9042 OR 9200 OR 9300 OR 11211 OR 26257 OR 27017 OR 27018)
+        OR (
+          jsonPayload.connection.dest_port>=32768
+          AND NOT jsonPayload.connection.src_port=(22 OR 80 OR 443 OR 8080 OR 8443)
+        )
+      )
+      AND NOT ip_in_net(jsonPayload.connection.dest_ip, "10.0.0.0/8")
+      AND NOT ip_in_net(jsonPayload.connection.dest_ip, "172.16.0.0/12")
+      AND NOT ip_in_net(jsonPayload.connection.dest_ip, "192.168.0.0/16")
+      AND NOT ip_in_net(jsonPayload.connection.dest_ip, "100.64.0.0/10")
+      AND NOT ip_in_net(jsonPayload.connection.dest_ip, "fc00::/7")
     )
   )
   ```
@@ -360,7 +367,7 @@ What to know before you use them:
 - **An excluded address is a blind spot.** The sweep rule can't see someone who works from your metrics collector. Exclude single addresses, not whole networks, and watch those hosts in another way.
 - **Add your own ports.** If your databases, agents or admin tools listen on other ports, save a custom rule with `siem.rule_save` that lists them in `attrs.dest_port`.
 - **Indicators work on flow logs too.** An allowed connection to or from a listed address opens a case. A refused one from it doesn't. The filter above leaves out most web traffic, so add ports 80 and 443 to it if you want indicators checked there.
-- **Attack stories and behavior analysis leave flow records out,** unless one matched an indicator, because they would push out everything else.
+- **Attack stories and behavior analysis leave flow records out,** unless one matched an indicator when it arrived, because they would push out everything else. To search the flows from before you added an indicator, select **Check activity** on it.
 
 ### Partitioned storage, retention floor, and rollups
 
@@ -375,7 +382,7 @@ What to know before you use them:
   - When sources stop, the worker sends one [Stopped log sources](inbox.md#choose-topics) notice for all that stopped since its last check.
 - **Backup policy:** `scripts/backup.mjs` preserves `edr_sensors`, `edr_detections`, `siem_rollups_hourly`, `siem_iocs`, and `siem_correlation_rules` while excluding raw high-volume partitioned streams (`edr_events`, `siem_events`, and all daily child partitions matched via `pg_inherits`) so disaster-recovery archives stay compact. See [Backup and recovery](recovery.md).
 
-### Structured query language, IOC matching, 37 correlation rules, and attack stories
+### Structured query language, IOC matching, 38 correlation rules, and attack stories
 
 - **Safe linear-time structured SIEM query language (`parseSiemQuery`):** `siem.search` (`siem_search`) accepts a structured `query` string supporting allowlisted `field:value` filters (`source`, `severity`, `outcome`, `host`, `actor`, `src_ip`, `waf_rule_id`, `tag`, `indicator`), `NOT` / `-field:` negation, IP/CIDR matching, trailing prefix wildcards, and quoted phrases parsed in strictly bounded linear time with zero user-supplied regular expressions.
 - **Structured IOC watchlist (`siem_iocs`):** Deterministic O(1) hash and CIDR matching across `ip`, `cidr`, `domain`, `sha256`, `user_agent`, and `ja3` indicators (`siem.iocs_list`, `siem.ioc_upsert`, `siem.ioc_revoke`, `siem.ioc_activity`).
@@ -394,7 +401,7 @@ What to know before you use them:
   - **Quiet, not long enough:** no recent match, but too soon to call it stopped.
   - **Stopped:** the host kept sending other events without a match for three times the longest pause, and for at least 15 minutes. That needs at least 10 matches over an hour or more. With fewer, after a single burst, or in a log without host names it takes 24 hours. Something that wakes up less often than it did before can still come back later.
   - **Not seen** lists the logs with stored events that were searched and how many of them are behind. **No logs to search** means that none had any. Neither proves that the indicator isn't there: a log that Panoptes doesn't receive can still hold it.
-- **Declarative zero-regex Sigma-style correlation rules (`siem_correlation_rules`):** Ships **37 built-in correlation rules** (`siem:waf_probe_to_origin_5xx`, `siem:cloudtrail_iam_escalation_and_trail_stop`, `siem:cloudtrail_root_console_login`, `siem:k8s_cluster_admin_binding`, `siem:k8s_exec_into_prod_pod`, `siem:k8s_bulk_secret_enumeration`, `siem:k8s_secret_list_read`, `siem:k8s_secret_list_denied_burst`, `siem:distributed_waf_idp_brute_force`, `siem:single_ip_credential_spray`, `siem:mass_storage_object_exfiltration`, `siem:waf_sensitive_file_probe_wave`, `siem:ssh_or_syslog_auth_burst`, `siem:egress_or_dns_ioc_hit`, `siem:waf_sqli_rce_block_spike`, `siem:cloud_public_bucket_exposure`, `siem:dns_tunneling_high_entropy_burst`, `siem:dga_nxdomain_wave`, `siem:scm_branch_protection_disabled_then_push`, `siem:waf_bypass_followed_by_edr_shell`, `siem:imds_ssrf_followed_by_cloud_iam_abuse`, `siem:mcp_tool_burst_and_secret_access`, `siem:web_shell_commands_answered`, `siem:internal_port_sweep`, `siem:outside_client_reads_many_databases`, `siem:outside_client_reads_many_ports`, `siem:sign_in_after_guessing`, `siem:ssh_sign_in_to_many_accounts`, `siem:scm_access_key_burst`, `siem:ci_script_console_used`, `siem:k8s_service_account_from_outside`, `siem:vault_certificate_two_addresses`, `siem:vault_many_certificates_one_address`, `siem:vault_machine_capability_check`, `siem:vault_root_token_used`, `siem:vault_audit_device_disabled`, `siem:vault_bulk_secret_read`) plus admin-authored custom rules (`siem.rule_save`) evaluated strictly without arbitrary user regexes to eliminate ReDoS risk.
+- **Declarative zero-regex Sigma-style correlation rules (`siem_correlation_rules`):** Ships **38 built-in correlation rules** (`siem:waf_probe_to_origin_5xx`, `siem:cloudtrail_iam_escalation_and_trail_stop`, `siem:cloudtrail_root_console_login`, `siem:k8s_cluster_admin_binding`, `siem:k8s_exec_into_prod_pod`, `siem:k8s_bulk_secret_enumeration`, `siem:k8s_secret_list_read`, `siem:k8s_secret_list_denied_burst`, `siem:distributed_waf_idp_brute_force`, `siem:single_ip_credential_spray`, `siem:mass_storage_object_exfiltration`, `siem:waf_sensitive_file_probe_wave`, `siem:ssh_or_syslog_auth_burst`, `siem:egress_or_dns_ioc_hit`, `siem:waf_sqli_rce_block_spike`, `siem:cloud_public_bucket_exposure`, `siem:dns_tunneling_high_entropy_burst`, `siem:dga_nxdomain_wave`, `siem:scm_branch_protection_disabled_then_push`, `siem:waf_bypass_followed_by_edr_shell`, `siem:imds_ssrf_followed_by_cloud_iam_abuse`, `siem:mcp_tool_burst_and_secret_access`, `siem:web_shell_commands_answered`, `siem:internal_port_sweep`, `siem:outside_client_reads_many_databases`, `siem:outside_client_reads_many_ports`, `siem:sign_in_after_guessing`, `siem:aws_sign_in_after_guessing`, `siem:ssh_sign_in_to_many_accounts`, `siem:scm_access_key_burst`, `siem:ci_script_console_used`, `siem:k8s_service_account_from_outside`, `siem:vault_certificate_two_addresses`, `siem:vault_many_certificates_one_address`, `siem:vault_machine_capability_check`, `siem:vault_root_token_used`, `siem:vault_audit_device_disabled`, `siem:vault_bulk_secret_read`) plus admin-authored custom rules (`siem.rule_save`) evaluated strictly without arbitrary user regexes to eliminate ReDoS risk.
 - **Shell commands in web requests:** Attack tags are checked against the first 1,024 characters of the path and query, as sent and after decoding `%XX` and `+` once and twice. A request that pipes, chains or substitutes a shell command gets the tags `shell_command`, `rce` and `attack`. A bare name in a list, such as `?skills=java|python|perl`, doesn't. A command alone in a parameter, such as `?x=id`, or `id` after a word and a semicolon, isn't recognized either.
   - `siem:web_shell_commands_answered` matches 3 such requests from one address in the same log within 10 minutes that were answered with 2xx and not blocked. It opens a case. A site that answers any query with 200 can match during a scan, so check what the page returned before you treat it as a break-in.
   - The critical `siem:waf_bypass_followed_by_edr_shell` rule uses the same tags. It opens a case when a shell then starts on that host, which needs EDR events from it.

@@ -34,6 +34,7 @@ interface VaultOpts {
   auth?: Record<string, unknown> | undefined;
   respAuth?: Record<string, unknown> | undefined;
   error?: string | undefined;
+  data?: Record<string, unknown> | undefined;
   forwardedFrom?: string | undefined;
 }
 
@@ -73,7 +74,10 @@ const vault = (opts: VaultOpts = {}) => {
   if (opts.error !== undefined) entry.error = opts.error;
   if (opts.forwardedFrom !== undefined) entry.forwarded_from = opts.forwardedFrom;
   if (type === 'response') {
-    entry.response = opts.respAuth ? { auth: opts.respAuth } : {};
+    entry.response = {
+      ...(opts.respAuth ? { auth: opts.respAuth } : {}),
+      ...(opts.data ? { data: opts.data } : {}),
+    };
   }
   return entry;
 };
@@ -1317,6 +1321,40 @@ describe('siem:vault_audit_device_disabled', () => {
   });
 });
 
+describe('a secret whose path looks like an endpoint of a versioned mount', () => {
+  const hashed = 'hmac-sha256:0000';
+  const secret = { username: hashed, password: hashed };
+  const isSecretRead = (mountType: string, path: string, data?: Record<string, unknown>) =>
+    event(vault({ mountType, mountPoint: 'legacy/', path: `legacy/${path}`, data })).tags.includes(
+      'vault_secret_read'
+    );
+  const paths = ['config', 'metadata/db', 'subkeys/db', 'delete/db', 'destroy/db', 'data'];
+
+  it.each(paths)('counts %s on a generic mount', (path) => {
+    expect(isSecretRead('generic', path, secret)).toBe(true);
+    expect(isSecretRead('generic', path)).toBe(true);
+  });
+
+  it.each(paths)('counts %s on an unversioned KV mount that answers with a secret', (path) => {
+    expect(isSecretRead('kv', path, secret)).toBe(true);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['metadata/db', { cas_required: false, current_version: 4, max_versions: 5, versions: {} }],
+    ['config', { cas_required: false, delete_version_after: '0s', max_versions: 0 }],
+    ['subkeys/db', { metadata: { version: 11 }, subkeys: { password: null } }],
+  ])('leaves out what a versioned mount answers under %s', (path, data) => {
+    expect(isSecretRead('kv', path, data)).toBe(false);
+    // `vault kv enable-versioning` keeps the mount type.
+    expect(isSecretRead('generic', path, data)).toBe(false);
+  });
+
+  it.each(paths)('leaves out %s on a KV mount when the log has no answer', (path) => {
+    expect(isSecretRead('kv', path)).toBe(false);
+    expect(isSecretRead('kv', path, {})).toBe(false);
+  });
+});
+
 describe('siem:vault_bulk_secret_read', () => {
   const kvReads = (
     count: number,
@@ -1366,6 +1404,10 @@ describe('siem:vault_bulk_secret_read', () => {
         mountPoint: 'legacy/',
         auth: k8sAuth('prod', 'sync-agent'),
       }),
+    ],
+    [
+      '50 distinct generic secrets under a path named metadata',
+      kvReads(50, { prefix: 'legacy/metadata', mountType: 'generic', mountPoint: 'legacy/' }),
     ],
     [
       '50 distinct namespace-prefixed reads of the same relative secret path',

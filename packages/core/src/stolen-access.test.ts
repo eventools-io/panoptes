@@ -21,33 +21,129 @@ const failed = (at: number, user = 'alice', ip = '203.0.113.9') =>
 const accepted = (at: number, user = 'alice', ip = '203.0.113.9') =>
   ssh(at, `Accepted password for ${user} from ${ip}`);
 
-/** AWS leaves the ARN out of a failed sign-in. */
-const consoleLogin = (at: number, success: boolean) => ({
-  eventTime: iso(at),
-  eventSource: 'signin.amazonaws.com',
-  eventName: 'ConsoleLogin',
-  sourceIPAddress: '203.0.113.9',
+interface ConsoleLogin {
+  /** Where IAM keeps the user. AWS leaves the whole ARN out of a failed sign-in. */
+  path?: string;
+  account?: string;
+  region?: string;
+  user?: string;
+  ip?: string;
+}
+
+const consoleLogin = (at: number, success: boolean, options: ConsoleLogin = {}) => {
+  const { path = '/', account = '000000000000', region = 'us-east-1', user = 'alice' } = options;
+  const partition = region.startsWith('us-gov-')
+    ? 'aws-us-gov'
+    : region.startsWith('cn-')
+      ? 'aws-cn'
+      : 'aws';
+  return {
+    eventTime: iso(at),
+    eventSource: 'signin.amazonaws.com',
+    eventName: 'ConsoleLogin',
+    awsRegion: region,
+    sourceIPAddress: options.ip ?? '203.0.113.9',
+    userIdentity: {
+      type: 'IAMUser',
+      accountId: account,
+      userName: user,
+      ...(success ? { arn: `arn:${partition}:iam::${account}:user${path}${user}` } : {}),
+    },
+    responseElements: { ConsoleLogin: success ? 'Success' : 'Failure' },
+  };
+};
+
+const rootLogin = (at: number, success: boolean) => ({
+  ...consoleLogin(at, success),
   userIdentity: {
-    type: 'IAMUser',
+    type: 'Root',
     accountId: '000000000000',
-    userName: 'alice',
-    ...(success ? { arn: 'arn:aws:iam::000000000000:user/alice' } : {}),
+    arn: 'arn:aws:iam::000000000000:root',
   },
-  responseElements: { ConsoleLogin: success ? 'Success' : 'Failure' },
 });
 
-describe('the name of an AWS user in a failed sign-in', () => {
-  const actor = (userIdentity: Record<string, unknown>, awsRegion = 'us-east-1') =>
-    parseSiemBatch([JSON.stringify({ ...consoleLogin(0, false), awsRegion, userIdentity })])
-      .events[0]?.actor;
-  const user = { type: 'IAMUser', accountId: '000000000000', userName: 'alice' };
-  it.each<[string, Record<string, unknown>, string, string]>([
-    ['a user', user, 'us-east-1', 'arn:aws:iam::000000000000:user/alice'],
-    ['GovCloud', user, 'us-gov-west-1', 'arn:aws-us-gov:iam::000000000000:user/alice'],
-    ['China', user, 'cn-north-1', 'arn:aws-cn:iam::000000000000:user/alice'],
-    ['no account number', { ...user, accountId: 'anonymous' }, 'us-east-1', 'alice'],
-  ])('is the full one for %s', (_name, identity, region, expected) => {
-    expect(actor(identity, region)).toBe(expected);
+describe('an AWS user who signs in to the console', () => {
+  const event = (record: unknown) => parseSiemBatch([JSON.stringify(record)]).events[0];
+
+  it('keeps the name that AWS gives', () => {
+    const options = { path: '/engineering/' };
+    expect(event(consoleLogin(0, true, options))?.actor).toBe(
+      'arn:aws:iam::000000000000:user/engineering/alice'
+    );
+    expect(event(consoleLogin(0, false, options))?.actor).toBe('alice');
+  });
+
+  it.each<[string, ConsoleLogin, string]>([
+    ['without a path', {}, 'aws:000000000000:alice'],
+    ['with a path', { path: '/engineering/eu/' }, 'aws:000000000000:alice'],
+    ['in China', { region: 'cn-north-1' }, 'aws-cn:000000000000:alice'],
+    ['in GovCloud', { region: 'us-gov-west-1' }, 'aws-us-gov:000000000000:alice'],
+  ])('is one account %s, whether the sign-in failed or not', (_name, options, account) => {
+    for (const success of [true, false]) {
+      expect(event(consoleLogin(0, success, options))?.attrs.console_user).toBe(account);
+    }
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['the root user', { type: 'Root', accountId: '000000000000' }],
+    ['a role', { type: 'AssumedRole', accountId: '000000000000', userName: 'alice' }],
+    ['no account number', { type: 'IAMUser', accountId: 'anonymous', userName: 'alice' }],
+    ['a longer account number', { type: 'IAMUser', accountId: '0000000000001', userName: 'alice' }],
+    ['no user name', { type: 'IAMUser', accountId: '000000000000' }],
+  ])('has no such account for %s', (_name, userIdentity) => {
+    const attrs = event({ ...consoleLogin(0, false), userIdentity })?.attrs;
+    expect(attrs).toBeDefined();
+    expect(attrs).not.toHaveProperty('console_user');
+  });
+
+  it('has no such account in other events of the user', () => {
+    const record = { ...consoleLogin(0, true), eventName: 'ListUsers' };
+    expect(event(record)?.attrs).not.toHaveProperty('console_user');
+  });
+});
+
+describe('an AWS console sign-in that follows many wrong passwords', () => {
+  const rule = 'siem:aws_sign_in_after_guessing';
+  const guesses = (n: number, options?: ConsoleLogin) =>
+    times(n, (i) => consoleLogin(i, false, options));
+  const path = { path: '/engineering/' };
+
+  it.each<[string, unknown[]]>([
+    ['a user', [...guesses(10), consoleLogin(60, true)]],
+    ['a user with a path', [...guesses(10, path), consoleLogin(60, true, path)]],
+    ['many failures', [...guesses(200, path), consoleLogin(400, true, path)]],
+  ])('matches once for %s, and not as an SSH sign-in too', (_name, records) => {
+    expect(keys(records).filter((key) => key.includes('sign_in_after_guessing'))).toEqual([rule]);
+  });
+
+  it('matches once when the failed sign-ins have an ARN as well', () => {
+    const failures = guesses(10).map((record, i) => ({
+      ...record,
+      userIdentity: consoleLogin(i, true).userIdentity,
+    }));
+    const found = keys([...failures, consoleLogin(60, true)]);
+    expect(found.filter((key) => key.includes('sign_in_after_guessing'))).toEqual([rule]);
+  });
+
+  it.each<[string, unknown[]]>([
+    ['nine failures', [...guesses(9), consoleLogin(60, true)]],
+    [
+      'a sign-in from another address',
+      [...guesses(10), consoleLogin(60, true, { ip: '203.0.113.10' })],
+    ],
+    ['another user', [...guesses(10), consoleLogin(60, true, { user: 'bob' })]],
+    [
+      'a user of that name in another account',
+      [...guesses(10), consoleLogin(60, true, { account: '111111111111' })],
+    ],
+    [
+      'a user of that name in China',
+      [...guesses(10), consoleLogin(60, true, { region: 'cn-north-1' })],
+    ],
+    ['a sign-in before the failures', [consoleLogin(-5, true), ...guesses(10)]],
+    ['a sign-in half an hour later', [...guesses(10), consoleLogin(1900, true)]],
+  ])('stays quiet about %s', (_name, records) => {
+    expect(keys(records)).not.toContain(rule);
   });
 });
 
@@ -78,7 +174,7 @@ describe('a sign-in that follows many wrong passwords', () => {
         ssh(60, 'Accepted keyboard-interactive/pam for alice from 203.0.113.9'),
       ],
     ],
-    ['an AWS console user', [...times(10, (i) => consoleLogin(i, false)), consoleLogin(60, true)]],
+    ['the AWS root user', [...times(10, (i) => rootLogin(i, false)), rootLogin(60, true)]],
   ])('matches %s', (_name, records) => {
     expect(keys(records)).toContain(rule);
   });

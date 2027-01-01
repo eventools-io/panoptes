@@ -160,6 +160,37 @@ describe('rules for stolen access, from ingest to case', () => {
       expect((await ingest(db, other)).rule_hits).toBe(1);
     }));
 
+  it('joins wrong passwords and a console sign-in of an AWS user from different batches', () =>
+    withRuntimeTestDb(async (db) => {
+      const login = (secondsAgo: number, success: boolean, account = '000000000000') => ({
+        eventTime: at(secondsAgo),
+        eventSource: 'signin.amazonaws.com',
+        eventName: 'ConsoleLogin',
+        awsRegion: 'us-east-1',
+        sourceIPAddress: '203.0.113.9',
+        userIdentity: {
+          type: 'IAMUser',
+          accountId: account,
+          userName: 'alice',
+          ...(success ? { arn: `arn:aws:iam::${account}:user/engineering/alice` } : {}),
+        },
+        responseElements: { ConsoleLogin: success ? 'Success' : 'Failure' },
+      });
+      const failures = some(0, 12, (i) => login(900 - i, false));
+      expect(await ingest(db, failures)).toMatchObject({ inserted: 12, rule_hits: 0 });
+      const other = login(120, true, '111111111111');
+      expect(await ingest(db, [other])).toMatchObject({ inserted: 1, rule_hits: 0 });
+      expect(await ingest(db, [login(60, true)])).toMatchObject({ inserted: 1, rule_hits: 1 });
+      expect(await db`select evidence->0->>'rule_key' as rule from public.cases`).toEqual([
+        { rule: 'siem:aws_sign_in_after_guessing' },
+      ]);
+      expect(await db`select distinct actor from public.siem_events order by actor`).toEqual([
+        { actor: 'alice' },
+        { actor: 'arn:aws:iam::000000000000:user/engineering/alice' },
+        { actor: 'arn:aws:iam::111111111111:user/engineering/alice' },
+      ]);
+    }));
+
   it('joins two certificate logins from different batches', () =>
     withRuntimeTestDb(async (db) => {
       const login = (ip: string, secondsAgo: number) => ({
