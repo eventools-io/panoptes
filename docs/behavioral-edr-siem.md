@@ -347,7 +347,7 @@ What to know before you use them:
       AND (
         jsonPayload.connection.src_port=(1433 OR 1521 OR 3306 OR 5432 OR 5984 OR 6379 OR 8086 OR 9042 OR 9200 OR 9300 OR 11211 OR 26257 OR 27017 OR 27018)
         OR (
-          jsonPayload.connection.dest_port>=32768
+          jsonPayload.connection.dest_port>=1024
           AND NOT jsonPayload.connection.src_port=(22 OR 80 OR 443 OR 8080 OR 8443)
         )
       )
@@ -365,7 +365,7 @@ What to know before you use them:
 - **Flow logs are sampled.** Google Cloud keeps half of the records by default, and AWS groups up to 10 minutes of traffic into one. A slow sweep can stay below the limits.
 - **Expect some matches on the first day.** Metrics collectors, configuration management, vulnerability scanners and bastions reach many hosts. Deploy tools often use a service account from a public address. Check each one in the case, then select **Exclusions** on the rule and add the address or network, such as `10.0.8.0/24`, or the account and its program. Only an administrator can do this.
 - **An excluded address is a blind spot.** The sweep rule can't see someone who works from your metrics collector. Exclude single addresses, not whole networks, and watch those hosts in another way.
-- **Add your own ports.** If your databases, agents or admin tools listen on other ports, save a custom rule with `siem.rule_save` that lists them in `attrs.dest_port`.
+- **Add your own ports.** If your databases, agents or admin tools listen on other ports, save a custom rule with `siem.rule_save` that lists them in `attrs.dest_port`. Add them to the filter above too, for both `dest_port` and `src_port`. Otherwise the rule gets no records.
 - **Indicators work on flow logs too.** An allowed connection to or from a listed address opens a case. A refused one from it doesn't. The filter above leaves out most web traffic, so add ports 80 and 443 to it if you want indicators checked there.
 - **Attack stories and behavior analysis leave flow records out,** unless one matched an indicator when it arrived, because they would push out everything else. To search the flows from before you added an indicator, select **Check activity** on it.
 
