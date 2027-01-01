@@ -1545,6 +1545,10 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
         expect(stolen.exfil_action_ratio).toBe(1);
         const changed = ofKey([...reads(key, 60), ...exports(key, 35)], 15);
         expect(changed.exfil_action_ratio).toBeCloseTo(35 / 95, 4);
+        // The clockwork counts again as soon as the key does more than its job.
+        expect(changed.beaconing_regularity).toBeGreaterThan(0.9);
+        const nightly = ofKey([...reads(key, 94), ...exports(key, 1)], 15);
+        expect(nightly.beaconing_regularity).toBe(0);
       });
 
       it('is only for API keys', () => {
@@ -1605,10 +1609,10 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
           baseline,
         });
         expect(one.fromStranger).toBe(false);
-        const off = extract([...reads(laptop, 5), ...at(hotel, 'read', 'idp_mfa_bypassed')], {
-          baseline,
-        });
-        expect(off.fromStranger).toBe(true);
+        for (const action of ['idp_mfa_bypassed', 'key_created', 'role_change', 'delete']) {
+          const off = extract([...reads(laptop, 5), ...at(hotel, 'read', action)], { baseline });
+          expect(off.fromStranger, action).toBe(true);
+        }
       });
 
       it('leaves routine actions out of the kill chain', () => {
@@ -1628,6 +1632,14 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
         expect(unknown.map((event) => event.user_agent)).toEqual(
           Array<string>(3).fill(script.user_agent)
         );
+        // Leaving the browser out does not hide an intruder, but a record without one is no sign.
+        const silent = day.map((event) => ({ ...event, user_agent: null }));
+        expect(eventsOfUnknownClient(silent, baseline, null).map((event) => event.asn)).toEqual([
+          ...Array<number>(2).fill(hotel.asn),
+          ...Array<number>(3).fill(script.asn),
+        ]);
+        const homeless = day.map((event) => ({ ...event, asn: null }));
+        expect(eventsOfUnknownClient(homeless, baseline, null)).toEqual([]);
         const habits = { user_agents: [script.user_agent], network_numbers: [script.asn] };
         expect(eventsOfUnknownClient(day, baseline, { ...habits, action_amounts: {} })).toEqual([]);
         expect(eventsOfUnknownClient(day, null, null)).toEqual([]);

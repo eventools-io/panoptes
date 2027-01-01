@@ -1056,6 +1056,16 @@ export function handleInsightMutationError(
   return { code, capability };
 }
 
+type InsightReviewStatus = 'open' | 'acknowledged' | 'dismissed';
+
+/** Names the class on screen, so that nobody dismisses what a later analysis has found. */
+export function insightReviewInput(
+  insight: Pick<BehavioralInsightViewClient, 'id' | 'pattern_class'>,
+  status: InsightReviewStatus
+) {
+  return { id: insight.id, status, pattern_class: insight.pattern_class };
+}
+
 function BehavioralInsightCard({
   insight,
   headingLevel = 4,
@@ -1092,7 +1102,7 @@ function BehavioralInsightCard({
   const linkedCaseId = promotedCaseId ?? insight.case_id;
   const Heading = headingLevel === 3 ? 'h3' : 'h4';
 
-  async function review(nextStatus: 'open' | 'acknowledged' | 'dismissed', kind: InsightAction) {
+  async function review(nextStatus: InsightReviewStatus, kind: InsightAction) {
     if (busy !== null) return;
     setBusy(kind);
     setError(null);
@@ -1100,7 +1110,7 @@ function BehavioralInsightCard({
     try {
       const updated = await api.call(
         'behavior.insight_review',
-        { id: insight.id, status: nextStatus },
+        insightReviewInput(insight, nextStatus),
         behaviorInsightReviewClientSchema
       );
       setStatusMessage(`Insight marked ${insightStatusLabel(updated.status).toLowerCase()}.`);

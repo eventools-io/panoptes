@@ -1708,6 +1708,7 @@ export async function runBehavioralAnalysis(
           ).values(),
         ].map(({ user_agent, asn }) => ({ user_agent, asn })),
         action_counts: group.actionCounts,
+        baseline: baselinesBySubject.get(`${group.subject_kind}:${group.subject_id}`) ?? null,
       };
       activities.set(group.groupKey, activity);
       for (const key of Object.values(habitKeysOf(group))) {
@@ -1905,14 +1906,18 @@ export async function runBehavioralAnalysis(
       const all = score(group.behavioralEvents, crossLayer);
       // An intruder who does little hardly changes the score of a busy day, so judge them alone.
       const unknown = eventsOfUnknownClient(group.behavioralEvents, baseline, peer.habits);
-      if (unknown.length === 0 || unknown.length === group.behavioralEvents.length) return all;
+      const isWhole = unknown.length === group.behavioralEvents.length;
+      // Without a history, a subject that is unknown altogether is a new one.
+      if (unknown.length === 0 || (isWhole && !baseline?.enough_history)) return all;
       const centroid = crossLayer?.peerActionCentroid;
-      const alone = score(unknown, centroid ? { peerActionCentroid: centroid } : null, true);
+      const signals = isWhole ? crossLayer : centroid ? { peerActionCentroid: centroid } : null;
+      const alone = score(unknown, signals, true);
       if (!isAnomalous(alone.prediction) || !hasEnoughBehavioralEvidence(alone.extracted)) {
         return all;
       }
       // Of two findings, the one about the intruder says more, unless the whole day looks worse.
-      return isAnomalous(all.prediction) &&
+      return !isWhole &&
+        isAnomalous(all.prediction) &&
         all.prediction.anomaly_score > alone.prediction.anomaly_score
         ? all
         : alone;
@@ -2743,6 +2748,12 @@ export const behaviorInsightReview = defineCapability({
   input: z.strictObject({
     id: z.guid(),
     status: z.enum(['open', 'acknowledged', 'dismissed']),
+    pattern_class: z
+      .enum(BEHAVIORAL_PATTERN_CLASSES)
+      .optional()
+      .describe(
+        'The pattern class that the reviewer saw. The review fails with a conflict when a later analysis has changed it.'
+      ),
     note: trimmedNoteSchema().optional(),
   }),
   output: z.object({
@@ -2753,11 +2764,17 @@ export const behaviorInsightReview = defineCapability({
   async handler(ctx, input) {
     const { db } = ctx;
     const now = ctx.now();
-    const [existing] = await db<{ id: string; status: string }[]>`
-      select id, status from behavioral_insights where id = ${input.id} for update`;
+    const [existing] = await db<{ id: string; status: string; pattern_class: string }[]>`
+      select id, status, pattern_class from behavioral_insights where id = ${input.id} for update`;
     if (!existing) throw new PanoptesError('not_found', 'no behavioral insight has this id');
     if (existing.status === 'promoted_to_case') {
       throw new PanoptesError('conflict', 'this behavioral insight has already been promoted');
+    }
+    if (input.pattern_class !== undefined && input.pattern_class !== existing.pattern_class) {
+      throw new PanoptesError(
+        'conflict',
+        'a later analysis has changed the pattern class of this behavioral insight'
+      );
     }
     const reviewerId = await resolveReviewerAccountId(ctx);
     const [updated] = await db<

@@ -4547,6 +4547,28 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
           },
           "status": { "type": "string", "enum": ["open", "acknowledged", "dismissed"] },
+          "pattern_class": {
+            "description": "The pattern class that the reviewer saw. The review fails with a conflict when a later analysis has changed it.",
+            "type": "string",
+            "enum": [
+              "benign_routine",
+              "credential_stuffing_spray",
+              "impossible_travel_hijack",
+              "privilege_escalation_chain",
+              "data_exfiltration_staging",
+              "lateral_token_abuse",
+              "persistence_backdoor_install",
+              "defense_evasion_tamper",
+              "automated_scraping_beaconing",
+              "supply_chain_deploy_abuse",
+              "webhook_replay_flood",
+              "insider_slow_burn_drift",
+              "waf_evasion_origin_probe",
+              "container_runtime_escape",
+              "cloud_iam_control_plane_takeover",
+              "ai_agent_mcp_abuse"
+            ]
+          },
           "note": { "type": "string", "minLength": 1, "maxLength": 2000 }
         },
         "required": ["id", "status"],

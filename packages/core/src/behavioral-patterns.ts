@@ -2551,6 +2551,21 @@ export interface PeerActivity {
     readonly asn?: number | null;
   }[];
   readonly action_counts: ReadonlyMap<string, number>;
+  readonly baseline?: BehavioralBaselineStats | null;
+}
+
+/** A peer with a history vouches only for clients that it used before, not for those of today. */
+function vouchedClients({ clients, baseline }: PeerActivity): PeerActivity['clients'] {
+  if (!baseline || !hasHistory(baseline)) return clients;
+  const browsers = new Set((baseline.usual_user_agents ?? []).map(userAgentFamily));
+  const operators = new Set([...(baseline.network_numbers ?? []), ...(baseline.known_asns ?? [])]);
+  return clients.filter(
+    ({ user_agent: userAgent, asn }) =>
+      userAgent &&
+      typeof asn === 'number' &&
+      browsers.has(userAgentFamily(userAgent)) &&
+      operators.has(asn)
+  );
 }
 
 /**
@@ -2571,11 +2586,13 @@ export function collectPeerHabits(members: readonly PeerActivity[]): {
     }
     return [...counts].filter(([, count]) => count >= enough);
   };
-  const operatorsOf = (member: PeerActivity) => member.clients.flatMap(({ asn }) => asn ?? []);
+  const clientsOf = new Map(members.map((member) => [member, vouchedClients(member)]));
+  const operatorsOf = (member: PeerActivity) =>
+    (clientsOf.get(member) ?? []).flatMap(({ asn }) => asn ?? []);
   const operators = holders(operatorsOf);
   const usualOperators = new Set(operators.map(([operator]) => operator));
   const browsersOf = (member: PeerActivity) =>
-    member.clients.flatMap(({ user_agent: userAgent, asn }) =>
+    (clientsOf.get(member) ?? []).flatMap(({ user_agent: userAgent, asn }) =>
       userAgent && typeof asn === 'number' && usualOperators.has(asn)
         ? [userAgentFamily(userAgent)]
         : []
@@ -2714,10 +2731,10 @@ export function eventsOfUnknownClient<E extends ClientEvent>(
   const operators = new Set([...usual.network_numbers, ...(habits?.network_numbers ?? [])]);
   return events.filter(
     ({ user_agent: userAgent, asn }) =>
-      userAgent &&
       typeof asn === 'number' &&
-      !browsers.has(userAgentFamily(userAgent)) &&
-      !operators.has(asn)
+      !operators.has(asn) &&
+      // An intruder can leave the browser out, so a missing one is unknown as well.
+      (!userAgent?.trim() || !browsers.has(userAgentFamily(userAgent)))
   );
 }
 
@@ -2758,7 +2775,14 @@ function steadyKeyAmounts(
     if (toEpochMs(event.at) >= startMs + 2 * quarter) break;
     amounts.set(event.action, (amounts.get(event.action) ?? 0) + 4);
   }
-  return amounts;
+  // More than its job is no longer the same work, apart from a single action.
+  const counts = new Map<string, number>();
+  for (const { action } of ordered) counts.set(action, (counts.get(action) ?? 0) + 1);
+  let beyond = 0;
+  for (const [action, count] of counts) {
+    if (isSensitive(action)) beyond += Math.max(0, count - (amounts.get(action) ?? 0));
+  }
+  return beyond > 1 ? null : amounts;
 }
 
 /** Supports the legacy `baselineSchema` and the enriched statistics. */
@@ -2824,14 +2848,14 @@ function expectationsOf(
     isSensitive(action)
       ? Math.max(0, (actionCounts.get(action) ?? 0) - (expected.get(action) ?? 0))
       : 0;
-  const usualClients = usualClientsOf(
-    ordered,
-    baseline,
-    habits,
-    (actions) =>
-      actions.some((action) => PROTECTION_OFF_ACTIONS.has(action)) ||
-      actions.filter((action) => beyondExpected(action) > 0).length > 1
-  );
+  const usualClients = usualClientsOf(ordered, baseline, habits, (actions) => {
+    const unusual = actions.filter((action) => beyondExpected(action) > 0);
+    return (
+      unusual.length > 1 ||
+      unusual.some((action) => !EXFIL_ACTIONS.has(action)) ||
+      actions.some((action) => PROTECTION_OFF_ACTIONS.has(action))
+    );
+  });
   return { actionCounts, steadyKey, expected, beyondExpected, usualClients };
 }
 

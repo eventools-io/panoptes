@@ -40,6 +40,7 @@ import {
   formatPatternClassName,
   formatSpectralPeriod,
   handleInsightMutationError,
+  insightReviewInput,
   insightStatusLabel,
   insightStatusTone,
   mahalanobisResidualDisplay,
@@ -582,6 +583,14 @@ describe('behavioral intelligence pure helpers and role gating', () => {
       },
     ]);
     expect(parseStructuredSummaryPairs('not-json')).toBeNull();
+  });
+
+  it('names the pattern class that the operator saw in a review', () => {
+    expect(insightReviewInput(INSIGHT_OPEN_FIXTURE, 'dismissed')).toEqual({
+      id: INSIGHT_OPEN_FIXTURE.id,
+      status: 'dismissed',
+      pattern_class: INSIGHT_OPEN_FIXTURE.pattern_class,
+    });
   });
 
   it('reloads on 409 conflict in both insight review and promote error handling while preserving other errors', () => {

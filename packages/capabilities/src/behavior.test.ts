@@ -1921,6 +1921,44 @@ describe('behavioral intelligence capabilities', () => {
         expect(profile?.event_count).toBe(32);
       }));
 
+    it('excuses nothing when a known account is used only by an unknown device', () =>
+      withRuntimeTestDb(async (db) => {
+        for (let day = 7; day <= 14; day += 1) {
+          const date = `2026-12-${String(day).padStart(2, '0')}`;
+          await doing(db, 'ben', office, `${date}T13:00:00Z`, ['export', 'export', 'export']);
+        }
+        await workdays(db, ['ben']);
+        await doing(db, 'ben', intruder, '2026-12-15T17:00:00Z', ['sign_in', 'export', 'export']);
+        await analyze(db);
+        const [profile] = await db<{ exported: number }[]>`
+          select (feature_vector->>'exfil_action_ratio')::float8 as exported
+          from behavioral_profiles where subject_id = 'ben'`;
+        expect(profile?.exported).toBeCloseTo(2 / 3, 4);
+      }));
+
+    it('does not learn the device of an intruder from the accounts that it took over', () =>
+      withRuntimeTestDb(async (db) => {
+        const actors = Array.from(
+          { length: 12 },
+          (_, n) => `member-${String.fromCharCode(97 + n)}`
+        );
+        await workdays(db, actors);
+        for (const actor of actors) {
+          await doing(db, actor, office, '2026-12-15T09:00:00Z', ['sign_in', ...reads(18)]);
+        }
+        const taken = actors.slice(0, 7);
+        for (const actor of taken) {
+          await doing(db, actor, intruder, '2026-12-15T17:00:00Z', [
+            'session_refreshed',
+            ...reads(5),
+          ]);
+        }
+        const found = await analyze(db);
+        expect(found.map((row) => [row.subject_id, row.events])).toEqual(
+          taken.map((actor) => [actor, 6])
+        );
+      }));
+
     describe('that stay suspicious', () => {
       // The label of the model changes as the intruder goes on, and so does the day.
       const takeover = async (db: Sql) => {
@@ -1975,6 +2013,25 @@ describe('behavioral intelligence capabilities', () => {
           expect(rows).toEqual([
             { title: 'Stronger', pattern_class: other, classes: [other], last: '15 18:33' },
           ]);
+        }));
+
+      it('refuse a review of a label that has changed since the operator looked', () =>
+        withRuntimeTestDb(async (db) => {
+          const first = await takeover(db);
+          const [seen] = await db<{ id: string }[]>`select id from behavioral_insights`;
+          const [latest] = await analyze(db, later);
+          const reviewer = await insertAccount(db);
+          const dismiss = (patternClass: string | undefined) =>
+            invokeWith(
+              behaviorCapabilities,
+              ctxFor(db, { kind: 'account', id: reviewer, scopes: ['triage'] }, later),
+              'behavior.insight_review',
+              { id: seen?.id, status: 'dismissed', pattern_class: patternClass }
+            );
+          await expect(dismiss(first.pattern_class)).rejects.toMatchObject({ code: 'conflict' });
+          expect(await analyze(db, later)).toMatchObject([{ status: 'open' }]);
+          await dismiss(latest?.pattern_class);
+          expect(await analyze(db, later)).toMatchObject([{ status: 'dismissed' }]);
         }));
 
       it.each(['dismissed', 'acknowledged'])(
