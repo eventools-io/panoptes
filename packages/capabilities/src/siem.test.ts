@@ -1757,6 +1757,32 @@ describe('SIEM capabilities', () => {
         ]);
       }));
 
+    it('still counts earlier events that only their path tells apart', () =>
+      withRuntimeTestDb(async (db) => {
+        const ingest = ingestAs(db);
+        const as = (secondsAgo: number, uri: string) => ({
+          time_iso8601: at(secondsAgo),
+          remote_addr: '198.51.100.77',
+          remote_user: 'system:serviceaccount:demo:ledger-sync',
+          host: 'tools.northwind.example',
+          request_method: 'GET',
+          request_uri: uri,
+          status: 200,
+        });
+        await ingest(
+          'waf_http',
+          Array.from({ length: 5 }, (_, i) => as(200 + i, '/mcp/call'))
+        );
+        await ingest(
+          'waf_http',
+          Array.from({ length: BUSY }, (_, i) => as(100, `/health?${i}`))
+        );
+        await ingest('k8s_audit', [k8s(20, 'secrets', 'ledger-db', 'read')]);
+        expect(await ruleHits(db, 'siem:mcp_tool_burst_and_secret_access')).toEqual([
+          { hits_24h: 1 },
+        ]);
+      }));
+
     it('reports a burst once an hour, however long it goes on', () =>
       withRuntimeTestDb(async (db) => {
         const ingest = ingestAs(db);
@@ -1768,6 +1794,42 @@ describe('SIEM capabilities', () => {
           hits.push(await ingest('k8s_audit', [record]));
         }
         expect(hits).toEqual(Array.from({ length: 20 }, (_, i) => (i === 4 ? 1 : 0)));
+      }));
+
+    it('reports each hour of activity that goes on with long pauses', () =>
+      withRuntimeTestDb(async (db) => {
+        const accountId = await insertAccount(db, { role: 'admin' });
+        await invokeWith(
+          siemCapabilities,
+          ctxFor(
+            db,
+            { kind: 'account', id: accountId, scopes: ['read', 'triage', 'run', 'admin'] },
+            NOW
+          ),
+          'siem.rule_save',
+          {
+            rule_key: 'custom:any_read',
+            title: 'Any read',
+            description: 'Once an hour.',
+            severity: 'low',
+            definition: {
+              mode: 'threshold',
+              group_by: ['actor'],
+              window_seconds: 3600,
+              threshold: 1,
+              where: [{ field: 'source_type', equals: 'k8s_audit' }],
+            },
+          }
+        );
+        const ingest = ingestAs(db);
+        const hour = Math.floor(NOW.getTime() / 3_600_000) * 3_600_000 - 3 * 3_600_000;
+        const hits: number[] = [];
+        for (const minute of [5, 55, 105, 110, 160]) {
+          const record = k8s(0, 'pods', `pod-${minute}`, `pod-${minute}`);
+          record.requestReceivedTimestamp = new Date(hour + minute * 60_000).toISOString();
+          hits.push(await ingest('k8s_audit', [record]));
+        }
+        expect(hits).toEqual([1, 0, 1, 0, 1]);
       }));
 
     it('reports a smaller burst in the hour after a larger one', () =>
@@ -1864,6 +1926,11 @@ describe('SIEM capabilities', () => {
         });
         expect(await ingest('scm_audit', [audit(60)])).toBe(0);
         expect(await ingest('scm_audit', [audit(50)])).toBe(1);
+        // PostgreSQL may not fold these letters, so the rule has to see the stored event and compare.
+        const ana = { ...audit(40), actor: 'ANA\u00cfS' };
+        expect(await ingest('scm_audit', [ana])).toBe(0);
+        const other = { ...audit(30), action: '\u00e9CHEC', actor: 'ana\u00efs' };
+        expect(await ingest('scm_audit', [other])).toBe(1);
       }));
   });
 
