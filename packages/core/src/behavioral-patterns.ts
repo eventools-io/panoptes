@@ -1113,6 +1113,10 @@ const SENSITIVE_ACTION_KINDS = [
   EVASION_DESTRUCTIVE_ACTIONS,
 ] as const;
 
+function isSensitive(action: string): boolean {
+  return SENSITIVE_ACTION_KINDS.some((kind) => kind.has(action));
+}
+
 /** Each of these turns off a protection for others, so one is worth a look. */
 const PROTECTION_OFF_ACTIONS = new Set([
   'catalog_rls_disabled',
@@ -2313,6 +2317,15 @@ export interface BehavioralPeerStats {
   readonly peer_action_centroid?: ActionDistributionInput | null;
   /** Median distance of the peers from their own average, so that a diverse group counts less. */
   readonly peer_typical_distance?: number;
+  readonly habits?: PeerHabits | null;
+}
+
+/** What many peers do in the same window. It stands in for the history that a new subject lacks. */
+export interface PeerHabits {
+  readonly user_agents: readonly string[];
+  readonly network_numbers: readonly number[];
+  /** For each sensitive action that many peers do: how often nine of ten of those do it at most. */
+  readonly action_amounts: Readonly<Record<string, number>>;
 }
 
 export interface BehavioralCrossActorContext {
@@ -2337,6 +2350,8 @@ export interface BehavioralWindowInput {
   readonly is_team_admin?: boolean;
   readonly actor_kind?: string | null;
   readonly off_hours_utc?: readonly number[];
+  /** All events are from `eventsOfUnknownClient`, so nothing that is usual excuses them. */
+  readonly from_unknown_client?: boolean;
 }
 
 export interface BehavioralBaselineDeviations {
@@ -2526,6 +2541,308 @@ function routineAmounts(
   return amounts;
 }
 
+/** An attacker with one device on a few accounts must not make that device usual. */
+const MIN_PEERS_FOR_HABIT = 5;
+const MIN_PEER_SHARE_FOR_HABIT = 0.1;
+
+export interface PeerActivity {
+  readonly clients: readonly {
+    readonly user_agent?: string | null;
+    readonly asn?: number | null;
+  }[];
+  readonly action_counts: ReadonlyMap<string, number>;
+}
+
+/**
+ * Collects what is usual in a group, and tells each member what is usual among the others. A browser
+ * is usual where the peers are. A tool that strangers use on many accounts at once comes from other
+ * networks, so it is not.
+ */
+export function collectPeerHabits(members: readonly PeerActivity[]): {
+  readonly without: (member: PeerActivity) => PeerHabits | null;
+} {
+  const peers = members.length - 1;
+  const enough = Math.max(MIN_PEERS_FOR_HABIT, peers * MIN_PEER_SHARE_FOR_HABIT);
+  const holders = <T>(valuesOf: (member: PeerActivity) => Iterable<T>): [T, number][] => {
+    const counts = new Map<T, number>();
+    for (const member of members) {
+      for (const value of new Set(valuesOf(member)))
+        counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    return [...counts].filter(([, count]) => count >= enough);
+  };
+  const operatorsOf = (member: PeerActivity) => member.clients.flatMap(({ asn }) => asn ?? []);
+  const operators = holders(operatorsOf);
+  const usualOperators = new Set(operators.map(([operator]) => operator));
+  const browsersOf = (member: PeerActivity) =>
+    member.clients.flatMap(({ user_agent: userAgent, asn }) =>
+      userAgent && typeof asn === 'number' && usualOperators.has(asn)
+        ? [userAgentFamily(userAgent)]
+        : []
+    );
+  const browsers = holders(browsersOf);
+  const amounts = holders((member) => [...member.action_counts.keys()].filter(isSensitive)).map(
+    ([action]) => ({
+      action,
+      counts: members
+        .map((member) => member.action_counts.get(action) ?? 0)
+        .filter((count) => count > 0)
+        .sort((a, b) => a - b),
+    })
+  );
+  const others = <T>(usual: readonly [T, number][], own: readonly T[]): T[] =>
+    usual
+      .filter(([value, count]) => count - (own.includes(value) ? 1 : 0) >= enough)
+      .map(([value]) => value);
+  return {
+    without: (member) => {
+      if (peers < MIN_PEERS_FOR_HABIT) return null;
+      const action_amounts: Record<string, number> = {};
+      for (const { action, counts } of amounts) {
+        const own = member.action_counts.get(action) ?? 0;
+        const size = counts.length - (own > 0 ? 1 : 0);
+        if (size < enough) continue;
+        const rank = Math.ceil(size * 0.9) - 1;
+        // The subject's own count is in the list, so what follows it is one place further.
+        const amount = own > 0 && own <= (counts[rank] ?? 0) ? counts[rank + 1] : counts[rank];
+        if (amount !== undefined) action_amounts[action] = amount;
+      }
+      return {
+        user_agents: others(browsers, browsersOf(member)),
+        network_numbers: others(operators, operatorsOf(member)),
+        action_amounts,
+      };
+    },
+  };
+}
+
+interface ClientEvent {
+  readonly at: Date | number | string;
+  readonly action: string;
+  readonly user_agent?: string | null | undefined;
+  readonly asn?: number | null | undefined;
+  readonly country?: string | null | undefined;
+}
+
+export interface UsualClients {
+  readonly usual_user_agents: readonly string[];
+  readonly network_numbers: readonly number[];
+  /** Operators that are new for the subject, but to which it only took its usual browser. */
+  readonly visited: ReadonlySet<number>;
+}
+
+/** People go to another network and come back. More moves mean two places at a time. */
+const MAX_MOVES_OF_ONE_BROWSER = 2;
+
+/**
+ * The browsers and network operators that are usual for a subject: those of its history, or without
+ * one those of its peers and the operator that it uses most with such a browser. Somebody who takes
+ * the laptop to a hotel is no stranger there, so an operator to which a usual browser only moved
+ * counts as well. It does not when the country is new, or when `unusualWork` was done there.
+ */
+export function usualClientsOf(
+  events: readonly ClientEvent[],
+  baseline: BehavioralBaselineStats | null | undefined,
+  habits: PeerHabits | null | undefined,
+  unusualWork: (actions: readonly string[]) => boolean = () => false
+): UsualClients | null {
+  const known = baseline && hasHistory(baseline) ? baseline : null;
+  const userAgents = known ? (known.usual_user_agents ?? []) : (habits?.user_agents ?? []);
+  const browsers = new Set(userAgents.map(userAgentFamily));
+  if (!known && browsers.size === 0) return null;
+  const operators = new Set(
+    known
+      ? [...(known.network_numbers ?? []), ...(known.known_asns ?? [])]
+      : (habits?.network_numbers ?? [])
+  );
+  const usual = [...events]
+    .sort((a, b) => toEpochMs(a.at) - toEpochMs(b.at))
+    .flatMap((event) => {
+      const browser = userAgentFamily(event.user_agent ?? '');
+      return typeof event.asn === 'number' && browsers.has(browser)
+        ? [{ ...event, asn: event.asn, browser }]
+        : [];
+    });
+  if (!known) {
+    const counts = new Map<number, number>();
+    for (const { asn } of usual) counts.set(asn, (counts.get(asn) ?? 0) + 1);
+    const [main] = [...counts].sort((a, b) => b[1] - a[1]);
+    if (main && main[1] * 2 > events.length) operators.add(main[0]);
+  }
+  const countries = new Set((known?.countries ?? []).map((country) => country.toUpperCase()));
+  const moves = new Map<string, number>();
+  const last = new Map<string, number>();
+  const visited = new Set<number>();
+  for (const { browser, asn } of usual) {
+    const before = last.get(browser);
+    if (before !== undefined && before !== asn) {
+      moves.set(browser, (moves.get(browser) ?? 0) + 1);
+    }
+    last.set(browser, asn);
+    if (operators.size > 0 && !operators.has(asn)) visited.add(asn);
+  }
+  const work = new Map([...visited].map((asn) => [asn, [] as string[]]));
+  for (const { browser, asn, country, action } of usual) {
+    work.get(asn)?.push(action);
+    const abroad = country && countries.size > 0 && !countries.has(country.trim().toUpperCase());
+    if (abroad || (moves.get(browser) ?? 0) > MAX_MOVES_OF_ONE_BROWSER) visited.delete(asn);
+  }
+  for (const [asn, actions] of work) if (unusualWork(actions)) visited.delete(asn);
+  return {
+    usual_user_agents: userAgents,
+    network_numbers: [...operators, ...visited],
+    visited,
+  };
+}
+
+/**
+ * The events from a browser and a network operator that are both unknown to a subject and to its
+ * peers. In the whole day of a busy person, a few events of an intruder hardly change the score.
+ */
+export function eventsOfUnknownClient<E extends ClientEvent>(
+  events: readonly E[],
+  baseline: BehavioralBaselineStats | null | undefined,
+  habits: PeerHabits | null | undefined
+): E[] {
+  const usual = usualClientsOf(events, baseline, habits);
+  if (!usual || usual.usual_user_agents.length === 0 || usual.network_numbers.length === 0) {
+    return [];
+  }
+  const browsers = new Set(
+    [...usual.usual_user_agents, ...(habits?.user_agents ?? [])].map(userAgentFamily)
+  );
+  const operators = new Set([...usual.network_numbers, ...(habits?.network_numbers ?? [])]);
+  return events.filter(
+    ({ user_agent: userAgent, asn }) =>
+      userAgent &&
+      typeof asn === 'number' &&
+      !browsers.has(userAgentFamily(userAgent)) &&
+      !operators.has(asn)
+  );
+}
+
+/** What somebody does to set up a new account. */
+const ACCOUNT_SETUP_AMOUNTS: ReadonlyMap<string, number> = new Map([
+  ['account_created', 1],
+  ['password_changed', 2],
+  ['mfa_changed', 2],
+]);
+
+/**
+ * Whether an API key does the same work from one client all day. A scheduled job looks like a
+ * beacon and like a data export, but a beacon begins at some point and a stolen key gets a second
+ * client. Returns how often each action is expected: up to four times the amount of the first half.
+ */
+function steadyKeyAmounts(
+  ordered: readonly BehavioralEventInput[],
+  startMs: number | undefined,
+  endMs: number | undefined
+): ReadonlyMap<string, number> | null {
+  const first = ordered[0];
+  const last = ordered.at(-1);
+  if (!first || !last || startMs === undefined || endMs === undefined) return null;
+  const quarter = (endMs - startMs) / 4;
+  if (
+    ordered.length < BEHAVIORAL_MIN_EVENTS ||
+    toEpochMs(first.at) > startMs + quarter ||
+    toEpochMs(last.at) < endMs - quarter
+  ) {
+    return null;
+  }
+  const clients = new Set(
+    ordered.map((event) => `${userAgentFamily(event.user_agent ?? '')}\0${String(event.asn ?? '')}`)
+  );
+  if (clients.size > 1) return null;
+  const amounts = new Map<string, number>();
+  for (const event of ordered) {
+    if (toEpochMs(event.at) >= startMs + 2 * quarter) break;
+    amounts.set(event.action, (amounts.get(event.action) ?? 0) + 4);
+  }
+  return amounts;
+}
+
+/** Supports the legacy `baselineSchema` and the enriched statistics. */
+function hasHistory(baseline: BehavioralBaselineStats | null | undefined): boolean {
+  return Boolean(
+    baseline &&
+    (baseline.enough_history === true ||
+      (baseline.enough_history !== false &&
+        ((baseline.active_days ?? 0) >= 3 ||
+          (baseline.window_counts_history?.length ?? 0) >= 3 ||
+          (baseline.mean_events_per_hour !== undefined && baseline.mean_events_per_hour > 0) ||
+          (baseline.median_events_per_window !== undefined &&
+            baseline.median_events_per_window > 0))))
+  );
+}
+
+function windowHoursOf(
+  input: BehavioralWindowInput,
+  firstMs: number | null,
+  lastMs: number | null
+): number {
+  let hours = 1;
+  if (
+    typeof input.window_start_ms === 'number' &&
+    typeof input.window_end_ms === 'number' &&
+    input.window_end_ms > input.window_start_ms
+  ) {
+    hours = (input.window_end_ms - input.window_start_ms) / 3_600_000;
+  } else if (firstMs !== null && lastMs !== null && lastMs > firstMs) {
+    hours = (lastMs - firstMs) / 3_600_000;
+  } else if (input.window_name) {
+    hours = { '24h': 24, '7d': 168, '30d': 720, '90d': 2160 }[input.window_name];
+  }
+  return Math.max(0.01, Number.isFinite(hours) ? hours : 1);
+}
+
+/** What is expected of a subject: from its own history, or without one from its surroundings. */
+function expectationsOf(
+  input: BehavioralWindowInput,
+  ordered: readonly BehavioralEventInput[],
+  windowHours: number
+) {
+  const baseline = input.baseline ?? null;
+  const known = hasHistory(baseline);
+  const habits = known ? null : (input.peer?.habits ?? null);
+  const actionCounts = new Map<string, number>();
+  for (const { action } of ordered) actionCounts.set(action, (actionCounts.get(action) ?? 0) + 1);
+  const steadyKey =
+    !known && input.subject_kind === 'api_key'
+      ? steadyKeyAmounts(ordered, input.window_start_ms, input.window_end_ms)
+      : null;
+  const expected = new Map(
+    known && baseline
+      ? routineAmounts(baseline, windowHours)
+      : (steadyKey ?? Object.entries(habits?.action_amounts ?? {}))
+  );
+  if (!known && actionCounts.has('account_created')) {
+    for (const [action, amount] of ACCOUNT_SETUP_AMOUNTS) {
+      expected.set(action, Math.max(amount, expected.get(action) ?? 0));
+    }
+  }
+  const beyondExpected = (action: string): number =>
+    isSensitive(action)
+      ? Math.max(0, (actionCounts.get(action) ?? 0) - (expected.get(action) ?? 0))
+      : 0;
+  const usualClients = usualClientsOf(
+    ordered,
+    baseline,
+    habits,
+    (actions) =>
+      actions.some((action) => PROTECTION_OFF_ACTIONS.has(action)) ||
+      actions.filter((action) => beyondExpected(action) > 0).length > 1
+  );
+  return { actionCounts, steadyKey, expected, beyondExpected, usualClients };
+}
+
+/** The clients that `extractBehavioralFeatures` takes as usual, for other records of the window. */
+export function clientsUsualInWindow(input: BehavioralWindowInput): UsualClients | null {
+  const ordered = [...input.events].sort((a, b) => toEpochMs(a.at) - toEpochMs(b.at));
+  const ends = [ordered[0], ordered.at(-1)].map((event) => (event ? toEpochMs(event.at) : null));
+  return expectationsOf(input, ordered, windowHoursOf(input, ends[0] ?? null, ends[1] ?? null))
+    .usualClients;
+}
+
 /** With fewer events, shares and entropies are extreme, whatever the subject does. */
 export const BEHAVIORAL_MIN_EVENTS = 10;
 
@@ -2580,44 +2897,13 @@ export function extractBehavioralFeatures(
   const firstMs = timestamps[0] ?? null;
   const lastMs = timestamps.at(-1) ?? null;
 
-  let rawDurationHours = 1;
-  if (
-    typeof input.window_start_ms === 'number' &&
-    typeof input.window_end_ms === 'number' &&
-    input.window_end_ms > input.window_start_ms
-  ) {
-    rawDurationHours = (input.window_end_ms - input.window_start_ms) / 3_600_000;
-  } else if (firstMs !== null && lastMs !== null && lastMs > firstMs) {
-    rawDurationHours = (lastMs - firstMs) / 3_600_000;
-  } else if (input.window_name) {
-    rawDurationHours =
-      input.window_name === '24h'
-        ? 24
-        : input.window_name === '7d'
-          ? 168
-          : input.window_name === '30d'
-            ? 720
-            : 2160;
-  }
-  const actualDurationHours = Math.max(
-    0.01,
-    Number.isFinite(rawDurationHours) ? rawDurationHours : 1
-  );
+  const actualDurationHours = windowHoursOf(input, firstMs, lastMs);
   const mlWindowDurationHours = clamp(actualDurationHours, 0.01, 168);
   const eventsPerHour = eventCount / actualDurationHours;
 
   // Baseline history assessment (supports legacy baselineSchema + enriched stats).
   const baseline = input.baseline ?? null;
-  const hasBaselineHistory = Boolean(
-    baseline &&
-    (baseline.enough_history === true ||
-      (baseline.enough_history !== false &&
-        ((baseline.active_days ?? 0) >= 3 ||
-          (baseline.window_counts_history?.length ?? 0) >= 3 ||
-          (baseline.mean_events_per_hour !== undefined && baseline.mean_events_per_hour > 0) ||
-          (baseline.median_events_per_window !== undefined &&
-            baseline.median_events_per_window > 0))))
-  );
+  const hasBaselineHistory = hasHistory(baseline);
 
   let baselineEventsPerHour: number | null = null;
   let baselineVelocityRatio = 1.0;
@@ -2720,7 +3006,11 @@ export function extractBehavioralFeatures(
   let threatListHitCount = 0;
   let offHoursCount = 0;
 
-  const actionCounts = new Map<string, number>();
+  const { actionCounts, steadyKey, expected, beyondExpected, usualClients } = expectationsOf(
+    input,
+    ordered,
+    actualDurationHours
+  );
   const targetCounts = new Map<string, number>();
   const distinctNetworks = new Set<string>();
   const distinctCountries = new Set<string>();
@@ -2736,6 +3026,10 @@ export function extractBehavioralFeatures(
     ...(baseline?.known_asns ?? []),
   ]);
   const knownNetworks = new Set(baseline?.known_networks ?? []);
+
+  const isUnknownClient = input.from_unknown_client === true;
+  const isVisited = (ev: BehavioralEventInput): boolean =>
+    typeof ev.asn === 'number' && usualClients?.visited.has(ev.asn) === true;
 
   let countryEvents = 0;
   let novelCountryEvents = 0;
@@ -2758,8 +3052,6 @@ export function extractBehavioralFeatures(
       authFailureCount += 1;
     }
 
-    actionCounts.set(ev.action, (actionCounts.get(ev.action) ?? 0) + 1);
-
     const targetKey =
       ev.target_id && ev.target_id.trim().length > 0
         ? ev.target_kind
@@ -2774,7 +3066,12 @@ export function extractBehavioralFeatures(
     if (net) {
       distinctNetworks.add(net);
       networkEvents += 1;
-      if (hasBaselineHistory && knownNetworks.size > 0 && !knownNetworks.has(net)) {
+      if (
+        hasBaselineHistory &&
+        knownNetworks.size > 0 &&
+        !knownNetworks.has(net) &&
+        !isVisited(ev)
+      ) {
         novelNetworkEvents += 1;
         novelNetworksSet.add(net);
       }
@@ -2793,7 +3090,10 @@ export function extractBehavioralFeatures(
     if (typeof ev.asn === 'number' && Number.isFinite(ev.asn)) {
       distinctAsns.add(ev.asn);
       asnEvents += 1;
-      if (hasBaselineHistory && knownAsns.size > 0 && !knownAsns.has(ev.asn)) {
+      if (
+        isUnknownClient ||
+        (hasBaselineHistory && knownAsns.size > 0 && !knownAsns.has(ev.asn) && !isVisited(ev))
+      ) {
         novelAsnEvents += 1;
         novelAsnsSet.add(ev.asn);
       }
@@ -2823,10 +3123,7 @@ export function extractBehavioralFeatures(
     hasBaselineHistory && countryEvents > 0 && knownCountries.size > 0
       ? clamp(novelCountryEvents / countryEvents, 0, 1)
       : 0;
-  const novelAsnRatio =
-    hasBaselineHistory && asnEvents > 0 && knownAsns.size > 0
-      ? clamp(novelAsnEvents / asnEvents, 0, 1)
-      : 0;
+  const novelAsnRatio = asnEvents > 0 ? clamp(novelAsnEvents / asnEvents, 0, 1) : 0;
   let novelNetworkRatio =
     hasBaselineHistory && networkEvents > 0 && knownNetworks.size > 0
       ? clamp(novelNetworkEvents / networkEvents, 0, 1)
@@ -2863,13 +3160,14 @@ export function extractBehavioralFeatures(
     : 0;
   const offHoursRatio = eventCount > 0 ? clamp(offHoursCount / denom, 0, 1) : 0;
 
-  const beaconing = detectBeaconingCadence(timestamps);
-  const spectral = analyzeSpectralBeaconing(timestamps);
+  // The clockwork of a scheduled job says nothing, so it is not measured.
+  const timed = steadyKey ? [] : timestamps;
+  const beaconing = detectBeaconingCadence(timed);
+  const spectral = analyzeSpectralBeaconing(timed);
   const ewmaAcceleration = computeEwmaAcceleration(timestamps, {
     ...(input.window_start_ms !== undefined ? { windowStartMs: input.window_start_ms } : {}),
     ...(input.window_end_ms !== undefined ? { windowEndMs: input.window_end_ms } : {}),
   });
-  const markov = analyzeMarkovKillChain(ordered);
   const impossibleTravel = detectImpossibleTravel(ordered);
 
   const isPrivilegedActor = resolvePrivilegedActorScore(input);
@@ -2893,31 +3191,33 @@ export function extractBehavioralFeatures(
     const seen = ordered
       .map((ev) => ({ ua: ev.user_agent?.trim() ?? '', asn: ev.asn ?? null }))
       .filter(({ ua }) => ua.length > 0);
-    const changes = countFingerprintChanges(seen, hasBaselineHistory ? baseline : null);
+    const changes = countFingerprintChanges(seen, usualClients);
     sessionJa3UaDrift = seen.length >= 2 ? clamp(changes / (seen.length - 1), 0, 1) : 0;
   }
 
-  // 30-33: Sensitive actions count from the point where they exceed what the subject does every day.
-  const routine =
-    hasBaselineHistory && baseline ? routineAmounts(baseline, actualDurationHours) : null;
-  const beyondRoutine = new Map<string, number>();
-  let sensitiveCount = 0;
-  for (const [action, count] of actionCounts) {
-    const beyond = Math.max(0, count - (routine?.get(action) ?? 0));
-    if (beyond === 0 || !SENSITIVE_ACTION_KINDS.some((kind) => kind.has(action))) continue;
-    beyondRoutine.set(action, beyond);
-    sensitiveCount += beyond;
-  }
-  // Everybody shares a file or changes a password now and then, so a single action makes no pattern.
+  // 30-33: Sensitive actions count from the point where they exceed what is expected. The habits of
+  // the peers excuse nothing that was done while a stranger was there.
   const disabledProtection = [...PROTECTION_OFF_ACTIONS].some((action) => actionCounts.has(action));
-  const fromStranger = novelCountryRatio > 0 || novelAsnRatio > 0 || sessionJa3UaDrift > 0;
-  if (sensitiveCount <= 1 && !disabledProtection && !fromStranger) beyondRoutine.clear();
+  const fromStranger =
+    isUnknownClient || novelCountryRatio > 0 || novelAsnRatio > 0 || sessionJa3UaDrift > 0;
+  if (isUnknownClient || (!hasBaselineHistory && fromStranger)) expected.clear();
+  const sensitive = new Map(
+    [...actionCounts.keys()].map((action) => [action, beyondExpected(action)] as const)
+  );
+  // Everybody shares a file or changes a password now and then, so a single action makes no pattern.
+  const sensitiveCount = [...sensitive.values()].reduce((sum, count) => sum + count, 0);
+  if (sensitiveCount <= 1 && !disabledProtection && !fromStranger) sensitive.clear();
   const [privActionRatio, exfilActionRatio, persistenceActionRatio, evasionDestructiveRatio] =
     SENSITIVE_ACTION_KINDS.map((kind) => {
       let beyond = 0;
-      for (const [action, count] of beyondRoutine) if (kind.has(action)) beyond += count;
+      for (const [action, count] of sensitive) if (kind.has(action)) beyond += count;
       return clamp(beyond / denom, 0, 1);
     }) as [number, number, number, number];
+
+  // 28-29: The same actions say nothing about a sequence of attack steps either.
+  const markov = analyzeMarkovKillChain(
+    ordered.filter(({ action }) => !isSensitive(action) || (sensitive.get(action) ?? 0) > 0)
+  );
 
   // 40: waf_block_to_bypass_ratio [0, 1]
   const wafBlocks = nonNegativeFinite(cross?.wafBlockCount);
@@ -3005,10 +3305,12 @@ export function extractBehavioralFeatures(
     )
   );
   const peerGroupCosineDistance = round4(
-    Math.min(
-      excessDistance > 0 ? excessDistance / (1 - typicalDistance) : 0,
-      usualMix.size > 0 ? computePeerGroupCosineDistance(actionCounts, usualMix) : 1
-    )
+    steadyKey
+      ? 0
+      : Math.min(
+          excessDistance > 0 ? excessDistance / (1 - typicalDistance) : 0,
+          usualMix.size > 0 ? computePeerGroupCosineDistance(actionCounts, usualMix) : 1
+        )
   );
 
   // 47: dwell_time_persistence_score [0, 1]

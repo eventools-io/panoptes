@@ -1783,6 +1783,225 @@ describe('behavioral intelligence capabilities', () => {
       expect(insights.map((row) => row.subject_id)).toEqual(['person-2']);
     }));
 
+  describe('people and their devices', () => {
+    const now = new Date('2026-12-15T20:00:00Z');
+    const LAPTOP = 'Mozilla/5.0 (Macintosh) Chrome/140';
+    const PHONE = 'Mozilla/5.0 (iPhone) Safari/604.1';
+    const SCRIPT = 'python-requests/2.32';
+    interface Client {
+      readonly ip: string;
+      readonly asn: number;
+      readonly agent: string;
+    }
+    const office: Client = { ip: '192.0.2.10', asn: 64500, agent: LAPTOP };
+    const mobile: Client = { ip: '198.51.100.7', asn: 64510, agent: PHONE };
+    const hotel: Client = { ip: '203.0.113.20', asn: 64777, agent: LAPTOP };
+    const intruder: Client = { ip: '203.0.113.9', asn: 64999, agent: SCRIPT };
+    const doing = async (
+      db: Sql,
+      actor: string,
+      client: Client,
+      from: string,
+      actions: readonly string[]
+    ) =>
+      db`
+        insert into events (
+          source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent,
+          target_kind, target_id, ingest_key
+        )
+        select 'northwind-ledger', 'user', ${actor}, ${from}::timestamptz + n * interval '4 minutes' - (ascii(right(${actor}, 1)) * 31 + n * n * 47) % 110 * interval '1 second',
+               action, 'success', ${client.ip}::inet, ${client.asn}, 'US', ${client.agent}, 'record',
+               'r' || (ascii(right(${actor}, 1)) * 7 + n * 13), ${`${actor}-${from}-${String(client.asn)}-`} || n
+        from unnest(${[...actions]}::text[]) with ordinality as x(action, n)`;
+    const reads = (count: number) => Array<string>(count).fill('read');
+    const workdays = async (db: Sql, actors: readonly string[]) => {
+      for (const actor of actors) {
+        for (let day = 1; day <= 8; day += 1) {
+          const date = `2026-12-${String(6 + day).padStart(2, '0')}`;
+          await doing(db, actor, office, `${date}T09:00:00Z`, ['sign_in', ...reads(16)]);
+        }
+      }
+      await refreshBaselines(db, now);
+    };
+    const analyze = async (db: Sql, at: Date = now) => {
+      await runBehavioralAnalysis({ db, now: () => at }, { window: '24h' });
+      return db<
+        {
+          subject_id: string;
+          pattern_class: string;
+          status: string;
+          events: number;
+          first: string;
+          last: string;
+        }[]
+      >`
+        select subject_id, pattern_class, status, cardinality(event_ids) as events,
+               to_char(first_seen_at at time zone 'UTC', 'DD HH24:MI') as first,
+               to_char(last_seen_at at time zone 'UTC', 'DD HH24:MI') as last
+        from behavioral_insights order by subject_id, first_seen_at, created_at`;
+    };
+
+    it('compares people without a history with their colleagues', () =>
+      withRuntimeTestDb(async (db) => {
+        for (let n = 0; n < 30; n += 1) {
+          const actor = `person-${String(n).padStart(2, '0')}`;
+          const exports = Array<string>(n % 3).fill('export');
+          await doing(db, actor, office, '2026-12-15T09:00:00Z', ['sign_in', ...reads(6)]);
+          await doing(db, actor, mobile, '2026-12-15T10:00:00Z', reads(2));
+          await doing(db, actor, office, '2026-12-15T11:00:00Z', [...reads(5), ...exports]);
+        }
+        await doing(db, 'person-07', intruder, '2026-12-15T17:00:00Z', [
+          'sign_in',
+          'read',
+          'export',
+          'export',
+        ]);
+        await doing(db, 'person-08', office, '2026-12-15T17:00:00Z', [
+          ...Array<string>(30).fill('export'),
+        ]);
+        const found = await analyze(db);
+        expect([...new Set(found.map((row) => row.subject_id))]).toEqual([
+          'person-07',
+          'person-08',
+        ]);
+      }));
+
+    it('compares the devices of a few administrators with those of everybody, not their actions', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        for (let n = 0; n < 30; n += 1) {
+          const actor = `person-${String(n).padStart(2, '0')}`;
+          await doing(db, actor, office, '2026-12-15T09:00:00Z', ['sign_in', ...reads(8)]);
+          await doing(db, actor, mobile, '2026-12-15T12:00:00Z', reads(3));
+        }
+        for (const actor of ['root-1', 'root-2', 'root-3']) {
+          await doing(db, actor, office, '2026-12-15T09:00:00Z', ['sign_in', ...reads(8)]);
+          await doing(db, actor, mobile, '2026-12-15T12:00:00Z', reads(3));
+        }
+        await doing(
+          db,
+          'root-3',
+          office,
+          '2026-12-15T14:00:00Z',
+          Array<string>(2).fill('iam_policy_changed')
+        );
+        await owner`update events set actor_kind = 'admin' where actor_id like 'root-%'`;
+        await analyze(db);
+        const rows = await db<{ subject_id: string; drift: number; privileged: number }[]>`
+          select subject_id, (feature_vector->>'session_ja3_ua_drift')::float8 as drift,
+                 (feature_vector->>'priv_action_ratio')::float8 as privileged
+          from behavioral_profiles where subject_id like 'root-%' order by subject_id`;
+        expect(rows.map((row) => row.drift)).toEqual([0, 0, 0]);
+        expect(rows.map((row) => row.privileged > 0)).toEqual([false, false, true]);
+      }));
+
+    it('judges an intruder alone, and lets people work from a hotel', () =>
+      withRuntimeTestDb(async (db) => {
+        await workdays(db, ['ana', 'ben', 'cleo']);
+        for (const actor of ['ana', 'ben', 'cleo']) {
+          await doing(db, actor, office, '2026-12-15T09:00:00Z', ['sign_in', ...reads(18)]);
+        }
+        await doing(db, 'ana', hotel, '2026-12-15T17:00:00Z', ['session_refreshed', ...reads(12)]);
+        await doing(db, 'ben', intruder, '2026-12-15T17:00:00Z', [
+          'session_refreshed',
+          ...reads(12),
+        ]);
+        const found = await analyze(db);
+        // The insight names the 13 events of the intruder, not the working day of the owner.
+        expect(found).toMatchObject([
+          { subject_id: 'ben', events: 13, first: '15 17:03', last: '15 17:51' },
+        ]);
+        const [insight] = await db<{ summary: string }[]>`
+          select summary from behavioral_insights`;
+        expect(insight?.summary).toContain('across 13 events');
+        expect(insight?.summary).toContain(
+          'browser and a network operator that are both new for this subject'
+        );
+        const [profile] = await db<{ event_count: number }[]>`
+          select event_count from behavioral_profiles where subject_id = 'ben'`;
+        expect(profile?.event_count).toBe(32);
+      }));
+
+    describe('that stay suspicious', () => {
+      // The label of the model changes as the intruder goes on, and so does the day.
+      const takeover = async (db: Sql) => {
+        await workdays(db, ['ben']);
+        await doing(db, 'ben', intruder, '2026-12-15T17:00:00Z', [
+          'session_refreshed',
+          ...reads(12),
+        ]);
+        const [first] = await analyze(db);
+        if (!first) throw new Error('missing insight');
+        await doing(db, 'ben', intruder, '2026-12-16T00:10:00Z', [
+          ...Array<string>(4).fill('iam_policy_changed'),
+          ...Array<string>(4).fill('k8s_rbac_changed'),
+          'key_created',
+        ]);
+        return first;
+      };
+      const later = new Date('2026-12-16T01:00:00Z');
+
+      it('keep one open insight, with the latest label', () =>
+        withRuntimeTestDb(async (db) => {
+          const first = await takeover(db);
+          const found = await analyze(db, later);
+          expect(found).toHaveLength(1);
+          expect(found[0]).toMatchObject({ status: 'open', first: first.first, last: '16 00:44' });
+          expect(found[0]?.pattern_class).not.toBe(first.pattern_class);
+          const [row] = await db<{ title: string; classes: string[] }[]>`
+            select title, evidence->'pattern_classes' as classes from behavioral_insights`;
+          expect(row?.classes).toEqual([first.pattern_class, found[0]?.pattern_class]);
+          expect(row?.title).toContain('ben');
+
+          const [row2] = await db<{ summary: string }[]>`select summary from behavioral_insights`;
+          expect(row2?.summary).toContain('Earlier runs rated it as: ');
+        }));
+
+      it('do not hide what was found before, nor claim that the operator saw a weaker rating', () =>
+        withRuntimeTestDb(async (db) => {
+          const first = await takeover(db);
+          const other = 'waf_evasion_origin_probe';
+          expect(first.pattern_class).not.toBe(other);
+          // Stands in for a stronger evaluation with another label.
+          await db`update behavioral_insights set pattern_class = ${other}, anomaly_score = 100,
+            title = 'Stronger', evidence = evidence || ${db.json({ pattern_classes: [other] })}`;
+          await doing(db, 'ben', intruder, '2026-12-15T18:30:00Z', ['read']);
+          await analyze(db);
+          const rows = await db<
+            { title: string; pattern_class: string; classes: string[]; last: string }[]
+          >`
+            select title, pattern_class, evidence->'pattern_classes' as classes,
+                   to_char(last_seen_at at time zone 'UTC', 'DD HH24:MI') as last
+            from behavioral_insights`;
+          expect(rows).toEqual([
+            { title: 'Stronger', pattern_class: other, classes: [other], last: '15 18:33' },
+          ]);
+        }));
+
+      it.each(['dismissed', 'acknowledged'])(
+        'open a second insight when the first was %s under another label',
+        (status) =>
+          withRuntimeTestDb(async (db) => {
+            const first = await takeover(db);
+            await db`update behavioral_insights set status = ${status}, reviewed_severity = severity,
+              reviewed_at = ${now}`;
+            const found = await analyze(db, later);
+            expect(found.map((row) => row.status)).toEqual([status, 'open']);
+            expect(found[0]).toEqual({ ...first, status });
+          })
+      );
+
+      it('stay dismissed under every label that the operator has seen', () =>
+        withRuntimeTestDb(async (db) => {
+          const first = await takeover(db);
+          await analyze(db, later);
+          await db`update behavioral_insights set status = 'dismissed', reviewed_severity = severity,
+            reviewed_at = ${later}, pattern_class = ${first.pattern_class}`;
+          const found = await analyze(db, new Date('2026-12-16T02:00:00Z'));
+          expect(found.map((row) => row.status)).toEqual(['dismissed']);
+        }));
+    });
+  });
+
   describe('with only a few events of a subject', () => {
     const now = new Date('2026-12-15T11:00:00Z');
     const failedSignIns = (db: Sql, network: string, count: number, userAgent: string) => db`

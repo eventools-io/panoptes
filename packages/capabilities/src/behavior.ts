@@ -27,11 +27,14 @@ import {
   SEVERITIES,
   analyzeMarkovKillChain,
   behavioralCampaignSteps,
+  clientsUsualInWindow,
+  collectPeerHabits,
   computePeerGroupCosineDistance,
   countFingerprintChanges,
   deriveNetworkPrefix,
   detectBeaconingCadence,
   detectImpossibleTravel,
+  eventsOfUnknownClient,
   extractBehavioralFeatures,
   hasEnoughBehavioralEvidence,
   matchSiemIocs,
@@ -43,6 +46,10 @@ import {
   type BehavioralCampaignCandidate,
   type ClientFingerprint,
   type BehavioralBaselineStats,
+  type BehavioralPeerStats,
+  type BehavioralWindowInput,
+  type PeerActivity,
+  type PeerHabits,
   type BehavioralCounterfactual,
   type BehavioralEventInput,
   type BehavioralFeatureAttribution,
@@ -837,6 +844,66 @@ function insightFingerprint(
   return `beh_${digest}`;
 }
 
+interface StoredInsight {
+  readonly fingerprint: string;
+  readonly pattern_class: BehavioralPatternClass;
+  /** Every label that this insight had. It names them all, so a review covers them. */
+  readonly classes: readonly BehavioralPatternClass[];
+  readonly status: string;
+  readonly anomaly_score: number;
+  readonly last_seen_at: Date;
+}
+
+/** The insights of this window that an earlier run stored, the latest first, for each subject. */
+async function storedInsights(
+  tx: TransactionSql,
+  windowName: BehavioralWindow,
+  since: Date
+): Promise<Map<string, StoredInsight[]>> {
+  const rows = await tx<
+    (StoredInsight & { source: string; subject_kind: string; subject_id: string })[]
+  >`
+    select fingerprint, source, subject_kind, subject_id, pattern_class, status, anomaly_score,
+           last_seen_at,
+           array(select jsonb_array_elements_text(
+             case when jsonb_typeof(evidence->'pattern_classes') = 'array'
+                  then evidence->'pattern_classes' else jsonb_build_array(pattern_class) end
+           )) as classes
+    from behavioral_insights
+    where last_seen_at >= ${since} and evidence->>'window' = ${windowName}
+    order by last_seen_at desc, created_at desc`;
+  const found = new Map<string, StoredInsight[]>();
+  for (const row of rows) {
+    const key = `${row.source}\0${row.subject_kind}:${row.subject_id}`;
+    const list = found.get(key);
+    if (list) list.push(row);
+    else found.set(key, [row]);
+  }
+  return found;
+}
+
+/**
+ * The insight that a new evaluation of the same subject continues. The model changes its label as
+ * activity goes on, and a day ends at midnight, but one open insight is enough to ask for a look.
+ * An insight that somebody reviewed covers only the labels and the day that they saw, so that a
+ * dismissed false alarm cannot hide an attack.
+ */
+function continuedInsight(
+  stored: readonly StoredInsight[],
+  patternClass: BehavioralPatternClass,
+  lastSeenAt: Date
+): StoredInsight | undefined {
+  const day = lastSeenAt.toISOString().slice(0, 10);
+  return (
+    stored.find(
+      (insight) =>
+        insight.status !== 'open' &&
+        insight.classes.includes(patternClass) &&
+        insight.last_seen_at.toISOString().slice(0, 10) === day
+    ) ?? stored.find((insight) => insight.status === 'open')
+  );
+}
+
 /**
  * Finds the campaigns that an earlier run stored. A key names the first event and every member, and
  * both change as the window moves, so an hourly run would store the same campaign again each time.
@@ -1621,10 +1688,68 @@ export async function runBehavioralAnalysis(
       }
     }
 
+    // What is usual among people and among keys. The actions of administrators are compared with
+    // those of other administrators, and their browsers and networks with everybody's.
+    const activities = new Map<string, PeerActivity>();
+    const habitGroups = new Map<string, PeerActivity[]>();
+    const habitKeysOf = (group: SubjectGroup) => {
+      const everybody = `${group.source}\0${group.subject_kind}`;
+      const isAdmin =
+        teamAdminSet.has(`${group.subject_kind}:${group.subject_id}`) ||
+        group.events.some((event) => event.actor_kind === 'admin');
+      return { everybody, role: `${everybody}\0${isAdmin ? 'admin' : 'member'}` };
+    };
+    for (const group of groups.values()) {
+      if (group.subject_kind !== 'user' && group.subject_kind !== 'api_key') continue;
+      const activity: PeerActivity = {
+        clients: [
+          ...new Map(
+            group.events.map((event) => [`${event.user_agent ?? ''}\0${event.asn ?? ''}`, event])
+          ).values(),
+        ].map(({ user_agent, asn }) => ({ user_agent, asn })),
+        action_counts: group.actionCounts,
+      };
+      activities.set(group.groupKey, activity);
+      for (const key of Object.values(habitKeysOf(group))) {
+        const members = habitGroups.get(key);
+        if (members) members.push(activity);
+        else habitGroups.set(key, [activity]);
+      }
+    }
+    const habitsByKey = new Map(
+      [...habitGroups].map(([key, members]) => [key, collectPeerHabits(members)] as const)
+    );
+    const habitsFor = (group: SubjectGroup): PeerHabits | null => {
+      const activity = activities.get(group.groupKey);
+      if (!activity) return null;
+      const keys = habitKeysOf(group);
+      const everybody = habitsByKey.get(keys.everybody)?.without(activity);
+      if (!everybody) return null;
+      const role = habitsByKey.get(keys.role)?.without(activity);
+      return { ...everybody, action_amounts: role?.action_amounts ?? {} };
+    };
+
+    const windowInput = (
+      group: SubjectGroup,
+      baseline: BehavioralBaselineStats | null,
+      peer: BehavioralPeerStats
+    ): BehavioralWindowInput => ({
+      source: group.source,
+      subject_kind: group.subject_kind,
+      subject_id: group.subject_id,
+      window_name: windowName,
+      window_start_ms: since.getTime(),
+      window_end_ms: now.getTime(),
+      events: group.behavioralEvents,
+      baseline,
+      peer,
+    });
+
     // Build per-subject CrossLayerBehavioralSignals object + summary counters.
     const buildCrossLayerForGroup = (
       group: SubjectGroup,
-      baseline: BehavioralBaselineStats | null
+      baseline: BehavioralBaselineStats | null,
+      habits: PeerHabits | null
     ): {
       signals: CrossLayerBehavioralSignals | null;
       enriched: boolean;
@@ -1686,7 +1811,7 @@ export async function runBehavioralAnalysis(
         timeline.sort((a, b) => a.ms - b.ms || a.seq - b.seq);
         sessionTransitions = countFingerprintChanges(
           timeline,
-          baseline?.enough_history ? baseline : null
+          clientsUsualInWindow(windowInput(group, baseline, { habits }))
         );
         sessionTotal = timeline.length;
       }
@@ -1753,29 +1878,44 @@ export async function runBehavioralAnalysis(
         peer_count?: number;
         peer_action_centroid?: Map<string, number> | null;
         peer_typical_distance?: number;
-      } | null;
+        habits: PeerHabits | null;
+      };
       crossLayer: CrossLayerBehavioralSignals | null;
       crossLayerMeta: Record<string, number | boolean>;
       isTeamAdmin: boolean;
       isBenignPeer: boolean;
     }
     const evaluate = (item: Omit<EvaluatedGroup, 'groupKey' | 'isBenignPeer'>, signal = 0) => {
-      const { group } = item;
-      const extracted = extractBehavioralFeatures({
-        source: group.source,
-        subject_kind: group.subject_kind,
-        subject_id: group.subject_id,
-        window_name: windowName,
-        window_start_ms: since.getTime(),
-        window_end_ms: now.getTime(),
-        events: group.behavioralEvents,
-        baseline: item.baseline,
-        peer: item.peer,
-        crossLayer: item.crossLayer,
-        ...(signal > 0 ? { cross_actor: { shared_indicator_signal: signal } } : {}),
-        is_team_admin: item.isTeamAdmin,
-      });
-      return { extracted, prediction: scoreBehavioralFeatures(extracted.vector) };
+      const { group, baseline, peer, crossLayer } = item;
+      const score = (
+        events: readonly BehavioralEventInput[],
+        signals: CrossLayerBehavioralSignals | null,
+        fromUnknownClient = false
+      ) => {
+        const extracted = extractBehavioralFeatures({
+          ...windowInput(group, baseline, peer),
+          events,
+          from_unknown_client: fromUnknownClient,
+          crossLayer: signals,
+          ...(signal > 0 ? { cross_actor: { shared_indicator_signal: signal } } : {}),
+          is_team_admin: item.isTeamAdmin,
+        });
+        return { events, extracted, prediction: scoreBehavioralFeatures(extracted.vector) };
+      };
+      const all = score(group.behavioralEvents, crossLayer);
+      // An intruder who does little hardly changes the score of a busy day, so judge them alone.
+      const unknown = eventsOfUnknownClient(group.behavioralEvents, baseline, peer.habits);
+      if (unknown.length === 0 || unknown.length === group.behavioralEvents.length) return all;
+      const centroid = crossLayer?.peerActionCentroid;
+      const alone = score(unknown, centroid ? { peerActionCentroid: centroid } : null, true);
+      if (!isAnomalous(alone.prediction) || !hasEnoughBehavioralEvidence(alone.extracted)) {
+        return all;
+      }
+      // Of two findings, the one about the intruder says more, unless the whole day looks worse.
+      return isAnomalous(all.prediction) &&
+        all.prediction.anomaly_score > alone.prediction.anomaly_score
+        ? all
+        : alone;
     };
 
     // Keep no features or predictions here. They take about 20 KB for each subject, and one window
@@ -1789,14 +1929,15 @@ export async function runBehavioralAnalysis(
       const subjectRef = `${group.subject_kind}:${group.subject_id}`;
       const baseline = baselinesBySubject.get(subjectRef) ?? null;
       const cohort = peerMedianByCohort.get(`${group.source}\0${group.subject_kind}`);
+      const habits = habitsFor(group);
       const peer = cohort
-        ? { peer_median_events_per_hour: cohort.median, peer_count: cohort.count }
-        : null;
+        ? { peer_median_events_per_hour: cohort.median, peer_count: cohort.count, habits }
+        : { habits };
       const {
         signals: crossLayer,
         enriched,
         meta: crossLayerMeta,
-      } = buildCrossLayerForGroup(group, baseline);
+      } = buildCrossLayerForGroup(group, baseline, habits);
       if (enriched) crossLayerEnrichedCount += 1;
       const isTeamAdmin = teamAdminSet.has(subjectRef);
 
@@ -2016,6 +2157,7 @@ export async function runBehavioralAnalysis(
     // Pass 2: Re-score actors with robust benign peer centroids and/or campaign signals, then upsert profiles and insights.
     let profilesUpdated = 0;
     let insightsUpserted = 0;
+    const earlierInsights = await storedInsights(tx, windowName, since);
 
     for (const item of evaluated.values()) {
       ctx.signal?.throwIfAborted();
@@ -2031,7 +2173,7 @@ export async function runBehavioralAnalysis(
           : {
               ...item,
               peer: {
-                ...(item.peer ?? {}),
+                ...item.peer,
                 peer_action_centroid: peers.centroid,
                 peer_typical_distance: peers.typicalDistance,
               },
@@ -2045,7 +2187,7 @@ export async function runBehavioralAnalysis(
       const routine =
         own.prediction.predicted_class === 'benign_routine' && !isAnomalous(own.prediction);
       const scored = campaignSignal > 0 && !routine ? rescore(campaignSignal) : own;
-      const { extracted, prediction } = scored;
+      const { events: judged, extracted, prediction } = scored;
 
       const mappedAttributions = mapMlAttributions(
         prediction.top_attributions,
@@ -2099,21 +2241,48 @@ export async function runBehavioralAnalysis(
       // The profile keeps the score. An insight asks a person to look, so it needs more to go on.
       if (!isAnomalous(prediction) || !hasEnoughBehavioralEvidence(extracted)) continue;
 
-      const markov = analyzeMarkovKillChain(group.behavioralEvents);
-      const impossibleTravel = detectImpossibleTravel(group.behavioralEvents);
-      const beaconing = detectBeaconingCadence(group.events.map((e) => e.at.getTime()));
+      const markov = analyzeMarkovKillChain(judged);
+      const impossibleTravel = detectImpossibleTravel(judged);
+      const beaconing = detectBeaconingCadence(judged.map((e) => new Date(e.at).getTime()));
       const firstSeenAt = extracted.firstEventAt ?? group.events[0]?.at ?? now;
       const lastSeenAt = extracted.lastEventAt ?? group.events.at(-1)?.at ?? firstSeenAt;
       const orderedLastSeen =
         lastSeenAt.getTime() >= firstSeenAt.getTime() ? lastSeenAt : firstSeenAt;
-      const fingerprint = insightFingerprint(
-        group.source,
-        group.subject_kind,
-        group.subject_id,
+      const stored = continuedInsight(
+        earlierInsights.get(actorRef) ?? [],
         prediction.predicted_class,
-        windowName,
         orderedLastSeen
       );
+      // While the insight is open it shows the latest evaluation, but a weaker one with another
+      // label does not hide what was found before. The insight then does not name that label, so a
+      // review does not cover it.
+      if (
+        stored?.status === 'open' &&
+        stored.pattern_class !== prediction.predicted_class &&
+        stored.pattern_class !== 'benign_routine' &&
+        (prediction.predicted_class === 'benign_routine' ||
+          prediction.anomaly_score < stored.anomaly_score)
+      ) {
+        await tx`
+          update behavioral_insights set
+            last_seen_at = greatest(last_seen_at, ${orderedLastSeen}), updated_at = ${now}
+          where fingerprint = ${stored.fingerprint}`;
+        insightsUpserted += 1;
+        continue;
+      }
+      const earlierClasses = (stored?.classes ?? []).filter(
+        (patternClass) => patternClass !== prediction.predicted_class
+      );
+      const fingerprint =
+        stored?.fingerprint ??
+        insightFingerprint(
+          group.source,
+          group.subject_kind,
+          group.subject_id,
+          prediction.predicted_class,
+          windowName,
+          orderedLastSeen
+        );
       const severity = deriveInsightSeverity(
         prediction,
         item.isTeamAdmin,
@@ -2131,13 +2300,26 @@ export async function runBehavioralAnalysis(
           300
         ) || `${classLabel} detected`;
 
-      const diagSummary = extracted.diagnostics.slice(0, 3).join(' ');
+      const isPart = judged.length < group.events.length;
+      const diagSummary = [
+        ...(isPart
+          ? [
+              `These come from a browser and a network operator that are both new for this subject, and were scored without its other ${group.events.length - judged.length} events.`,
+            ]
+          : []),
+        ...(earlierClasses.length > 0
+          ? [
+              `Earlier runs rated it as: ${earlierClasses.map((patternClass) => PATTERN_CLASS_LABELS[patternClass]).join(', ')}.`,
+            ]
+          : []),
+        ...extracted.diagnostics.slice(0, 3),
+      ].join(' ');
       const confidencePct = Math.round(prediction.confidence * 100);
       const oodNote = prediction.is_ood_anomaly
         ? ' Autoencoder/Mahalanobis OOD anomaly threshold exceeded.'
         : '';
       const rawSummary =
-        `${classLabel} observed across ${group.events.length} events in ${group.source} ` +
+        `${classLabel} observed across ${judged.length} events in ${group.source} ` +
         `(anomaly score ${prediction.anomaly_score}/100, ML confidence ${confidencePct}%, ` +
         `autoencoder error ${round4(prediction.autoencoder_error)}, ` +
         `mahalanobis ${round4(prediction.mahalanobis_distance)}, ` +
@@ -2148,7 +2330,8 @@ export async function runBehavioralAnalysis(
 
       const evidencePayload = {
         window: windowName,
-        event_count: group.events.length,
+        event_count: judged.length,
+        pattern_classes: [...earlierClasses, prediction.predicted_class],
         model_version: prediction.model_version,
         is_ood_anomaly: prediction.is_ood_anomaly,
         epistemic_uncertainty: round4(prediction.epistemic_uncertainty),
@@ -2193,7 +2376,9 @@ export async function runBehavioralAnalysis(
         },
       };
 
-      const eventIds = group.events.slice(0, INSIGHT_EVENT_IDS_MAX).map((e) => e.id);
+      const eventIds = judged
+        .slice(0, INSIGHT_EVENT_IDS_MAX)
+        .flatMap((e) => (e.id === undefined ? [] : [e.id]));
       const campaignId = actorCampaignId.get(actorRef) ?? null;
 
       await tx`
@@ -2222,6 +2407,7 @@ export async function runBehavioralAnalysis(
           ${firstSeenAt}, ${orderedLastSeen}, ${now}, ${now}
         )
         on conflict (fingerprint) do update set
+          pattern_class = excluded.pattern_class,
           severity = excluded.severity,
           -- Severity follows the current evaluation down as well as up, so compare it with what
           -- the operator reviewed, not with the previous evaluation.
