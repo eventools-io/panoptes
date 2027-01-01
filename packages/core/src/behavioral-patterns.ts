@@ -2731,12 +2731,7 @@ export function eventsOfUnknownClient<E extends ClientEvent>(
   const operators = new Set([...usual.network_numbers, ...(habits?.network_numbers ?? [])]);
   if (!hasHistory(baseline)) {
     // Few colleagues may have the same browser. It belongs to the subject when it is used where the
-    // others work, or where the subject does most of its work.
-    const counts = new Map<number, number>();
-    for (const { asn } of events) {
-      if (typeof asn === 'number') counts.set(asn, (counts.get(asn) ?? 0) + 1);
-    }
-    for (const [asn, count] of counts) if (count * 2 > events.length) operators.add(asn);
+    // others work. The busiest place proves nothing, because an intruder can be busier.
     for (const { user_agent: userAgent, asn } of events) {
       if (userAgent?.trim() && typeof asn === 'number' && operators.has(asn)) {
         browsers.add(userAgentFamily(userAgent));

@@ -1491,12 +1491,12 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
             null,
             peer.habits
           ).map((event) => event.asn);
-        // In the office and then at home, or at home most of the day with the phone in between.
         expect(on(...reads(rare, 5), ...reads(home, 7))).toEqual([]);
-        expect(on(...reads(home, 7), ...reads(phone, 3))).toEqual([]);
-        const intruder = Array<number>(3).fill(script.asn);
-        expect(on(...reads(rare, 5), ...reads(home, 7), ...reads(script, 3))).toEqual(intruder);
-        expect(on(...reads(home, 7), ...reads(script, 3))).toEqual(intruder);
+        const intruder = (count: number) => Array<number>(count).fill(script.asn);
+        expect(on(...reads(rare, 5), ...reads(home, 7), ...reads(script, 3))).toEqual(intruder(3));
+        // An intruder can be busier than the owner, so most of the day proves nothing.
+        expect(on(...reads(laptop, 3), ...reads(script, 12))).toEqual(intruder(12));
+        expect(on(...reads(rare, 3), ...reads(script, 12))).toEqual(intruder(12));
       });
 
       it('counts sensitive actions from the point where they exceed those of the peers', () => {
