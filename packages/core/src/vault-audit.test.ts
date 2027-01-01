@@ -516,6 +516,27 @@ describe('certificates without a common name', () => {
     expect(event(change).actor).toBe('oidc-admin@northwind.example');
   });
 
+  it('does not take a change to a role for a sign-in through a browser', () => {
+    const change = (mountPoint: string) =>
+      event(
+        vault({
+          operation: 'update',
+          path: 'auth/oidc/role/oidc/callback',
+          mountType: 'oidc',
+          mountPoint,
+          auth: { display_name: 'oidc-admin@northwind.example', policies: ['default'] },
+        })
+      ).tags;
+    expect(change('auth/oidc/')).not.toContain('vault_login');
+  });
+
+  it('uses the key when the login names no role', () => {
+    const login = certLogin(undefined, '192.0.2.10', 0, {
+      respAuth: { metadata: { common_name: '', subject_key_id: 'aa:bb:cc' } },
+    });
+    expect(event(login).actor).toBe('aa:bb:cc');
+  });
+
   it('removes a token from the path', () => {
     const token = `hvs.${'CAESIJsynthetic0000000000'}`;
     const lookup = vault({
@@ -1160,6 +1181,18 @@ describe('siem:vault_audit_device_disabled', () => {
       ...extra,
     });
 
+  it('counts the request and the response of another device once', () => {
+    const both = [
+      sysAudit('sys/audit/file', 'delete', { type: 'request' }),
+      sysAudit('sys/audit/file', 'delete'),
+    ];
+    expect(hitsMany(both)).toEqual([AUDIT_DISABLED]);
+    expect(hitsMany([...both, sysAudit('sys/audit/socket')])).toEqual([
+      AUDIT_DISABLED,
+      AUDIT_DISABLED,
+    ]);
+  });
+
   it.each<[string, unknown]>([
     ['successful delete of sys/audit/file', sysAudit('sys/audit/file')],
     ['successful delete of sys/audit/socket-siem', sysAudit('sys/audit/socket-siem')],
@@ -1173,13 +1206,6 @@ describe('siem:vault_audit_device_disabled', () => {
       'the request entry, the last that the only audit device writes',
       sysAudit('sys/audit/file', 'delete', { type: 'request' }),
     ],
-    [
-      'a device in another namespace',
-      sysAudit('sys/audit/file', 'delete', {
-        mountType: 'ns_system',
-        namespace: { id: 'ns-1', path: 'team-a/' },
-      }),
-    ],
   ])('alerts on %s', (_name, record) => {
     const ev = event(record);
     expect(ev.severity).toBe('critical');
@@ -1189,6 +1215,14 @@ describe('siem:vault_audit_device_disabled', () => {
   });
 
   it.each<[string, unknown]>([
+    [
+      'a namespace, which has no audit devices',
+      sysAudit('sys/audit/file', 'delete', {
+        type: 'request',
+        mountType: 'ns_system',
+        namespace: { id: 'ns-1', path: 'team-a/' },
+      }),
+    ],
     [
       'a request entry that Vault refused',
       sysAudit('sys/audit/file', 'delete', {

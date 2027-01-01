@@ -889,6 +889,9 @@ describe('High-Volume Partitioned SIEM Workspace schemas, validators, and views'
       '10.0.8',
       'fd00::/129',
       'fd00:::4',
+      '10.0.8.1:443',
+      'fd00::1%eth0',
+      '[fd00::1]:443',
       '::ffff:10.0.0.5/97',
       'a'.repeat(301),
       `ci ${'a'.repeat(301)}`,
@@ -905,6 +908,18 @@ describe('High-Volume Partitioned SIEM Workspace schemas, validators, and views'
       '10.0.0.4/32',
       'build:2026:ci x/',
     ]);
+    for (const account of [
+      '1.0/deploy-bot',
+      '2026.1/ci-runner',
+      './runner',
+      '123.456',
+      'aa:bb:cc:dd:ee:ff',
+      'db:fe:01/worker',
+      'demo-ca/3f:a1:07',
+      'std::runner',
+    ]) {
+      expect(linesOf(saved(plain, account))).toEqual([account]);
+    }
     for (const unclear of [
       { mode: 'sequence', group_by: ['actor'], window_seconds: 60, steps: [] },
       { ...plain, except: [[{ field: 'src_ip', cidr: ['192.0.2.0/24', '10.0.0.0/8'] }]] },

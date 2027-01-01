@@ -804,8 +804,9 @@ function readExclusionLine(line: string): { account: string; program: string | u
     : { account: text.slice(0, space), program: text.slice(space + 1) };
 }
 
-/** Digits and dots, or hex digits and colons: an address with a mistake in it, not an account. */
-const ADDRESS_LIKE = /^(?:[0-9.*]*[.][0-9.*]*|(?=.*:.*:)[0-9a-f:.*]+)(?:[/].*)?$/i;
+/** Looks like an address or a network, such as `10.0.8.*`, `10.0.8.1:443` or `fd00::/129`. */
+const ADDRESS_LIKE =
+  /^(?:\d{1,3}(?:\.(?:\d{1,3}|\*)){2,3}(?::\d+)?|(?=.*::)\[?[0-9a-f:.]+\]?(?:%[\w.-]+)?(?::\d+)?)(?:\/\d*)?$/i;
 
 /** The conditions for a line, or null when it is no exclusion or would ignore everyone. */
 function exclusionForLine(line: string): SiemRuleCondition[] | null {

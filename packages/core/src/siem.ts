@@ -461,6 +461,25 @@ function requestHasShellCommand(request: string): boolean {
   );
 }
 
+/** Whether a path in lower case is the Jenkins script console, for the server or for one agent. */
+function isJenkinsScriptConsole(path: string): boolean {
+  const names = (path.split('?', 1)[0] ?? '')
+    .split('/')
+    .map((name) => name.split(';', 1)[0] ?? '')
+    .filter((name) => name !== '' && name !== '.');
+  const last = names.at(-1);
+  if (last === 'scripttext') return true;
+  const parent = names.at(-2);
+  // `script` is an ordinary name, so it counts only where Jenkins has its console.
+  return (
+    last === 'script' &&
+    (parent === undefined ||
+      parent === 'manage' ||
+      parent === 'jenkins' ||
+      names.at(-3) === 'computer')
+  );
+}
+
 /** Linear-time HTTP attack-signal classifier for WAF telemetry tagging (zero backtracking regexes). */
 function classifyHttpAttackTags(path: string | undefined, userAgent: string | undefined): string[] {
   const tags: string[] = [];
@@ -505,6 +524,7 @@ function classifyHttpAttackTags(path: string | undefined, userAgent: string | un
   ) {
     tags.push('ssrf', 'attack');
   }
+  if (variants.some(isJenkinsScriptConsole)) tags.push('ci_script_console');
   if (requestHasShellCommand(boundedPath)) {
     tags.push('shell_command', 'rce', 'attack');
   } else if (
@@ -1572,6 +1592,12 @@ function parseSyslogLine(rawLine: string, options: SiemParseOptions): SiemParseL
   };
 }
 
+function awsPartition(region: unknown): string {
+  if (typeof region !== 'string') return 'aws';
+  if (region.startsWith('us-gov-')) return 'aws-us-gov';
+  return region.startsWith('cn-') ? 'aws-cn' : 'aws';
+}
+
 function parseCloudAuditObject(
   obj: Record<string, unknown>,
   rawLine: string,
@@ -1589,8 +1615,10 @@ function parseCloudAuditObject(
     const userName = cleanText(userId?.userName, 200);
     // A failed console sign-in has no `arn`. Without this, the same user has two names.
     const userArn =
-      identityType === 'IAMUser' && accountId && userName && /^[\w+=,.@-]+$/.test(userName)
-        ? `arn:aws:iam::${accountId}:user/${userName}`
+      identityType === 'IAMUser' &&
+      /^[0-9]{12}$/.test(accountId ?? '') &&
+      /^[\w+=,.@-]+$/.test(userName ?? '')
+        ? `arn:${awsPartition(obj.awsRegion)}:iam::${accountId}:user/${userName}`
         : undefined;
     const actor =
       cleanText(userId?.arn, 300) ??
@@ -3643,17 +3671,20 @@ function isVaultLoginPath(
   if (relativePath.startsWith('auth/token/')) return false;
   const cleanPath = stripTrailingSlashes(relativePath);
   const mount = mountPoint ? `${stripTrailingSlashes(stripLeadingSlashes(mountPoint))}/` : '';
+  const pathInMount =
+    mount && cleanPath.startsWith(mount) ? `/${cleanPath.slice(mount.length)}` : undefined;
   // A role can have the name `login`, and a change to it isn't a sign-in.
-  const isLogin =
-    mount && cleanPath.startsWith(mount)
-      ? `${cleanPath.slice(mount.length)}/`.startsWith('login/')
-      : cleanPath.endsWith('/login') || cleanPath.includes('/login/');
+  const isLogin = pathInMount
+    ? `${pathInMount}/`.startsWith('/login/')
+    : cleanPath.endsWith('/login') || cleanPath.includes('/login/');
   if ((operation === 'update' || operation === 'create') && isLogin) {
     return true;
   }
   if (
     (operation === 'read' || operation === 'update') &&
-    (cleanPath.endsWith('/oidc/callback') || cleanPath.endsWith('/saml/callback'))
+    ['/oidc/callback', '/saml/callback'].some((end) =>
+      pathInMount ? pathInMount === end : cleanPath.endsWith(end)
+    )
   ) {
     return true;
   }
@@ -3907,7 +3938,7 @@ function parseVaultAuditObject(
       cleanText(req.client_certificate_serial_number, 90);
     actor =
       cleanText(meta?.common_name, 300) ??
-      (role && certificate ? cleanText(`${role}/${certificate}`, 300) : role);
+      (role && certificate ? cleanText(`${role}/${certificate}`, 300) : (role ?? certificate));
   } else if (authMethod === 'approle') {
     actor = cleanText(meta?.role_name, 300) ?? displayName;
   } else if (authMethod === 'kubernetes') {
@@ -3980,11 +4011,11 @@ function parseVaultAuditObject(
   }
 
   // A device that is turned off logs the request, but no longer the response. Vault puts an error
-  // on the request when it refuses it.
+  // on the request when it refuses it. Only the root namespace has audit devices.
   if (
     (outcome === 'success' || (entryType === 'request' && !errorText && !hasNonStringError)) &&
     operation === 'delete' &&
-    isSystemMount &&
+    (mountType === undefined || mountType === 'system') &&
     cleanRelPath.startsWith('sys/audit/')
   ) {
     tags.push('vault_audit_disabled', 'audit_tamper');
@@ -5520,28 +5551,11 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     definition: {
       mode: 'threshold',
       where: [
-        { field: 'source_type', equals: 'waf_http' },
+        { field: 'tags', equals: 'ci_script_console' },
         { field: 'http_method', equals: 'POST' },
         { field: 'http_status', gte: 200 },
         { field: 'http_status', lt: 300 },
         { field: 'outcome', in: ['blocked', 'denied'], negate: true },
-      ],
-      any_of: [
-        [{ field: 'http_path', suffix: '/scriptText' }],
-        [{ field: 'http_path', contains: '/scriptText?' }],
-        [{ field: 'http_path', contains: '/scriptText/' }],
-        // `/script` is an ordinary name, so it counts only where Jenkins has its console.
-        [{ field: 'http_path', in: ['/script', '/script/'] }],
-        [{ field: 'http_path', prefix: '/script?' }],
-        [
-          { field: 'http_path', contains: '/computer/' },
-          { field: 'http_path', suffix: '/script' },
-        ],
-        ...['/jenkins', '/manage'].flatMap((parent) => [
-          [{ field: 'http_path', suffix: `${parent}/script` }],
-          [{ field: 'http_path', contains: `${parent}/script?` }],
-          [{ field: 'http_path', suffix: `${parent}/script/` }],
-        ]),
       ],
       group_by: ['src_ip'],
       window_seconds: 3600,
@@ -5926,17 +5940,21 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
     rule_key: 'siem:vault_audit_device_disabled',
     title: 'Vault audit device disabled',
     description:
-      'Detects a successful delete on sys/audit/<name> that disables a Vault audit device. Denied attempts, reads, and KV paths containing sys/audit are left out.',
+      'Detects a delete on sys/audit/<name>, which turns off a Vault audit device, unless Vault refused it. ' +
+      'A device that is turned off never logs the result, so an allowed attempt that failed for another reason counts too. One match per device and hour.',
     severity: 'critical',
     enabled: true,
     builtin: true,
     mitre_techniques: ['T1562.008'],
     definition: {
-      mode: 'single',
+      mode: 'threshold',
       where: [
         { field: 'source_type', equals: 'vault_audit' },
         { field: 'tags', equals: 'vault_audit_disabled' },
       ],
+      group_by: ['source_name', 'target'],
+      window_seconds: 3600,
+      threshold: 1,
     },
   },
   {

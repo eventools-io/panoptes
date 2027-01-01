@@ -252,7 +252,7 @@ Six rules watch HashiCorp Vault and OpenBao audit logs:
 - `siem:vault_many_certificates_one_address` matches 10 or more distinct TLS certificate identities logging in successfully from one address within one hour.
 - `siem:vault_machine_capability_check` matches a machine identity calling `sys/capabilities`, `sys/capabilities-self`, or `sys/capabilities-accessor`. Human logins (`userpass`, `ldap`, `okta`, `oidc`, `github`) are left out because the Vault web UI makes these calls.
 - `siem:vault_root_token_used` matches any completed API response authenticated with a token that holds the `root` policy.
-- `siem:vault_audit_device_disabled` matches a `delete` on `sys/audit/<name>` that Vault didn't refuse.
+- `siem:vault_audit_device_disabled` matches a `delete` on `sys/audit/<name>` that Vault didn't refuse, once per device and hour. An allowed attempt on a device that doesn't exist matches too, because the device that is turned off never logs the result.
 - `siem:vault_bulk_secret_read` matches one identity reading 50 or more distinct KV or generic secrets within 10 minutes. Metadata listings, denied reads, and non-KV engines are left out.
 
 What to know before you use them:

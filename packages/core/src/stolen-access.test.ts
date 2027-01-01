@@ -36,6 +36,21 @@ const consoleLogin = (at: number, success: boolean) => ({
   responseElements: { ConsoleLogin: success ? 'Success' : 'Failure' },
 });
 
+describe('the name of an AWS user in a failed sign-in', () => {
+  const actor = (userIdentity: Record<string, unknown>, awsRegion = 'us-east-1') =>
+    parseSiemBatch([JSON.stringify({ ...consoleLogin(0, false), awsRegion, userIdentity })])
+      .events[0]?.actor;
+  const user = { type: 'IAMUser', accountId: '000000000000', userName: 'alice' };
+  it.each<[string, Record<string, unknown>, string, string]>([
+    ['a user', user, 'us-east-1', 'arn:aws:iam::000000000000:user/alice'],
+    ['GovCloud', user, 'us-gov-west-1', 'arn:aws-us-gov:iam::000000000000:user/alice'],
+    ['China', user, 'cn-north-1', 'arn:aws-cn:iam::000000000000:user/alice'],
+    ['no account number', { ...user, accountId: 'anonymous' }, 'us-east-1', 'alice'],
+  ])('is the full one for %s', (_name, identity, region, expected) => {
+    expect(actor(identity, region)).toBe(expected);
+  });
+});
+
 describe('a sign-in that follows many wrong passwords', () => {
   const rule = 'siem:sign_in_after_guessing';
   it.each<[string, unknown[]]>([
@@ -224,6 +239,11 @@ describe('the Jenkins script console', () => {
     ['/manage/script?x=1'],
     ['/jenkins/script/'],
     ['/computer/agent-1/script'],
+    ['/computer/agent-1/script/?x=1'],
+    ['/manage/script/?x=1'],
+    ['/jenkins//script'],
+    ['/manage/./script;a=b'],
+    ['/%73criptText'],
   ])('matches a POST to %s', (uri) => {
     expect(keys([web(uri)])).toContain(rule);
   });
@@ -238,6 +258,8 @@ describe('the Jenkins script console', () => {
     ['an API called script', web('/api/v1/script')],
     ['a folder at the root', web('/script/analytics')],
     ['a name that ends the same', web('/typescript')],
+    ['a page below the name', web('/api/v1/scriptText/other')],
+    ['an agent of another product', web('/computer/script')],
     ['a name that starts the same', web('/scriptTextures')],
     ['the name in a query', web('/search?q=scripttext')],
     ['a build', web('/job/ledger/build')],
