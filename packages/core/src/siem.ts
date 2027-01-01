@@ -3895,12 +3895,12 @@ export function evaluateSiemRules(
       for (const [gKey, bucket] of byGroup) {
         let left = 0;
         const distinctCounts = new Map<string, number>();
-        let bestWindow: {
-          start: number;
-          end: number;
-          count: number;
-          distinct: number;
-        } | null = null;
+        // One match per hour of the first event, like the fingerprint. With one per group, a large
+        // burst would hide a smaller one that follows it.
+        const bestByHour = new Map<
+          number,
+          { start: number; end: number; count: number; distinct: number }
+        >();
 
         for (let right = 0; right < bucket.length; right += 1) {
           const rightEntry = bucket[right];
@@ -3932,17 +3932,15 @@ export function evaluateSiemRules(
             def.distinct_threshold === undefined || distinct >= def.distinct_threshold;
 
           if (countMet && distinctMet) {
-            if (
-              !bestWindow ||
-              count > bestWindow.count ||
-              (count === bestWindow.count && distinct > bestWindow.distinct)
-            ) {
-              bestWindow = { start: left, end: right, count, distinct };
+            const hour = Math.floor((bucket[left] ?? rightEntry).ms / 3_600_000);
+            const best = bestByHour.get(hour);
+            if (!best || count > best.count || (count === best.count && distinct > best.distinct)) {
+              bestByHour.set(hour, { start: left, end: right, count, distinct });
             }
           }
         }
 
-        if (bestWindow) {
+        for (const bestWindow of bestByHour.values()) {
           const slice = bucket.slice(bestWindow.start, bestWindow.end + 1);
           const first = slice[0]?.event;
           const last = slice[slice.length - 1]?.event;
@@ -4042,10 +4040,9 @@ export function evaluateSiemRules(
         const bestCompleted: (StepCompletion | null)[] = new Array<StepCompletion | null>(
           numSteps
         ).fill(null);
-        let finalCompletion: StepCompletion | null = null;
+        const completionByHour = new Map<number, StepCompletion>();
 
-        for (let i = 0; i < bucket.entries.length && !finalCompletion; i += 1) {
-          const item = bucket.entries[i]!;
+        for (const item of bucket.entries) {
           for (let s = numSteps - 1; s >= 0; s -= 1) {
             if ((item.stepMask & (1 << s)) === 0) continue;
             const prevBest = s === 0 ? null : (bestCompleted[s - 1] ?? null);
@@ -4071,18 +4068,21 @@ export function evaluateSiemRules(
                 prev: firstOfBlock.prevBest,
               };
               bestCompleted[s] = completion;
-              if (s === numSteps - 1 && item.ms - completion.startMs <= windowMs) {
-                finalCompletion = completion;
-                break;
+              const hour = Math.floor(completion.startMs / 3_600_000);
+              if (
+                s === numSteps - 1 &&
+                item.ms - completion.startMs <= windowMs &&
+                !completionByHour.has(hour)
+              ) {
+                completionByHour.set(hour, completion);
               }
             }
           }
         }
 
-        let matchedEvents: { event: NormalizedSiemEvent; ms: number }[] | null = null;
-        if (finalCompletion) {
+        for (const completion of completionByHour.values()) {
           const stageSlices: { event: NormalizedSiemEvent; ms: number }[][] = [];
-          let cur: StepCompletion | null = finalCompletion;
+          let cur: StepCompletion | null = completion;
           while (cur !== null) {
             const minCount = steps[cur.step]!.minCount;
             const matchesForStep = stepMatches[cur.step]!;
@@ -4096,10 +4096,7 @@ export function evaluateSiemRules(
             cur = cur.prev;
           }
           stageSlices.reverse();
-          matchedEvents = stageSlices.flat();
-        }
-
-        if (matchedEvents && matchedEvents.length > 0) {
+          const matchedEvents = stageSlices.flat();
           const first = matchedEvents[0]?.event;
           const last = matchedEvents[matchedEvents.length - 1]?.event;
           if (!first || !last) continue;

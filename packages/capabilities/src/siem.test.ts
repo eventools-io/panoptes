@@ -1770,6 +1770,22 @@ describe('SIEM capabilities', () => {
         expect(hits).toEqual(Array.from({ length: 20 }, (_, i) => (i === 4 ? 1 : 0)));
       }));
 
+    it('reports a smaller burst in the hour after a larger one', () =>
+      withRuntimeTestDb(async (db) => {
+        const ingest = ingestAs(db);
+        const hour = Math.floor(NOW.getTime() / 3_600_000) * 3_600_000 - 3_600_000;
+        const read = (seconds: number, id: string) => {
+          const record = k8s(0, 'secrets', `secret-${id}`, id);
+          record.requestReceivedTimestamp = new Date(hour + seconds * 1_000).toISOString();
+          return record;
+        };
+        const burst = (from: number, count: number, id: string) =>
+          Array.from({ length: count }, (_, i) => read(from + i, `${id}-${i}`));
+        expect(await ingest('k8s_audit', burst(-60, 9, 'first'))).toBe(1);
+        expect(await ingest('k8s_audit', burst(400, 5, 'second'))).toBe(1);
+        expect(await ingest('k8s_audit', [read(420, 'late')])).toBe(0);
+      }));
+
     it('compares conditions without regard to case, as the rule does', () =>
       withRuntimeTestDb(async (db) => {
         const accountId = await insertAccount(db, { role: 'admin' });
