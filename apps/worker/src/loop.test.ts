@@ -75,44 +75,74 @@ describe('activity queue execution', () => {
           values ('northwind-ledger','user','operator',${at(seconds)},${action},'success',${key})`;
 
       // Nothing that the analysis would read: too old, not there yet, or written by the desk.
-      await addEvent('old', -90_000);
-      await addEvent('future', 60);
+      await addEvent('old', -86_401);
+      await addEvent('future', 1);
       await addEvent('own', -60, 'risk_score_crossed');
       await scheduleCycle(db, base);
       expect(await analyses()).toEqual([]);
 
       await ensureDetectionRows(db);
       await db`update detections set enabled=true,enabled_at=${at(-3600)} where key='role_then_export'`;
-      await addEvent('recent', -60);
+      await addEvent('window-start', -86_400);
       await Promise.all([scheduleCycle(db, base), scheduleCycle(db, base)]);
       await scheduleCycle(db, base);
       expect(await analyses()).toEqual(['queued']);
       expect(await db`select payload from jobs where kind='behavior.analyze'`).toMatchObject([
         { payload: { window: '24h' } },
       ]);
+      await addEvent('window-end', 0);
 
       // Alerts must not wait for an analysis, which can take minutes.
       const first = await claimNext(db, base);
       expect(first?.kind).toBe('detections.evaluate');
+      if (!first) throw new Error('missing detection claim');
+      expect(await finish(db, first, base, {})).toBe(true);
       const worker = context(db);
       while (await runNext(worker));
       expect(await analyses()).toEqual(['done']);
       expect(await db`select event_count from behavioral_profiles`).toMatchObject([
-        { event_count: 1 },
+        { event_count: 2 },
+      ]);
+      expect(await db`select result from jobs where kind='behavior.analyze'`).toEqual([
+        { result: { profiles: 1, insights: 0, campaigns: 0, cross_layer_enriched: 0 } },
       ]);
 
       await scheduleCycle(db, at(3_599));
       expect(await analyses()).toEqual(['done']);
-      await scheduleCycle(db, at(3_601));
+      await scheduleCycle(db, at(3_600));
       expect(await analyses()).toEqual(['done', 'queued']);
+    }));
 
-      // A failed run waits as long as a finished one.
-      await db`update jobs set state='failed',finished_at=${at(3_700)}
-        where kind='behavior.analyze' and state='queued'`;
-      await scheduleCycle(db, at(7_299));
-      expect(await analyses()).toEqual(['done', 'failed']);
-      await scheduleCycle(db, at(7_301));
-      expect(await analyses()).toEqual(['done', 'failed', 'queued']);
+  it('rolls back an analysis when saving its job fails and waits an hour from failure', () =>
+    withRuntimeTestDb(async (db, owner) => {
+      await db`insert into events(source,actor_kind,actor_id,at,action,outcome,ingest_key)
+        values ('northwind-ledger','user','operator',${base},'read','success','read-1')`;
+      await scheduleCycle(db, base);
+      await owner`alter table jobs add constraint interrupted
+        check (kind <> 'behavior.analyze' or state <> 'done')`;
+      const failedAt = at(100);
+      const worker = { ...context(db), now: () => failedAt };
+      while (await runNext(worker));
+      expect(
+        await db`select state,attempts,finished_at,error,result from jobs
+        where kind='behavior.analyze'`
+      ).toEqual([
+        {
+          state: 'failed',
+          attempts: 1,
+          finished_at: failedAt,
+          error: QUEUE_ERROR.failed,
+          result: null,
+        },
+      ]);
+      expect(await db`select id from behavioral_profiles`).toHaveLength(0);
+
+      await scheduleCycle(db, at(3_699));
+      expect(await db`select id from jobs where kind='behavior.analyze'`).toHaveLength(1);
+      await scheduleCycle(db, at(3_700));
+      expect(
+        await db`select state from jobs where kind='behavior.analyze' order by created_at`
+      ).toEqual([{ state: 'failed' }, { state: 'queued' }]);
     }));
 
   it('keeps one insight for ongoing activity and leaves a dismissed one dismissed', () =>

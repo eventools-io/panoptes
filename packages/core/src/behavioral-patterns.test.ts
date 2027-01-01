@@ -29,6 +29,7 @@ import {
   eventsOfUnknownClient,
   extractBehavioralFeatures,
   hasEnoughBehavioralEvidence,
+  type ActorBehavioralSummary,
   type BehavioralBaselineStats,
   type BehavioralEventInput,
   type BehavioralPeerStats,
@@ -706,15 +707,24 @@ describe('cross-actor behavioral campaign correlator', () => {
         source: 'northwind-app',
         subject_kind: 'user' as const,
         subject_id: 'bob',
-        anomaly_score: 34,
+        anomaly_score: 44,
         pattern_class: 'credential_stuffing_spray' as const,
         first_seen_at: new Date(BASE_TS + 2 * 60_000),
         last_seen_at: new Date(BASE_TS + 8 * 60_000),
         networks: ['198.51.100.0/24'],
       },
     ];
-    // Default minLeadAnomalyScore is 35: both actors are below threshold -> rejected.
+    // Legacy callers without an evidence flag keep the score-only check.
     expect(correlateBehavioralCampaigns(lowScoreActors)).toEqual([]);
+    expect(correlateBehavioralCampaigns(lowScoreActors, { minLeadAnomalyScore: 35 })).toHaveLength(
+      1
+    );
+    expect(
+      correlateBehavioralCampaigns([
+        lowScoreActors[0]!,
+        { ...lowScoreActors[1]!, anomaly_score: 45 },
+      ])
+    ).toHaveLength(1);
     // Custom higher minLeadAnomalyScore also enforced strictly.
     expect(
       correlateBehavioralCampaigns(
@@ -729,6 +739,85 @@ describe('cross-actor behavioral campaign correlator', () => {
         { minLeadAnomalyScore: 50 }
       )
     ).toHaveLength(1);
+  });
+
+  describe('campaign evidence', () => {
+    const actor = (
+      subject_id: string,
+      anomaly_score: number,
+      event_count: number,
+      pattern_class: ActorBehavioralSummary['pattern_class'] = 'benign_routine'
+    ): ActorBehavioralSummary => ({
+      source: 'northwind-ledger',
+      subject_kind: 'user',
+      subject_id,
+      first_seen_at: BASE_TS,
+      last_seen_at: BASE_TS,
+      networks: ['198.51.100.0/24'],
+      anomaly_score,
+      event_count,
+      enough_evidence: event_count >= 10,
+      pattern_class,
+    });
+
+    it('needs at least two leads to pool five events, regardless of activity elsewhere', () => {
+      const routine = actor('ana', 12, 100);
+      const few = actor('ben', 45, 2);
+      expect(correlateBehavioralCampaigns([routine, actor('cleo', 78, 5)])).toEqual([]);
+      expect(correlateBehavioralCampaigns([routine, few, actor('cleo', 44, 3)])).toEqual([]);
+      expect(correlateBehavioralCampaigns([routine, few, actor('cleo', 45, 2)])).toEqual([]);
+      expect(correlateBehavioralCampaigns([routine, few, actor('cleo', 45, 3)])).toHaveLength(1);
+    });
+
+    it('keeps the evidence gate local to each cluster', () => {
+      const other = { networks: ['192.0.2.0/24'] };
+      const campaigns = correlateBehavioralCampaigns([
+        actor('ana', 45, 10),
+        actor('ben', 12, 100),
+        { ...actor('cleo', 78, 5), ...other },
+        { ...actor('dora', 12, 100), ...other },
+      ]);
+      expect(campaigns.map((c) => c.actor_keys)).toEqual([['user:ana', 'user:ben']]);
+    });
+
+    it('keeps routine leads at medium even when a low-scoring member has another class', () => {
+      const [campaign] = correlateBehavioralCampaigns([
+        actor('ana', 98, 10),
+        actor('ben', 39, 10, 'privilege_escalation_chain'),
+        actor('cleo', 12, 100),
+      ]);
+      expect(campaign).toMatchObject({
+        pattern_class: 'benign_routine',
+        severity: 'medium',
+        title: 'Shared activity across 3 actors',
+        summary:
+          'In northwind-ledger, 1 of 3 actors scored at least 45/100 before correlation. ' +
+          'The highest score was 98/100. Shared indicators include 1 network.',
+      });
+    });
+
+    it('uses the scores and number of nonroutine leads to judge impact', () => {
+      const lead = actor('ana', 64, 10, 'privilege_escalation_chain');
+      const campaign = (...more: ActorBehavioralSummary[]) =>
+        correlateBehavioralCampaigns([
+          lead,
+          actor('ben', 98, 10),
+          actor('cleo', 12, 10),
+          ...more,
+        ])[0];
+      expect(campaign()).toMatchObject({
+        severity: 'high',
+        pattern_class: 'privilege_escalation_chain',
+      });
+      expect(
+        campaign({ ...lead, subject_id: 'dora' }, { ...lead, subject_id: 'eli' })?.severity
+      ).toBe('critical');
+    });
+
+    it('skips pair comparisons when a source has no qualifying score', () => {
+      const steps = behavioralCampaignSteps([actor('ana', 44, 10), actor('ben', 12, 100)]);
+      expect(steps.next()).toEqual({ done: true, value: [] });
+    });
   });
 
   it('assigns distinct campaign_key values to separate clusters sharing source, class, UTC day, and indicators', () => {
@@ -1717,6 +1806,19 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
       });
     });
   });
+
+  it.each(['failure', 'denied', 'success'])(
+    'identifies a disabled protection only on success (%s)',
+    (outcome) => {
+      const extracted = extractBehavioralFeatures({
+        subject_kind: 'user',
+        subject_id: 'reviewer',
+        events: [{ at: BASE_TS, action: 'catalog_rls_disabled', outcome }],
+      });
+      expect(extracted.disabledProtection).toBe(outcome === 'success');
+      expect(hasEnoughBehavioralEvidence(extracted)).toBe(outcome === 'success');
+    }
+  );
 
   it('measures the peer distance beyond what is usual among the peers', () => {
     const distance = (typical?: number) =>

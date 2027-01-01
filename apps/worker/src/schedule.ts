@@ -62,6 +62,8 @@ export async function scheduleCycle(db: Sql, now: Date, signal?: AbortSignal): P
         kind: 'behavior.analyze',
         dedupe_key: 'behavior.analyze',
         lease_seconds: 900,
+        // The next hourly run retries with a fresh window, without a short queue retry.
+        max_attempts: 1,
         payload: { window: '24h' },
       });
   });

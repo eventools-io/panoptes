@@ -1886,7 +1886,7 @@ export interface BehavioralCampaignCandidate {
 export interface CorrelateCampaignOptions {
   /** Maximum gap between actor activity windows to consider them synchronized (default 4h). */
   readonly overlapToleranceMs?: number;
-  /** Minimum anomaly score for at least one member of a correlated campaign (default 35). */
+  /** Minimum anomaly score for a campaign lead before correlation (default 45). */
   readonly minLeadAnomalyScore?: number;
 }
 
@@ -1932,6 +1932,8 @@ function deriveCampaignSeverity(
   actorCount: number,
   patternClass: BehavioralPatternClass
 ): Severity {
+  // A high anomaly score can reflect a departure from the baseline with a routine classification.
+  if (patternClass === 'benign_routine') return maxAnomalyScore >= 40 ? 'medium' : 'low';
   const severeClasses = new Set<BehavioralPatternClass>([
     'defense_evasion_tamper',
     'privilege_escalation_chain',
@@ -1977,7 +1979,7 @@ export function* behavioralCampaignSteps(
   options: CorrelateCampaignOptions = {}
 ): Generator<void, BehavioralCampaignCandidate[], void> {
   const toleranceMs = options.overlapToleranceMs ?? 4 * 3_600_000;
-  const minLeadScore = options.minLeadAnomalyScore ?? 35;
+  const minLeadScore = options.minLeadAnomalyScore ?? 45;
 
   // Group strictly by source so distinct source boundaries never mix.
   const bySource = new Map<string, ActorBehavioralSummary[]>();
@@ -1999,8 +2001,10 @@ export function* behavioralCampaignSteps(
       const prev = dedup.get(key);
       if (!prev || entry.anomaly_score > prev.anomaly_score) dedup.set(key, entry);
     }
-    const actors = [...dedup.values()].sort((a, b) => actorKeyOf(a).localeCompare(actorKeyOf(b)));
-    if (actors.length < 2) continue;
+    // Skip the pair scan entirely for a source with no potential leads.
+    const actors = [...dedup.values()];
+    if (actors.length < 2 || !actors.some((actor) => actor.anomaly_score >= minLeadScore)) continue;
+    actors.sort((a, b) => actorKeyOf(a).localeCompare(actorKeyOf(b)));
 
     const prepared = actors.map((actor) => {
       const networks = new Set(
@@ -2107,13 +2111,13 @@ export function* behavioralCampaignSteps(
     for (const memberIndices of clusters.values()) {
       if (memberIndices.length < 2) continue;
       const members = memberIndices.map((idx) => prepared[idx]!);
-      const maxAnomaly = Math.max(...members.map((m) => m.actor.anomaly_score));
       const leads = members.filter((m) => m.actor.anomaly_score >= minLeadScore);
-      // Many networks that each fail once or twice are a spray. Two strangers are not.
-      const leadEvents = leads.reduce((sum, m) => sum + (m.actor.event_count ?? 0), 0);
-      if (!leads.some((m) => m.actor.enough_evidence !== false) && leadEvents < FEW_EVENTS) {
-        continue;
+      // Pool small samples only across multiple leads. A routine neighbor adds no evidence.
+      if (!leads.some((m) => m.actor.enough_evidence !== false)) {
+        const leadEvents = leads.reduce((sum, m) => sum + (m.actor.event_count ?? 0), 0);
+        if (leads.length < 2 || leadEvents < FEW_EVENTS) continue;
       }
+      const maxAnomaly = Math.max(...leads.map((m) => m.actor.anomaly_score));
 
       // Collect indicators shared by at least 2 actors in this cluster.
       const netFreq = new Map<string, number>();
@@ -2163,10 +2167,10 @@ export function* behavioralCampaignSteps(
         .map(([val]) => val)
         .sort();
 
-      // Dominant non-benign pattern class (deterministic tie-break by class name).
+      // Only nonroutine leads vote on the pattern and contribute to its impact.
+      const nonroutine = leads.filter((m) => m.actor.pattern_class !== 'benign_routine');
       const classCounts = new Map<BehavioralPatternClass, number>();
-      for (const m of members) {
-        if (m.actor.pattern_class === 'benign_routine') continue;
+      for (const m of nonroutine) {
         classCounts.set(m.actor.pattern_class, (classCounts.get(m.actor.pattern_class) ?? 0) + 1);
       }
       let dominantClass: BehavioralPatternClass = 'benign_routine';
@@ -2207,26 +2211,32 @@ export function* behavioralCampaignSteps(
         )
       );
 
-      const severity = deriveCampaignSeverity(maxAnomaly, members.length, dominantClass);
-      const primaryIndicator =
-        sharedNetworks[0] ?? sharedAsnUas[0] ?? sharedTargets[0] ?? actorKeys[0] ?? 'cluster';
+      const severity = deriveCampaignSeverity(
+        nonroutine.length > 0
+          ? Math.max(...nonroutine.map((m) => m.actor.anomaly_score))
+          : maxAnomaly,
+        nonroutine.length,
+        dominantClass
+      );
       const digest = stableHashHex(
         `${source}|${dominantClass}|${utcDayBucket}|${sharedNetworks.join(',')}|${sharedAsnUas.join(',')}|${sharedTargets.join(',')}|${actorKeys.join(',')}|${firstMs}`
       ).slice(0, 16);
       const safeSource = source.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
       const campaignKey = `camp_${safeSource}_${utcDayBucket}_${digest}`.slice(0, 200);
 
-      const indicatorParts: string[] = [];
-      if (sharedNetworks.length > 0)
-        indicatorParts.push(`${sharedNetworks.length} shared network(s)`);
-      if (sharedAsnUas.length > 0)
-        indicatorParts.push(`${sharedAsnUas.length} shared ASN+UA fingerprint(s)`);
-      if (sharedTargets.length > 0) indicatorParts.push(`${sharedTargets.length} shared target(s)`);
-
-      const title = `Coordinated ${dominantClass.replaceAll('_', ' ')} across ${members.length} actors`;
+      const indicatorParts = [
+        [sharedNetworks.length, 'network'],
+        [sharedAsnUas.length, 'operator and browser pair'],
+        [sharedTargets.length, 'target'],
+      ] as const;
+      const shared = indicatorParts
+        .filter(([count]) => count > 0)
+        .map(([count, label]) => `${count} ${label}${count === 1 ? '' : 's'}`);
+      const title = `Shared activity across ${members.length} actors`;
       const summary =
-        `${members.length} distinct actors in ${source} showed synchronized behavioral anomalies ` +
-        `sharing ${indicatorParts.join(', ') || primaryIndicator} (peak anomaly score ${Math.round(maxAnomaly)}/100).`;
+        `In ${source}, ${leads.length} of ${members.length} actors scored at least ${minLeadScore}/100 before correlation. ` +
+        `The highest score was ${Math.round(maxAnomaly)}/100.` +
+        (shared.length > 0 ? ` Shared indicators include ${shared.join(', ')}.` : '');
 
       campaigns.push({
         campaign_key: campaignKey,
@@ -3230,7 +3240,10 @@ export function extractBehavioralFeatures(
 
   // 30-33: Sensitive actions count from the point where they exceed what is expected. The habits of
   // the peers excuse nothing that was done while a stranger was there.
-  const disabledProtection = [...PROTECTION_OFF_ACTIONS].some((action) => actionCounts.has(action));
+  const disabledProtection = ordered.some(
+    (event) =>
+      PROTECTION_OFF_ACTIONS.has(event.action) && (event.outcome ?? 'success') === 'success'
+  );
   const fromStranger =
     isUnknownClient || novelCountryRatio > 0 || novelAsnRatio > 0 || sessionJa3UaDrift > 0;
   if (isUnknownClient || (!hasBaselineHistory && fromStranger)) expected.clear();

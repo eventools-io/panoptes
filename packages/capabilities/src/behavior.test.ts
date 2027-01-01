@@ -329,6 +329,7 @@ describe('behavioral intelligence capabilities', () => {
       const adminInsight = listed.items.find((i) => i.subject_id.text === 'northwind-admin');
       expect(adminInsight).toBeDefined();
       expect(adminInsight?.campaign_id).toBe(campaigns.items[0]?.id);
+      expect(adminInsight?.severity).toBe('critical');
       expect(adminInsight?.kill_chain_stages.length).toBeGreaterThanOrEqual(3);
       expect(adminInsight?.mitre_techniques.length).toBeGreaterThan(0);
       expect(adminInsight?.feature_attributions.length).toBeGreaterThan(0);
@@ -354,6 +355,7 @@ describe('behavioral intelligence capabilities', () => {
           id: adminInsight!.id,
         })
       );
+      expect(detail.updated_at).toEqual(adminInsight?.updated_at);
       expect(detail.evidence.untrusted).toBe(true);
       expect(detail.event_ids).toHaveLength(10);
       await expectCode(
@@ -372,7 +374,9 @@ describe('behavioral intelligence capabilities', () => {
         })
       );
       expect(profileDetail.profile?.id).toBe(adminProfile?.id);
-      expect(profileDetail.recent_insights.some((i) => i.id === adminInsight?.id)).toBe(true);
+      expect(
+        profileDetail.recent_insights.find((i) => i.id === adminInsight?.id)?.updated_at
+      ).toEqual(detail.updated_at);
 
       const missingProfile = behaviorProfileGet.output.parse(
         await invokeWith(behaviorCapabilities, ctxFor(db, reader, now), 'behavior.profile_get', {
@@ -1481,6 +1485,135 @@ describe('behavioral intelligence capabilities', () => {
       return reviewer;
     };
 
+    it('keeps an unusual routine window visible without calling it critical', () =>
+      withRuntimeTestDb(async (db) => {
+        await db`
+          insert into events (source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent, ingest_key)
+          select 'northwind-review', 'user', 'traveler',
+            ${REVIEWED_AT}::timestamptz - interval '13 hours' - d * interval '1 day' + n * interval '210 seconds',
+            case when n = 0 then 'sign_in' when n > 25 then 'export' else 'read' end,
+            'success', '192.0.2.12', 64500, 'US', 'Mozilla/5.0 Chrome/140', 'usual-' || d || '-' || n
+          from generate_series(1,10) d, generate_series(0,27) n`;
+        await refreshBaselines(db, REVIEWED_AT);
+        await db`
+          insert into events (source, actor_kind, actor_id, at, action, outcome, ip, asn, country, user_agent, ingest_key)
+          select 'northwind-review', 'user', 'traveler',
+            ${REVIEWED_AT}::timestamptz - interval '13 hours' + n * interval '210 seconds',
+            case when n = 0 then 'sign_in' when n = 9 then 'export' else 'read' end,
+            'success', '203.0.113.12', 64777, 'FR', 'Mozilla/5.0 Chrome/140', 'hotel-' || n
+          from generate_series(0,9) n`;
+        await analyze(db);
+        const [row] = await db`
+          select pattern_class, severity, kill_chain_stages, evidence->>'severity_reason' as reason
+          from behavioral_insights where subject_id='traveler'`;
+        expect(row).toMatchObject({
+          pattern_class: 'benign_routine',
+          severity: 'medium',
+          kill_chain_stages: [],
+        });
+        expect(row?.reason).toContain('Check the evidence');
+      }));
+
+    it('prioritizes impact over a larger anomaly score when the class changes', () =>
+      withRuntimeTestDb(async (db) => {
+        // The failed sign-ins age out, while the read keeps the two windows linked.
+        await db`
+          insert into events (source, actor_kind, actor_id, target_kind, target_id, at, action, outcome,
+                              ip, asn, country, user_agent, ingest_key)
+          select 'northwind-review','user','reviewed-actor','account','target-' || least(n, 11),
+            ${REVIEWED_AT}::timestamptz + seconds * interval '1 second', action, outcome,
+            '192.0.2.20',64512,'US','web/1.0','event-' || n
+          from (
+            select n, -85500 - n * 5 as seconds, 'sign_in_failed' as action, 'failure' as outcome
+            from generate_series(1,10) n
+            union all select 11, -3600, 'read', 'success'
+            union all select 12, 1200, 'idp_mfa_bypassed', 'success'
+          ) as activity`;
+        await analyze(db);
+        const initial = await readInsight(db);
+        expect(initial.severity).toBe('high');
+        const score = async () =>
+          (
+            await db<{ score: number }[]>`select anomaly_score as score from behavioral_insights`
+          )[0]!.score;
+        const before = await score();
+        await runBehavioralAnalysis({ db, now: () => new Date(REVIEWED_AT.getTime() + 3_600_000) });
+        expect(await score()).toBeLessThan(before);
+        expect(await readInsight(db)).toMatchObject({ id: initial.id, severity: 'critical' });
+        expect(
+          await db`select evidence->>'severity_reason' as reason from behavioral_insights`
+        ).toEqual([{ reason: 'A protection was disabled.' }]);
+      }));
+
+    it('refuses stale reviews and promotions even for the same class and clock tick', () =>
+      withRuntimeTestDb(async (db) => {
+        const { id } = await seedInsight(db);
+        const reviewer = await insertAccount(db);
+        const ctx = ctxFor(
+          db,
+          { kind: 'account', id: reviewer, scopes: ['read', 'triage'] },
+          REVIEWED_AT
+        );
+        const get = async () =>
+          behaviorInsightGet.output.parse(
+            await invokeWith(behaviorCapabilities, ctx, 'behavior.insight_get', { id })
+          );
+        await scoreLower(db);
+        const seen = await get();
+        const expected_updated_at = seen.updated_at.toISOString();
+        await analyze(db);
+        const current = await get();
+        expect(current.pattern_class).toBe(seen.pattern_class);
+        expect(current.severity).not.toBe(seen.severity);
+        expect(current.updated_at.getTime()).toBeGreaterThan(seen.updated_at.getTime());
+        const reviewInput = {
+          id,
+          status: 'dismissed',
+          pattern_class: seen.pattern_class,
+          expected_updated_at,
+        };
+        await expectCode(
+          invokeWith(behaviorCapabilities, ctx, 'behavior.insight_review', reviewInput),
+          'conflict'
+        );
+        await expectCode(
+          invokeWith(behaviorCapabilities, ctx, 'behavior.insight_promote', {
+            id,
+            expected_updated_at,
+          }),
+          'conflict'
+        );
+        expect(await get()).toMatchObject({ status: 'open', reviewed_at: null, case_id: null });
+        expect(await db`select id from cases`).toHaveLength(0);
+        await expectCode(
+          invokeWith(behaviorCapabilities, ctx, 'behavior.insight_review', {
+            ...reviewInput,
+            expected_updated_at: 'invalid',
+          }),
+          'invalid_input'
+        );
+        const fresh = current.updated_at.toISOString();
+        await invokeWith(behaviorCapabilities, ctx, 'behavior.insight_review', {
+          ...reviewInput,
+          expected_updated_at: fresh,
+        });
+        const dismissed = await get();
+        expect(dismissed.status).toBe('dismissed');
+        await expectCode(
+          invokeWith(behaviorCapabilities, ctx, 'behavior.insight_promote', {
+            id,
+            expected_updated_at: fresh,
+          }),
+          'conflict'
+        );
+        await invokeWith(behaviorCapabilities, ctx, 'behavior.insight_promote', {
+          id,
+          expected_updated_at: dismissed.updated_at.toISOString(),
+        });
+        expect((await get()).status).toBe('promoted_to_case');
+        expect(await db`select id from cases`).toHaveLength(1);
+      }));
+
     it.each(['dismissed', 'acknowledged'])(
       'reopens a %s insight once it is more severe than the operator reviewed',
       (status) =>
@@ -1593,6 +1726,10 @@ describe('behavioral intelligence capabilities', () => {
       );
       expect(items).toHaveLength(1);
       expect(items[0]?.actor_count).toBe(152);
+      expect(items[0]?.insight_count).toBe(2);
+      expect(await db`select insight_count from behavioral_campaigns`).toEqual([
+        { insight_count: 2 },
+      ]);
       expect(items[0]?.actor_keys).toHaveLength(100);
       expect(items[0]?.actor_keys.slice(0, 3).map((key) => key.text)).toEqual([
         'user:zoe',
@@ -1795,7 +1932,7 @@ describe('behavioral intelligence capabilities', () => {
     }
     const office: Client = { ip: '192.0.2.10', asn: 64500, agent: LAPTOP };
     const mobile: Client = { ip: '198.51.100.7', asn: 64510, agent: PHONE };
-    const hotel: Client = { ip: '203.0.113.20', asn: 64777, agent: LAPTOP };
+    const hotel: Client = { ip: '198.51.100.20', asn: 64777, agent: LAPTOP };
     const intruder: Client = { ip: '203.0.113.9', asn: 64999, agent: SCRIPT };
     const doing = async (
       db: Sql,
@@ -1896,11 +2033,12 @@ describe('behavioral intelligence capabilities', () => {
 
     it('judges an intruder alone, and lets people work from a hotel', () =>
       withRuntimeTestDb(async (db) => {
-        await workdays(db, ['ana', 'ben', 'cleo']);
-        for (const actor of ['ana', 'ben', 'cleo']) {
+        // Distinct target sequences and networks keep the office as the only possible link.
+        await workdays(db, ['eve', 'ben', 'cleo']);
+        for (const actor of ['eve', 'ben', 'cleo']) {
           await doing(db, actor, office, '2026-12-15T09:00:00Z', ['sign_in', ...reads(18)]);
         }
-        await doing(db, 'ana', hotel, '2026-12-15T17:00:00Z', ['session_refreshed', ...reads(12)]);
+        await doing(db, 'eve', hotel, '2026-12-15T17:00:00Z', ['session_refreshed', ...reads(12)]);
         await doing(db, 'ben', intruder, '2026-12-15T17:00:00Z', [
           'session_refreshed',
           ...reads(12),
@@ -1919,6 +2057,16 @@ describe('behavioral intelligence capabilities', () => {
         const [profile] = await db<{ event_count: number }[]>`
           select event_count from behavioral_profiles where subject_id = 'ben'`;
         expect(profile?.event_count).toBe(32);
+        const [scope] = await db`
+          select evidence->'cross_layer' as signals, evidence->'event_count' as scored,
+                 evidence->'baseline_deviations'->'window_event_count' as total
+          from behavioral_insights where subject_id='ben'`;
+        expect(scope).toEqual({ signals: {}, scored: 13, total: 32 });
+        // The office network belongs to the other 19 events.
+        expect(
+          await db`select id from behavioral_campaigns where 'user:ben' = any(actor_keys)
+          and shared_indicators->'networks' ? '192.0.2.0/24'`
+        ).toHaveLength(0);
       }));
 
     it('excuses nothing when a known account is used only by an unknown device', () =>
@@ -2136,6 +2284,10 @@ describe('behavioral intelligence capabilities', () => {
         const campaigns = await db<{ pattern_class: string; actors: number }[]>`
           select pattern_class, cardinality(actor_keys) as actors from behavioral_campaigns`;
         expect(campaigns).toEqual([{ pattern_class: 'credential_stuffing_spray', actors: 12 }]);
+        const result = behaviorCampaignsList.output.parse(
+          await invokeWith(behaviorCapabilities, ctxFor(db, SYSTEM), 'behavior.campaigns_list', {})
+        );
+        expect(result.items).toMatchObject([{ actor_count: 12, insight_count: 0 }]);
       }));
 
     it('opens no campaign for two strangers who each mistyped a password', () =>

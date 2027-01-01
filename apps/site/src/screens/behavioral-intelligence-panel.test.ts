@@ -10,6 +10,7 @@ import {
   BehavioralIntelligenceView,
   CaseBehavioralView,
   IdentityBehavioralView,
+  InsightConflictNotice,
   anomalyScoreTone,
   attributionBarWidths,
   autoencoderResidualDisplay,
@@ -40,6 +41,8 @@ import {
   formatPatternClassName,
   formatSpectralPeriod,
   handleInsightMutationError,
+  insightEvidenceKey,
+  insightPromoteInput,
   insightReviewInput,
   insightStatusLabel,
   insightStatusTone,
@@ -157,6 +160,8 @@ const INSIGHT_PROMOTED_FIXTURE: BehavioralInsightViewClient = {
   review_note: { untrusted: true, text: 'Escalated to incident response <b>urgent</b>' },
 };
 
+const CURRENT_INSIGHT = { ...INSIGHT_OPEN_FIXTURE, updated_at: '2026-12-28T04:00:00.001Z' };
+
 const INSIGHTS_LIST_FIXTURE: BehaviorInsightsListClient = {
   items: [INSIGHT_OPEN_FIXTURE, INSIGHT_PROMOTED_FIXTURE],
   total: 2,
@@ -222,6 +227,32 @@ const PROFILE_FIXTURE: BehaviorProfileGetClient = {
 };
 
 describe('behavioral intelligence Zod client schemas', () => {
+  it('keeps the exact revision from list, evidence and profile responses, including milliseconds', () => {
+    const list = behaviorInsightsListClientSchema.parse({
+      ...INSIGHTS_LIST_FIXTURE,
+      items: [CURRENT_INSIGHT],
+    });
+    const detail = behavioralInsightDetailClientSchema.parse({
+      ...CURRENT_INSIGHT,
+      event_ids: [],
+      evidence: { untrusted: true, text: '{}' },
+    });
+    const profile = behaviorProfileGetClientSchema.parse({
+      ...PROFILE_FIXTURE,
+      recent_insights: [CURRENT_INSIGHT],
+    });
+    expect(list.items[0]?.updated_at).toBe(CURRENT_INSIGHT.updated_at);
+    expect(detail.updated_at).toBe(CURRENT_INSIGHT.updated_at);
+    expect(profile.recent_insights[0]?.updated_at).toBe(CURRENT_INSIGHT.updated_at);
+    expect(
+      behavioralInsightViewClientSchema.parse(INSIGHT_OPEN_FIXTURE).updated_at
+    ).toBeUndefined();
+    expect(
+      behavioralInsightViewClientSchema.safeParse({ ...CURRENT_INSIGHT, updated_at: 'yesterday' })
+        .success
+    ).toBe(false);
+  });
+
   it('validates all behavior.* capability responses and rejects unwrapped untrusted fields', () => {
     expect(behaviorModelInfoClientSchema.safeParse(MODEL_INFO_FIXTURE).success).toBe(true);
     expect(
@@ -585,12 +616,45 @@ describe('behavioral intelligence pure helpers and role gating', () => {
     expect(parseStructuredSummaryPairs('not-json')).toBeNull();
   });
 
-  it('names the pattern class that the operator saw in a review', () => {
-    expect(insightReviewInput(INSIGHT_OPEN_FIXTURE, 'dismissed')).toEqual({
+  it('sends the displayed revision on every review and promotion, with a class only for reviews', () => {
+    const expected = { id: CURRENT_INSIGHT.id, expected_updated_at: CURRENT_INSIGHT.updated_at };
+    for (const status of ['open', 'dismissed', 'acknowledged'] as const) {
+      expect(insightReviewInput(CURRENT_INSIGHT, status)).toStrictEqual({
+        ...expected,
+        status,
+        pattern_class: CURRENT_INSIGHT.pattern_class,
+      });
+    }
+    expect(insightPromoteInput(CURRENT_INSIGHT)).toStrictEqual(expected);
+  });
+
+  it('omits the revision on older servers and retains the class for reviews', () => {
+    expect(insightPromoteInput(INSIGHT_OPEN_FIXTURE)).toStrictEqual({
+      id: INSIGHT_OPEN_FIXTURE.id,
+    });
+    expect(insightReviewInput(INSIGHT_OPEN_FIXTURE, 'dismissed')).toStrictEqual({
       id: INSIGHT_OPEN_FIXTURE.id,
       status: 'dismissed',
       pattern_class: INSIGHT_OPEN_FIXTURE.pattern_class,
     });
+  });
+
+  it('keeps the newest case read and invalidates evidence when the same insight changes', () => {
+    const revised = { ...CURRENT_INSIGHT, updated_at: '2026-12-28T04:00:00.002Z' };
+    expect(insightEvidenceKey(revised)).not.toBe(insightEvidenceKey(CURRENT_INSIGHT));
+    expect(
+      insightEvidenceKey({ ...CURRENT_INSIGHT, updated_at: '2026-12-28T05:00:00.001+01:00' })
+    ).toBe(insightEvidenceKey(CURRENT_INSIGHT));
+    expect(insightEvidenceKey({ ...CURRENT_INSIGHT, id: INSIGHT_PROMOTED_FIXTURE.id })).not.toBe(
+      insightEvidenceKey(CURRENT_INSIGHT)
+    );
+    expect(insightEvidenceKey({ ...INSIGHT_OPEN_FIXTURE, status: 'dismissed' })).not.toBe(
+      insightEvidenceKey(INSIGHT_OPEN_FIXTURE)
+    );
+    expect(dedupeBehavioralInsights([[CURRENT_INSIGHT], [revised]])).toEqual([revised]);
+    expect(
+      dedupeBehavioralInsights([[revised], [CURRENT_INSIGHT], [INSIGHT_OPEN_FIXTURE]])
+    ).toEqual([revised]);
   });
 
   it('reloads on 409 conflict in both insight review and promote error handling while preserving other errors', () => {
@@ -668,7 +732,106 @@ describe('behavioral intelligence rendered views', () => {
     onAnalyzeWindowChange: vi.fn(),
     onRunAnalysis: vi.fn(),
     onReload: vi.fn(),
+    onRetryCampaigns: vi.fn(),
+    onRetryInsights: vi.fn(),
   };
+
+  it('renders a conflict independently of the filtered row, escaping the affected title', () => {
+    const inline = renderInApp(createElement(InsightConflictNotice));
+    expect(inline).toContain('role="alert"');
+    expect(inline).toContain('This insight changed. Your action was not applied.');
+    const html = renderInApp(
+      createElement(InsightConflictNotice, { title: CURRENT_INSIGHT.title })
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('ph-no-capture');
+    expect(html).toContain(
+      'This insight changed. Your action was not applied. Check the latest evidence before trying again.'
+    );
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).not.toContain('<img src=x');
+  });
+
+  it('reports a page count for campaigns and distinguishes a successful empty read', () => {
+    const page = Array.from({ length: 25 }, (_, index): BehavioralCampaignViewClient => ({
+      ...CAMPAIGN_FIXTURE,
+      id: `33333333-3333-4333-8333-${String(index).padStart(12, '0')}`,
+      status: index === 0 ? 'active' : 'resolved',
+    }));
+    const html = renderInApp(
+      createElement(BehavioralIntelligenceView, {
+        ...basePanelProps,
+        campaigns: page,
+        role: 'admin',
+      })
+    );
+    expect(html).toContain('Coordinated campaigns (25 shown)');
+    expect(html).toContain('<dt>Active campaigns shown</dt><dd data-tone="stop">1</dd>');
+    const empty = renderInApp(
+      createElement(BehavioralIntelligenceView, { ...basePanelProps, campaigns: [], role: 'admin' })
+    );
+    expect(empty).toContain('Coordinated campaigns (0 shown)');
+    expect(empty).toContain('<dt>Active campaigns shown</dt><dd data-tone="neutral">0</dd>');
+    expect(empty).toContain('No coordinated multi-actor campaigns detected.');
+  });
+
+  it.each([
+    [null, 'Loading coordinated campaigns...'],
+    ['internal', 'Retry campaigns'],
+    ['not_found', 'Coordinated campaigns are not enabled on this server.'],
+  ] as const)('never presents an incomplete campaign read (%s) as zero', (error, message) => {
+    const html = renderInApp(
+      createElement(BehavioralIntelligenceView, {
+        ...basePanelProps,
+        campaigns: [],
+        campaignsError: error,
+        campaignsLoading: error === null,
+        role: 'admin',
+      })
+    );
+    expect(html).toContain(message);
+    expect(html).toContain('<dt>Active campaigns shown</dt><dd data-tone="neutral">-</dd>');
+    expect(html).not.toContain('Coordinated campaigns (0 shown)');
+    expect(html).not.toContain('No coordinated multi-actor campaigns detected.');
+    expect(html).toContain('Behavioral insights (2)');
+  });
+
+  it.each([
+    [null, 'Loading behavioral insights...'],
+    ['internal', 'Retry insights'],
+    ['not_found', 'Behavioral insights are not enabled on this server.'],
+  ] as const)('never presents an incomplete insight read (%s) as empty', (error, message) => {
+    const html = renderInApp(
+      createElement(BehavioralIntelligenceView, {
+        ...basePanelProps,
+        insights: null,
+        insightsError: error,
+        insightsLoading: error === null,
+        role: 'admin',
+      })
+    );
+    expect(html).toContain(message);
+    expect(html).toContain('<dt>Open insights</dt><dd data-tone="neutral">-</dd>');
+    expect(html).toContain('<dt>High / critical</dt><dd data-tone="neutral">-</dd>');
+    expect(html).not.toContain('Behavioral insights (0)');
+    expect(html).not.toContain('No behavioral insights recorded yet.');
+    expect(html).toContain('Coordinated campaigns (1 shown)');
+  });
+
+  it('offers one clear action and no schedule advice when filters hide the results', () => {
+    const html = renderInApp(
+      createElement(BehavioralIntelligenceView, {
+        ...basePanelProps,
+        role: 'member',
+        statusFilter: 'open',
+        patternFilter: 'lateral_token_abuse',
+        insights: { items: [], total: 0, open_count: 0, high_or_critical_count: 0 },
+      })
+    );
+    expect(html).toContain('No behavioral insights match these filters.');
+    expect(html.match(/>Clear filters</g)).toHaveLength(1);
+    expect(html).not.toContain('hourly analysis');
+  });
 
   it('renders populated BehavioralIntelligenceView with untrusted escaping, privacy class, and admin controls', () => {
     const html = renderInApp(
@@ -985,7 +1148,7 @@ describe('behavioral intelligence rendered views', () => {
     expect(unreviewedHtml).toContain('Precision: Not run');
     expect(unreviewedHtml).not.toContain('data-tone="go"');
     expect(unreviewedHtml).toContain(
-      'No behavioral insights recorded yet. Once an hour, the worker analyzes the events of the last 24 hours. Choose Analyze window above to run an analysis now.'
+      'No behavioral insights recorded yet. The worker schedules an hourly analysis when the last 24 hours contain activity. Choose Analyze window above to run an analysis now.'
     );
     // The console cannot tell whether an analysis found nothing or has not run yet.
     expect(unreviewedHtml).toContain('None recorded');
@@ -1000,7 +1163,7 @@ describe('behavioral intelligence rendered views', () => {
       'member'
     );
     expect(unreviewedReadHtml).toContain(
-      'No behavioral insights recorded yet. Once an hour, the worker analyzes the events of the last 24 hours.'
+      'No behavioral insights recorded yet. The worker schedules an hourly analysis when the last 24 hours contain activity.'
     );
     expect(unreviewedReadHtml).not.toContain('Choose Analyze window');
 
