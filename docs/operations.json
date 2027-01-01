@@ -55591,7 +55591,9 @@
               "waf_http",
               "k8s_audit",
               "dns_query",
-              "scm_audit"
+              "scm_audit",
+              "network_flow",
+              "vault_audit"
             ]
           },
           "source_name": { "type": "string", "minLength": 1, "maxLength": 120 },
@@ -56702,6 +56704,8 @@
               "k8s_audit",
               "dns_query",
               "scm_audit",
+              "network_flow",
+              "vault_audit",
               "ebpf_edr",
               "app_activity",
               "custom"
@@ -56745,6 +56749,8 @@
                     "k8s_audit",
                     "dns_query",
                     "scm_audit",
+                    "network_flow",
+                    "vault_audit",
                     "ebpf_edr",
                     "app_activity",
                     "custom"
