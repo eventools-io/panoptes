@@ -9,7 +9,7 @@ Use synthetic fictional data (`Northwind Ledger`, `Acme Cloud`, `demo/api-servic
 Two repository-wide gates apply to every human contributor and coding agent:
 
 1. **Brand and design compliance:** Follow the [Panoptes Brand Guide](docs/BRAND_GUIDE.md) and [Panoptes Design Guide](docs/DESIGN_GUIDE.md) for all UI, tokens, microcopy, icons, severity/status states, badges, and documentation. Keep `not_run`, `pass`, `warn`, and `fail` strictly distinct. Run `pnpm run brand` whenever brand tokens, shared styles, SVGs, or handbook prose change.
-2. **Human and agent documentation sync:** Update [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), affected subsystem guides in [docs/agents/](docs/agents/README.md), and human guides in [docs/README.md](docs/README.md) in the **same PR** whenever behavior, capabilities, scanners, providers, models, migrations, configuration, or CI/release workflows change. Run `pnpm run docs:generate` after changing capability schemas and verify `pnpm run docs:check` passes with zero broken links or orphan guides.
+2. **Human and agent documentation sync:** Update [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md), affected subsystem guides in [docs/agents/](docs/agents/README.md), and human guides in [docs/README.md](docs/README.md) in the **same PR** whenever behavior, capabilities, scanners, providers, models, migrations, configuration, or CI/release workflows change. Run `pnpm run docs:generate` after changing capability schemas to update the Markdown/JSON operations references and OpenAPI together. Verify `pnpm run docs:check` passes all three freshness checks, OpenAPI contract tests, links and guide checks.
 
 ## Set up a development checkout
 
@@ -81,14 +81,14 @@ When editing workflows or adding dependencies:
 - Keep `permissions: {}` at workflow root and grant minimal explicit `permissions:` per job.
 - Set `persist-credentials: false` on `actions/checkout` and never use `pull_request_target` for untrusted code.
 - Validate workflows with `actionlint`, shell scripts with `shellcheck`, and quickstart Compose with `docker compose -f docker-compose.yml config -q`.
-- Follow the [MIT License](LICENSE) dependency policy: only MIT, Apache-2.0, BSD, ISC, or unmodified standalone LGPL-2.1 dependencies are permitted (zero AGPL or GPL dependencies). The one exception is Debian's unmodified `libelf1` in the optional EDR sensor image, linked dynamically under LGPL-3.0-or-later. Verify notices with `node scripts/notices.mjs --check`.
+- Follow the [MIT License](LICENSE) dependency policy: only MIT, Apache-2.0, BSD, ISC, or unmodified standalone LGPL-2.1 dependencies are permitted (zero AGPL or GPL dependencies). The one exception is Debian's unmodified `libelf1` in the optional EDR sensor image, linked dynamically under LGPL-3.0-or-later. Verify notices with `node scripts/notices.mjs --check`. Scanner packaging also checks its resolved release manifest against the [reviewed scanner notice registry](docs/agents/scanners.md#scanner-notice-provenance); a new upstream tag needs its exact license/notice review before the image can build.
 - Keep all source files, rulepacks, and docs strictly ASCII-only.
 
 ## Where to make a change
 
 - [Core contracts](packages/core/src) define schemas, enums, redaction, and error taxonomy with zero I/O side effects.
 - [Capabilities](packages/capabilities/src) own authorization scopes, input/output validation, and shared business logic.
-- [API](apps/api/src) serves browser sessions, REST, MCP, and [the web console](apps/site/src). [Worker](apps/worker/src) executes detections, provider feeds, alert sinks, and budgeted AI tasks. [Scanner](apps/scanner/src) runs opt-in read-only engines.
+- [API](apps/api/src) serves browser sessions, REST, MCP, and [the web console](apps/site/src). [Worker](apps/worker/src) executes detections, provider feeds, alert sinks, and budgeted AI tasks. [Scanner](apps/scanner/src) runs opt-in read-only engines and the separately acknowledged [red-team action lanes](docs/redteam.md#offensive-actions).
 - [Model providers](packages/models/src) run solely through [the spend ledger](packages/capabilities/src/models.ts) with ZDR guards and [the operator guide](docs/models.md).
 - [Database migrations](packages/db/migrations) are append-only and forward-only. Update [scripts/backup.mjs](scripts/backup.mjs), least-privilege grants, and test [recovery](docs/recovery.md) whenever schema tables change.
 - [CLI and ops tools](scripts) include `backup.mjs`, `restore.mjs`, `autoupdate.mjs`, and [browser journeys](e2e).

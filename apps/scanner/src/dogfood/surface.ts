@@ -73,6 +73,8 @@ import {
 export const MAX_SOURCE_FILE_BYTES = 512 * 1024;
 export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 export const MAX_JSONL_LINES = 5000;
+/** Bounds the cross-product of OpenAPI servers and operations before entries are allocated. */
+export const MAX_OPENAPI_SURFACES = 5000;
 export const MAX_SCAN_FILES = 5000;
 export const MAX_SCAN_DEPTH = 16;
 
@@ -329,7 +331,7 @@ function parseServerOrigin(rawUrl: string): ParsedServerOrigin {
   return { url: trimmed, basePath: trimmed.startsWith('/') ? trimmed : '/' };
 }
 
-function resolveOpenApiServers(doc: Record<string, unknown>): string[] {
+function resolveOpenApiServersUnbounded(doc: Record<string, unknown>): string[] {
   // OpenAPI 3.x servers
   if (Array.isArray(doc.servers) && doc.servers.length > 0) {
     const urls: string[] = [];
@@ -363,103 +365,293 @@ function resolveOpenApiServers(doc: Record<string, unknown>): string[] {
   return [];
 }
 
+interface ServerResolutionBudget {
+  readonly maxServers: number;
+  readonly maxVariables: number;
+  readonly maxSchemes: number;
+  readonly maxLocationLength: number;
+}
+
+interface ServerResolution {
+  readonly urls: string[];
+  readonly refusals: { target: string; reason: string }[];
+  readonly truncated: boolean;
+  readonly declared: boolean;
+}
+
+function resolveOpenApiServers(
+  doc: Record<string, unknown>,
+  budget?: ServerResolutionBudget
+): ServerResolution {
+  if (budget === undefined) {
+    const urls = resolveOpenApiServersUnbounded(doc);
+    return { urls, refusals: [], truncated: false, declared: urls.length > 0 };
+  }
+  const urls: string[] = [];
+  const refusals: ServerResolution['refusals'] = [];
+  let truncated = false;
+  let declared = false;
+  const refuse = (reason: string): void => {
+    truncated = true;
+    // No fragment of an oversized credentialed URL or variable value enters evidence.
+    refusals.push({ target: 'Declared OpenAPI server', reason });
+  };
+  const servers: unknown = doc.servers;
+  if (Array.isArray(servers) && servers.length > 0) {
+    const count = Math.min(servers.length, budget.maxServers);
+    if (servers.length > count) {
+      truncated = true;
+      declared = true;
+    }
+    for (let index = 0; index < count; index += 1) {
+      const server = asRecord(servers[index]);
+      const rawUrl = server?.url;
+      if (server === null || typeof rawUrl !== 'string') continue;
+      if (rawUrl.length > budget.maxLocationLength) {
+        declared = true;
+        refuse('The declared server exceeds the mapper location budget.');
+        continue;
+      }
+      let resolved = rawUrl.trim();
+      if (resolved.length === 0) continue;
+      declared = true;
+      const vars = asRecord(server.variables);
+      let invalid = false;
+      let visited = 0;
+      if (vars !== null) {
+        // Enumerate bounded keys without Object.entries allocating every property/value.
+        for (const key in vars) {
+          if (!Object.hasOwn(vars, key)) continue;
+          if (visited >= budget.maxVariables) {
+            refuse('The declared server exceeds the mapper variable budget.');
+            invalid = true;
+            break;
+          }
+          visited += 1;
+          if (key.length + 2 > budget.maxLocationLength) {
+            refuse('A declared server variable exceeds the mapper location budget.');
+            invalid = true;
+            break;
+          }
+          const variable = asRecord(vars[key]);
+          const replacement = variable?.default;
+          if (typeof replacement !== 'string') continue;
+          if (replacement.length > budget.maxLocationLength) {
+            refuse('A declared server variable default exceeds the mapper location budget.');
+            invalid = true;
+            break;
+          }
+          const token = `{${key}}`;
+          let occurrences = 0;
+          let offset = 0;
+          for (;;) {
+            const found = resolved.indexOf(token, offset);
+            if (found < 0) break;
+            occurrences += 1;
+            offset = found + token.length;
+          }
+          const projected = resolved.length + occurrences * (replacement.length - token.length);
+          if (projected > budget.maxLocationLength) {
+            refuse('Expanded server variables exceed the mapper location budget.');
+            invalid = true;
+            break;
+          }
+          // OpenAPI defaults are literal text, never JavaScript replacement directives.
+          if (occurrences > 0) resolved = resolved.replaceAll(token, () => replacement);
+        }
+      }
+      if (!invalid && resolved.length > 0) urls.push(resolved);
+    }
+    return { urls, refusals, truncated, declared };
+  }
+  const rawHost = doc.host;
+  if (typeof rawHost !== 'string' || rawHost.length === 0)
+    return { urls, refusals, truncated, declared };
+  if (rawHost.length > budget.maxLocationLength) {
+    refuse('The Swagger host exceeds the mapper location budget.');
+    return { urls, refusals, truncated, declared: true };
+  }
+  const host = rawHost.trim();
+  if (host.length === 0) return { urls, refusals, truncated, declared };
+  declared = true;
+  if (budget.maxServers === 0) return { urls, refusals, truncated: true, declared };
+  const rawSchemes: unknown = doc.schemes;
+  let scheme = 'https';
+  if (Array.isArray(rawSchemes)) {
+    if (rawSchemes.length > budget.maxSchemes) {
+      refuse('The Swagger server exceeds the mapper scheme budget.');
+      return { urls, refusals, truncated, declared };
+    }
+    let first: string | undefined;
+    let hasHttps = false;
+    for (let index = 0; index < rawSchemes.length; index += 1) {
+      const rawScheme: unknown = rawSchemes[index];
+      if (typeof rawScheme !== 'string') continue;
+      if (rawScheme.length > budget.maxLocationLength) {
+        refuse('A Swagger scheme exceeds the mapper location budget.');
+        return { urls, refusals, truncated, declared };
+      }
+      const lower = rawScheme.toLowerCase();
+      first ??= lower;
+      hasHttps ||= lower === 'https';
+    }
+    scheme = hasHttps ? 'https' : (first ?? 'https');
+  }
+  const rawBasePath = doc.basePath;
+  const basePath = typeof rawBasePath === 'string' ? rawBasePath : '';
+  if (scheme.length + 3 + host.length + basePath.length > budget.maxLocationLength) {
+    refuse('The Swagger server exceeds the mapper location budget.');
+    return { urls, refusals, truncated, declared };
+  }
+  urls.push(`${scheme}://${host}${basePath}`);
+  return { urls, refusals, truncated, declared };
+}
+
 function extractOpenApiInputs(
   pathParams: unknown,
   opParams: unknown,
-  requestBody: unknown
-): SurfaceInput[] {
+  requestBody: unknown,
+  maxInputs = Number.POSITIVE_INFINITY
+): { inputs: SurfaceInput[]; truncated: boolean } {
   const inputs: SurfaceInput[] = [];
   const seen = new Set<string>();
-  const allParams: unknown[] = [
-    ...(Array.isArray(pathParams) ? (pathParams as unknown[]) : []),
-    ...(Array.isArray(opParams) ? (opParams as unknown[]) : []),
-  ];
-
-  for (const raw of allParams) {
-    const param = asRecord(raw);
-    if (!param || typeof param.name !== 'string') continue;
-    const rawIn = typeof param.in === 'string' ? param.in : 'query';
-    let location: InputLocation = 'query';
-    if (rawIn === 'path') location = 'path';
-    else if (rawIn === 'header' || rawIn === 'cookie') location = 'header';
-    else if (rawIn === 'body' || rawIn === 'formData') location = 'body';
-    const key = `${location}:${param.name}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const schema = asRecord(param.schema);
-    const input: SurfaceInput = {
-      name: param.name,
-      location,
-    };
-    if (typeof param.required === 'boolean') input.required = param.required;
-    if (schema && typeof schema.type === 'string') input.schemaType = schema.type;
-    else if (typeof param.type === 'string') input.schemaType = param.type;
+  let truncated = false;
+  const bounded = Number.isFinite(maxInputs);
+  const append = (input: SurfaceInput): boolean => {
+    if (inputs.length >= maxInputs) {
+      truncated = true;
+      return false;
+    }
+    if (bounded) {
+      if (input.name.length > 200 || (input.schemaType?.length ?? 0) > 80) truncated = true;
+      input.name = input.name.slice(0, 200);
+      if (input.schemaType !== undefined) input.schemaType = input.schemaType.slice(0, 80);
+    }
     inputs.push(input);
+    return true;
+  };
+  // Do not concatenate attacker-sized parameter arrays before applying the mapper's budget.
+  for (const source of [pathParams, opParams]) {
+    if (!Array.isArray(source)) continue;
+    if (source.length > maxInputs) truncated = true;
+    for (let index = 0; index < Math.min(source.length, maxInputs); index += 1) {
+      const param = asRecord(source[index]);
+      if (!param || typeof param.name !== 'string') continue;
+      const rawIn = typeof param.in === 'string' ? param.in : 'query';
+      let location: InputLocation = 'query';
+      if (rawIn === 'path') location = 'path';
+      else if (rawIn === 'header' || rawIn === 'cookie') location = 'header';
+      else if (rawIn === 'body' || rawIn === 'formData') location = 'body';
+      const key = `${location}:${param.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const schema = asRecord(param.schema);
+      const input: SurfaceInput = { name: param.name, location };
+      if (typeof param.required === 'boolean') input.required = param.required;
+      if (schema && typeof schema.type === 'string') input.schemaType = schema.type;
+      else if (typeof param.type === 'string') input.schemaType = param.type;
+      if (!append(input)) return { inputs, truncated };
+    }
   }
-
+  if (inputs.length >= maxInputs && requestBody !== undefined) return { inputs, truncated: true };
   const body = asRecord(requestBody);
   const content = body ? asRecord(body.content) : null;
   if (content) {
+    let first: unknown;
+    for (const name in content) {
+      if (Object.hasOwn(content, name)) {
+        first = content[name];
+        break;
+      }
+    }
     const jsonMedia =
       asRecord(content['application/json']) ??
       asRecord(content['multipart/form-data']) ??
-      asRecord(Object.values(content)[0]);
+      asRecord(first);
     const schema = jsonMedia ? asRecord(jsonMedia.schema) : null;
     const properties = schema ? asRecord(schema.properties) : null;
-    const requiredList = Array.isArray(schema?.required)
-      ? new Set(schema.required.filter((r): r is string => typeof r === 'string'))
-      : new Set<string>();
+    const required = Array.isArray(schema?.required) ? schema.required : [];
+    if (required.length > maxInputs) truncated = true;
+    const requiredList = new Set(
+      required.slice(0, maxInputs).filter((r): r is string => typeof r === 'string')
+    );
     if (properties) {
-      for (const [propName, rawProp] of Object.entries(properties)) {
+      let visited = 0;
+      for (const propName in properties) {
+        if (!Object.hasOwn(properties, propName)) continue;
+        if (visited >= maxInputs) {
+          truncated = true;
+          break;
+        }
+        visited += 1;
         const key = `body:${propName}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const prop = asRecord(rawProp);
+        const prop = asRecord(properties[propName]);
         const input: SurfaceInput = {
           name: propName,
           location: 'body',
           required: requiredList.has(propName),
         };
         if (prop && typeof prop.type === 'string') input.schemaType = prop.type;
-        inputs.push(input);
+        if (!append(input)) return { inputs, truncated };
       }
-    } else if (schema) {
-      const key = 'body:payload';
-      if (!seen.has(key)) {
-        const input: SurfaceInput = {
-          name: 'payload',
-          location: 'body',
-          required: body?.required === true,
-        };
-        if (typeof schema.type === 'string') input.schemaType = schema.type;
-        inputs.push(input);
-      }
+    } else if (schema && !seen.has('body:payload')) {
+      const input: SurfaceInput = {
+        name: 'payload',
+        location: 'body',
+        required: body?.required === true,
+      };
+      if (typeof schema.type === 'string') input.schemaType = schema.type;
+      append(input);
     }
   }
-
-  return inputs;
+  return { inputs, truncated };
 }
 
-function extractSecuritySchemes(securityField: unknown): string[] | undefined {
+function extractSecuritySchemes(
+  securityField: unknown,
+  maxSchemes = Number.POSITIVE_INFINITY
+): { schemes: string[]; truncated: boolean } | undefined {
   if (!Array.isArray(securityField)) return undefined;
   const schemes: string[] = [];
-  for (const item of securityField) {
-    const rec = asRecord(item);
+  let truncated = securityField.length > maxSchemes;
+  for (let index = 0; index < Math.min(securityField.length, maxSchemes); index += 1) {
+    const rec = asRecord(securityField[index]);
     if (!rec) continue;
-    for (const key of Object.keys(rec)) {
-      if (!schemes.includes(key)) schemes.push(key);
+    for (const key in rec) {
+      if (!Object.hasOwn(rec, key) || schemes.includes(key)) continue;
+      if (schemes.length >= maxSchemes) return { schemes, truncated: true };
+      if (Number.isFinite(maxSchemes) && key.length > 200) truncated = true;
+      schemes.push(Number.isFinite(maxSchemes) ? key.slice(0, 200) : key);
     }
   }
-  return schemes;
+  return { schemes, truncated };
 }
 
 export function importOpenApiSurface(
   docInput: string | Record<string, unknown>,
   scope: readonly ScopeEntry[],
-  options: { source?: string; now?: string } = {}
+  options: {
+    source?: string;
+    now?: string;
+    maxSurfaces?: number;
+    maxInputs?: number;
+    maxTags?: number;
+    maxSchemes?: number;
+    maxLocationLength?: number;
+    maxDescriptionLength?: number;
+  } = {}
 ): SurfaceImportResult {
   const now = options.now ?? new Date().toISOString();
   const source = options.source ?? 'openapi';
+  const maxSurfaces = Math.min(
+    MAX_OPENAPI_SURFACES,
+    Math.max(
+      0,
+      Math.floor(Number.isFinite(options.maxSurfaces) ? options.maxSurfaces! : MAX_OPENAPI_SURFACES)
+    )
+  );
   assertNoSecretLeak(source, 'openapi.source');
 
   let parsed: unknown;
@@ -494,16 +686,54 @@ export function importOpenApiSurface(
     );
   }
 
-  const topSecurity = extractSecuritySchemes(doc.security) ?? [];
-  const rawServers = resolveOpenApiServers(doc);
-  const refusals: ScopeRefusal[] = [];
+  const nestedLimit = (value: number | undefined) =>
+    Number.isFinite(value) ? Math.max(0, Math.floor(value!)) : Number.POSITIVE_INFINITY;
+  const maxInputs = nestedLimit(options.maxInputs);
+  const maxTags = nestedLimit(options.maxTags);
+  const maxSchemes = nestedLimit(options.maxSchemes);
+  const maxLocationLength = nestedLimit(options.maxLocationLength);
+  const maxDescriptionLength = nestedLimit(options.maxDescriptionLength);
+  const topSecurityResult = extractSecuritySchemes(doc.security, maxSchemes);
+  const topSecurity = topSecurityResult?.schemes ?? [];
+  const serverResolution = resolveOpenApiServers(
+    doc,
+    options.maxSurfaces === undefined && options.maxLocationLength === undefined
+      ? undefined
+      : {
+          maxServers: maxSurfaces,
+          maxVariables: Number.isFinite(maxInputs) ? maxInputs : 100,
+          maxSchemes: Number.isFinite(maxSchemes) ? maxSchemes : 40,
+          maxLocationLength: Number.isFinite(maxLocationLength) ? maxLocationLength : 2000,
+        }
+  );
+  const rawServers = serverResolution.urls;
+  const refusals: ScopeRefusal[] = serverResolution.refusals.map((refusal) =>
+    makeRedactedRefusal(now, source, refusal.target, refusal.reason)
+  );
   const enforceNetwork = hasNetworkScopes(scope);
   const enforceBarePath = hasBarePathPrefixScopes(scope);
 
   // Filter declared servers first so malformed, non-HTTP, credentialed, or out-of-scope
   // servers are explicitly refused and logged (redacted).
   const activeServers: ParsedServerOrigin[] = [];
+  let truncated = (topSecurityResult?.truncated ?? false) || serverResolution.truncated;
   for (const rawUrl of rawServers) {
+    if (activeServers.length + refusals.length >= maxSurfaces) {
+      truncated = true;
+      break;
+    }
+    if (rawUrl.length > maxLocationLength) {
+      truncated = true;
+      refusals.push(
+        makeRedactedRefusal(
+          now,
+          source,
+          rawUrl,
+          'The declared server exceeds the mapper location budget.'
+        )
+      );
+      continue;
+    }
     const parsedServer = parseServerOrigin(rawUrl);
     if (parsedServer.invalidReason !== undefined) {
       refusals.push(makeRedactedRefusal(now, source, rawUrl, parsedServer.invalidReason));
@@ -522,7 +752,7 @@ export function importOpenApiSurface(
   }
 
   // If OpenAPI explicitly declared servers and ALL were refused, drop all operations.
-  const allServersRefused = rawServers.length > 0 && activeServers.length === 0;
+  const allServersRefused = serverResolution.declared && activeServers.length === 0;
   const effectiveServers: ParsedServerOrigin[] =
     activeServers.length > 0
       ? activeServers
@@ -533,8 +763,9 @@ export function importOpenApiSurface(
   const surfaces: SurfaceEntry[] = [];
   let scanned = 0;
   let refused = refusals.length;
+  let expanded = 0;
 
-  for (const [rawPath, rawPathItem] of Object.entries(pathsObj)) {
+  operations: for (const [rawPath, rawPathItem] of Object.entries(pathsObj)) {
     const pathItem = asRecord(rawPathItem);
     if (!pathItem) continue;
     for (const [rawMethod, rawOp] of Object.entries(pathItem)) {
@@ -543,8 +774,26 @@ export function importOpenApiSurface(
       const op = asRecord(rawOp);
       if (!op) continue;
       scanned += 1;
+      if (rawPath.length > maxLocationLength) {
+        truncated = true;
+        refused += 1;
+        refusals.push(
+          makeRedactedRefusal(
+            now,
+            source,
+            rawPath,
+            'The operation exceeds the mapper location budget.'
+          )
+        );
+        continue;
+      }
 
       if (allServersRefused) {
+        if (expanded >= maxSurfaces) {
+          truncated = true;
+          break operations;
+        }
+        expanded += 1;
         refused += 1;
         refusals.push(
           makeRedactedRefusal(
@@ -557,9 +806,70 @@ export function importOpenApiSurface(
         continue;
       }
 
+      // Operation metadata is shared across servers, rather than multiplied per server.
+      if (expanded >= maxSurfaces) {
+        truncated = true;
+        break operations;
+      }
+      const opSecurity = extractSecuritySchemes(op.security, maxSchemes);
+      const effectiveSchemes = opSecurity !== undefined ? opSecurity.schemes : topSecurity;
+      const authDeclared = effectiveSchemes.length > 0;
+      const extracted = extractOpenApiInputs(
+        pathItem.parameters,
+        op.parameters,
+        op.requestBody,
+        maxInputs
+      );
+      const inputs = extracted.inputs;
+      truncated ||= extracted.truncated || (opSecurity?.truncated ?? false);
+      const rawTags: unknown[] = Array.isArray(op.tags) ? op.tags : [];
+      truncated ||= rawTags.length > maxTags;
+      const tags = rawTags
+        .slice(0, maxTags)
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => {
+          if (Number.isFinite(maxTags) && t.length > 100) truncated = true;
+          return (Number.isFinite(maxTags) ? t.slice(0, 100) : t).trim().toLowerCase();
+        });
+      if (!tags.includes('openapi')) {
+        if (tags.length >= maxTags) {
+          tags.pop();
+          truncated = true;
+        }
+        if (maxTags > 0) tags.push('openapi');
+      }
+      const rawDescription =
+        typeof op.summary === 'string' && op.summary.trim().length > 0
+          ? op.summary.trim()
+          : typeof op.operationId === 'string' && op.operationId.trim().length > 0
+            ? op.operationId.trim()
+            : undefined;
+      if ((rawDescription?.length ?? 0) > maxDescriptionLength) truncated = true;
+      const description = rawDescription?.slice(0, maxDescriptionLength);
+
       for (const srv of effectiveServers) {
+        // Count refused candidates too: a document with many out-of-scope server/path
+        // combinations must not allocate an unbounded refusal list instead of surfaces.
+        if (expanded >= maxSurfaces) {
+          truncated = true;
+          break operations;
+        }
+        expanded += 1;
         const fullPath = joinUrlPath(srv.basePath, rawPath);
         const fullUrl = srv.origin !== undefined ? `${srv.origin}${fullPath}` : undefined;
+        if ((fullUrl?.length ?? fullPath.length) > maxLocationLength) {
+          truncated = true;
+          refused += 1;
+          refusals.push(
+            makeRedactedRefusal(
+              now,
+              source,
+              fullUrl ?? fullPath,
+              'The operation exceeds the mapper location budget.'
+            )
+          );
+          continue;
+        }
 
         if (fullUrl !== undefined && (enforceNetwork || enforceBarePath)) {
           const check = checkUrlInScope(fullUrl, scope);
@@ -588,18 +898,6 @@ export function importOpenApiSurface(
             continue;
           }
         }
-
-        const opSecurity = extractSecuritySchemes(op.security);
-        // OpenAPI spec: `security: []` explicitly disables top-level security.
-        const effectiveSchemes = opSecurity !== undefined ? opSecurity : topSecurity;
-        const authDeclared = effectiveSchemes.length > 0;
-        const inputs = extractOpenApiInputs(pathItem.parameters, op.parameters, op.requestBody);
-        const tags = Array.isArray(op.tags)
-          ? op.tags
-              .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-              .map((t) => t.trim().toLowerCase())
-          : [];
-        if (!tags.includes('openapi')) tags.push('openapi');
 
         const isAdmin =
           ADMIN_HINT_RE.test(fullPath) ||
@@ -631,11 +929,8 @@ export function importOpenApiSurface(
         };
         if (srv.host !== undefined) entry.host = srv.host;
         if (srv.port !== undefined) entry.port = srv.port;
-        if (typeof op.summary === 'string' && op.summary.trim().length > 0) {
-          entry.description = op.summary.trim();
-        } else if (typeof op.operationId === 'string' && op.operationId.trim().length > 0) {
-          entry.description = op.operationId.trim();
-        }
+        if (srv.protocol !== undefined) entry.protocol = srv.protocol;
+        if (description !== undefined) entry.description = description;
         assertSurfaceNoSecretLeak(entry, 'openapi.surface');
         surfaces.push(entry);
       }
@@ -651,7 +946,7 @@ export function importOpenApiSurface(
       refused,
       skippedSymlinks: 0,
       skippedOversize: 0,
-      truncated: false,
+      truncated,
     },
   };
 }

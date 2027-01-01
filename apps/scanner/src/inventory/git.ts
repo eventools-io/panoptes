@@ -50,6 +50,8 @@ export interface TreeFile {
 }
 
 export interface FetchedBranch {
+  /** The controlled bare repository; exposed read-only to an isolated build runner. */
+  directory?: string;
   commit: string;
   files: TreeFile[];
   read: (oid: string) => Promise<Buffer>;
@@ -62,6 +64,8 @@ export interface FetchedBranch {
     maxBytes: number,
     onBlob: (oid: string, data: Buffer) => Promise<void>
   ) => Promise<void>;
+  /** Materializes the fetched commit in a separate worktree for an explicitly authorized build. */
+  checkout: (destination: string) => Promise<void>;
   cleanup: () => Promise<void>;
 }
 
@@ -616,11 +620,14 @@ export async function fetchBranch(options: FetchOptions): Promise<FetchedBranch>
       files.push({ path: filePath, oid, size: bytes });
     }
     return {
+      directory: dir,
       commit,
       files,
       read: (oid) => run(['cat-file', 'blob', oid], 'cat-file', BLOB_MAX_BYTES),
       readBlobs: (oids, maxBytes, onBlob) =>
         catFileBatch(dir, env, oids, maxBytes, onBlob, options.signal),
+      checkout: (destination) =>
+        run(['worktree', 'add', '--detach', destination, commit], 'checkout').then(() => undefined),
       cleanup,
     };
   } catch (error) {

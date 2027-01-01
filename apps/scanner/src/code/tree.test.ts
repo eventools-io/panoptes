@@ -35,6 +35,7 @@ function branchOf(files: Record<string, string>): FetchedBranch {
         await onBlob(oid, data);
       }
     },
+    checkout: () => Promise.reject(new Error('static tree tests never execute repository builds')),
     cleanup: () => Promise.resolve(),
   };
 }

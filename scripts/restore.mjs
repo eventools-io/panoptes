@@ -74,6 +74,89 @@ export const settle = `
   update public.deep_audit_runs set state='failed',finished_at=coalesce(finished_at,now())
     where state='running';
   update public.deep_audit_units set status='failed' where status='reviewing';
+  -- Red-team model calls cannot continue on a different host. Reconcile each interrupted
+  -- run with its shared ledger first: a reserved or settled call remains charged (a reserved
+  -- call is settled at its bound), while only a call that never reserved is released. Aggregate
+  -- per workflow so multiple interrupted runs cannot overwrite one another's adjustment.
+  do $$ begin
+    if to_regclass('public.redteam_agent_runs') is not null then
+      -- A provider answer can outlive a failed ledger write. Restore its durable billing
+      -- metadata before interrupted runs are reconciled, without publishing the draft.
+      if exists(select 1 from pg_catalog.pg_attribute
+        where attrelid='public.redteam_agent_runs'::regclass
+          and attname='pending_settlement' and not attisdropped) then
+        perform pg_advisory_xact_lock(hashtextextended('model_calls.spend',0));
+        update public.model_calls c
+        set state=case when c.state='settled' then 'settled' else r.pending_settlement->>'state' end,
+          cost_micros=case when r.pending_settlement->>'state'='settled'
+            then coalesce(least((r.pending_settlement->'usage'->>'costMicros')::bigint,2000000000),c.reserved_micros)
+            when c.state='settled' then 0
+            else null end,
+          cost_source=case when c.state='settled' and r.pending_settlement->>'state'<>'settled' then 'reported'
+            when r.pending_settlement->>'state'<>'settled' then null
+            when r.pending_settlement->'usage'->>'costMicros' is null then 'bound' else 'reported' end,
+          model_used=r.pending_settlement->'usage'->>'modelUsed',
+          tokens_in=(r.pending_settlement->'usage'->>'tokensIn')::int,
+          tokens_out=(r.pending_settlement->'usage'->>'tokensOut')::int,
+          tokens_cached=(r.pending_settlement->'usage'->>'tokensCached')::int,
+          provider_request_id=r.pending_settlement->'usage'->>'providerRequestId',
+          error_class=r.pending_settlement->>'error',finished_at=clock_timestamp()
+        from public.redteam_agent_runs r
+        where r.state='running' and r.pending_settlement is not null
+          and c.id=(r.pending_settlement->>'callId')::uuid
+          and c.purpose='redteam:'||r.id::text
+          and (c.state='reserved' or (c.state='settled' and c.error_class='abandoned'
+            and c.cost_source='bound'
+            and (r.pending_settlement->>'state'<>'settled'
+              or r.pending_settlement->'usage'->>'costMicros' is not null
+              or r.pending_settlement->>'error' in ('cost_over_bound','unexpected_model'))
+            and (r.pending_settlement->>'state'<>'settled'
+              or coalesce((r.pending_settlement->'usage'->>'costMicros')::bigint,c.reserved_micros)<=c.cost_micros
+              or r.pending_settlement->>'error'='cost_over_bound')));
+      end if;
+      with interrupted as (
+        select r.id,r.workflow_id,r.budget_bound_micros,
+          (select c.id from public.model_calls c
+            where c.purpose='redteam:'||r.id::text
+            order by c.reserved_at desc limit 1) as call_id
+        from public.redteam_agent_runs r where r.state='running'
+      ), call_state as (
+        select i.*,c.state as prior_call_state,c.reserved_micros,c.cost_micros
+        from interrupted i left join public.model_calls c on c.id=i.call_id
+      ), settled as (
+        update public.model_calls c set state='settled',cost_micros=c.reserved_micros,
+          cost_source='bound',error_class='abandoned',finished_at=now()
+        from call_state i where c.id=i.call_id and i.prior_call_state='reserved'
+        returning c.id
+      ), terminal as (
+        update public.redteam_agent_runs r set state='failed',
+          billed_micros=case when i.prior_call_state='reserved' then i.reserved_micros
+                             when i.prior_call_state='settled' then coalesce(i.cost_micros,i.reserved_micros)
+                             else 0 end,
+          model_call_id=coalesce(r.model_call_id,i.call_id),
+          error='Interrupted model call on restore; the run was not accepted.',
+          finished_at=coalesce(r.finished_at,now()),updated_at=now()
+        from call_state i where r.id=i.id and r.state='running'
+        returning r.id,r.workflow_id,r.budget_bound_micros,
+          case when i.prior_call_state='reserved' then i.reserved_micros
+               when i.prior_call_state='settled' then coalesce(i.cost_micros,i.reserved_micros)
+               else 0 end as charge
+      ), totals as (
+        select workflow_id,sum(budget_bound_micros) as bounds,sum(charge) as charges
+        from terminal group by workflow_id
+      )
+      update public.redteam_workflows w
+      set spent_micros=greatest(0,w.spent_micros-totals.bounds+totals.charges),
+        updated_at=now()
+      from totals where w.id=totals.workflow_id;
+      if exists(select 1 from pg_catalog.pg_attribute
+        where attrelid='public.redteam_agent_runs'::regclass
+          and attname='pending_settlement' and not attisdropped) then
+        update public.redteam_agent_runs set pending_settlement=null
+          where state in ('done','failed') and pending_settlement is not null;
+      end if;
+    end if;
+  end $$;
   -- An archive from a release before the fleet inventory has none of its tables.
   do $$ begin
     if to_regclass('public.rescan_requests') is not null then

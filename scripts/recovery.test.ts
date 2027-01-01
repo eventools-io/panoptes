@@ -138,6 +138,7 @@ it.runIf(process.env.PANOPTES_TEST_RECOVERY === '1').each([19, 17])(
       interval: 1s
       timeout: 3s
       retries: 25
+${process.env.PANOPTES_TEST_SUBNET ? `networks:\n  default:\n    ipam:\n      config:\n        - subnet: ${process.env.PANOPTES_TEST_SUBNET}\n` : ''}
 `
       );
       compose('up', '-d', '--wait', 'db');

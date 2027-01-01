@@ -63,7 +63,7 @@ RUN set -eu; \
 
 FROM dependencies AS build
 COPY LICENSE ./
-COPY scripts/notices.mjs scripts/entrypoint.mjs scripts/backup.mjs scripts/restore.mjs scripts/demo-seed.mjs scripts/admin-create.ts scripts/
+COPY scripts/notices.mjs scripts/scanner-notices.mjs scripts/scanner-notices-data.mjs scripts/entrypoint.mjs scripts/backup.mjs scripts/restore.mjs scripts/demo-seed.mjs scripts/admin-create.ts scripts/
 COPY third-party/ third-party/
 COPY vendor/cloudflare-security-audit-skill/ vendor/cloudflare-security-audit-skill/
 COPY apps/ apps/
@@ -119,6 +119,13 @@ RUN --mount=type=secret,id=github_token,required=false set -eu; \
   done; \
   test -f /engines/versions.json
 
+# The scanner's exact binary manifest selects reviewed license identities. This branch of build
+# is separate so ordinary API/worker images never depend on downloading the scanner engines.
+FROM build AS scanner-notices
+COPY --from=engines /engines/versions.json /tmp/scanner-versions.json
+RUN node scripts/scanner-notices.mjs --manifest /tmp/scanner-versions.json \
+  --input apps/site/dist/NOTICE.txt --output apps/site/dist/NOTICE.txt
+
 # The optional scanner. Only this image holds git and the code scan engines; the API and worker
 # image below does not. The package index is one dated Debian snapshot, so a rebuild installs the
 # same git, and the check fails the build if that ever changes.
@@ -133,12 +140,14 @@ RUN set -eu; \
   printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
     "$snapshot" "$snapshot" > /etc/apt/sources.list; \
   apt-get update; \
-  apt-get install --yes --no-install-recommends git ca-certificates; \
+  apt-get install --yes --no-install-recommends git ca-certificates bubblewrap=0.8.0-2+deb12u1; \
   rm -rf /var/lib/apt/lists/*; \
   rm -f /etc/apt/apt.conf.d/99bootstrap-ca /tmp/node-ca.crt; \
-  test "$(git --version)" = "git version 2.39.5"
+  test "$(git --version)" = "git version 2.39.5"; \
+  test "$(bwrap --version)" = "bubblewrap 0.8.0"
 COPY --from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/opengrep /engines/gitleaks /engines/kingfisher /engines/trivy /engines/syft /engines/osv-scanner /engines/zizmor /engines/actionlint /engines/nuclei /usr/local/bin/
 COPY --from=engines --chown=root:node --chmod=u=r,g=r,o= /engines/versions.json /opt/desk/scanner-versions.json
+COPY --from=dependencies --chown=root:node --chmod=u=rX,g=rX,o= /usr/local/lib/pnpm/ /usr/local/lib/pnpm/
 COPY --chown=root:node --chmod=u=rX,g=rX,o= rules/opengrep/ rules/opengrep/
 ENV PANOPTES_SCANNER_OPENGREP_BIN=/usr/local/bin/opengrep \
   PANOPTES_SCANNER_GITLEAKS_BIN=/usr/local/bin/gitleaks \
@@ -152,10 +161,11 @@ ENV PANOPTES_SCANNER_OPENGREP_BIN=/usr/local/bin/opengrep \
   PANOPTES_SCANNER_OPENGREP_RULES=/opt/desk/rules/opengrep
 COPY --from=build --chown=root:node --chmod=u=rX,g=rX,o= /src/apps/scanner/dist/ scanner/
 COPY --from=build --chown=root:node --chmod=u=rX,g=rX,o= /src/vendor/cloudflare-security-audit-skill/ vendor/cloudflare-security-audit-skill/
-COPY --from=build --chown=root:node --chmod=u=r,g=r,o= /src/LICENSE /src/apps/site/dist/NOTICE.txt ./
+COPY --from=scanner-notices --chown=root:node --chmod=u=r,g=r,o= /src/LICENSE /src/apps/site/dist/NOTICE.txt ./
 COPY --chown=root:node --chmod=u=r,g=r,o= certs/supabase-ca.crt certs/supabase-ca.crt
 # Ownership and mode carry over when the scanner creates its empty scratch volume.
-RUN install -d -m 0700 -o node -g node /var/lib/panoptes/scratch
+RUN ln -s /usr/local/lib/pnpm/pnpm /usr/local/bin/pnpm && \
+  install -d -m 0700 -o node -g node /var/lib/panoptes/scratch
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD ["node", "-e", "const s=require('node:fs').statSync('/tmp/desk-scanner-ready',{throwIfNoEntry:false});process.exit(s&&Date.now()-s.mtimeMs<150000?0:1)"]
 USER node

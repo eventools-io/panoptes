@@ -110,7 +110,7 @@ gh attestation verify oci://ghcr.io/eventools-io/panoptes/desk:latest --owner ev
 docker compose -f docker-compose.yml up -d --wait
 ```
 
-3. Include the optional read-only scanner container whenever you are ready (every engine remains off until explicitly enabled):
+3. Include the optional scanner container whenever you are ready (every engine remains off until explicitly enabled):
 
 ```sh
 docker compose -f docker-compose.yml --profile scanner up -d --wait
@@ -162,9 +162,9 @@ pnpm report --file examples/checkout.issues.json --repo demo/shop --workspace ap
 
 ![A selected component leads to four workspaces, three services and the latest supporting inventories. Example data only.](docs/component-map.png)
 
-## Strictly defensive scope
+## Authorized security operations
 
-Panoptes is a single-team, authorized, non-destructive security operations desk. It ships zero offensive exploit payloads, zero automated active pentest attacks, and zero autonomous code pushes. A check that did not run is never presented as a pass, and every AI draft requires a signed-in human decision. All screenshots and examples use synthetic data.
+Panoptes is a single-team security operations desk. Scanners are defensive by default. Its opt-in [red-team workflow](docs/redteam.md) adds explicitly acknowledged, scoped offensive HTTP actions and isolated Linux repository builds. Active execution requires a signed-in administrator; agents propose drafts and never execute them autonomously. A check that did not run is never presented as a pass, and every AI draft requires a signed-in human decision. All screenshots and examples use synthetic data.
 
 ## Documentation and community
 

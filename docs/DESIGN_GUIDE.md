@@ -186,7 +186,7 @@ Semantic HTML controls guarantee predictable keyboard, screen-reader, and mobile
 
 <!-- page:dialogs chapter:Controls tone:night -->
 
-Use native `<dialog>` modals for irreversible or high-impact decisions (revoking API tokens, removing watched repositories, clearing UI provider keys, releasing held model profiles, closing cases with linked alerts).
+Use native `<dialog>` modals for high-impact decisions: revoking access, removing repositories, clearing keys, releasing model holds, closing linked cases, or authorizing offensive red-team actions.
 
 <!-- example:dialog -->
 
@@ -438,6 +438,24 @@ Display imported pentest and audit findings (SARIF, Burp/ZAP/Nuclei JSON, CSV, M
 ### Operator consent and limits
 
 Keep provider pairing, API key encryption, model enablement, and daily/monthly spend caps behind explicit signed-in administrator actions with revision concurrency checks (`409 conflict` protection).
+
+## Review authorized red-team work.
+
+<!-- page:redteam-workspace chapter:Workflows tone:paper -->
+
+Keep **Pentests -> Red team** inside the existing screen and shared design system. Show the linked engagement, exact scope, principal authorization state, source, and execution consent. Treat source, evidence, and agent prose as untrusted. Keep secret inputs marked `.ph-no-capture`, showing only **Configured** status and fingerprints after saving, never authorization fragments.
+
+### Evidence and human review
+
+Show check execution outcome and human review separately. Keep `todo`, `queued`, `running`, `blocked`, `failed`, `not_run`, and `pass` distinct with existing tokens and text labels. Retain unsaved row decisions across reloads and disable writes during a save. Preserve draft findings, confirmed findings, and recheck history as separate facts in both the console and report.
+
+### Draft actions
+
+Display the complete model proposal before acceptance. **Review and queue action** opens a prefilled confirmation dialog with a fresh unchecked acknowledgement. Acceptance or opening the dialog never queues execution. State the exact request or build command, scope, and one-attempt behavior; preserve drafts after failed saves. Label `brute_force` as **Credential variations** and its bound as **Total attempts (1-100)**. Beside acknowledgement, explain selection-order rotation, the original first authorization value, later whole-value `:1`/`:2` suffixes in both the header and `{{authorization}}` body placeholder, and the absence of password-list or dictionary search.
+
+### Consent and complete ledgers
+
+Hide administrator-only controls from members and explain the role. **Revoke execution consent** blocks future dispatches; an in-flight request or build may finish. Recon drafts remain available. Each large ledger has independent **Previous page** and **Next page** controls. A partial page is never the complete record. See [the red-team workflow](redteam.md).
 
 ## Verify without a mouse.
 

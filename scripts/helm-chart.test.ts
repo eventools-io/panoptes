@@ -122,6 +122,7 @@ function isHelmAvailable(): boolean {
 function renderHelm(args: string[], dir = chartDir): Record<string, unknown>[] {
   const rendered = execFileSync('helm', ['template', 'panoptes', dir, ...args], {
     encoding: 'utf8',
+    stdio: 'pipe',
     timeout: 20_000,
   });
   return parseAllDocuments(rendered)
@@ -1110,8 +1111,8 @@ describe('Panoptes Kubernetes Helm chart', () => {
     const pinnedBlocks = pinnedCidrPolicy.spec.egress[0]?.to.map((entry) => entry.ipBlock) ?? [];
     expect(pinnedBlocks).toEqual([{ cidr: '203.0.113.20/32' }]);
 
-    // Verify the gateway settings reach all three Deployments, the key and the broker identity only
-    // the two that call it, and that the Scanner can have an identity of its own.
+    // The worker executes red-team model drafts. A scanner needs gateway credentials only for
+    // the separately enabled deep-audit engine; red-team execution alone receives neither.
     const gatewayArgs = (...more: string[]) =>
       renderHelm(
         [
@@ -1152,17 +1153,52 @@ describe('Panoptes Kubernetes Helm chart', () => {
           .containers[0]!.env.filter(({ name }) => name.startsWith('PANOPTES_LITELLM_'))
           .map(({ name, value }) => [name, value])
       );
+    const vaultOnly = gatewayArgs('secrets.modelKeyEncryptionExistingSecret=vault-key');
+    expect(JSON.stringify(podOf(vaultOnly, 'scanner'))).not.toMatch(
+      /vault-key|model-key|PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE/
+    );
+    for (const engine of ['redteam', 'deepAudit']) {
+      const enabledVault = gatewayArgs(
+        'secrets.modelKeyEncryptionExistingSecret=vault-key',
+        `scanner.engines.${engine}=true`
+      );
+      const vaultPod = podOf(enabledVault, 'scanner');
+      expect(vaultPod.containers[0]!.env).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE' }),
+        ])
+      );
+      expect(vaultPod.containers[0]!.volumeMounts).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: 'model-key' })])
+      );
+      const vaultVolume = vaultPod.volumes.find(({ name }) => name === 'model-key');
+      expect(vaultVolume).toMatchObject({ secret: { secretName: 'vault-key' } });
+    }
     const keyed = gatewayArgs('secrets.modelProviders.litellm.existingSecret=gateway-key');
     expect(gatewayEnv(keyed, 'api')).toEqual({
       PANOPTES_LITELLM_BASE_URL: 'https://gateway.example.com',
       PANOPTES_LITELLM_ALLOWED_HOSTS: 'gateway.example.com',
     });
-    for (const component of ['worker', 'scanner']) {
-      expect(gatewayEnv(keyed, component)).toEqual({
-        ...gatewayEnv(keyed, 'api'),
-        PANOPTES_LITELLM_KEY_FILE: '/run/secrets/model-provider-litellm/litellm.key',
-      });
-    }
+    expect(gatewayEnv(keyed, 'worker')).toEqual({
+      ...gatewayEnv(keyed, 'api'),
+      PANOPTES_LITELLM_KEY_FILE: '/run/secrets/model-provider-litellm/litellm.key',
+    });
+    expect(gatewayEnv(keyed, 'scanner')).toEqual({});
+    const redteamOnly = gatewayArgs(
+      'scanner.engines.redteam=true',
+      'secrets.modelProviders.openrouter.existingSecret=openrouter-key',
+      'secrets.modelProviders.litellm.existingSecret=gateway-key'
+    );
+    const scannerPod = podOf(redteamOnly, 'scanner');
+    expect(gatewayEnv(redteamOnly, 'scanner')).toEqual({});
+    expect(JSON.stringify(scannerPod)).not.toMatch(/openrouter-key|gateway-key|model-provider-/);
+    const deepAudit = gatewayArgs(
+      'scanner.engines.deepAudit=true',
+      'secrets.modelProviders.openrouter.existingSecret=openrouter-key',
+      'secrets.modelProviders.litellm.existingSecret=gateway-key'
+    );
+    expect(gatewayEnv(deepAudit, 'scanner')).toEqual(gatewayEnv(deepAudit, 'worker'));
+    expect(JSON.stringify(podOf(deepAudit, 'scanner'))).toContain('openrouter-key');
     const brokered = gatewayArgs(
       'secrets.modelProviders.litellm.oidc.brokerUrl=https://broker.example.com/token',
       'secrets.modelProviders.litellm.oidc.allowedHosts=broker.example.com',
@@ -1174,6 +1210,17 @@ describe('Panoptes Kubernetes Helm chart', () => {
     const identity = (component: string) =>
       podOf(brokered, component).volumes.find(({ name }) => name === 'gateway-identity');
     expect(identity('api')).toBeUndefined();
+    expect(identity('scanner')).toBeUndefined();
+    const deepAuditBrokered = gatewayArgs(
+      'scanner.engines.deepAudit=true',
+      'scanner.serviceAccountName=panoptes-scanner',
+      'secrets.modelProviders.litellm.oidc.brokerUrl=https://broker.example.com/token',
+      'secrets.modelProviders.litellm.oidc.allowedHosts=broker.example.com',
+      'secrets.modelProviders.litellm.oidc.source=k8s_sa_token_file'
+    );
+    expect(
+      podOf(deepAuditBrokered, 'scanner').volumes.some(({ name }) => name === 'gateway-identity')
+    ).toBe(true);
     expect(identity('worker')).toEqual({
       name: 'gateway-identity',
       projected: {

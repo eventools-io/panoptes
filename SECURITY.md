@@ -1,6 +1,6 @@
 # Security Policy
 
-Panoptes (`https://github.com/eventools-io/panoptes`) is a strictly defensive, authorized, non-destructive open-source security operations platform. This document defines how to report vulnerabilities privately, which versions receive security updates, and the core trust boundaries of a self-hosted installation.
+Panoptes (`https://github.com/eventools-io/panoptes`) is an authorized open-source security operations platform, defensive by default with a separately acknowledged offensive red-team mode. This document defines how to report vulnerabilities privately, which versions receive security updates, and the core trust boundaries of a self-hosted installation.
 
 ## Supported versions
 
@@ -32,11 +32,12 @@ Include:
 - **Initial triage and severity assessment:** Within 5 business days.
 - **Remediation and coordinated disclosure:** Target 30 days for critical/high issues and up to 90 days for standard coordinated disclosure, or earlier once a reviewed patch and signed GHCR release are published.
 
-## Defensive-only scope
+## Authorized execution scope
 
-Panoptes is strictly defensive and non-destructive:
+Default scanners are defensive and non-destructive. The [red-team offensive mode](docs/redteam.md#offensive-actions) is a separate, off-by-default boundary:
 
-- Zero offensive exploit payloads, weaponized PoCs, automated exploitation harnesses, or credential-stuffing tools.
+- Offensive HTTP actions require an active signed-in administrator, explicit scope, workflow and action acknowledgements, fresh admission checks, and one-attempt execution. Model drafts never execute by themselves.
+- Repository builds require the isolated Linux Bubblewrap runner and verified delegated cgroup-v2 resource limits, a private size-limited checkout, no network or scanner secret mounts, bounded output and runtime, and process cleanup. Missing runner support blocks execution.
 - Every optional scanner engine, outbound probe, cloud/Kubernetes/host posture collector, provider feed, alert sink, and LLM provider starts **off** by default.
 - Passive surface checks and outbound webhooks enforce strict HTTPS/host allowlists, disable unexpected redirects, and block private, loopback, link-local, and cloud metadata IP ranges.
 
@@ -53,6 +54,8 @@ For concurrent [behavioral reviews](docs/api.md#query-the-live-rest-contract), s
 - **Backups and recovery:** Backups contain confidential operational records. Store encrypted copies off-host and test restoration using [the recovery guide](docs/recovery.md) before relying on them.
 
 ## Supply-chain verification and maintenance
+
+Scanner images bind their notice labels to the resolved engine manifest and pinned verbatim license/notice texts. The [scanner notice gate](docs/agents/scanners.md#scanner-notice-provenance) refuses unreviewed upstream tags before generating the artifact. Parser compatibility and a verified release-asset download do not replace that release-specific license review.
 
 The public repository enforces automated security controls on every change:
 

@@ -29,6 +29,8 @@ When changing session behavior, exercise concurrent opens, delayed sign-out and 
 
 **Copy access request** only puts a fixed message on the local clipboard. A copy confirmation describes that action alone. The operator contacts the administrator privately. Keep sign-in links, pairing codes and usage credentials out of messages, browser traces, screenshots and logs.
 
+For **Pentests -> Red team**, read [the authorized red-team guide](redteam.md) and [the API/MCP boundary section](redteam.md#api-and-mcp-boundaries) before acting. Never start a workflow, probe, agent, principal update, or review on behalf of an MCP bearer token when the operation is account-only. Confirm the active administrator's acknowledgement, exact scope, and current human decision; keep model output as untrusted draft material and never turn an unrun or blocked check into a pass. Agent execution is delegated by the scanner to the worker; red-team provider credentials are resolved by the worker. Helm mounts provider keys and gateway identity into the scanner only for its separate deep-audit engine; they are not needed for red-team agents.
+
 Start with the decision the person needs to make. "Summarize open cases for the Lantern checkout" authorizes a summary. Leave the cases unchanged. If the person also asks for a note, confirm the exact case and wording before saving it.
 
 1. Establish the intended installation, task, records, time range and audience. Use the origin already approved in [configuration](configuration.md). Stop on an unexpected destination or redirect.

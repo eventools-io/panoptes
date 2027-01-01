@@ -29,9 +29,13 @@ Nothing here runs by default. A standard installation starts no scanner, fetches
 | Secret liveness check        | `PANOPTES_SCANNER_LIVENESS_ENABLED`     | Read-only provider `GET` verification on allowlisted `PANOPTES_SCANNER_LIVENESS_HOSTS` only when explicitly launched.                                                                                                                                   | Redacted status summaries (`active`, `revoked`, `unknown`, `refused`) with SHA-256 fingerprints only; raw secrets are never logged or stored.                                                                                                                                        |
 | PQC CBOM, TLS & HNDL urgency | `PANOPTES_SCANNER_PQC_ENABLED`          | Shallow fetch for CBOM scanning (`pqc.scan`) and SSRF-guarded TLS 1.3 `X25519MLKEM768` probes on allowlisted hosts (`pqc.tls_probe`); local Mosca `X + Y > Z` HNDL urgency ranking via `.panoptes-hndl.json` ([HNDL PQC scanner](hndl-pqc-scanner.md)). | `pqc_crypto_assets`, CycloneDX 1.7 CBOM snapshots with HNDL wave summaries, `pqc_tls_probes`, `pqc:*` / `pqc_tls:*` findings, and SARIF 2.1.0 (`pqc_hndl:*`) roadmaps.                                                                                                               |
 
-All engines are strictly read-only and **off by default**. None changes a repository, a setting, a pull request, a review comment, a registry, an alert, a website or the monitored database. See [Deep audit](deep-audit.md) before enabling `PANOPTES_SCANNER_DEEP_AUDIT_ENABLED` (which also requires `model_settings.enabled = true`).
+All engines are strictly read-only and **off by default**, except for the separately acknowledged red-team `offensive` jobs documented below. Outside that explicit exception, none changes a repository, a setting, a pull request, a review comment, a registry, an alert, a website or the monitored database. See [Deep audit](deep-audit.md) before enabling `PANOPTES_SCANNER_DEEP_AUDIT_ENABLED` (which also requires `model_settings.enabled = true`).
 
-The scanner never executes code from a repository. Inventory reads lockfiles, manifests, workflow files and container files directly from git's object store. Code, git-history and pull request scans extract bounded working copies under the scratch volume, run static analysis (`opengrep`, `gitleaks` and built-in `panoptes:` checks) without invoking repository build tools or hooks, and delete the scratch folder as soon as the job finishes.
+### Authorized internal red team
+
+The scanner also handles the explicitly queued operations in [Authorized internal red-team workflows](redteam.md) when `PANOPTES_SCANNER_REDTEAM_ENABLED=true`. The switch is off by default, and no target request occurs until a signed-in administrator acknowledges the workflow and its exact scope. Mapping reads only an enabled watched repository and verifies a pinned commit; probes use GET or explicit HEAD, DNS pinning, scope checks, and a rolling rate limit. Local Ollama/llama.cpp and cloud model agents reuse the [model provider](models.md) controls and remain draft-only until a person reviews them. `redteam.offensive` additionally requires a separate action acknowledgement and runs one-attempt exploit-chain, bounded guessing, or allowlisted repository-build jobs. The red-team workflow is the operator entry point; the other scanner engines above keep their own settings.
+
+Except for an explicitly acknowledged red-team `repository_build` action, the scanner never executes code from a repository. Inventory reads lockfiles, manifests, workflow files and container files directly from git's object store. Code, git-history and pull request scans extract bounded working copies under the scratch volume, run static analysis (`opengrep`, `gitleaks` and built-in `panoptes:` checks) without invoking repository build tools or hooks, and delete the scratch folder as soon as the job finishes. A red-team build requires a dedicated Linux Bubblewrap runner and delegated cgroup-v2 limits (512 MiB memory, zero swap, one CPU, 64 tasks), with a private size-limited tmpfs checkout, cleared environment, separate process and network namespaces, read-only system tools, no scanner secret mounts, a timeout, and process-group cleanup. It is blocked when the runner, required namespaces, or delegated cgroup are unavailable. Default Compose and Helm scanner deployments block build actions until a dedicated runner is provisioned. See [repository build limits](redteam.md#offensive-actions).
 
 ## Before you start
 
@@ -103,7 +107,7 @@ An administrator signed in as a person adds, pauses and removes repositories and
 
 Readers and agents with the `read` scope can use `repos.list`, `repos.status`, `repos.discovered`, `repos.retirement_preview`, `domains.list`, `hosts.discovered`, `sources.catalog`, `scans.list`, `scans.get`, `inventory.search`, `sbom.export`, `posture.checks`, `posture.ai`, `posture.fix_impact`, `intel.search`, `intel.get`, `supply.list`, `images.list`, `graph.search`, `graph.neighbors`, `chains.list`, `chains.get`, `pulls.list`, `pulls.get`, `ciem.list`, `ciem.summary`, `dspm.list`, `hosted.baselines_list` and `controls.framework_coverage`. A signed-in account with `triage` can call `chains.triage`, and signed-in administrators can also manage targets, manual overrides and declarative baselines with `graph.mark_target`, `dspm.classify`, `hosted.baseline_set` and `controls.mapping_set`. See the [operation index](operations.md) for inputs and outputs.
 
-Scans have their own queue. The **Jobs** screen lists the worker's activity checks and saved queries, never scans, so it can say that no jobs are scheduled while scans run. Read `scans.list` and `scans.get`. A scan that failed and later finished shows no error. A scan that ended failed keeps its last error.
+Scans have their own queue. The **Jobs** screen lists the worker's activity checks, saved queries, and delegated red-team agent runs, never the scanner's map, probe, or offensive scan jobs, so it can say that no jobs are scheduled while those scans run. Read `scans.list` and `scans.get`. A scan that failed and later finished shows no error. A scan that ended failed keeps its last error.
 
 Use the repository name your CI reports use. The scanner then files under the same repository as your pipeline, and a finding or component from either source lands in one place.
 
@@ -261,6 +265,19 @@ When `PANOPTES_SCANNER_PULLS_ENABLED=true`, `pulls.scan` reads open GitHub pull 
 | The container         | Read-only root, no added privileges, 2 CPUs, 2 GB of memory, a non-root user.                                                               |
 
 The scanner image holds git from one dated Debian snapshot plus the nine optional scanner binaries (`opengrep`, `gitleaks`, `kingfisher`, `trivy`, `syft`, `osv-scanner`, `zizmor`, `actionlint`, `nuclei`) fetched from official GitHub Releases with live SHA-256 verification (`scripts/install-scanner-tools.mjs`), their exact build manifest (`/opt/desk/scanner-versions.json`), and `rules/opengrep`. If the latest release of a scanner has no files yet, the build uses the newest earlier release, and the manifest shows which one. Their verbatim notices are included in `NOTICE.txt`. The default image for the API and the worker does not change and holds none of them.
+
+## Read scanner notices
+
+The scanner image's `NOTICE.txt` names the exact resolved release tags and release-asset digests from its verified `scanner-versions.json`. The build checks those tags against [reviewed license provenance](../scripts/scanner-notices-data.mjs) and the hashes of verbatim files under `third-party/scanner/`. An unreviewed tag stops the scanner notice stage with instructions to review that tag's upstream `LICENSE` and `NOTICE` before rebuilding. Resolving latest releases remains unchanged; a version label alone cannot substitute for license review.
+
+Development and desk notices remain deterministic and do not fetch engine releases. For the scanner-specific artifact, use the resolved engine manifest and the normal built notice file:
+
+```sh
+node scripts/scanner-notices.mjs \
+  --manifest /tmp/scanner-versions.json \
+  --input apps/site/dist/NOTICE.txt \
+  --output /tmp/scanner-NOTICE.txt
+```
 
 ## Turn it off
 

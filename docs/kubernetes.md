@@ -151,6 +151,7 @@ scanner:
     inventory: true
     code: false
     trivy: false
+    redteam: false
 
 ingress:
   enabled: true
@@ -176,6 +177,31 @@ networkPolicy:
     worker: false
     scanner: false
 ```
+
+For authorized [internal red-team workflows](./redteam.md), set `scanner.engines.redteam: true` explicitly. Workflow acknowledgement, exact scope, safe-probe, and model-review boundaries still apply; the default remains off.
+
+Red-team model agents run in the worker. Scanner provider key files and gateway identity are mounted only with `scanner.engines.deepAudit=true`; enabling `scanner.engines.redteam` alone grants neither. Repository builds require working Linux Bubblewrap namespaces and a dedicated delegated cgroup-v2 runner; the default scanner pod does not provide that delegation and blocks build actions. Do not grant broader capabilities or mount the host cgroup hierarchy into this pod. The build runner cannot use target egress.
+
+For authorized safe probes and separately acknowledged offensive HTTP actions, add only the target-specific egress required by the workflow with `networkPolicy.extraEgress`. For example, allow TCP `8080` to a private target CIDR and TCP `443` to one public address:
+
+```yaml
+networkPolicy:
+  extraEgress:
+    - to:
+        - ipBlock:
+            cidr: 10.20.0.0/16
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.20/32
+      ports:
+        - protocol: TCP
+          port: 443
+```
+
+Use the exact authorized addresses and ports. The workflow scope must also explicitly authorize a private target and its port; `networkPolicy.allowExternalHttpsEgress.scanner: true` covers only public HTTPS on TCP `443`, not scoped private targets or other ports. Keep `networkPolicy.enabled: true` and the default-deny ingress and egress policies; do not disable default-deny or open broad egress.
 
 Deploy Panoptes with Helm. In external-database mode, `job-migrate.yaml` creates an ephemeral `pre-install,pre-upgrade` hook ServiceAccount (`<fullname>-migrate` at hook weight `-10`) strictly before the `pre-install,pre-upgrade` migration Job (hook weight `-5`), inheriting `serviceAccount.annotations` (such as AWS IRSA or GKE Workload Identity) so fresh installs never hit `serviceaccount not found`:
 

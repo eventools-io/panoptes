@@ -1,6 +1,11 @@
 import { untrusted, untrustedSource } from '@panoptes/core';
 import { describe, expect, it } from 'vitest';
-import { redactModelMessages, redactSourceForAudit, scrubKeyShapes } from './redact.js';
+import {
+  redactCredentialClauses,
+  redactModelMessages,
+  redactSourceForAudit,
+  scrubKeyShapes,
+} from './redact.js';
 
 // Every fixture is assembled from parts, so no credential-shaped literal sits in the source.
 const hex = (length: number) => 'ab12cd34'.repeat(Math.ceil(length / 8)).slice(0, length);
@@ -163,6 +168,31 @@ describe('outgoing message redaction', () => {
 });
 
 describe('source-aware audit redaction', () => {
+  it('redacts nonempty short literals, headers and complete query credentials', () => {
+    const longSecret = 'v'.repeat(400);
+    const source = [
+      'const password = "q";',
+      'const token = process.env.TOKEN || "r";',
+      'PASSWORD=s',
+      '  secret: t',
+      'const authorization = "Bearer u";',
+      'const cookie = "v=w";',
+      'const password = `x`;',
+      'secret = """y"""',
+      'https://example.test/login?token=z',
+      `https://example.test/login?authorization=${longSecret}`,
+      `redis://:${longSecret}@example.test/0`,
+    ];
+    for (const line of source) {
+      const result = redactSourceForAudit(line);
+      expect(result.text, line).toContain('[redacted]');
+      expect(result.text, line).not.toContain(longSecret);
+      expect(redactSourceForAudit(result.text).text, line).toBe(result.text);
+    }
+    expect(redactSourceForAudit('{"password":"abc"}').text).toBe('{"password":"[redacted]"}');
+    expect(redactSourceForAudit('token: string;').text).toBe('token: string;');
+  });
+
   it('preserves readable TypeScript, SQL and YAML code above 20,000 characters while scrubbing secrets', () => {
     const jwt = shapes.jwt?.text ?? '';
     const dbPass = 'Sup3rS3cretDbPass!';
@@ -479,5 +509,74 @@ describe('source-aware audit redaction', () => {
       expect(redacted.text, leaked).not.toContain(leaked);
     }
     expect(redacted.replaced).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe('credential clause redaction', () => {
+  it('redacts short credential clauses without dropping surrounding reproduction text', () => {
+    const cases = [
+      [['Use', 'Bearer', 'shortpin', 'to reproduce the issue.'].join(' '), 'shortpin'],
+      [['The', 'password is', 'violetgarden.'].join(' '), 'violetgarden'],
+      [['password was', 'violetgarden;', 'rotate it'].join(' '), 'violetgarden'],
+      [['password:', 'violetgarden'].join(' '), 'violetgarden'],
+      [['const password = ', '"', 'abc', '";'].join(''), 'abc'],
+      [['Authorization:', 'Bearer', 'x'].join(' '), 'x'],
+    ] as const;
+    for (const [input, secret] of cases) {
+      const result = redactCredentialClauses(input);
+      expect(result, input).not.toContain(secret);
+      expect(result, input).toContain('[redacted]');
+      expect(redactCredentialClauses(result), input).toBe(result);
+    }
+    expect(redactCredentialClauses(cases[0][0])).toBe(
+      'Use Bearer [redacted] to reproduce the issue.'
+    );
+    expect(redactCredentialClauses(cases[4][0])).toBe('const password = "[redacted]";');
+  });
+
+  it('preserves safe prose, URLs, placeholders and source expressions', () => {
+    const safe = [
+      ['password', 'is', 'required'].join(' '),
+      ['password', 'is', 'not reused'].join(' '),
+      ['password reset is required'].join(' '),
+      ['Bearer', 'token'].join(' '),
+      ['Bearer', 'tokens'].join(' '),
+      'https://example.test/api/users',
+      'Use https://example.test/api/users?next=/admin',
+      'https://example.test/api/users?token=abc',
+      ['const password = ', 'process.env.PASSWORD;'].join(''),
+      ['const password = ', '"', '${DB_PASSWORD}', '";'].join(''),
+      ['const label = ', '"Enter your password";'].join(''),
+      ['The', 'password is', 'rotated.'].join(' '),
+      ['The', 'token is', 'revoked.'].join(' '),
+      'https://example.com/password:abc',
+      'https://example.com/api?next=password:abc',
+      'const password: abc = getPassword();',
+    ];
+    for (const sample of safe) expect(redactCredentialClauses(sample), sample).toBe(sample);
+  });
+
+  it('redacts complete multiword credentials and preserves following prose', () => {
+    const cases = [
+      ['The password is violet garden', 'The password is [redacted]'],
+      ['The password is violet garden. Rotate it.', 'The password is [redacted]. Rotate it.'],
+      ['password: violet garden', 'password: [redacted]'],
+      ['password: violet garden, rotate it', 'password: [redacted], rotate it'],
+      ['password was violet garden; rotate it', 'password was [redacted]; rotate it'],
+      ['See /api/users password: violetgarden', 'See /api/users password: [redacted]'],
+      ['The password is violet garden and rotate it.', 'The password is [redacted] and rotate it.'],
+      ['Use Bearer violet garden. Rotate it.', 'Use Bearer [redacted]. Rotate it.'],
+      [
+        'Use Bearer violet garden to reproduce the issue.',
+        'Use Bearer [redacted] to reproduce the issue.',
+      ],
+    ] as const;
+    for (const [input, expected] of cases) {
+      const result = redactCredentialClauses(input);
+      expect(result, input).toBe(expected);
+      expect(result, input).not.toContain('violet');
+      expect(result, input).not.toContain('garden');
+      expect(redactCredentialClauses(result), input).toBe(result);
+    }
   });
 });

@@ -41,7 +41,8 @@
     "./edr": "./src/edr.ts",
     "./siem": "./src/siem.ts",
     "./log-sources": "./src/log-sources.ts",
-    "./detection-replay": "./src/detection-replay.ts"
+    "./detection-replay": "./src/detection-replay.ts",
+    "./redteam": "./src/redteam.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
