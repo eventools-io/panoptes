@@ -4784,14 +4784,24 @@ export function evaluateSiemRules(
           number,
           { start: number; end: number; count: number; distinct: number }
         >();
+        let hour = NaN;
+        let hourStart = 0;
+        const hourDistinct = new Set<string>();
 
         for (let right = 0; right < bucket.length; right += 1) {
           const rightEntry = bucket[right];
           if (!rightEntry) continue;
+          const rightHour = Math.floor(rightEntry.ms / 3_600_000);
+          if (rightHour !== hour) {
+            hour = rightHour;
+            hourStart = right;
+            hourDistinct.clear();
+          }
           if (def.distinct_field) {
             const ds = fieldValueToKey(getEventField(rightEntry.event, def.distinct_field));
             if (ds !== null) {
               distinctCounts.set(ds, (distinctCounts.get(ds) ?? 0) + 1);
+              hourDistinct.add(ds);
             }
           }
           while (left < right) {
@@ -4808,19 +4818,19 @@ export function evaluateSiemRules(
             left += 1;
           }
 
-          const count = right - left + 1;
-          const distinct = def.distinct_field ? distinctCounts.size : count;
-          const countMet = count >= def.threshold;
-          const distinctMet =
-            def.distinct_threshold === undefined || distinct >= def.distinct_threshold;
-
-          if (countMet && distinctMet) {
-            const hour = Math.floor((bucket[left] ?? rightEntry).ms / 3_600_000);
-            const best = bestByHour.get(hour);
+          const consider = (start: number, distinctValues: number) => {
+            const count = right - start + 1;
+            const distinct = def.distinct_field ? distinctValues : count;
+            if (count < def.threshold || distinct < (def.distinct_threshold ?? 0)) return;
+            const startHour = Math.floor((bucket[start] ?? rightEntry).ms / 3_600_000);
+            const best = bestByHour.get(startHour);
             if (!best || count > best.count || (count === best.count && distinct > best.distinct)) {
-              bestByHour.set(hour, { start: left, end: right, count, distinct });
+              bestByHour.set(startHour, { start, end: right, count, distinct });
             }
-          }
+          };
+          consider(left, distinctCounts.size);
+          // The widest window can start in an hour that was already reported.
+          if (hourStart > left) consider(hourStart, hourDistinct.size);
         }
 
         for (const bestWindow of bestByHour.values()) {

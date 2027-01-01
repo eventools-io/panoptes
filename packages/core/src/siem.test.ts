@@ -2216,6 +2216,25 @@ describe('siemRecords TableRecords & fuzz/ReDoS resilience', () => {
       )
     ).toEqual(['10:50:00', '11:20:00']);
 
+    const hourly = { ...threshold, window_seconds: 3600, threshold: 1 };
+    const steady = ['10:05:00', '10:55:00', '11:45:00', '11:50:00', '12:40:00'];
+    const matched = starts(
+      steady.map((at) => event(at, 'read')),
+      hourly
+    );
+    expect(matched.map((at) => at.slice(0, 2))).toEqual(['10', '11', '12']);
+    const distinct = {
+      ...threshold,
+      window_seconds: 3600,
+      distinct_field: 'target',
+      distinct_threshold: 2,
+    };
+    const targets = ['a', 'b', 'c', 'c', 'd'];
+    const acrossHour = ['10:58:00', '10:59:00', '11:01:00', '11:02:00', '11:03:00'];
+    const seen = acrossHour.map((at, i) => ({ ...event(at, 'read'), target: targets[i] }));
+    expect(starts(seen.slice(0, 4), distinct)).toEqual(['10:58:00']);
+    expect(starts(seen, distinct)).toEqual(['10:58:00', '11:01:00']);
+
     const sequence = {
       mode: 'sequence' as const,
       group_by: ['actor'],

@@ -104,6 +104,31 @@ describe('rules for stolen access, from ingest to case', () => {
       ).toEqual([{ rule_key: SWEEP }, { rule_key: 'siem:outside_client_reads_many_ports' }]);
     }));
 
+  it('accepts new flows next to a stored number that no float can hold', () =>
+    withRuntimeTestDb(async (db) => {
+      await ingest(db, [flow(1, 120)]);
+      await db`
+        insert into public.siem_events (
+          observed_at, source_type, source_name, category, action, outcome, src_ip, dest_ip, tags,
+          attrs, raw_digest
+        )
+        select observed_at, source_type, source_name, category, action, outcome, '203.0.113.9',
+               dest_ip, array['network_flow', 'flow_from_outside'],
+               '{"bytes_to_client": 1e400, "dest_port": 5432, "protocol": "tcp"}', ${'e'.repeat(64)}
+        from public.siem_events`;
+      const reply = flow(1, 60, {
+        connection: {
+          src_ip: '10.0.3.1',
+          dest_ip: '203.0.113.9',
+          src_port: 5432,
+          dest_port: 45_000,
+          protocol: 6,
+        },
+        bytes_sent: '50000',
+      });
+      expect(await ingest(db, [reply])).toMatchObject({ inserted: 1, rule_hits: 0 });
+    }));
+
   it('leaves out an address that an administrator excluded, and nobody else', () =>
     withRuntimeTestDb(async (db) => {
       const id = await insertAccount(db, { role: 'admin' });
