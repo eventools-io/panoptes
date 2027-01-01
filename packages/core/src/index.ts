@@ -12,6 +12,7 @@ export type {
   UncertaintyBand,
 } from './behavioral-ml.js';
 export * from './edr.js';
+export * from './ioc-activity.js';
 export * from './siem.js';
 export * from './waf-mitigations.js';
 export * from './remediation-followups.js';
