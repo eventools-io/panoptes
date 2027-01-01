@@ -107,7 +107,7 @@ Know these limits when you review:
 - **Travel and new devices can produce false positives.** Compare the location and time with known travel before drawing a conclusion.
 - **Cold starts can miss unusual activity.** During the first three active days, a new subject has little history. Compare gradual changes in export volume and access rights with independent evidence. Shared client details alone cannot establish identity.
 - **A new account has no past.** When only an unknown device uses an account without a history, it looks like a new colleague who works from home. The reverse also happens: somebody without a history who works at home with a browser that few colleagues have, and uses a phone in between, can look like an intruder.
-- **Devices need a network operator.** Events without a network operator number (ASN) take no part in the rules for travel and unknown devices.
+- **Missing network data limits client comparisons.** Panoptes needs an autonomous system number (ASN) to select an event for separate scoring as activity from an unfamiliar client. Without an ASN, an unfamiliar browser can still contribute evidence in the full window when the subject or peers have browser history. Opening an insight still requires an [unusual rating](#when-an-insight-opens) based on score or classification confidence.
 - **A campaign can name a whole company.** One unusual member is enough to list everybody who shares the office network and browser.
 - **History can be taught.** The history covers 90 days and is refreshed every day, including activity that nobody has reviewed. The browser, network and amounts of an intruder who stays unnoticed become usual over time.
 
