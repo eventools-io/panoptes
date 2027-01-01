@@ -145,6 +145,12 @@ describe('an AWS console sign-in that follows many wrong passwords', () => {
   ])('stays quiet about %s', (_name, records) => {
     expect(keys(records)).not.toContain(rule);
   });
+
+  it('leaves the root user to the general rule', () => {
+    const matched = keys([...times(10, (i) => rootLogin(i, false)), rootLogin(60, true)]);
+    expect(matched).toContain('siem:sign_in_after_guessing');
+    expect(matched).not.toContain(rule);
+  });
 });
 
 describe('a sign-in that follows many wrong passwords', () => {
