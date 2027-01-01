@@ -82,7 +82,7 @@ A single sensitive action does not count as sensitive activity, because everybod
 A subject has a history after three active days. From then on, its own past decides what is unusual:
 
 - **Routine actions:** An action is routine when the subject did it on at least three days and on at least half of its active days. It counts as privileged, destructive, persistence or data export activity only from the point where it exceeds the usual daily amount. A sync key that exports every day stays quiet, and the same key with far more exports does not.
-- **Known devices:** Moving between a usual laptop and phone is not session drift, and neither is a browser update. A move to or from an unknown browser counts.
+- **Known devices:** Moving between a usual laptop and phone is not session drift, and neither is a browser update. A move to or from an unknown browser counts. Even a single event can come from an unfamiliar browser when the subject or eligible peers have browser history. This evidence can qualify a small sample without a session transition. The anomaly threshold still applies.
 - **Travel:** A usual browser that moves to a new network operator, for example in a hotel, is not a stranger. It becomes one when the country is new as well, when it moves more than twice in the window, or when something sensitive beyond the routine happens there. A single export or share is not enough for that, a single privileged, persistence or destructive action is.
 - **Peers:** The distance to peers counts only beyond the distance that is normal among them, and only as far as the subject also moved away from its own usual mix of actions. API keys that each do another job are not suspicious for that reason.
 

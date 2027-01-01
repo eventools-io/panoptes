@@ -2722,6 +2722,26 @@ export function usualClientsOf(
   };
 }
 
+/** Use the same cold-start workplace rule for browser novelty and isolated client scoring. */
+function familiarBrowserFamilies(
+  events: readonly ClientEvent[],
+  userAgents: readonly string[],
+  operators: ReadonlySet<number>,
+  known: boolean
+): Set<string> {
+  const browsers = new Set(userAgents.map(userAgentFamily).filter(Boolean));
+  if (!known) {
+    // Few colleagues may have the same browser. It belongs to the subject when it is used where the
+    // others work. The busiest place proves nothing, because an intruder can be busier.
+    for (const { user_agent: userAgent, asn } of events) {
+      if (userAgent?.trim() && typeof asn === 'number' && operators.has(asn)) {
+        browsers.add(userAgentFamily(userAgent));
+      }
+    }
+  }
+  return browsers;
+}
+
 /**
  * The events from a browser and a network operator that are both unknown to a subject and to its
  * peers. In the whole day of a busy person, a few events of an intruder hardly change the score.
@@ -2735,19 +2755,13 @@ export function eventsOfUnknownClient<E extends ClientEvent>(
   if (!usual || usual.usual_user_agents.length === 0 || usual.network_numbers.length === 0) {
     return [];
   }
-  const browsers = new Set(
-    [...usual.usual_user_agents, ...(habits?.user_agents ?? [])].map(userAgentFamily)
-  );
   const operators = new Set([...usual.network_numbers, ...(habits?.network_numbers ?? [])]);
-  if (!hasHistory(baseline)) {
-    // Few colleagues may have the same browser. It belongs to the subject when it is used where the
-    // others work. The busiest place proves nothing, because an intruder can be busier.
-    for (const { user_agent: userAgent, asn } of events) {
-      if (userAgent?.trim() && typeof asn === 'number' && operators.has(asn)) {
-        browsers.add(userAgentFamily(userAgent));
-      }
-    }
-  }
+  const browsers = familiarBrowserFamilies(
+    events,
+    [...usual.usual_user_agents, ...(habits?.user_agents ?? [])],
+    operators,
+    hasHistory(baseline)
+  );
   return events.filter(
     ({ user_agent: userAgent, asn }) =>
       typeof asn === 'number' &&
@@ -3244,8 +3258,26 @@ export function extractBehavioralFeatures(
     (event) =>
       PROTECTION_OFF_ACTIONS.has(event.action) && (event.outcome ?? 'success') === 'success'
   );
+  // A single event has no transition, but its browser can still be unfamiliar.
+  // Missing browser data alone does not establish novelty.
+  let novelBrowser = false;
+  if (usualClients?.usual_user_agents.length && distinctUserAgents.size > 0) {
+    const familiar = familiarBrowserFamilies(
+      ordered,
+      usualClients.usual_user_agents,
+      new Set(usualClients.network_numbers),
+      hasBaselineHistory
+    );
+    novelBrowser =
+      familiar.size > 0 &&
+      [...distinctUserAgents].some((agent) => !familiar.has(userAgentFamily(agent)));
+  }
   const fromStranger =
-    isUnknownClient || novelCountryRatio > 0 || novelAsnRatio > 0 || sessionJa3UaDrift > 0;
+    isUnknownClient ||
+    novelCountryRatio > 0 ||
+    novelAsnRatio > 0 ||
+    novelBrowser ||
+    sessionJa3UaDrift > 0;
   if (isUnknownClient || (!hasBaselineHistory && fromStranger)) expected.clear();
   const unusualOf = (actions: Iterable<string>): number =>
     [...actions].reduce((sum, action) => sum + beyondExpected(action), 0);

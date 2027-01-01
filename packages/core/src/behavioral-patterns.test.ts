@@ -1517,6 +1517,22 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
         },
       };
 
+      it('uses eligible peer browsers and the known workplace without requiring a transition', () => {
+        const event = (client: Client) => extract(at(client, 'password_changed'), { peer });
+        const unfamiliar = event(script);
+        expect(unfamiliar.features.session_ja3_ua_drift).toBe(0);
+        expect(unfamiliar.fromStranger).toBe(true);
+        expect(hasEnoughBehavioralEvidence(unfamiliar)).toBe(true);
+        for (const client of [
+          laptop,
+          { ...phone, asn: script.asn },
+          { ...script, asn: laptop.asn },
+        ]) {
+          expect(event(client).fromStranger).toBe(false);
+          expect(hasEnoughBehavioralEvidence(event(client))).toBe(false);
+        }
+      });
+
       it('takes the browsers and operators of the peers as usual', () => {
         const mixed = [...reads(laptop, 3), ...reads(phone, 2), ...reads(laptop, 3)];
         expect(extract(mixed).features.session_ja3_ua_drift).toBeGreaterThan(0);
@@ -1551,7 +1567,12 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
           enough_history: true,
           daily_actions: { export: { median: 5, mad: 0, days: 20 } },
         };
-        for (const input of [{ peer }, { peer, baseline }]) {
+        // These peers see a different browser, so the window already has novelty.
+        expect(extract(events, { peer }).features.exfil_action_ratio).toBeCloseTo(2 / 3, 4);
+        const noBrowserHistory = {
+          habits: { user_agents: [], network_numbers: [laptop.asn], action_amounts: { export: 3 } },
+        };
+        for (const input of [{ peer: noBrowserHistory }, { peer, baseline }]) {
           expect(extract(events, input).features.exfil_action_ratio).toBe(0);
           const alone = extract(events, { ...input, from_unknown_client: true });
           expect(alone.fromStranger).toBe(true);
@@ -1682,6 +1703,37 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
         daily_actions: { export: { median: 2, mad: 0, days: 20 } },
       };
       const hotel = { ...laptop, asn: 64777, ip: '198.51.100.9' };
+
+      it('weighs a single unfamiliar browser independently of session drift', () => {
+        const different = { ...laptop, user_agent: script.user_agent };
+        const one = (client: Client) =>
+          extract(at(client, 'password_changed'), {
+            baseline,
+            crossLayer: { sessionFingerprintTransitions: 0, sessionTotalEvents: 1 },
+          });
+        const unusual = one(different);
+        expect(unusual.features.session_ja3_ua_drift).toBe(0);
+        expect(unusual.fromStranger).toBe(true);
+        expect(unusual.features.persistence_action_ratio).toBe(1);
+        expect(hasEnoughBehavioralEvidence(unusual)).toBe(true);
+        for (const client of [
+          laptop,
+          { ...laptop, user_agent: laptop.user_agent.replace('140', '141') },
+          { ...laptop, user_agent: '  ' },
+        ]) {
+          const familiar = one(client);
+          expect(familiar.fromStranger).toBe(false);
+          expect(familiar.features.persistence_action_ratio).toBe(0);
+          expect(hasEnoughBehavioralEvidence(familiar)).toBe(false);
+        }
+        expect(hasEnoughBehavioralEvidence(extract(reads(different, 4), { baseline }))).toBe(false);
+        expect(hasEnoughBehavioralEvidence(extract(reads(different, 5), { baseline }))).toBe(true);
+        expect(
+          extract(at(different, 'password_changed'), {
+            baseline: { ...baseline, usual_user_agents: [] },
+          }).fromStranger
+        ).toBe(false);
+      });
 
       it('lets people take their laptop to another network', () => {
         const day = [

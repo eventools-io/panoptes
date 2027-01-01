@@ -50,7 +50,7 @@ For CLI script changes (`scripts/`), verify direct and symlinked execution (`scr
 
 After a production build, exercise gateway configuration, license policies, fleet records, advisory approvals and Jira previews against the disposable database with `pnpm e2e e2e/gateway.operations.spec.ts e2e/licenses.operations.spec.ts e2e/fleet.operations.spec.ts e2e/exploitability.operations.spec.ts e2e/ticketing.operations.spec.ts`. The worker tests use a simulated Jira service. Keep live integration credentials out of the test environment.
 
-After building, run `pnpm e2e e2e/behavioral-waf-edr-siem.operations.spec.ts -g Behavioral` to check empty windows, campaign counts and concurrent decisions on desktop, tablet and phone.
+After building, run `pnpm e2e e2e/behavioral-waf-edr-siem.operations.spec.ts -g '[Bb]ehavioral\s'` to check empty windows, campaign counts, concurrent decisions, filtered conflicts and retries on desktop, tablet and phone. The trailing `\s` matches the space in the test titles so the spec filename alone cannot select unrelated tests.
 
 ## Work on the brand and design guides
 

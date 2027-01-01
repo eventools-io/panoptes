@@ -1104,11 +1104,12 @@ export function insightPromoteInput(
   };
 }
 
-/** Names the class on screen, so that nobody dismisses what a later analysis has found. */
+/** Servers that omit updated_at reject both review guards as unknown fields. */
 export function insightReviewInput(
   insight: Pick<BehavioralInsightViewClient, 'id' | 'pattern_class' | 'updated_at'>,
   status: InsightReviewStatus
 ) {
+  if (!insight.updated_at) return { id: insight.id, status };
   return { ...insightPromoteInput(insight), status, pattern_class: insight.pattern_class };
 }
 

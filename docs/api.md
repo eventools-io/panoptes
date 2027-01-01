@@ -36,7 +36,7 @@ For [fleet uploads](providers.md), use a `run` token explicitly listed for that 
 
 ## Query the live REST contract
 
-For `behavior.insight_review` and `behavior.insight_promote`, copy the `updated_at` timestamp from `behavior.insight_get` to `expected_updated_at`. A stale value returns HTTP 409. Reload the insight and check the evidence before submitting a new decision. Review also accepts `pattern_class`. Omitting the optional fields skips those comparisons.
+For `behavior.insight_review` and `behavior.insight_promote`, copy the `updated_at` timestamp from `behavior.insight_get` to `expected_updated_at`. A stale value returns HTTP 409. Reload the insight and check the evidence before submitting a new decision. Review also accepts `pattern_class`. Omitting the optional fields skips those comparisons. Older servers that omit `updated_at` in the response can reject both fields. The console sends only `id` and `status` for those reviews.
 
 The loopback `GET /healthz` returns service readiness and the applied migration list. Only the private listener adds `client_for` with the shared browser origin. A temporary signing-key outage returns HTTP 503 for protected requests, without granting access, ending a session or counting a bad sign-in. `GET /api/v1/capabilities` with bearer authentication lists the names, scopes, write status, MCP availability and JSON input schemas available to the caller. Send the argument object as JSON to `POST /api/v1/capabilities/<name>`. Success wraps the response in `result`.
 

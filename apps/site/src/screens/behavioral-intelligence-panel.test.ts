@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { BEHAVIORAL_PATTERN_CLASSES } from '@panoptes/core/behavioral-patterns';
 import type { SiteAnalytics } from '../analytics.js';
 import { ApiError, type Account, type ApiClient } from '../api.js';
@@ -628,15 +629,19 @@ describe('behavioral intelligence pure helpers and role gating', () => {
     expect(insightPromoteInput(CURRENT_INSIGHT)).toStrictEqual(expected);
   });
 
-  it('omits the revision on older servers and retains the class for reviews', () => {
-    expect(insightPromoteInput(INSIGHT_OPEN_FIXTURE)).toStrictEqual({
-      id: INSIGHT_OPEN_FIXTURE.id,
+  it('satisfies the strict legacy review and promotion schemas for unversioned insights', () => {
+    const legacyPromote = z.strictObject({ id: z.guid(), note: z.string().optional() });
+    const legacyReview = legacyPromote.extend({
+      status: z.enum(['open', 'acknowledged', 'dismissed']),
     });
-    expect(insightReviewInput(INSIGHT_OPEN_FIXTURE, 'dismissed')).toStrictEqual({
-      id: INSIGHT_OPEN_FIXTURE.id,
-      status: 'dismissed',
-      pattern_class: INSIGHT_OPEN_FIXTURE.pattern_class,
-    });
+    const insight = behavioralInsightViewClientSchema.parse(INSIGHT_OPEN_FIXTURE);
+    for (const status of ['open', 'dismissed', 'acknowledged'] as const) {
+      expect(legacyReview.parse(insightReviewInput(insight, status))).toStrictEqual({
+        id: insight.id,
+        status,
+      });
+    }
+    expect(legacyPromote.parse(insightPromoteInput(insight))).toStrictEqual({ id: insight.id });
   });
 
   it('keeps the newest case read and invalidates evidence when the same insight changes', () => {
