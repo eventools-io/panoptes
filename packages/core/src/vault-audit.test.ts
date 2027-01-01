@@ -549,6 +549,52 @@ describe('certificates without a common name', () => {
     expect(JSON.stringify(event(lookup))).not.toContain('synthetic');
     expect(event(lookup).target).toContain('auth/token/lookup/');
   });
+
+  // Servers before Vault 1.10 issued these, and some are still valid after an upgrade.
+  it.each([
+    ['service', `s.${'synthetic00000Ab12Cd34Ef'}`],
+    ['service, in a namespace', `s.${'synthetic00000Ab12Cd34Ef'}.nsId1`],
+    ['batch', `b.${'AAAAAQsynthetic'.padEnd(120, 'x_-9')}`],
+    ['recovery', `r.${'synthetic00000Ab12Cd34Ef'}`],
+  ])('removes an old %s token from any path', (_, token) => {
+    for (const path of [
+      `auth/token/lookup/${token}`,
+      `/auth/token/revoke-orphan/${token}/`,
+      `team-a/auth/token/renew/${token}`,
+      `cubbyhole/${token}/${token}`,
+    ]) {
+      for (const error of [undefined, `1 error occurred: bad token ${token}`]) {
+        const stored = event(vault({ operation: 'update', path, error }));
+        expect(JSON.stringify(stored)).not.toContain('synthetic');
+        expect(stored.target).toContain('[redacted]');
+      }
+    }
+  });
+
+  it('removes a token or accessor of any shape after a token endpoint', () => {
+    for (const endpoint of ['lookup', 'renew', 'revoke', 'revoke-orphan', 'lookup-accessor']) {
+      const stored = event(
+        vault({
+          operation: 'update',
+          path: `auth/token/${endpoint}/00000000-synthetic-4000-8000-000000000001`,
+        })
+      );
+      expect(JSON.stringify(stored)).not.toContain('synthetic');
+      expect(stored.target).toBe(`auth/token/${endpoint}/[redacted]`);
+    }
+  });
+
+  it('keeps ordinary paths that only look a little like a token', () => {
+    for (const path of [
+      'secret/data/s.ledger',
+      'kv/data/apps/b.example.com',
+      'auth/token/create/ledger-role',
+      'auth/token/lookup-self',
+      'auth/token/roles/lookup/settings',
+      'secret/data/services.ledger.production.settings',
+    ])
+      expect(event(vault({ operation: 'read', path })).target).toBe(path);
+  });
 });
 
 describe('siem:vault_certificate_two_addresses', () => {

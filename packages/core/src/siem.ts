@@ -3617,6 +3617,34 @@ const VAULT_CAPABILITY_PATHS = new Set([
   'sys/capabilities-accessor',
 ]);
 
+/** What Vault issued before 1.10. An upgraded server still accepts these. */
+const OLD_VAULT_TOKEN = /^[sbr]\.[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9]+)?$/;
+const VAULT_TOKEN_ENDPOINTS = new Set([
+  'lookup',
+  'lookup-accessor',
+  'renew',
+  'renew-accessor',
+  'revoke',
+  'revoke-accessor',
+  'revoke-orphan',
+]);
+
+/** Vault doesn't hash the path, and a client can put a token or an accessor in it. */
+function hideVaultTokens(path: string): string {
+  const names = path.split('/');
+  const endpoint = names.findIndex(
+    (name, i) =>
+      VAULT_TOKEN_ENDPOINTS.has(name) && names[i - 1] === 'token' && names[i - 2] === 'auth'
+  );
+  return names
+    .map((name, i) =>
+      (name !== '' && endpoint >= 0 && i > endpoint) || OLD_VAULT_TOKEN.test(name)
+        ? '[redacted]'
+        : name
+    )
+    .join('/');
+}
+
 function isVaultAuditRecord(obj: Record<string, unknown>): boolean {
   if (obj.type !== 'request' && obj.type !== 'response') return false;
   if (!isRecord(obj.request)) return false;
@@ -3870,8 +3898,8 @@ function parseVaultAuditObject(
     return { ok: false, reason: 'Vault audit event missing valid timestamp.' };
   }
 
-  // Vault doesn't hash the path, and a token lookup can have the token in it.
-  const rawPath = cleanSecretScrubbed(req.path, 500);
+  const rawPath =
+    typeof req.path === 'string' ? cleanSecretScrubbed(hideVaultTokens(req.path), 500) : undefined;
   const operation = cleanText(req.operation, 32)?.toLowerCase();
   if (!rawPath || !operation) {
     return { ok: false, reason: 'Vault audit event missing request.path or request.operation.' };
