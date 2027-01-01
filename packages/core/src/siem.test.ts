@@ -2231,6 +2231,10 @@ describe('siemRecords TableRecords & fuzz/ReDoS resilience', () => {
     const seen = acrossHour.map((at, i) => ({ ...event(at, 'read'), target: targets[i] }));
     expect(starts(seen.slice(0, 4), distinct)).toEqual(['10:58:00']);
     expect(starts(seen, distinct)).toEqual(['10:58:00', '11:01:00']);
+    const twoHours = { ...distinct, window_seconds: 7200 };
+    const spread = ['10:45:00', '10:50:00', '11:30:00', '12:30:00'];
+    const visits = spread.map((at, i) => ({ ...event(at, 'read'), target: `host-${i}` }));
+    expect(starts(visits, twoHours)).toEqual(['10:45:00', '11:30:00']);
 
     const sequence = {
       mode: 'sequence' as const,

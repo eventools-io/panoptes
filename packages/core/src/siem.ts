@@ -3902,8 +3902,8 @@ export function evaluateSiemRules(
           { start: number; end: number; count: number; distinct: number }
         >();
         let hour = NaN;
-        let hourStart = 0;
-        const hourDistinct = new Set<string>();
+        /** The first event of each hour that began within the window, and the distinct values since. */
+        const hours: { start: number; distinct: Set<string> }[] = [];
 
         for (let right = 0; right < bucket.length; right += 1) {
           const rightEntry = bucket[right];
@@ -3911,14 +3911,13 @@ export function evaluateSiemRules(
           const rightHour = Math.floor(rightEntry.ms / 3_600_000);
           if (rightHour !== hour) {
             hour = rightHour;
-            hourStart = right;
-            hourDistinct.clear();
+            hours.push({ start: right, distinct: new Set() });
           }
           if (def.distinct_field) {
             const ds = fieldValueToKey(getEventField(rightEntry.event, def.distinct_field));
             if (ds !== null) {
               distinctCounts.set(ds, (distinctCounts.get(ds) ?? 0) + 1);
-              hourDistinct.add(ds);
+              for (const { distinct } of hours) distinct.add(ds);
             }
           }
           while (left < right) {
@@ -3947,7 +3946,8 @@ export function evaluateSiemRules(
           };
           consider(left, distinctCounts.size);
           // The widest window can start in an hour that was already reported.
-          if (hourStart > left) consider(hourStart, hourDistinct.size);
+          while (hours[0] && hours[0].start <= left) hours.shift();
+          for (const { start, distinct } of hours) consider(start, distinct.size);
         }
 
         for (const bestWindow of bestByHour.values()) {
