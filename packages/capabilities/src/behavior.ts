@@ -2747,7 +2747,10 @@ export const behaviorCampaignsList = defineCapability({
     const { db } = ctx;
     const rows = await db`
       select id, campaign_key, source, pattern_class, severity, status, title, summary,
-             confidence, insight_count, first_seen_at, last_seen_at,
+             confidence, first_seen_at, last_seen_at,
+             -- Members without an insight of their own do not count, and insights move to newer campaigns.
+             (select count(*)::int from behavioral_insights as insight
+              where insight.campaign_id = behavioral_campaigns.id) as insight_count,
              cardinality(actor_keys) as actor_count,
              actor_keys[1:${CAMPAIGN_ACTORS_MAX}::int] as actor_keys,
              (select coalesce(jsonb_object_agg(kind, case

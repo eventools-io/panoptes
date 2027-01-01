@@ -1639,6 +1639,17 @@ describe('behavioral intelligence capabilities', () => {
         from behavioral_profiles where subject_id like 'person-%'`;
       expect(routine?.people).toBe(40);
       expect(routine?.highest).toBeLessThan(45);
+
+      // The campaign lists everybody, but only one of them has an insight.
+      const { items } = behaviorCampaignsList.output.parse(
+        await invokeWith(
+          behaviorCapabilities,
+          ctxFor(db, tokenActor(randomUUID(), ['read']), now),
+          'behavior.campaigns_list',
+          {}
+        )
+      );
+      expect(items.map((item) => [item.actor_count, item.insight_count])).toEqual([[41, 1]]);
     }));
 
   it('limits how many shared indicators a campaign in the list names', () =>
