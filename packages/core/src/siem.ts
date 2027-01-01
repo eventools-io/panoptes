@@ -353,61 +353,150 @@ const WAF_SENSITIVE_PROBE_SEGMENTS: readonly string[] = [
   '/server-status',
 ];
 
+const HTTP_PATH_CLASSIFY_MAX_LEN = 1024;
+
+const BIN = '(?:\\/(?:usr\\/(?:local\\/)?)?s?bin\\/)?';
+const SHELL = '(?:sh|bash|dash|zsh)';
+// Lists such as `?skills=java|python|sh` and `?fields=name;id` put bare names after a separator
+// too. A name counts only where a command would end or take an argument.
+const COMMAND_END = '(?:(?=[ \\t]{0,8}(?:$|[;&|)#"\'`\\n>]))|(?=[ \\t]{1,8}-[a-z0-9]))';
+const SEPARATOR = '(?:;|\\|\\|?|&&|\\n)[ \\t]{0,8}(?:sudo[ \\t]{1,8})?';
+const ANY_COMMAND =
+  `${BIN}(?:${SHELL}|python[23]?|perl|php|id|whoami|uname|hostname|ifconfig|printenv|pwd|` +
+  'cat|ls|ps|netstat|find|grep|awk|sed|curl|wget|ncat|netcat|socat|nslookup|dig|ping|echo|printf|' +
+  'base64|sleep)(?![a-z0-9_.:/=-])';
+
+const SHELL_COMMAND_PATTERNS: readonly RegExp[] = [
+  `(?:^|[^a-z0-9_.-])base64[ \\t]{1,8}(?:-d|--decode)[^|;\\n]{0,64}\\|[ \\t]{0,8}[a-z/]`,
+  `${SEPARATOR}(?:${BIN}(?:whoami|uname|ifconfig|printenv)|\\/(?:usr\\/(?:local\\/)?)?s?bin\\/[a-z]{2,16})${COMMAND_END}`,
+  // After a word and one ";" these are field names in a list, not commands.
+  `(?:&&|\\|\\||\\n|(?<![a-z_][a-z0-9_]{0,40});)[ \\t]{0,8}(?:id|hostname|pwd)${COMMAND_END}`,
+  `${SEPARATOR}${BIN}cat[ \\t]{1,8}["']?[/.~$]`,
+  `${SEPARATOR}${BIN}(?:${SHELL}|python[23]?|perl|php|curl|wget|chmod|nohup|ncat|netcat|socat|nc)[ \\t]{1,8}["']?(?:-[a-z0-9]|\\/|https?:)`,
+  `${SEPARATOR}${BIN}(?:curl|wget|ncat|netcat|socat|nc)[ \\t]{1,8}["']?[a-z0-9-]{0,63}[.0-9]`,
+  `${SEPARATOR}${BIN}chmod[ \\t]{1,8}[ugoa0-7]{1,4}[ +=-]`,
+  `${SEPARATOR}${BIN}(?:${SHELL}|python[23]?|perl|php)[ \\t]{1,8}[a-z0-9_./-]{1,64}\\.(?:sh|py|pl|php)${COMMAND_END}`,
+  `\\n[ \\t]{0,8}${BIN}${SHELL}${COMMAND_END}`,
+  `\\/bin\\/${SHELL}[ \\t]{1,8}-c(?![a-z0-9])`,
+  `=[ \\t]{0,8}${SHELL}[ \\t]{1,8}-c[ \\t]{1,8}(?:["']|${ANY_COMMAND})`,
+  `\\$\\([ \\t]{0,8}${ANY_COMMAND}`,
+].map((source) => new RegExp(source));
+const PIPE_INTO_SHELL = new RegExp(
+  `\\|[ \\t]{0,8}(?:sudo[ \\t]{1,8})?${BIN}${SHELL}${COMMAND_END}`,
+  'g'
+);
+const PRINTS_TEXT =
+  /(?:^|[^a-z0-9_.-])(?:echo|printf|curl|wget|cat|base64|gunzip|openssl|xxd|tr|rev)[ \t]/;
+const BACKTICK_COMMAND = new RegExp(`^[ \\t]{0,8}${ANY_COMMAND}`);
+
+/** Leaves escapes that are malformed or not printable ASCII as they are, so it never throws. */
+function decodeHttpPathOnce(input: string): string {
+  return input
+    .replaceAll('+', ' ')
+    .replace(/%(?:0[9aAdD]|[2-6][0-9a-fA-F]|7[0-9a-eA-E])/g, (m) =>
+      String.fromCharCode(Number.parseInt(m.slice(1), 16))
+    );
+}
+
+/** The text as sent, decoded once and decoded twice, in lower case and without repeats. */
+function httpPathForms(path: string): string[] {
+  const once = decodeHttpPathOnce(path);
+  return [...new Set([path, once, decodeHttpPathOnce(once)].map((form) => form.toLowerCase()))];
+}
+
+function hasShellCommand(text: string): boolean {
+  if (SHELL_COMMAND_PATTERNS.some((pattern) => pattern.test(text))) return true;
+  const printsIntoShell = text.split(/[;\n]/).some((command) => {
+    const pipe = [...command.matchAll(PIPE_INTO_SHELL)].at(-1);
+    return pipe !== undefined && PRINTS_TEXT.test(command.slice(0, pipe.index));
+  });
+  if (printsIntoShell) return true;
+  return text
+    .split('`')
+    .slice(0, -1)
+    .some((part, i) => i % 2 === 1 && BACKTICK_COMMAND.test(part));
+}
+
+/** One "&" separates parameters. "&&" runs a command, and "2>&1" redirects its output. */
+const PARAMETERS = /(?<![&>])&(?!&)/;
+
+/**
+ * Checks each parameter by itself, so text in one can't complete a command in another. A parameter
+ * can hold a whole address with parameters of its own, which only show once it is decoded.
+ */
+function requestHasShellCommand(request: string): boolean {
+  const query = request.indexOf('?');
+  const parts =
+    query < 0
+      ? [request]
+      : [request.slice(0, query), ...request.slice(query + 1).split(PARAMETERS)];
+  return parts.some(
+    (part) =>
+      part.length > 2 &&
+      httpPathForms(part).some((form) =>
+        form.replaceAll('\r', '').split(PARAMETERS).some(hasShellCommand)
+      )
+  );
+}
+
 /** Linear-time HTTP attack-signal classifier for WAF telemetry tagging (zero backtracking regexes). */
 function classifyHttpAttackTags(path: string | undefined, userAgent: string | undefined): string[] {
   const tags: string[] = [];
-  const pLower = (path ?? '').toLowerCase();
+  const boundedPath = (path ?? '').slice(0, HTTP_PATH_CLASSIFY_MAX_LEN);
+  const variants = httpPathForms(boundedPath);
   const uaLower = (userAgent ?? '').toLowerCase();
 
   if (
-    pLower.includes('union select') ||
-    pLower.includes('union%20select') ||
-    pLower.includes('union+select') ||
-    pLower.includes("' or 1=1") ||
-    pLower.includes('%27%20or%201%3d1') ||
-    pLower.includes('or%201=1') ||
-    pLower.includes('sleep(') ||
-    pLower.includes('benchmark(') ||
-    pLower.includes('information_schema')
+    variants.some(
+      (v) =>
+        v.includes('union select') ||
+        v.includes("' or 1=1") ||
+        v.includes('or%201=1') ||
+        v.includes('sleep(') ||
+        v.includes('benchmark(') ||
+        v.includes('information_schema')
+    )
   ) {
     tags.push('sqli', 'attack');
   }
   if (
-    pLower.includes('<script') ||
-    pLower.includes('%3cscript') ||
-    pLower.includes('onerror=') ||
-    pLower.includes('onload=') ||
-    pLower.includes('javascript:')
+    variants.some(
+      (v) =>
+        v.includes('<script') ||
+        v.includes('onerror=') ||
+        v.includes('onload=') ||
+        v.includes('javascript:')
+    )
   ) {
     tags.push('xss', 'attack');
   }
-  if (
-    pLower.includes('../') ||
-    pLower.includes('..%2f') ||
-    pLower.includes('%2e%2e/') ||
-    pLower.includes('..%5c') ||
-    pLower.includes('/etc/passwd')
-  ) {
+  if (variants.some((v) => v.includes('../') || v.includes('..\\') || v.includes('/etc/passwd'))) {
     tags.push('path_traversal', 'attack');
   }
   if (
-    pLower.includes('169.254.169.254') ||
-    pLower.includes('fd00:ec2::254') ||
-    pLower.includes('metadata.google.internal')
+    variants.some(
+      (v) =>
+        v.includes('169.254.169.254') ||
+        v.includes('fd00:ec2::254') ||
+        v.includes('metadata.google.internal')
+    )
   ) {
     tags.push('ssrf', 'attack');
   }
-  if (
-    pLower.includes('${jndi:') ||
-    pLower.includes('%24%7bjndi') ||
-    pLower.includes(';cat ') ||
-    pLower.includes('|sh') ||
-    pLower.includes('cmd=') ||
-    pLower.includes('/bin/sh')
+  if (requestHasShellCommand(boundedPath)) {
+    tags.push('shell_command', 'rce', 'attack');
+  } else if (
+    variants.some(
+      (v) =>
+        v.includes('${jndi:') ||
+        v.includes('%24%7bjndi') ||
+        v.includes('cmd=') ||
+        v.includes('/bin/sh')
+    )
   ) {
     tags.push('rce', 'attack');
   }
-  if (WAF_SENSITIVE_PROBE_SEGMENTS.some((seg) => pLower.includes(seg))) {
+  if (variants.some((v) => WAF_SENSITIVE_PROBE_SEGMENTS.some((seg) => v.includes(seg)))) {
     tags.push('sensitive_probe', 'probe');
   }
   if (
@@ -422,11 +511,14 @@ function classifyHttpAttackTags(path: string | undefined, userAgent: string | un
     tags.push('scanner', 'attack');
   }
   if (
-    pLower.includes('/login') ||
-    pLower.includes('/signin') ||
-    pLower.includes('/auth/') ||
-    pLower.includes('/oauth/token') ||
-    pLower.includes('/api/v1/auth')
+    variants.some(
+      (v) =>
+        v.includes('/login') ||
+        v.includes('/signin') ||
+        v.includes('/auth/') ||
+        v.includes('/oauth/token') ||
+        v.includes('/api/v1/auth')
+    )
   ) {
     tags.push('auth_endpoint');
   }
@@ -3895,20 +3987,29 @@ export function evaluateSiemRules(
       for (const [gKey, bucket] of byGroup) {
         let left = 0;
         const distinctCounts = new Map<string, number>();
-        let bestWindow: {
-          start: number;
-          end: number;
-          count: number;
-          distinct: number;
-        } | null = null;
+        // One match per hour of the first event, like the fingerprint. With one per group, a large
+        // burst would hide a smaller one that follows it.
+        const bestByHour = new Map<
+          number,
+          { start: number; end: number; count: number; distinct: number }
+        >();
+        let hour = NaN;
+        /** The first event of each hour that began within the window, and the distinct values since. */
+        const hours: { start: number; distinct: Set<string> }[] = [];
 
         for (let right = 0; right < bucket.length; right += 1) {
           const rightEntry = bucket[right];
           if (!rightEntry) continue;
+          const rightHour = Math.floor(rightEntry.ms / 3_600_000);
+          if (rightHour !== hour) {
+            hour = rightHour;
+            hours.push({ start: right, distinct: new Set() });
+          }
           if (def.distinct_field) {
             const ds = fieldValueToKey(getEventField(rightEntry.event, def.distinct_field));
             if (ds !== null) {
               distinctCounts.set(ds, (distinctCounts.get(ds) ?? 0) + 1);
+              for (const { distinct } of hours) distinct.add(ds);
             }
           }
           while (left < right) {
@@ -3925,24 +4026,23 @@ export function evaluateSiemRules(
             left += 1;
           }
 
-          const count = right - left + 1;
-          const distinct = def.distinct_field ? distinctCounts.size : count;
-          const countMet = count >= def.threshold;
-          const distinctMet =
-            def.distinct_threshold === undefined || distinct >= def.distinct_threshold;
-
-          if (countMet && distinctMet) {
-            if (
-              !bestWindow ||
-              count > bestWindow.count ||
-              (count === bestWindow.count && distinct > bestWindow.distinct)
-            ) {
-              bestWindow = { start: left, end: right, count, distinct };
+          const consider = (start: number, distinctValues: number) => {
+            const count = right - start + 1;
+            const distinct = def.distinct_field ? distinctValues : count;
+            if (count < def.threshold || distinct < (def.distinct_threshold ?? 0)) return;
+            const startHour = Math.floor((bucket[start] ?? rightEntry).ms / 3_600_000);
+            const best = bestByHour.get(startHour);
+            if (!best || count > best.count || (count === best.count && distinct > best.distinct)) {
+              bestByHour.set(startHour, { start, end: right, count, distinct });
             }
-          }
+          };
+          consider(left, distinctCounts.size);
+          // The widest window can start in an hour that was already reported.
+          while (hours[0] && hours[0].start <= left) hours.shift();
+          for (const { start, distinct } of hours) consider(start, distinct.size);
         }
 
-        if (bestWindow) {
+        for (const bestWindow of bestByHour.values()) {
           const slice = bucket.slice(bestWindow.start, bestWindow.end + 1);
           const first = slice[0]?.event;
           const last = slice[slice.length - 1]?.event;
@@ -4042,10 +4142,9 @@ export function evaluateSiemRules(
         const bestCompleted: (StepCompletion | null)[] = new Array<StepCompletion | null>(
           numSteps
         ).fill(null);
-        let finalCompletion: StepCompletion | null = null;
+        const completionByHour = new Map<number, StepCompletion>();
 
-        for (let i = 0; i < bucket.entries.length && !finalCompletion; i += 1) {
-          const item = bucket.entries[i]!;
+        for (const item of bucket.entries) {
           for (let s = numSteps - 1; s >= 0; s -= 1) {
             if ((item.stepMask & (1 << s)) === 0) continue;
             const prevBest = s === 0 ? null : (bestCompleted[s - 1] ?? null);
@@ -4071,18 +4170,21 @@ export function evaluateSiemRules(
                 prev: firstOfBlock.prevBest,
               };
               bestCompleted[s] = completion;
-              if (s === numSteps - 1 && item.ms - completion.startMs <= windowMs) {
-                finalCompletion = completion;
-                break;
+              const hour = Math.floor(completion.startMs / 3_600_000);
+              if (
+                s === numSteps - 1 &&
+                item.ms - completion.startMs <= windowMs &&
+                !completionByHour.has(hour)
+              ) {
+                completionByHour.set(hour, completion);
               }
             }
           }
         }
 
-        let matchedEvents: { event: NormalizedSiemEvent; ms: number }[] | null = null;
-        if (finalCompletion) {
+        for (const completion of completionByHour.values()) {
           const stageSlices: { event: NormalizedSiemEvent; ms: number }[][] = [];
-          let cur: StepCompletion | null = finalCompletion;
+          let cur: StepCompletion | null = completion;
           while (cur !== null) {
             const minCount = steps[cur.step]!.minCount;
             const matchesForStep = stepMatches[cur.step]!;
@@ -4096,10 +4198,7 @@ export function evaluateSiemRules(
             cur = cur.prev;
           }
           stageSlices.reverse();
-          matchedEvents = stageSlices.flat();
-        }
-
-        if (matchedEvents && matchedEvents.length > 0) {
+          const matchedEvents = stageSlices.flat();
           const first = matchedEvents[0]?.event;
           const last = matchedEvents[matchedEvents.length - 1]?.event;
           if (!first || !last) continue;
@@ -4757,6 +4856,30 @@ export const BUILTIN_SIEM_RULES: readonly SiemCorrelationRule[] = [
           min_count: 1,
         },
       ],
+    },
+  },
+  {
+    rule_key: 'siem:web_shell_commands_answered',
+    title: 'Shell commands in web requests were answered',
+    description:
+      'Detects 3 or more requests with a shell command from one source IP in the same log that were answered with 2xx and not blocked, within 10 minutes. ' +
+      'Many sites answer any query with 200, so this alone does not show that a command ran.',
+    severity: 'high',
+    enabled: true,
+    builtin: true,
+    mitre_techniques: ['T1505.003', 'T1059.004'],
+    definition: {
+      mode: 'threshold',
+      where: [
+        { field: 'tags', equals: 'shell_command' },
+        { field: 'http_status', gte: 200 },
+        { field: 'http_status', lt: 300 },
+        { field: 'outcome', in: ['blocked', 'denied'], negate: true },
+        { field: 'waf_action', in: ['block', 'challenge', 'rate_limit'], negate: true },
+      ],
+      group_by: ['src_ip', 'source_name'],
+      window_seconds: 600,
+      threshold: 3,
     },
   },
 ];
@@ -5828,6 +5951,7 @@ const ATTACK_TAG_SET = new Set([
   'xss',
   'ssrf',
   'rce',
+  'shell_command',
   'path_traversal',
   'sensitive_probe',
   'probe',
@@ -7192,6 +7316,7 @@ const siemRollupHourlyRow = z.object({
   distinct_actors: integer,
   distinct_src_ips: integer,
   updated_at: time,
+  first_arrived_at: time.nullable(),
 });
 
 export const siemRollupHourlySchema = siemRollupHourlyRow.extend({
