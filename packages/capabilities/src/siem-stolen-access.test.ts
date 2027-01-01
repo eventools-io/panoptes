@@ -58,6 +58,52 @@ describe('rules for stolen access, from ingest to case', () => {
       ).toEqual([{ source_type: 'network_flow', source_name: 'demo-logs', n: 24 }]);
     }));
 
+  it('still sees a sweep and a download that busy traffic falls in the middle of', () =>
+    withRuntimeTestDb(async (db) => {
+      const from = (
+        src: string,
+        to: string,
+        secondsAgo: number,
+        ports: [number, number],
+        bytes: number
+      ) =>
+        flow(1, secondsAgo, {
+          connection: {
+            src_ip: src,
+            dest_ip: to,
+            src_port: ports[0],
+            dest_port: ports[1],
+            protocol: 6,
+          },
+          bytes_sent: String(bytes),
+        });
+      const reply = (i: number, secondsAgo: number, bytes: number) =>
+        from(`10.0.3.${i}`, '203.0.113.9', secondsAgo, [11_500 + i, 45_000], bytes);
+      const early = [
+        ...some(0, 12, (i) => flow(i, 300)),
+        ...some(0, 6, (i) => reply(i, 300, 50_000)),
+      ];
+      expect((await ingest(db, early)).rule_hits).toBe(0);
+      const busy = some(0, 5100, (i) =>
+        i % 2
+          ? from('10.0.0.4', '10.0.9.9', 200, [40_000 + (i % 5000), 22], i)
+          : reply(1, 200, 100 + i / 2)
+      );
+      for (let i = 0; i < 2; i += 1) {
+        for (const record of busy) record.jsonPayload.start_time = at(200 - i);
+        expect(await ingest(db, busy)).toMatchObject({ inserted: 5100, rule_hits: 0 });
+      }
+      const late = [
+        ...some(12, 24, (i) => flow(i, 60)),
+        ...some(6, 12, (i) => reply(i, 60, 50_000)),
+      ];
+      expect((await ingest(db, late)).rule_hits).toBe(2);
+      expect(
+        await db`
+          select rule_key from public.siem_correlation_rules where hits_24h > 0 order by rule_key`
+      ).toEqual([{ rule_key: SWEEP }, { rule_key: 'siem:outside_client_reads_many_ports' }]);
+    }));
+
   it('leaves out an address that an administrator excluded, and nobody else', () =>
     withRuntimeTestDb(async (db) => {
       const id = await insertAccount(db, { role: 'admin' });

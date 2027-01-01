@@ -1672,7 +1672,7 @@ describe('SIEM capabilities', () => {
       requestReceivedTimestamp: at(secondsAgo),
       verb: 'get',
       user: { username: 'system:serviceaccount:demo:ledger-sync' },
-      sourceIPs: ['192.0.2.50'],
+      sourceIPs: ['10.0.2.50'],
       objectRef: { resource, namespace: 'demo', name, apiVersion: 'v1' },
       responseStatus: { code: 200 },
     });

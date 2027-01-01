@@ -560,36 +560,63 @@ const FAST_GROUP_COLUMNS = new Set(['host', 'actor', 'target', 'source_name', ..
 /** A CHECK keeps these in lower case, so SQL can compare them without `lower()` and use an index. */
 const KEYWORD_COLUMNS = new Set(['source_type', 'outcome', 'severity']);
 const LIST_COLUMNS = new Set(['tags', 'mitre_techniques']);
+const ATTRS = 'attrs.';
 
 /** PostgreSQL folds both sides, because its `lower()` and JavaScript differ outside ASCII. */
-function foldedInSql(db: TransactionSql, column: string, wanted: readonly string[]): SqlFragment {
-  return db`lower(${db(column)}) in (select lower(w) from unnest(${[...wanted]}::text[]) as w)`;
+function foldedInSql(
+  db: TransactionSql,
+  value: SqlFragment,
+  wanted: readonly string[]
+): SqlFragment {
+  return db`lower(${value}) in (select lower(w) from unnest(${[...wanted]}::text[]) as w)`;
+}
+
+/** The comparison of a condition with one number, or null when it has none. */
+function numberSql(
+  db: TransactionSql,
+  value: SqlFragment,
+  cond: SiemRuleCondition
+): SqlFragment | null {
+  const wanted = cond.in ?? (cond.equals === undefined ? [] : [cond.equals]);
+  const numbers = wanted.filter((item) => typeof item === 'number');
+  if (wanted.length > 0) {
+    return numbers.length === wanted.length ? db`${value} = any(${numbers}::float8[])` : null;
+  }
+  if (cond.gt !== undefined) return db`${value} > ${cond.gt}::float8`;
+  if (cond.gte !== undefined) return db`${value} >= ${cond.gte}::float8`;
+  if (cond.lt !== undefined) return db`${value} < ${cond.lt}::float8`;
+  if (cond.lte !== undefined) return db`${value} <= ${cond.lte}::float8`;
+  return null;
 }
 
 /** SQL that is true for every event that meets the condition, or null when there is none. */
 function conditionSql(db: TransactionSql, cond: SiemRuleCondition): SqlFragment | null {
   if (cond.negate) return null;
+  if (cond.field === 'http_status') return numberSql(db, db`http_status`, cond);
   const wanted = cond.in ?? (cond.equals === undefined ? [] : [cond.equals]);
-  if (cond.field === 'http_status') {
-    const numbers = wanted.filter((value) => typeof value === 'number');
-    if (wanted.length > 0) {
-      return numbers.length === wanted.length ? db`http_status = any(${numbers}::float8[])` : null;
-    }
-    if (cond.gte !== undefined) return db`http_status >= ${cond.gte}::float8`;
-    if (cond.gt !== undefined) return db`http_status > ${cond.gt}::float8`;
-    if (cond.lte !== undefined) return db`http_status <= ${cond.lte}::float8`;
-    if (cond.lt !== undefined) return db`http_status < ${cond.lt}::float8`;
-    return null;
+  const strings = wanted.filter((value) => typeof value === 'string');
+  const texts = strings.length === wanted.length && strings.length > 0 ? strings : null;
+  if (cond.field.startsWith(ATTRS)) {
+    const key = cond.field.slice(ATTRS.length);
+    const value: SqlFragment = db`(attrs ->> ${key}::text)`;
+    const test = texts
+      ? foldedInSql(db, value, texts)
+      : numberSql(
+          db,
+          db`(case when jsonb_typeof(attrs -> ${key}::text) = 'number' then ${value}::float8 end)`,
+          cond
+        );
+    // A list meets a condition when one of its items does.
+    return test && db`(jsonb_typeof(attrs -> ${key}::text) = 'array' or ${test})`;
   }
-  const texts = wanted.filter((value) => typeof value === 'string');
-  if (texts.length === 0 || texts.length !== wanted.length) return null;
+  if (!texts) return null;
   if (KEYWORD_COLUMNS.has(cond.field)) {
     return db`${db(cond.field)} = any(${texts.map((text) => text.toLowerCase())}::text[])`;
   }
-  if (cond.field === 'action') return foldedInSql(db, 'action', texts);
+  if (cond.field === 'action') return foldedInSql(db, db`action`, texts);
   if (LIST_COLUMNS.has(cond.field)) {
     return db`exists (
-      select 1 from unnest(${db(cond.field)}) as item where ${foldedInSql(db, 'item', texts)}
+      select 1 from unnest(${db(cond.field)}) as item where ${foldedInSql(db, db`item`, texts)}
     )`;
   }
   return null;
@@ -631,17 +658,23 @@ function groupKeySql(
 ): SqlFragment {
   let sql: SqlFragment = db``;
   for (const field of groupBy) {
-    if (!FAST_GROUP_COLUMNS.has(field)) continue;
-    const keys = new Set<string>();
-    for (const event of events) {
-      const value = getCorrelationEventFieldValue(event, field);
-      if (typeof value !== 'string') continue;
-      const key = ADDRESS_COLUMNS.has(field) ? normalizeIpAddress(value) : value;
-      if (key) keys.add(key);
+    const isAttr = field.startsWith(ATTRS);
+    if (!isAttr && !FAST_GROUP_COLUMNS.has(field)) continue;
+    const values = events.map((event) => getCorrelationEventFieldValue(event, field));
+    if (ADDRESS_COLUMNS.has(field)) {
+      const addresses = values.flatMap((value) =>
+        typeof value === 'string' ? (normalizeIpAddress(value) ?? []) : []
+      );
+      sql = db`${sql} and ${db(field)} = any(${[...new Set(addresses)]}::inet[])`;
+      continue;
     }
-    sql = ADDRESS_COLUMNS.has(field)
-      ? db`${sql} and ${db(field)} = any(${[...keys]}::inet[])`
-      : db`${sql} and ${foldedInSql(db, field, [...keys])}`;
+    // JSON can write other numbers in another way than JavaScript does.
+    if (!values.every((value) => typeof value === 'string' || Number.isSafeInteger(value)))
+      continue;
+    const column: SqlFragment = isAttr
+      ? db`(attrs ->> ${field.slice(ATTRS.length)}::text)`
+      : db`${db(field)}`;
+    sql = db`${sql} and ${foldedInSql(db, column, [...new Set(values.map(String))])}`;
   }
   return sql;
 }
