@@ -1,5 +1,5 @@
-import { INBOX_HREF } from '@panoptes/core/inbox';
 import { ArrowClockwise, ArrowUpRight, BellRinging, Check, Checks } from '@phosphor-icons/react';
+import { NOTICE_HREF } from './notice-href.js';
 import { refreshBadge } from './inbox-link.js';
 import './inbox.css';
 import { useId, useState } from 'react';
@@ -71,7 +71,7 @@ const notices = pageOf(
     context: untrustedTextSchema.nullable(),
     severity: z.enum(SEVERITIES).nullable(),
     message: z.string(),
-    href: z.string().regex(INBOX_HREF),
+    href: z.string().regex(NOTICE_HREF),
     created_at: z.string(),
     read_at: z.string().nullable(),
     delivery,

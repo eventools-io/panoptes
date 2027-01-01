@@ -161,10 +161,6 @@ const destinations: Record<InboxNotice['subject'], string> = {
   provider: '/providers',
   response: '/response',
 };
-/** Every address a notice can link to. The console refuses any other. */
-export const INBOX_HREF = new RegExp(
-  `^(?:${Object.values(destinations).join('|')})(?:/[a-f0-9-]{36})?$`
-);
 const outcomes: Record<NonNullable<InboxNotice['outcome']>, string> = {
   done: 'Response completed.',
   failed: 'Response failed.',
