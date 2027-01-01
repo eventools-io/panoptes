@@ -2022,6 +2022,7 @@ export function BehavioralIntelligencePanel({ revision = 0 }: { revision?: numbe
 
 export interface CaseBehavioralViewProps {
   caseId: string;
+  incomplete?: boolean;
   insights: readonly BehavioralInsightViewClient[];
   loading: boolean;
   error: string | null;
@@ -2034,6 +2035,16 @@ export function CaseBehavioralView(props: CaseBehavioralViewProps): ReactNode {
   return (
     <>
       {notice}
+      {props.incomplete && !props.error && !props.loading ? (
+        <div className="v2-callout ph-no-capture" data-tone="warn" role="alert">
+          <div className={bar}>
+            <span>Some subject matches could not be loaded.</span>
+            <Button variant="secondary" onClick={props.onReload}>
+              Retry subject matches
+            </Button>
+          </div>
+        </div>
+      ) : null}
       <CaseBehavioralResults {...props} updates={updates} />
     </>
   );
@@ -2041,6 +2052,7 @@ export function CaseBehavioralView(props: CaseBehavioralViewProps): ReactNode {
 
 function CaseBehavioralResults({
   caseId,
+  incomplete,
   insights,
   loading,
   error,
@@ -2087,11 +2099,12 @@ function CaseBehavioralResults({
   }
 
   if (insights.length === 0) {
+    if (incomplete) return null;
     return (
       <div className="v2-callout ph-no-capture" data-tone="neutral">
         <div className={bar}>
-          <StatusPill tone="neutral">Not run</StatusPill>
-          <span>No behavioral insights are linked to this case or its subjects.</span>
+          <StatusPill tone="neutral">None recorded</StatusPill>
+          <span>No behavioral insights were found for this case or the subjects checked.</span>
         </div>
       </div>
     );
@@ -2164,17 +2177,21 @@ export function CaseBehavioralSection({
           .catch(() => null)
       )
     );
-    return dedupeBehavioralInsights([
-      direct.items,
-      ...subjectResults.map((res) => res?.items ?? []),
-    ]);
+    return {
+      insights: dedupeBehavioralInsights([
+        direct.items,
+        ...subjectResults.map((res) => res?.items ?? []),
+      ]),
+      incomplete: subjectResults.some((res) => res === null),
+    };
   }, `case-behavior:${loadKey}`);
 
   return (
     <CaseBehavioralView
       key={caseId}
       caseId={caseId}
-      insights={loaded.data ?? []}
+      insights={loaded.data?.insights ?? []}
+      incomplete={loaded.data?.incomplete ?? false}
       loading={loaded.loading}
       error={loaded.error}
       role={account.role}
@@ -2274,9 +2291,7 @@ export function IdentityBehavioralView({
             </StatusPill>
           ) : loading ? (
             <StatusPill tone="neutral">Loading</StatusPill>
-          ) : (
-            <StatusPill tone="neutral">Not run</StatusPill>
-          )}
+          ) : null}
         </div>
         <div className="min-w-0">
           <Field label="Profile window" htmlFor={windowId}>
@@ -2326,9 +2341,9 @@ export function IdentityBehavioralView({
       ) : !profile && recentInsights.length === 0 ? (
         <div className="v2-callout" data-tone="neutral">
           <div className={bar}>
-            <StatusPill tone="neutral">Not run</StatusPill>
+            <StatusPill tone="neutral">None recorded</StatusPill>
             <span>
-              No behavioral profile has been computed for{' '}
+              No behavioral profile is recorded for{' '}
               <code className="font-mono text-ink">
                 <Text value={{ untrusted: true, text: externalId }} />
               </code>{' '}
@@ -2439,7 +2454,7 @@ export function IdentityBehavioralView({
           ) : (
             <div className="v2-callout" data-tone="neutral">
               <div className={bar}>
-                <StatusPill tone="neutral">Not run</StatusPill>
+                <StatusPill tone="neutral">None recorded</StatusPill>
                 <span>No {windowName} behavioral profile snapshot recorded yet.</span>
               </div>
             </div>

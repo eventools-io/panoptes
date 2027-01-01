@@ -285,11 +285,37 @@ test('Behavioral insight review and promotion require a fresh decision after a c
   await expect(conflict).toBeVisible();
   await expect(row).toContainText('Northwind Ledger revised export volume.');
   await button('Promote to case').click();
+  // A failed subject query must leave the directly linked case evidence accessible.
+  let failSubject = true;
+  await page.route('**/capabilities/behavior.insights_list', (route) => {
+    if (failSubject && route.request().postData()?.includes('subject_kind')) {
+      failSubject = false;
+      return route.fulfill({
+        status: 503,
+        json: { error: { code: 'internal', message: 'Temporarily unavailable' } },
+      });
+    }
+    return route.continue();
+  });
   await row.getByRole('link', { name: /Open case/ }).click();
   await expect(heading(page, 'Northwind Ledger bulk ledger export staging')).toBeVisible();
   await expect(page.getByRole('list', { name: 'Case behavioral insights' })).toContainText(
     'Linked to case'
   );
+  const retry = page.getByRole('button', { name: 'Retry subject matches' });
+  await expect(retry).toBeVisible();
+  const retriedSubject = page.waitForResponse(
+    (response) =>
+      response.url().endsWith('/behavior.insights_list') &&
+      response.request().postData()?.includes('subject_kind') === true
+  );
+  await retry.click();
+  expect((await retriedSubject).ok()).toBe(true);
+  await expect(retry).toBeHidden();
+  await expect(page.getByRole('list', { name: 'Case behavioral insights' })).toContainText(
+    'Linked to case'
+  );
+  await expect(page.getByText('Some subject matches could not be loaded.')).toHaveCount(0);
   expect(await page.pageErrors()).toEqual([]);
 });
 

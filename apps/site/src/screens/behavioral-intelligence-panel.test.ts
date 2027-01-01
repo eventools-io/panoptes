@@ -958,9 +958,51 @@ describe('behavioral intelligence rendered views', () => {
         onReload: vi.fn(),
       })
     );
-    expect(empty).toContain('Not run');
+    expect(empty).toContain('None recorded');
+    expect(empty).toContain('this case or the subjects checked');
+    expect(empty).not.toContain('Not run');
     expect(empty).toContain('data-tone="neutral"');
     expect(empty).not.toContain('data-tone="go"');
+  });
+
+  it('keeps partial case reads distinct from empty results', () => {
+    for (const insights of [[], [INSIGHT_PROMOTED_FIXTURE]]) {
+      const html = renderInApp(
+        createElement(CaseBehavioralView, {
+          caseId: '55555555-5555-4555-8555-555555555555',
+          insights,
+          incomplete: true,
+          loading: false,
+          error: null,
+          role: 'member',
+          onReload: vi.fn(),
+        })
+      );
+      expect(html).toContain('Retry subject matches');
+      expect(html).not.toContain('None recorded');
+      expect(html.includes('Linked to case')).toBe(insights.length > 0);
+    }
+  });
+
+  it('distinguishes missing profiles from unavailable analysis even with recent insights', () => {
+    for (const recent_insights of [[], [INSIGHT_OPEN_FIXTURE]]) {
+      const html = renderInApp(
+        createElement(IdentityBehavioralView, {
+          kind: 'user',
+          externalId: 'northwind-user',
+          windowName: '24h',
+          data: { profile: null, recent_insights },
+          loading: false,
+          error: null,
+          role: 'member',
+          onWindowChange: vi.fn(),
+          onReload: vi.fn(),
+        })
+      );
+      expect(html).toContain('None recorded');
+      expect(html).not.toContain('Not run');
+      expect(html.includes('Recent behavioral insights')).toBe(recent_insights.length > 0);
+    }
   });
 
   it('renders IdentityBehavioralView for user profiles and skips cleanly for organisation', () => {
