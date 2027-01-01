@@ -1,6 +1,7 @@
-import { readFileSync, readdirSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { posix } from 'node:path';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { delimiter, join, posix } from 'node:path';
 import { parse, parseAllDocuments } from 'yaml';
 import { it, expect } from 'vitest';
 import { z } from 'zod';
@@ -323,6 +324,56 @@ it('tests, publishes and promotes one single commit in a nightly run', () => {
   expect(jobs['promote-pr']?.steps.map(({ run }) => run).join('\n')).toContain(
     '--commit "$GITHUB_SHA"'
   );
+});
+
+it('compares the commit with the tip of nightly again in the job that publishes', () => {
+  const { jobs } = z
+    .object({
+      jobs: z.object({
+        'publish-nightly': z.object({
+          steps: z.array(
+            z.object({
+              run: z.string().optional(),
+              env: z.record(z.string(), z.unknown()).optional(),
+              if: z.string().optional(),
+              'continue-on-error': z.unknown().optional(),
+            })
+          ),
+        }),
+      }),
+    })
+    .parse(parse(read('.github/workflows/nightly.yml')));
+  const [first, ...later] = jobs['publish-nightly'].steps;
+  expect(first?.env).toEqual({ GH_TOKEN: '${{ github.token }}' });
+  expect(first).not.toHaveProperty('if');
+  expect(first).not.toHaveProperty('continue-on-error');
+  // A step without a condition does not run after a failure.
+  for (const step of later) expect(step).not.toHaveProperty('if');
+
+  // "Re-run failed jobs" keeps the commit and the answer of still-current from the first attempt.
+  const directory = mkdtempSync(join(tmpdir(), 'nightly-tip-'));
+  try {
+    const qualified = 'a'.repeat(40);
+    const publishWith = (gh: string) => {
+      writeFileSync(join(directory, 'gh'), `#!/bin/sh\n${gh}\n`, { mode: 0o755 });
+      return spawnSync('bash', ['-c', first?.run ?? ''], {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: {
+          PATH: `${directory}${delimiter}${process.env.PATH ?? ''}`,
+          GITHUB_REPOSITORY: 'example/panoptes',
+          GITHUB_SHA: qualified,
+        },
+      });
+    };
+    expect(publishWith(`echo ${qualified}`).status).toBe(0);
+    const moved = publishWith(`echo ${'b'.repeat(40)}`);
+    expect(moved.status).toBe(1);
+    expect(moved.stdout).toContain('::error title=Nothing published::');
+    expect(publishWith('exit 4').status).not.toBe(0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 it('ships written release notes with a major version', () => {

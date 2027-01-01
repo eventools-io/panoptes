@@ -448,6 +448,18 @@ jobs:
             target: runtime
             image: ghcr.io/eventools-io/panoptes/edr-sensor
     steps:
+      # "Re-run failed jobs" keeps the answer of still-current from the first attempt.
+      - name: Stop if nightly has moved on since
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq .object.sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::error title=Nothing published::nightly has moved on from $GITHUB_SHA to $tip. Use the run for the newer commit."
+            exit 1
+          fi
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
