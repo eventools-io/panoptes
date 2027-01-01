@@ -1473,6 +1473,32 @@ describe('extractBehavioralFeatures end-to-end and property invariants', () => {
         expect(extract(events, { peer }).features.novel_asn_ratio).toBe(0);
       });
 
+      it('excuses the usual exports of the peers only as long as nothing else is unusual', () => {
+        const day = (...actions: readonly string[]) =>
+          extract([...reads(laptop, 10), ...at(laptop, ...actions)], { peer }).features;
+        expect(day('iam_policy_changed', 'export', 'export').exfil_action_ratio).toBe(0);
+        const chain = day('iam_policy_changed', 'iam_policy_changed', 'export', 'export');
+        expect(chain.priv_action_ratio).toBeCloseTo(2 / 14, 4);
+        expect(chain.exfil_action_ratio).toBeCloseTo(2 / 14, 4);
+      });
+
+      it('knows a rare browser by the place where its owner works', () => {
+        const rare = { ...laptop, user_agent: 'Mozilla/5.0 Rare/7' };
+        const home = { ...rare, asn: 64870 };
+        const on = (...events: readonly (Client & { action: string })[]) =>
+          eventsOfUnknownClient(
+            events.map((event, n) => ({ ...event, at: WINDOW_START + n * 60_000 })),
+            null,
+            peer.habits
+          ).map((event) => event.asn);
+        // In the office and then at home, or at home most of the day with the phone in between.
+        expect(on(...reads(rare, 5), ...reads(home, 7))).toEqual([]);
+        expect(on(...reads(home, 7), ...reads(phone, 3))).toEqual([]);
+        const intruder = Array<number>(3).fill(script.asn);
+        expect(on(...reads(rare, 5), ...reads(home, 7), ...reads(script, 3))).toEqual(intruder);
+        expect(on(...reads(home, 7), ...reads(script, 3))).toEqual(intruder);
+      });
+
       it('counts sensitive actions from the point where they exceed those of the peers', () => {
         const exporting = (count: number) =>
           extract([...reads(laptop, 10), ...at(laptop, ...Array<string>(count).fill('export'))], {

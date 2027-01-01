@@ -2729,6 +2729,20 @@ export function eventsOfUnknownClient<E extends ClientEvent>(
     [...usual.usual_user_agents, ...(habits?.user_agents ?? [])].map(userAgentFamily)
   );
   const operators = new Set([...usual.network_numbers, ...(habits?.network_numbers ?? [])]);
+  if (!hasHistory(baseline)) {
+    // Few colleagues may have the same browser. It belongs to the subject when it is used where the
+    // others work, or where the subject does most of its work.
+    const counts = new Map<number, number>();
+    for (const { asn } of events) {
+      if (typeof asn === 'number') counts.set(asn, (counts.get(asn) ?? 0) + 1);
+    }
+    for (const [asn, count] of counts) if (count * 2 > events.length) operators.add(asn);
+    for (const { user_agent: userAgent, asn } of events) {
+      if (userAgent?.trim() && typeof asn === 'number' && operators.has(asn)) {
+        browsers.add(userAgentFamily(userAgent));
+      }
+    }
+  }
   return events.filter(
     ({ user_agent: userAgent, asn }) =>
       typeof asn === 'number' &&
@@ -3225,12 +3239,19 @@ export function extractBehavioralFeatures(
   const fromStranger =
     isUnknownClient || novelCountryRatio > 0 || novelAsnRatio > 0 || sessionJa3UaDrift > 0;
   if (isUnknownClient || (!hasBaselineHistory && fromStranger)) expected.clear();
+  const unusualOf = (actions: Iterable<string>): number =>
+    [...actions].reduce((sum, action) => sum + beyondExpected(action), 0);
+  // Colleagues export as much, but not right next to several actions that are unusual for them.
+  const otherThanExports = [...actionCounts.keys()].filter((action) => !EXFIL_ACTIONS.has(action));
+  if (!hasBaselineHistory && unusualOf(otherThanExports) > 1) {
+    for (const action of EXFIL_ACTIONS) expected.delete(action);
+  }
   const sensitive = new Map(
     [...actionCounts.keys()].map((action) => [action, beyondExpected(action)] as const)
   );
   // Everybody shares a file or changes a password now and then, so a single action makes no pattern.
-  const sensitiveCount = [...sensitive.values()].reduce((sum, count) => sum + count, 0);
-  if (sensitiveCount <= 1 && !disabledProtection && !fromStranger) sensitive.clear();
+  if (unusualOf(actionCounts.keys()) <= 1 && !disabledProtection && !fromStranger)
+    sensitive.clear();
   const [privActionRatio, exfilActionRatio, persistenceActionRatio, evasionDestructiveRatio] =
     SENSITIVE_ACTION_KINDS.map((kind) => {
       let beyond = 0;
