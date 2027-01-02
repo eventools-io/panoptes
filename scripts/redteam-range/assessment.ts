@@ -24,7 +24,13 @@ import {
   type ToolExit,
   type ToolRun,
 } from '../../apps/scanner/src/redteam/tools.js';
-import { candidateIsAt, startRange, type RangeCase, type RangeMode } from './range.js';
+import {
+  RANGE_TEST_TIMING,
+  candidateIsAt,
+  startRange,
+  type RangeCase,
+  type RangeMode,
+} from './range.js';
 
 export interface AssessmentTools {
   readonly katanaBin?: string | undefined;
@@ -205,7 +211,7 @@ export async function runRangeAssessment(
   tools: AssessmentTools = {}
 ): Promise<AssessmentScore> {
   const directory = await mkdtemp(join(tmpdir(), 'redteam-range-assessment-'));
-  const range = await startRange({ mode });
+  const range = await startRange({ mode, holdMs: RANGE_TEST_TIMING.holdMs });
   const real = tools.katanaBin !== undefined;
   const templatesReal = tools.nucleiBin !== undefined && tools.templatesRoot !== undefined;
   try {
@@ -274,7 +280,7 @@ export async function runRangeAssessment(
           ...toolConfig,
           ...(real ? {} : { run: standInCrawler() }),
         }),
-        'redteam.active': redteamActive({}),
+        'redteam.active': redteamActive({ timingDelays: RANGE_TEST_TIMING.delays }),
         'redteam.templates': redteamTemplates({
           ...toolConfig,
           ...(templatesReal

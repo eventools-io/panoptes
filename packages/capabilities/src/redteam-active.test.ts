@@ -414,7 +414,13 @@ describe('active red-team capabilities', () => {
       expect(job?.payload.pipeline).toEqual({
         accept_discovered: true,
         steps: [
-          { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 2000 },
+          {
+            stage: 'active',
+            coverage: 'full',
+            include_mutating: false,
+            include_timing: true,
+            max_requests: 2000,
+          },
           {
             stage: 'templates',
             profiles: ['exposures', 'misconfiguration', 'dast'],

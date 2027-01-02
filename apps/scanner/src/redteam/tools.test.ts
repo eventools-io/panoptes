@@ -474,6 +474,8 @@ describe('red-team crawl lane', () => {
               acknowledged: true,
               coverage: 'full',
               include_mutating: false,
+              // The step named no delay option, so the active stage gets the default.
+              include_timing: true,
               max_requests: 500,
               pipeline: { accept_discovered: true, steps: [steps[1]] },
               // The next stage answers for the same requester.

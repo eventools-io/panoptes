@@ -76,6 +76,14 @@ function writeMethodsLine(on: boolean, subject = 'this run'): string {
     ? `Write methods (POST, PUT, PATCH) are on for ${subject}.`
     : `Write methods (POST, PUT, PATCH) are off for ${subject}. Tick Send write methods to allow them.`;
 }
+function delayLine(on: boolean, subject = 'this run'): string {
+  return on
+    ? `Delay payloads are on for ${subject}. A proven one holds a request on the target for up to five seconds.`
+    : `Delay payloads are off for ${subject}. An injection that shows nothing in the answer is not tested.`;
+}
+const DELAY_LABEL = 'Send delay payloads';
+const DELAY_HELP =
+  'On: a check may ask a database or a shell to wait three seconds, and five seconds to confirm. A wait is the only proof for an injection that shows nothing in the answer. Off: no payload asks for a wait.';
 const ONE_RUN = 'A workflow holds one queued or running run of this kind. The job has one attempt.';
 const DISCOVERED_WAIT =
   'Discovered surfaces wait for review. A stage tests only surfaces that are past review.';
@@ -534,6 +542,14 @@ function ActiveChecksForm({
           set={(include_mutating) => setValues({ ...values, include_mutating })}
         />
         <Option
+          id={`${id}-timing`}
+          label={DELAY_LABEL}
+          help={DELAY_HELP}
+          checked={values.include_timing}
+          disabled={busy}
+          set={(include_timing) => setValues({ ...values, include_timing })}
+        />
+        <Option
           id={`${id}-recheck`}
           label="Recheck decided checks"
           help="Tests checks again that already have a pass or finding outcome, and records a rejected candidate again if the weakness is proven again. A recheck never closes an open finding."
@@ -577,6 +593,7 @@ function ActiveChecksForm({
           scopeLine(props.workflow),
           'DELETE is never sent.',
           writeMethodsLine(values.include_mutating),
+          delayLine(values.include_timing),
           'Results wait for review: a proven weakness is stored as a candidate, and it is filed as a finding only when a reviewer accepts it.',
           ONE_RUN,
         ]}
@@ -832,6 +849,16 @@ function AssessmentForm(props: AssessmentFormProps): ReactNode {
           disabled={busy}
           set={(include_mutating) => setValues({ ...values, include_mutating })}
         />
+        {active ? (
+          <Option
+            id={`${id}-timing`}
+            label={DELAY_LABEL}
+            help={`${DELAY_HELP} This option is for the active checks; the fuzzing templates send their own delays.`}
+            checked={values.include_timing}
+            disabled={busy}
+            set={(include_timing) => setValues({ ...values, include_timing })}
+          />
+        ) : null}
       </fieldset>
       {templates ? (
         <TemplateProfiles
@@ -870,6 +897,7 @@ function AssessmentForm(props: AssessmentFormProps): ReactNode {
           scopeLine(props.workflow),
           'DELETE is never sent.',
           writeMethodsLine(values.include_mutating, 'this assessment'),
+          ...(active ? [delayLine(values.include_timing, 'the active checks')] : []),
           values.accept_discovered ? DISCOVERED_ACCEPTED : DISCOVERED_WAIT,
           'Results wait for review: a weakness a stage finds is stored as a candidate, and it is filed as a finding only when a reviewer accepts it.',
           'Each stage is one job with one attempt. The assessment is refused while a run of its first stage is queued or running for this workflow.',

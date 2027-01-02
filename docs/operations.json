@@ -46212,7 +46212,7 @@
     {
       "name": "redteam.active_queue",
       "title": "Queue active red-team checks",
-      "description": "Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
+      "description": "Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. With include_timing, which is on unless the input says otherwise, a check may ask a database or a shell to wait three seconds and then five, once per statement, to prove an injection that shows nothing in the answer. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
       "scope": "run",
       "write": true,
       "account_only": false,
@@ -46241,11 +46241,20 @@
           },
           "check_classes": {
             "minItems": 1,
-            "maxItems": 7,
+            "maxItems": 8,
             "type": "array",
             "items": {
               "type": "string",
-              "enum": ["sqli", "xss", "ssti", "path-traversal", "open-redirect", "cmdi", "exposure"]
+              "enum": [
+                "sqli",
+                "xss",
+                "ssti",
+                "path-traversal",
+                "open-redirect",
+                "cmdi",
+                "ssrf",
+                "exposure"
+              ]
             }
           },
           "principal_id": {
@@ -46255,6 +46264,7 @@
           },
           "coverage": { "default": "full", "type": "string", "enum": ["full", "ledger"] },
           "include_mutating": { "default": false, "type": "boolean" },
+          "include_timing": { "default": true, "type": "boolean" },
           "recheck": { "default": false, "type": "boolean" },
           "discover": { "default": true, "type": "boolean" },
           "max_requests": { "default": 400, "type": "integer", "minimum": 10, "maximum": 2000 }
@@ -47952,7 +47962,7 @@
     {
       "name": "redteam.assessment_queue",
       "title": "Queue an autonomous red-team assessment",
-      "description": "Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. The template stage runs the exposures, misconfiguration and dast profiles unless profiles says otherwise; dast sends upstream fuzzing payloads with delays and OR conditions. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
+      "description": "Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. The template stage runs the exposures, misconfiguration and dast profiles unless profiles says otherwise; dast sends upstream fuzzing payloads with delays and OR conditions. The active stage sends its own delay payloads unless include_timing is false. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
       "scope": "run",
       "write": true,
       "account_only": false,
@@ -47983,6 +47993,7 @@
           },
           "accept_discovered": { "default": false, "type": "boolean" },
           "include_mutating": { "default": false, "type": "boolean" },
+          "include_timing": { "default": true, "type": "boolean" },
           "coverage": { "default": "full", "type": "string", "enum": ["full", "ledger"] },
           "depth": { "default": 3, "type": "integer", "minimum": 1, "maximum": 5 },
           "profiles": {

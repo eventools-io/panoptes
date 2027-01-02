@@ -425,6 +425,12 @@ test('an administrator validates and queues active checks, a crawl and template 
   await expect(dialog.getByText('Selected: 1 of 1 listed.', { exact: true })).toBeVisible();
   await dialog.getByLabel('Coverage', { exact: true }).selectOption('ledger');
   await dialog.getByLabel('Send write methods (POST, PUT, PATCH)').check();
+  // Delay payloads are on until they are cleared, and the limits say which it is.
+  const delays = dialog.getByLabel('Send delay payloads');
+  await expect(delays).toBeChecked();
+  await expect(dialog.getByText(/^Delay payloads are on for this run\./)).toBeVisible();
+  await delays.uncheck();
+  await expect(dialog.getByText(/^Delay payloads are off for this run\./)).toBeVisible();
   await dialog.getByLabel('Recheck decided checks').check();
   await dialog.getByLabel('Store discovered endpoints').uncheck();
   await activeBudget.fill('25');
@@ -458,6 +464,7 @@ test('an administrator validates and queues active checks, a crawl and template 
         principal_id: seeded.principalId,
         coverage: 'ledger',
         include_mutating: true,
+        include_timing: false,
         recheck: true,
         discover: false,
         max_requests: 25,
@@ -745,6 +752,7 @@ test('an administrator queues a full assessment, is told of a conflict, and read
     stages: ['crawl', 'active', 'templates'],
     accept_discovered: false,
     include_mutating: false,
+    include_timing: true,
     coverage: 'full',
     depth: 3,
     profiles: ['exposures', 'misconfiguration', 'dast'],
@@ -820,6 +828,8 @@ test('an administrator queues a full assessment, is told of a conflict, and read
   await dialog
     .getByLabel('Principal (optional)')
     .selectOption({ label: 'user-a - user / tenant-a' });
+  // The delay option belongs to the active stage, which this assessment leaves out.
+  await expect(dialog.getByLabel('Send delay payloads')).toHaveCount(0);
   sent = page.waitForRequest(capability('redteam.assessment_queue'));
   await submitWhileBusy(page, 'redteam.assessment_queue', dialog, 'Queue full assessment');
   const body: unknown = (await sent).postDataJSON();

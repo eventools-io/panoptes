@@ -61145,7 +61145,7 @@
     },
     "/api/v1/capabilities/redteam.active_queue": {
       "post": {
-        "description": "Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_active_queue\".",
+        "description": "Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. With include_timing, which is on unless the input says otherwise, a check may ask a database or a shell to wait three seconds and then five, once per statement, to prove an injection that shows nothing in the answer. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_active_queue\".",
         "operationId": "redteam.active_queue",
         "requestBody": {
           "content": {
@@ -61163,17 +61163,19 @@
                         "path-traversal",
                         "open-redirect",
                         "cmdi",
+                        "ssrf",
                         "exposure"
                       ],
                       "type": "string"
                     },
-                    "maxItems": 7,
+                    "maxItems": 8,
                     "minItems": 1,
                     "type": "array"
                   },
                   "coverage": { "default": "full", "enum": ["full", "ledger"], "type": "string" },
                   "discover": { "default": true, "type": "boolean" },
                   "include_mutating": { "default": false, "type": "boolean" },
+                  "include_timing": { "default": true, "type": "boolean" },
                   "max_requests": {
                     "default": 400,
                     "maximum": 2000,
@@ -63222,7 +63224,7 @@
     },
     "/api/v1/capabilities/redteam.assessment_queue": {
       "post": {
-        "description": "Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. The template stage runs the exposures, misconfiguration and dast profiles unless profiles says otherwise; dast sends upstream fuzzing payloads with delays and OR conditions. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_assessment_queue\".",
+        "description": "Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. The template stage runs the exposures, misconfiguration and dast profiles unless profiles says otherwise; dast sends upstream fuzzing payloads with delays and OR conditions. The active stage sends its own delay payloads unless include_timing is false. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_assessment_queue\".",
         "operationId": "redteam.assessment_queue",
         "requestBody": {
           "content": {
@@ -63247,6 +63249,7 @@
                   },
                   "depth": { "default": 3, "maximum": 5, "minimum": 1, "type": "integer" },
                   "include_mutating": { "default": false, "type": "boolean" },
+                  "include_timing": { "default": true, "type": "boolean" },
                   "principal_id": {
                     "format": "uuid",
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
