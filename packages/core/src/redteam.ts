@@ -919,7 +919,13 @@ function hasControlCharacter(text: string): boolean {
 
 const MAX_PATH_VARIANTS = 96;
 
-function pathVariants(raw: string): readonly string[] | null {
+/**
+ * The forms of a path that are compared. With `lenient`, the readings of lenient servers and
+ * the folded full-width form are added. They belong to a target path and to an exclude rule,
+ * where more readings mean more is refused. An include rule is never read leniently: its
+ * pattern must not come to admit a path that it does not name as written.
+ */
+function pathVariants(raw: string, lenient: boolean): readonly string[] | null {
   const initial = raw.startsWith('/') ? raw : `/${raw}`;
   const variants = new Set<string>();
   let current = initial;
@@ -930,10 +936,11 @@ function pathVariants(raw: string): readonly string[] | null {
     // Nor can a path with a NUL or another control character: servers cut, drop or reject
     // them in ways no rule can anticipate.
     if (hasControlCharacter(current)) return null;
-    for (const form of [current, current.normalize('NFKC')]) {
+    for (const form of lenient ? [current, current.normalize('NFKC')] : [current]) {
       variants.add(form);
       variants.add(normalizeDotSegments(form));
       variants.add(form.replaceAll('\\', '/').replace(/\/{2,}/g, '/'));
+      if (!lenient) continue;
       // The readings of lenient servers, each followed by dot-segment removal, because
       // "..;" only becomes ".." once its parameter is dropped.
       variants.add(normalizeDotSegments(lenientSegments(form, true, false)));
@@ -980,8 +987,8 @@ function pathMatches(rule: ParsedRedteamScope, targetPath: string, exclude: bool
   // Normalize both sides. An encoded exclude such as /api/%2e%2e/admin must still
   // exclude the normalized /admin target, while an include cannot be escaped by a
   // different encoding of the same path.
-  const targetVariants = pathVariants(targetPath);
-  const ruleVariants = pathVariants(rule.path);
+  const targetVariants = pathVariants(targetPath, true);
+  const ruleVariants = pathVariants(rule.path, exclude);
   if (targetVariants === null || ruleVariants === null) return exclude;
   // An exclude is compared without regard to case: many servers route "/Admin" to "/admin",
   // and an exclude that a capital letter defeats protects nothing. An include stays exact.

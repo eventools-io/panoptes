@@ -801,8 +801,9 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
         second: observed(`x<${second}>`, 200, { 'content-type': 'text/plain' }),
       }).verdict
     ).toBe('inconclusive');
-    // Where the browser does not parse markup, a reflected tag is text: inside a script, a
-    // comment, a textarea or a title.
+    // Inside a script, a comment, a textarea or a title, a reflected tag was not parsed as
+    // markup. It is not proof, and it is not a pass either: text in a script can often be
+    // broken out of, and this reading of the page is not a browser's. A person decides.
     for (const inertPage of [
       `<script>var q = {"term":"x<${first}>"};</script><p>x</p>`,
       `<!-- searched for x<${first}> --><p>x</p>`,
@@ -813,7 +814,19 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
       expect(
         screenActiveCase(testCase, baseline, { first: observed(inertPage) }).outcome,
         inertPage
-      ).toBe('resisted');
+      ).toBe('inconclusive');
+    // The comment forms a browser ends early, and letters whose lowercase form is longer,
+    // do not hide markup that follows them.
+    for (const livePage of [
+      `<!--><p>x<${first}></p>`,
+      `<!---><p>x<${first}></p>`,
+      `<!-- a --!><p>x<${first}></p>`,
+      `<p>\u0130\u0130\u0130\u0130</p><script>var a = 1;</script><p>x<${first}></p>`,
+    ])
+      expect(
+        screenActiveCase(testCase, baseline, { first: observed(livePage) }).outcome,
+        livePage
+      ).toBe('candidate');
     // After the raw-text element ends, markup is markup again.
     expect(
       screenActiveCase(testCase, baseline, {
@@ -1385,6 +1398,35 @@ describe('full coverage and tool inputs', () => {
 });
 
 describe('candidate finding text', () => {
+  it('does not write a benign value that was read from the application into a finding', () => {
+    const evaluation = { verdict: 'vulnerable', reason: 'Observed reason.', facts: {} } as const;
+    const place = { method: 'POST', location: '/account', authenticated: true };
+    // A per-session token in a parameter whose name says so.
+    const token = '0f9d2c41b7a84e6c9d3e5f1a2b4c6d8e';
+    const guarded = only(
+      activeCases('sqli', { name: 'csrf_token', in: 'form' }, token, sequence()),
+      'sqli-error',
+      'single-quote'
+    );
+    const hidden = activeFinding(guarded, evaluation, place);
+    expect(hidden.reproduction).not.toContain(token);
+    expect(hidden.reproduction).toContain('set the parameter to "<observed value>\'"');
+    expect(hidden.reproduction).toContain('is written as <observed value>');
+    // An ordinary-looking value that the page kept in a hidden or password field.
+    const step = only(
+      activeCases('sqli', { name: 'step', in: 'form' }, '4411', sequence()),
+      'sqli-boolean',
+      'string'
+    );
+    const flagged = activeFinding(step, evaluation, { ...place, base_sensitive: true });
+    expect(flagged.reproduction).not.toContain('4411');
+    expect(flagged.reproduction).toContain("<observed value>' AND '");
+    // The same value from a visible field or an operator's example tag is shown, as before.
+    const shown = activeFinding(step, evaluation, place);
+    expect(shown.reproduction).toContain("\"4411' AND '");
+    expect(shown.reproduction).not.toContain('<observed value>');
+  });
+
   it('states the proof, the limits and a valid finding draft for every technique', () => {
     for (const name of REDTEAM_ACTIVE_CLASSES) {
       for (const testCase of activeCases(

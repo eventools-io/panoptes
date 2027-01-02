@@ -165,6 +165,8 @@ interface Run {
   readonly surfaces: readonly Surface[];
   /** Realistic parameter values seen in the target's own pages, per surface. */
   readonly observed: Map<string, Map<string, string>>;
+  /** Observed values that came from a hidden or password field: "<surface id> <in>:<name>". */
+  readonly sensitive: Set<string>;
   /** Unmapped endpoints seen in responses, one entry per method, origin and route. */
   readonly discovered: Map<string, ActiveDiscoveredAt>;
   /** Discovered entries that could not be stored as surfaces. */
@@ -299,7 +301,10 @@ function learn(run: Run, response: ActiveResponse, url: URL): void {
         const declared = surface.params.some(
           (candidate) => candidate.name === param.name && candidate.in === param.in
         );
-        if (declared && param.value.length > 0 && !values.has(key)) values.set(key, param.value);
+        if (declared && param.value.length > 0 && !values.has(key)) {
+          values.set(key, param.value);
+          if (param.sensitive === true) run.sensitive.add(`${surface.id} ${key}`);
+        }
       }
     }
     if (known || !run.input.discover) continue;
@@ -565,10 +570,18 @@ async function recordCandidate(
   outcome: CaseOutcome,
   place: { readonly method: string; readonly location: string }
 ): Promise<{ id: string; created: boolean; review_status: string }> {
+  const point = outcome.testCase.point;
   const finding = activeFinding(
     outcome.testCase,
     { verdict: 'vulnerable', reason: outcome.reason, facts: outcome.facts },
-    { ...place, authenticated: run.authorization !== undefined }
+    {
+      ...place,
+      authenticated: run.authorization !== undefined,
+      base_sensitive:
+        surface !== null &&
+        point !== null &&
+        run.sensitive.has(`${surface.id} ${point.in}:${point.name}`),
+    }
   );
   const lockKey = `redteam-active:${check?.id ?? run.workflow.id}`;
   return run.db.begin('isolation level read committed', async (tx) => {
@@ -1183,6 +1196,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         stopAt: performance.now() + (config.maxRunMs ?? ACTIVE_MAX_RUN_MS),
         surfaces,
         observed: new Map<string, Map<string, string>>(),
+        sensitive: new Set<string>(),
         discovered: new Map<string, ActiveDiscoveredAt>(),
         discoveredInvalid: 0,
         throttled: 0,

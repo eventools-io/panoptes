@@ -69,6 +69,21 @@ describe('red team scope language', () => {
       expect(inside(path), path).toBe(false);
     for (const path of ['/public/x', '/public/a;b=1/c', '/public/file.'])
       expect(inside(path), path).toBe(true);
+    // An include rule is read as written. Its own path parameter or trailing dot must not
+    // come to admit a path that the rule does not name.
+    for (const pattern of ['/reports/*;type=public', '/reports;v=1/*', '/reports./*']) {
+      const narrow = [{ pattern: `app.example.test${pattern}`, exclude: false }];
+      expect(
+        redteamScopeAllowsUrl(narrow, 'https://app.example.test/reports/secret'),
+        pattern
+      ).toBe(false);
+    }
+    expect(
+      redteamScopeAllowsUrl(
+        [{ pattern: 'app.example.test/\uff41pp/*', exclude: false }],
+        'https://app.example.test/app/x'
+      )
+    ).toBe(false);
   });
 
   it('requires an explicit include and gives excludes precedence', () => {

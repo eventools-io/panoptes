@@ -1599,15 +1599,26 @@ const RAW_TEXT_ELEMENTS = [
  * markup, so it proves nothing about markup injection. One pass over the body.
  */
 function inertRanges(body: string): readonly (readonly [number, number])[] {
-  const lower = body.toLowerCase();
+  // Only ASCII letters are lowered. Full lowercasing can change the length of a string, and
+  // the ranges must be offsets into the body itself.
+  const lower = body.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
   const ranges: [number, number][] = [];
   let at = 0;
   while (at < lower.length) {
     const open = lower.indexOf('<', at);
     if (open === -1) break;
     if (lower.startsWith('<!--', open)) {
-      const close = lower.indexOf('-->', open + 4);
-      const end = close === -1 ? lower.length : close + 3;
+      // A comment ends at "-->" or "--!>", and "<!-->" and "<!--->" are empty comments.
+      let end: number;
+      if (lower.startsWith('>', open + 4)) end = open + 5;
+      else if (lower.startsWith('->', open + 4)) end = open + 6;
+      else {
+        const plain = lower.indexOf('-->', open + 4);
+        const bang = lower.indexOf('--!>', open + 4);
+        if (plain === -1 && bang === -1) end = lower.length;
+        else if (bang === -1 || (plain !== -1 && plain < bang)) end = plain + 3;
+        else end = bang + 4;
+      }
       ranges.push([open, end]);
       at = end;
       continue;
@@ -1640,6 +1651,14 @@ function parsedAsMarkup(body: string, needle: string): boolean {
   const ranges = inertRanges(body);
   for (let found = body.indexOf(needle); found >= 0; found = body.indexOf(needle, found + 1))
     if (!inert(ranges, found)) return true;
+  return false;
+}
+
+/** Whether the needle occurs where this reading of the page says markup is not parsed. */
+function reflectedInert(body: string, needle: string): boolean {
+  const ranges = inertRanges(body);
+  for (let found = body.indexOf(needle); found >= 0; found = body.indexOf(needle, found + 1))
+    if (inert(ranges, found)) return true;
   return false;
 }
 
@@ -1882,6 +1901,16 @@ function screenProbes(
         : attributeBreakout(first.body, marker, oracle.quote);
     if (!found) {
       if (first.truncated) return inconclusive(TRUNCATED);
+      // The markup came back unencoded, but only where this reading of the page says it is
+      // not parsed as markup. That reading is not a browser's, and text in a script can often
+      // be broken out of, so this is for a person to look at, not a pass.
+      const raw =
+        oracle.kind === 'html-tag' ? `<${marker}>` : `${oracle.quote} ${marker}=${oracle.quote}1`;
+      if (reflectedInert(first.body, raw))
+        return inconclusive(
+          'The markup is reflected unencoded inside a script, a comment or another place that was not read as markup here.',
+          { status: first.status, reflected: true }
+        );
       return resisted('The markup characters were encoded, removed or not reflected.', {
         status: first.status,
         reflected: first.body.includes(marker),
@@ -2155,6 +2184,8 @@ export interface ActiveFindingContext {
   /** The surface location as stored; never a resolved URL with a query string. */
   readonly location: string;
   readonly authenticated: boolean;
+  /** True when the benign value of the tested parameter was read from a hidden or password field. */
+  readonly base_sensitive?: boolean;
 }
 
 function printable(value: string): string {
@@ -2194,11 +2225,26 @@ export function activeFinding(
     `Target: ${where}. ${context.authenticated ? 'Sent with the selected test principal.' : 'Sent without credentials.'}`,
     'Every other declared parameter kept its benign base value.',
   ];
+  // The benign value of the tested parameter may have been read from the application: a token
+  // in a hidden field, a session value. A finding is stored, filed and exported, so such a
+  // value is not written into it. The same test decides as for a stored example value.
+  const benign = testCase.base;
+  const hidden =
+    testCase.point !== null &&
+    benign.length > 0 &&
+    (context.base_sensitive === true ||
+      activeExampleValue({ name: testCase.point.name, in: 'query', value: benign }) === null);
+  const shown = (value: string): string =>
+    hidden && value.startsWith(benign) ? `<observed value>${value.slice(benign.length)}` : value;
+  if (hidden)
+    steps.push(
+      'The benign value of this parameter was read from the application and is written as <observed value>.'
+    );
   const probes = [...testCase.primary, ...testCase.confirm];
   probes.forEach((probe, index) => {
     const detail =
       probe.value !== undefined
-        ? `set the parameter to ${printable(probe.value)}`
+        ? `set the parameter to ${printable(shown(probe.value))}`
         : probe.headers?.origin !== undefined
           ? `send the header Origin: ${probe.headers.origin}`
           : 'request the path as it is';
