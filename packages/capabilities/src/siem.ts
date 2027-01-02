@@ -1155,12 +1155,12 @@ export async function ingestSiemRecords(
   }
   if (tsFreeDigests.size > 0) {
     const sortedSources = [...tsFreeSources].sort();
-    for (const srcName of sortedSources) {
-      await db`
-        select pg_catalog.pg_advisory_xact_lock(
-          pg_catalog.hashtextextended(${`siem.tsfree:${srcName}`}, 0)
-        )`;
-    }
+    await db`
+      select pg_catalog.pg_advisory_xact_lock(key) from (
+        select distinct pg_catalog.hashtextextended('siem.tsfree:' || source_name, 0) as key
+        from unnest(${sortedSources}::text[]) as source_name
+        order by key
+      ) as keys`;
     const existingRows = await db<{ source_name: string; raw_digest: string }[]>`
       select distinct source_name, raw_digest
       from public.siem_events
@@ -1314,59 +1314,61 @@ export async function ingestSiemRecords(
       first_arrived_at: now,
     }));
 
-    await db`
-      insert into public.siem_rollups_hourly ${db(rollupRows, ROLLUP_INSERT_COLUMNS)}
-      on conflict (bucket_start, source_type, source_name) do update set
-        event_count = public.siem_rollups_hourly.event_count + excluded.event_count,
-        error_count = public.siem_rollups_hourly.error_count + excluded.error_count,
-        blocked_count = public.siem_rollups_hourly.blocked_count + excluded.blocked_count,
-        high_crit_count = public.siem_rollups_hourly.high_crit_count + excluded.high_crit_count,
-        updated_at = excluded.updated_at`;
+    for (let offset = 0; offset < rollupRows.length; offset += SIEM_INSERT_CHUNK_SIZE) {
+      const chunk = rollupRows.slice(offset, offset + SIEM_INSERT_CHUNK_SIZE);
+      await db`
+        insert into public.siem_rollups_hourly ${db(chunk, ROLLUP_INSERT_COLUMNS)}
+        on conflict (bucket_start, source_type, source_name) do update set
+          event_count = public.siem_rollups_hourly.event_count + excluded.event_count,
+          error_count = public.siem_rollups_hourly.error_count + excluded.error_count,
+          blocked_count = public.siem_rollups_hourly.blocked_count + excluded.blocked_count,
+          high_crit_count = public.siem_rollups_hourly.high_crit_count + excluded.high_crit_count,
+          updated_at = excluded.updated_at`;
+    }
 
-    const minBucketStart = new Date(Math.min(...sortedBuckets.map((b) => b.bucketStart.getTime())));
-    const maxBucketEnd = new Date(
-      Math.max(...sortedBuckets.map((b) => b.bucketStart.getTime())) + 3_600_000
-    );
-    const bucketStarts = sortedBuckets.map((b) => b.bucketStart);
-    const sourceTypes = sortedBuckets.map((b) => b.sourceType);
-    const sourceNames = sortedBuckets.map((b) => b.sourceName);
-
+    // This must stay a second statement: the upsert above waits for other batches with the same
+    // sources, and only a statement that starts after that wait sees the events they committed.
+    //
+    // PostgreSQL reuses one plan for batches of every size and guesses that few sources were
+    // touched. Written as joins, this read the whole hour again for each source. The lateral
+    // subquery reads each hour once, "is true" keeps the source check a hash lookup, and the
+    // conflict target finds each row by its primary key.
     await db`
       with touched as (
         select *
         from unnest(
-          ${bucketStarts}::timestamptz[],
-          ${sourceTypes}::text[],
-          ${sourceNames}::text[]
+          ${sortedBuckets.map((b) => b.bucketStart)}::timestamptz[],
+          ${sortedBuckets.map((b) => b.sourceType)}::text[],
+          ${sortedBuckets.map((b) => b.sourceName)}::text[]
         ) as t(bucket_start, source_type, source_name)
-      ),
-      recomputed as (
-        select
-          t.bucket_start,
-          t.source_type,
-          t.source_name,
-          count(distinct lower(e.host)) filter (where e.host is not null)::int as distinct_hosts,
-          count(distinct lower(e.actor)) filter (where e.actor is not null)::int as distinct_actors,
-          count(distinct e.src_ip) filter (where e.src_ip is not null)::int as distinct_src_ips
-        from touched t
-        left join public.siem_events e
-          on e.observed_at >= ${minBucketStart}
-         and e.observed_at < ${maxBucketEnd}
-         and e.observed_at >= t.bucket_start
-         and e.observed_at < t.bucket_start + interval '1 hour'
-         and e.source_type = t.source_type
-         and e.source_name = t.source_name
-        group by t.bucket_start, t.source_type, t.source_name
       )
-      update public.siem_rollups_hourly r
-      set distinct_hosts = rec.distinct_hosts,
-          distinct_actors = rec.distinct_actors,
-          distinct_src_ips = rec.distinct_src_ips,
-          updated_at = ${now}
-      from recomputed rec
-      where r.bucket_start = rec.bucket_start
-        and r.source_type = rec.source_type
-        and r.source_name = rec.source_name`;
+      insert into public.siem_rollups_hourly (
+        bucket_start, source_type, source_name,
+        distinct_hosts, distinct_actors, distinct_src_ips, updated_at
+      )
+      select h.bucket_start, h.source_type, counted.source_name,
+        counted.distinct_hosts, counted.distinct_actors, counted.distinct_src_ips, ${now}
+      from (select distinct bucket_start, source_type from touched) h
+      cross join lateral (
+        select
+          e.source_name,
+          count(distinct lower(e.host))::int as distinct_hosts,
+          count(distinct lower(e.actor))::int as distinct_actors,
+          count(distinct e.src_ip)::int as distinct_src_ips
+        from public.siem_events e
+        where e.source_type = h.source_type
+          and e.observed_at >= h.bucket_start
+          and e.observed_at < h.bucket_start + interval '1 hour'
+          and ((h.bucket_start, h.source_type, e.source_name) in (
+            select bucket_start, source_type, source_name from touched
+          )) is true
+        group by e.source_name
+      ) counted
+      on conflict (bucket_start, source_type, source_name) do update set
+        distinct_hosts = excluded.distinct_hosts,
+        distinct_actors = excluded.distinct_actors,
+        distinct_src_ips = excluded.distinct_src_ips,
+        updated_at = excluded.updated_at`;
   }
 
   let ruleHits = 0;

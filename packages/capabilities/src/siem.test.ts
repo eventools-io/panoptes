@@ -8,7 +8,7 @@ import {
   untrustedTextSchema,
   SIEM_RULE_FIELDS,
 } from '@panoptes/core';
-import { withRuntimeTestDb } from '@panoptes/db';
+import { withRuntimeTestDb, type TransactionSql } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { behaviorCapabilities } from './behavior.js';
@@ -17,7 +17,9 @@ import { exposedOverMcp } from './define.js';
 import { mcpTools, registry } from './index.js';
 import { invokeWith } from './invoke.js';
 import {
+  ingestSiemRecords,
   sanitizeSiemJsonObject,
+  SIEM_INGEST_BATCH_MAX,
   siemCapabilities,
   siemIngestOutputSchema,
   siemRuleViewSchema,
@@ -1490,6 +1492,147 @@ describe('SIEM capabilities', () => {
         distinct_src_ips: 4,
       });
     }));
+
+  describe('hourly totals for many sources', () => {
+    const HOUR_MS = 3_600_000;
+    const hour = Math.floor(NOW.getTime() / HOUR_MS) * HOUR_MS - HOUR_MS;
+    const line = (at: number, host: string, program: string, text: string) =>
+      `<134>1 ${new Date(at).toISOString()} ${host} ${program} - - - ${text}`;
+    const ingest = (db: TransactionSql, records: string[]) =>
+      ingestSiemRecords(db, { format: 'auto', records }, NOW);
+
+    it('accepts a full batch in which every event names another source', () =>
+      withRuntimeTestDb(async (db) => {
+        const records = Array.from({ length: SIEM_INGEST_BATCH_MAX }, (_, i) =>
+          line(hour + i, `host-${i}`, `program-${i}`, 'started')
+        );
+        expect(await db.begin((tx) => ingest(tx, records))).toMatchObject({
+          inserted: SIEM_INGEST_BATCH_MAX,
+          rejected: 0,
+        });
+        const [totals] = await db`
+          select count(*)::int as sources, sum(event_count)::int as events,
+            min(distinct_hosts) as least, max(distinct_hosts) as most
+          from public.siem_rollups_hourly`;
+        expect(totals).toEqual({
+          sources: SIEM_INGEST_BATCH_MAX,
+          events: SIEM_INGEST_BATCH_MAX,
+          least: 1,
+          most: 1,
+        });
+      }));
+
+    it('reads an hour once, not once for each source, when its events are out of order', () =>
+      withRuntimeTestDb(async (db, owner) => {
+        const day = new Date(hour).toISOString().slice(0, 10);
+        await owner`select public.ensure_telemetry_partitions(${day}::date, 1)`;
+        await owner`
+          insert into public.siem_events (
+            observed_at, source_type, source_name, category, action, outcome, severity, raw_digest
+          )
+          select ${new Date(hour)}::timestamptz + (n * 7919 % 3500000) * interval '1 millisecond',
+            'syslog', 'busy-' || n % 50, 'event', 'log', 'success', 'info',
+            encode(sha256(n::text::bytea), 'hex')
+          from generate_series(1, 30000) as n`;
+        await owner`analyze public.siem_events`;
+        const records = Array.from({ length: 2_000 }, (_, i) =>
+          line(hour + i, 'host-1', `program-${i}`, 'started')
+        );
+        const result = await db.begin(async (tx) => {
+          // PostgreSQL can move to this kind of plan by itself after five batches on a connection.
+          await tx`select set_config('plan_cache_mode', 'force_generic_plan', true),
+            set_config('statement_timeout', '2000', true)`;
+          return ingest(tx, records);
+        });
+        expect(result.inserted).toBe(2_000);
+      }));
+
+    it('counts hosts from two batches that arrive together', () =>
+      withRuntimeTestDb(async (db) => {
+        // Creates today's partitions first, which two batches would otherwise wait on.
+        await db.begin((tx) => ingest(tx, [line(hour, 'host-1', 'cron', 'started')]));
+        let release = () => {};
+        const held = new Promise<void>((resolve) => (release = resolve));
+        let stored = () => {};
+        const firstStored = new Promise<void>((resolve) => (stored = resolve));
+        const first = db.begin(async (tx) => {
+          await ingest(tx, [line(hour, 'host-1', 'sshd', 'started')]);
+          stored();
+          await held;
+        });
+        await firstStored;
+        const second = db.begin((tx) => ingest(tx, [line(hour, 'host-2', 'sshd', 'started')]));
+        try {
+          await expect
+            .poll(
+              async () =>
+                (
+                  await db`
+                    select 1 from pg_catalog.pg_stat_activity
+                    where datname = current_database() and wait_event_type = 'Lock'`
+                ).length,
+              { timeout: 5_000 }
+            )
+            .toBe(1);
+        } finally {
+          release();
+        }
+        await Promise.all([first, second]);
+        const totals = await db`
+          select event_count::int as events, distinct_hosts as hosts
+          from public.siem_rollups_hourly
+          where source_name = 'sshd'`;
+        expect([...totals]).toEqual([{ events: 2, hosts: 2 }]);
+      }));
+
+    it('stores a batch while another source in the same hour is still being stored', () =>
+      withRuntimeTestDb(async (db) => {
+        await db.begin((tx) => ingest(tx, [line(hour, 'host-1', 'sshd', 'started')]));
+        await db.begin(async (held) => {
+          await ingest(held, [line(hour, 'host-2', 'sshd', 'started')]);
+          await db.begin(async (tx) => {
+            await tx`select set_config('lock_timeout', '2000', true)`;
+            expect(await ingest(tx, [line(hour, 'host-3', 'cron', 'started')])).toMatchObject({
+              inserted: 1,
+            });
+          });
+        });
+      }));
+
+    it('keeps the totals of each hour and log type apart', () =>
+      withRuntimeTestDb(async (db) => {
+        const cef = (at: number, host: string) =>
+          `CEF:0|Northwind|sensor|1.0|100|Connection|3|rt=${at} shost=${host}`;
+        const old = hour - 20 * 24 * HOUR_MS;
+        await db.begin((tx) =>
+          ingest(tx, [
+            line(hour, 'host-1', 'Northwind:sensor', 'a'),
+            line(hour + HOUR_MS - 1, 'host-2', 'Northwind:sensor', 'b'),
+            line(hour + HOUR_MS, 'host-3', 'Northwind:sensor', 'c'),
+            line(old, 'host-4', 'Northwind:sensor', 'd'),
+            cef(hour, 'host-5'),
+          ])
+        );
+        await db.begin((tx) =>
+          ingest(tx, [
+            line(hour + 1, 'HOST-1', 'Northwind:sensor', 'e'),
+            cef(hour + 1, 'host-6'),
+            cef(hour + 2, 'host-7'),
+          ])
+        );
+        const totals = await db`
+          select bucket_start, source_type, event_count::int as events, distinct_hosts as hosts
+          from public.siem_rollups_hourly
+          where source_name = 'Northwind:sensor'
+          order by bucket_start, source_type`;
+        expect([...totals]).toEqual([
+          { bucket_start: new Date(old), source_type: 'syslog', events: 1, hosts: 1 },
+          { bucket_start: new Date(hour), source_type: 'cef', events: 3, hosts: 3 },
+          { bucket_start: new Date(hour), source_type: 'syslog', events: 3, hosts: 2 },
+          { bucket_start: new Date(hour + HOUR_MS), source_type: 'syslog', events: 1, hosts: 1 },
+        ]);
+      }));
+  });
 
   it('evaluates SIEM threshold and sequence rules across split ingestion batches without double-counting retries', () =>
     withRuntimeTestDb(async (db) => {

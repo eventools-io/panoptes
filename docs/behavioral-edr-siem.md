@@ -378,6 +378,7 @@ What to know before you use them:
 ### Partitioned storage, retention floor, and rollups
 
 - **Daily UTC partitions (`0089_edr_and_high_volume_siem.sql`):** `siem_events` and `edr_events` are native PostgreSQL `PARTITION BY RANGE (observed_at)` tables with BRIN indexes on `observed_at`, GIN indexes on `tags` and `indicators`, and partial B-tree indexes on high/critical severities and non-null `waf_rule_id`.
+- **Hourly totals (`siem_rollups_hourly`):** Each batch adds its events to one row for each hour, log type and source name. It then recounts the different hosts, actors and addresses in the rows it changed. The recount reads each of those hours once, however many sources the batch names, and all 10,000 records can come from different sources.
 - **Hardened `SECURITY DEFINER` lifecycle helpers:**
   - `public.ensure_telemetry_partitions(start_date, days_ahead)` creates daily `siem_events_YYYYMMDD` / `edr_events_YYYYMMDD` partitions up to 90 days ahead, atomically relocates any early-arriving rows from `*_default`, and sets append-only `SELECT, INSERT` grants for `panoptes_app` (zero privileges for `panoptes_scanner` and `PUBLIC`).
   - `public.drop_expired_telemetry_partitions(cutoff_date)` verifies partition inheritance via `pg_catalog.pg_inherits` (preventing decoy-table drops) and enforces a **mandatory 7-day UTC minimum retention floor** regardless of caller cutoff. The worker maintenance cycle (`apps/worker/src/minimize.ts`) pre-creates 14 days ahead and drops partitions older than 30 days.
