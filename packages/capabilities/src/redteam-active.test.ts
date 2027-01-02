@@ -617,6 +617,23 @@ describe('active red-team capabilities', () => {
           review_status: 'accepted',
         });
       }
+      // Three candidates: one accepted, one rejected, one still waiting. The check stays in
+      // review, and the rejection does not replace the note of a check that has a finding.
+      const three = await seed(owner);
+      const trio = [
+        await candidate(owner, three, 'SQL injection in GET /api/accounts (query parameter a)'),
+        await candidate(owner, three, 'SQL injection in GET /api/accounts (query parameter b)'),
+        await candidate(owner, three, 'SQL injection in GET /api/accounts (query parameter c)'),
+      ];
+      await call(app, reviewer, 'redteam.finding_review', {
+        id: trio[0],
+        decision: 'accepted',
+        note: 'Reproduced on the staging copy.',
+      });
+      await call(app, reviewer, 'redteam.finding_review', { id: trio[1], decision: 'rejected' });
+      const [kept] = await owner<{ review_status: string; note: string | null }[]>`
+        select review_status, note from redteam_checks where id = ${three.checkId}`;
+      expect(kept).toEqual({ review_status: 'pending', note: 'Reproduced on the staging copy.' });
       // Two rejections leave nothing to review and no finding.
       const none = await seed(owner);
       for (const title of ['Synthetic candidate one', 'Synthetic candidate two'])
@@ -628,6 +645,37 @@ describe('active red-team capabilities', () => {
         select status, review_status from redteam_checks where id = ${none.checkId}`;
       expect(cleared?.review_status).toBe('not_required');
       expect(cleared?.status).not.toBe('finding');
+    }));
+
+  it('counts a repeat round of an assessment as the one active run of a workflow', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const admin: Actor = { kind: 'account', id: await insertAccount(owner), scopes: ['admin'] };
+      await owner`update redteam_workflows set execution_mode = 'offensive', write_acknowledged = true
+        where id = ${ids.workflowId}`;
+      const queue = () =>
+        call(app, admin, 'redteam.active_queue', {
+          workflow_id: ids.workflowId,
+          acknowledged: true,
+        });
+      // An assessment runs its active stage again. That round has a place of its own, and
+      // the place of a plain active run is free.
+      const [round] = await owner<{ id: string }[]>`
+        insert into scan_jobs (kind, payload, dedupe_key, state, max_attempts, lease_seconds)
+        values ('redteam.active', ${owner.json({ workflow_id: ids.workflowId })},
+          ${`redteam:active:${ids.workflowId}:round:1`}, 'claimed', 1, 1800) returning id`;
+      await expectCode(queue(), 'conflict');
+      const [left] = await owner<{ count: number }[]>`
+        select count(*)::int as count from scan_jobs
+        where kind = 'redteam.active' and id <> ${round!.id}
+          and payload ->> 'workflow_id' = ${ids.workflowId}`;
+      // The refusal left nothing behind.
+      expect(left?.count).toBe(0);
+      // The round of another workflow does not count, and once this one has ended a run
+      // is queued.
+      await owner`update scan_jobs set state = 'done' where id = ${round!.id}`;
+      const queued = (await queue()) as { scan_job: { deduplicated: boolean } };
+      expect(queued.scan_job.deduplicated).toBe(false);
     }));
 
   it('lists the candidates that wait for review in pages, and nothing else', () =>

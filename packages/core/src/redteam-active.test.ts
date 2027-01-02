@@ -536,8 +536,9 @@ describe('sql injection proof', () => {
           balanced: observed('denied', 403),
         }).outcome
       ).toBe('inconclusive');
-    // A benign answer that was throttled does not show what the page looks like.
-    for (const status of [429, 503])
+    // A benign answer that was throttled or refused does not show what the page looks like,
+    // also when the balanced pair got a usable answer.
+    for (const status of [429, 503, 403, 401])
       expect(
         screenActiveCase(testCase, [baseline[0]!, observed('slow down', status)], primary).outcome,
         String(status)

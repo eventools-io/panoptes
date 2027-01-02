@@ -1026,10 +1026,12 @@ describe('active red-team checks', () => {
       const accounts = findings.find((entry) => entry.title.includes('/api/accounts'));
       expect(findings.some((entry) => entry.title.includes('/api/ledger'))).toBe(true);
       expect(accounts?.reproduction).toContain('<observed value>');
+      // Whole rows, every column: the candidates, the evidence, the checks and the surfaces.
       const stored = JSON.stringify([
-        findings,
+        await owner`select * from redteam_findings where workflow_id = ${workflowId}`,
         await owner`select * from redteam_evidence where workflow_id = ${workflowId}`,
-        await owner`select note from redteam_checks where workflow_id = ${workflowId}`,
+        await owner`select * from redteam_checks where workflow_id = ${workflowId}`,
+        await owner`select * from redteam_surfaces where workflow_id = ${workflowId}`,
       ]);
       expect(stored).not.toContain(token);
       // The page that shows error text anyway stays open, and its note says so in the fixed
@@ -1054,6 +1056,65 @@ describe('active red-team checks', () => {
       expect(bodies.filter((body) => body === '{"id":7}').length).toBeGreaterThanOrEqual(3);
       expect(bodies).not.toContain('{"id":"7"}');
       expect(bodies.at(-1)).toBe('{"id":7}');
+    }));
+
+  it('takes only a complete answer of the application as the control for an exposed file', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const origin = 'https://range.example.test';
+      const answer = (body: string, status = 200) =>
+        Promise.resolve({
+          status,
+          headers: { 'content-type': 'text/plain' },
+          body,
+          truncated: false,
+          body_bytes: body.length,
+          body_sha256: createHash('sha256').update(body).digest('hex'),
+        });
+      // One exposed file that a surface maps and one that only the sweep asks for.
+      const served = (control: number): ActiveRequest => {
+        return (options) => {
+          const path = options.url.pathname;
+          if (path === '/.env') return answer('APP_ENV=lab\nAPP_NAME=Northwind Ledger\n');
+          if (path === '/.git/config')
+            return answer('[core]\n\trepositoryformatversion = 0\n\tbare = false\n');
+          if (path.startsWith('/.panoptes-control-'))
+            return answer(control === 404 ? 'not found' : 'try later', control);
+          return answer('not found', 404);
+        };
+      };
+      const run = async (control: number) => {
+        const { workflowId } = await seed(owner, origin, ['envfile'], {
+          scopes: [{ pattern: 'range.example.test' }],
+        });
+        const summary = await runActive(
+          scanner,
+          workflowId,
+          { check_classes: ['exposure'] },
+          {
+            request: served(control),
+            resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
+          }
+        );
+        const [candidates] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_findings where workflow_id = ${workflowId}`;
+        const undecided = await owner<{ summary: string }[]>`
+          select summary from redteam_evidence
+          where workflow_id = ${workflowId} and summary like '%does not rule out a catch-all answer%'`;
+        return { summary, candidates: candidates?.count ?? 0, undecided: undecided.length };
+      };
+      // A throttled or refused control says nothing about a path that cannot exist: neither
+      // the mapped file nor the swept one becomes a candidate.
+      for (const control of [429, 503, 403]) {
+        const held = await run(control);
+        expect(held.candidates, String(control)).toBe(0);
+        expect(held.summary.vulnerable, String(control)).toBe(0);
+        expect(held.undecided, String(control)).toBe(2);
+        expect(held.summary.results[0]?.reason).toContain(`was turned away with HTTP ${control}`);
+      }
+      // A plain "not found" is a usable answer, and both files are proven.
+      const proven = await run(404);
+      expect(proven.candidates).toBe(2);
+      expect(proven.undecided).toBe(0);
     }));
 
   it('refuses a private address that no scope rule names', () =>

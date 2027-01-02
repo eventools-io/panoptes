@@ -1879,7 +1879,7 @@ function turnedAway(status: number): boolean {
  * a throttle or a refusal is the answer of a filter, whatever the benign request got: a
  * handler that sometimes refuses the benign request is no better a witness.
  */
-function unusableControl(control: ActiveObservation): string | null {
+export function activeControlUnusable(control: ActiveObservation): string | null {
   if (control.undecoded === true) return 'arrived in a content encoding that was not decoded';
   if (control.truncated) return 'was cut at the size limit';
   if (turnedAway(control.status)) return `was turned away with HTTP ${control.status}`;
@@ -1888,17 +1888,16 @@ function unusableControl(control: ActiveObservation): string | null {
 
 /**
  * The same for the benign answers that a proof compares with: every one must have been read
- * whole and decoded, and none may be a throttle.
+ * whole and decoded, and none may be a throttle or a refusal.
  */
 function unreadBaseline(baselines: readonly ActiveObservation[]): boolean {
   return baselines.some(
-    (entry) =>
-      entry.truncated || entry.undecoded === true || entry.status === 429 || entry.status === 503
+    (entry) => entry.truncated || entry.undecoded === true || turnedAway(entry.status)
   );
 }
 
 const UNREAD_BASELINE =
-  'A benign response was cut at the size limit, not decoded or throttled, so it does not show that the page is free of the signal.';
+  'A benign response was cut at the size limit, not decoded, throttled or refused, so it does not show that the page is free of the signal.';
 
 /**
  * Why "resisted" would say nothing about the application: the benign request never reached a
@@ -1990,7 +1989,7 @@ function screenProbes(
       });
     // That the balanced pair and the benign answers are silent is half of this proof. It
     // counts only for answers that were read whole and that the application gave itself.
-    const unusable = unusableControl(balanced);
+    const unusable = activeControlUnusable(balanced);
     if (unusable !== null)
       return inconclusive(
         `The answer to the balanced quotes ${unusable}, so it does not show that the error comes from the added quote.`,
@@ -2217,7 +2216,7 @@ export function confirmActiveCase(
       };
     // A control that was cut, not decoded, throttled or refused does not show that a file
     // name that cannot exist stays silent. A plain "not found" does.
-    const unusable = unusableControl(control);
+    const unusable = activeControlUnusable(control);
     if (unusable !== null)
       return {
         verdict: 'inconclusive',

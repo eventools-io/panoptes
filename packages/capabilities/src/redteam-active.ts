@@ -204,6 +204,20 @@ async function queueRun(
       lease_seconds: 1800,
     }
   );
+  // An assessment that runs its active stage again holds a place of its own for each round.
+  // One active run per workflow includes those rounds: read after the insert, so that a round
+  // that is queued at the same moment is seen by one of the two.
+  if (kind === REDTEAM_ACTIVE && !job.deduplicated) {
+    const [round] = await ctx.db<{ id: string }[]>`
+      select id from scan_jobs
+      where kind = ${REDTEAM_ACTIVE} and state in ('queued', 'claimed')
+        and dedupe_key like ${`redteam:active:${workflow.id}:round:%`} limit 1`;
+    if (round !== undefined)
+      throw new PanoptesError(
+        'conflict',
+        'An assessment is running its active stage again for this workflow. Queue active checks when it has finished.'
+      );
+  }
   const [saved] = await ctx.db`
     update redteam_workflows set stage = case when stage = 'planned' then 'testing' else stage end,
       updated_at = ${ctx.now()} where id = ${workflow.id} returning *`;
@@ -357,14 +371,15 @@ export const redteamFindingReview = defineCapability({
         // The check stays held while another candidate or an agent draft still waits on it.
         // Once nothing waits, the outcome does not depend on the order of the decisions: a
         // check with an accepted candidate is accepted, whichever candidate was decided last.
-        const review = await redteamCheckReviewAfter(ctx.db, check.id, {
+        const { review, accepted } = await redteamCheckReviewAfter(ctx.db, check.id, {
           findingId: candidate.id,
         });
-        // A check that stays accepted keeps its note, unless the reviewer wrote one.
+        // A check with an accepted candidate keeps its note, also while another review still
+        // waits, unless the reviewer wrote one.
         await ctx.db`
           update redteam_checks set
             review_status = ${review},
-            note = ${note ?? (review === 'accepted' ? check.note : 'A reviewer rejected the active check candidate.')},
+            note = ${note ?? (accepted ? check.note : 'A reviewer rejected the active check candidate.')},
             updated_at = ${now}
           where id = ${check.id} and review_status = 'pending'`;
       }

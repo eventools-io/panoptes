@@ -16,6 +16,7 @@ import {
   ACTIVE_BASELINE_SIGNAL_REASONS,
   ACTIVE_EXPOSED_FILES,
   REDTEAM_ACTIVE_CATALOG_VERSION,
+  activeControlUnusable,
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
   activeBaseValue,
@@ -531,6 +532,18 @@ async function runCase(
         requests,
       };
     requests += 1;
+    // A control that was throttled, refused, cut or not decoded says nothing about what a
+    // path that cannot exist gets. A plain "not found" does.
+    const unusable = activeControlUnusable(observation(control.response));
+    if (unusable !== null)
+      return {
+        testCase,
+        verdict: 'inconclusive',
+        reason: `The answer for a path that cannot exist ${unusable}, so it does not rule out a catch-all answer.`,
+        facts: screening.facts,
+        receipts,
+        requests,
+      };
     const first = observations.first;
     const catchAll =
       file !== undefined &&
@@ -1020,6 +1033,14 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
       }
       if (control === null) {
         await undecided('The control request for a path that cannot exist did not complete.', 1);
+        continue;
+      }
+      const unusable = activeControlUnusable(observation(control));
+      if (unusable !== null) {
+        await undecided(
+          `The answer for a path that cannot exist ${unusable}, so it does not rule out a catch-all answer.`,
+          1
+        );
         continue;
       }
       if (

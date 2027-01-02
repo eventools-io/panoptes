@@ -1496,7 +1496,7 @@ export const redteamAgentReview = defineCapability({
         await tx`select id from redteam_checks where id = ${run.check_id} for update`;
         // A candidate from active checks holds the check for review in the same way, and an
         // accepted one keeps the check accepted when this draft is the last to be decided.
-        const review = await redteamCheckReviewAfter(tx, run.check_id, { agentRunId: run.id });
+        const { review } = await redteamCheckReviewAfter(tx, run.check_id, { agentRunId: run.id });
         await tx`
           update redteam_checks set review_status = ${review}, updated_at = ${now}
           where id = ${run.check_id} and review_status = 'pending'`;
@@ -1517,7 +1517,11 @@ export async function redteamCheckReviewAfter(
   tx: TransactionSql,
   checkId: string,
   decided: { readonly findingId?: string; readonly agentRunId?: string }
-): Promise<'pending' | 'accepted' | 'not_required'> {
+): Promise<{
+  readonly review: 'pending' | 'accepted' | 'not_required';
+  /** Whether a lane candidate of the check was accepted, whatever still waits. */
+  readonly accepted: boolean;
+}> {
   const [state] = await tx<{ held: boolean; accepted: boolean }[]>`
     select (
       exists (select 1 from redteam_findings
@@ -1530,8 +1534,11 @@ export async function redteamCheckReviewAfter(
     exists (select 1 from redteam_findings
       where check_id = ${checkId} and agent_run_id is null and review_status = 'accepted'
         and id is distinct from ${decided.findingId ?? null}::uuid) as accepted`;
-  if (state?.held === true) return 'pending';
-  return state?.accepted === true ? 'accepted' : 'not_required';
+  const accepted = state?.accepted === true;
+  return {
+    review: state?.held === true ? 'pending' : accepted ? 'accepted' : 'not_required',
+    accepted,
+  };
 }
 
 export const redteamArtifactCreate = defineCapability({
