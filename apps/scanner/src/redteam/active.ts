@@ -198,6 +198,10 @@ interface Run {
   halted: string | null;
 }
 
+/** What a pass of the request-forgery class does not cover, said in its note every time. */
+export const ACTIVE_SSRF_UNSEEN_NOTE =
+  'A request that the application makes without showing the answer was not tested.';
+
 export const ACTIVE_DELAYS_OFF_NOTE =
   'Delay payloads were off, so an injection that shows nothing in the answer was not tested. Run again with recheck and delay payloads on to test it.';
 
@@ -1004,7 +1008,9 @@ async function runTask(
     const untimed =
       !run.input.include_timing && (task.check_class === 'sqli' || task.check_class === 'cmdi')
         ? ` ${ACTIVE_DELAYS_OFF_NOTE}`
-        : '';
+        : task.check_class === 'ssrf'
+          ? ` ${ACTIVE_SSRF_UNSEEN_NOTE}`
+          : '';
     const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. Tested: ${tested}. The benign request was answered with HTTP ${baseline.responses[0]?.status ?? 0}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.${untimed}`;
     // A recheck never clears an open finding; only a person closes one.
     if (check.status !== 'finding')

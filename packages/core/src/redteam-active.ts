@@ -2114,6 +2114,60 @@ export function activeDelayRefuted(
 /** A piece of a page that is long enough to be told from other text. */
 const MARKER_MIN = 24;
 const MARKER_MAX = 160;
+/** The pieces of a start page that are compared with the benign answers, longest first. */
+const MARKER_CANDIDATES = 200;
+
+const JSON_ESCAPES: Readonly<Record<string, string>> = {
+  '"': '"',
+  '\\': '\\',
+  '/': '/',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+};
+
+/**
+ * The forms in which an application may show a page that it fetched: as it is, with its markup
+ * escaped for HTML, or as a JSON string. A copy that was encoded on the way is still a copy.
+ */
+function shownForms(body: string): string[] {
+  const forms = [body];
+  if (body.includes('&'))
+    forms.push(
+      body
+        .replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi, (whole, code: string) => {
+          const point =
+            code[0] === 'x' || code[0] === 'X' ? parseInt(code.slice(1), 16) : Number(code);
+          return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : whole;
+        })
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&apos;', "'")
+        .replaceAll('&amp;', '&')
+    );
+  if (body.includes('\\'))
+    forms.push(
+      body.replace(
+        /\\u([0-9a-fA-F]{4})|\\(["\\/bfnrt])/g,
+        (_whole, hex: string | undefined, simple: string | undefined) =>
+          hex === undefined
+            ? (JSON_ESCAPES[simple ?? ''] ?? '')
+            : String.fromCharCode(parseInt(hex, 16))
+      )
+    );
+  return forms;
+}
+
+/** How many of the markers an answer shows, in the form that shows the most of them. */
+function markersShown(body: string, markers: readonly string[]): number {
+  let most = 0;
+  for (const form of shownForms(body))
+    most = Math.max(most, markers.filter((marker) => form.includes(marker)).length);
+  return most;
+}
 
 function pagePieces(body: string): string[] {
   const pieces: string[] = [];
@@ -2148,14 +2202,21 @@ function referenceMarkers(
       return `The start page of the target could not be read whole (HTTP ${reading.status}), so a copy of it would not be recognized.`;
   }
   const again = new Set(pagePieces(readings[1]?.body ?? ''));
-  const pieces = [...new Set(pagePieces(readings[0]?.body ?? ''))].filter(
-    (piece) => again.has(piece) && !baselines.some((entry) => entry.body.includes(piece))
-  );
+  // The start page is the target's text and can be long. Only a bounded number of its pieces,
+  // the longest, is compared with the benign answers, so that the comparison stays cheap.
+  const candidates = [...new Set(pagePieces(readings[0]?.body ?? ''))]
+    .filter((piece) => again.has(piece))
+    .sort((left, right) => right.length - left.length || (left < right ? -1 : 1))
+    .slice(0, MARKER_CANDIDATES);
+  const pieces: string[] = [];
+  for (const piece of candidates) {
+    if (baselines.some((entry) => entry.body.includes(piece))) continue;
+    pieces.push(piece);
+    if (pieces.length === 3) break;
+  }
   if (pieces.length === 0)
     return 'The start page of the target has no text that the tested page does not show for a benign value, so a copy of it would not be recognized.';
-  return pieces
-    .sort((left, right) => right.length - left.length || (left < right ? -1 : 1))
-    .slice(0, 3);
+  return pieces;
 }
 
 /**
@@ -2264,8 +2325,23 @@ function screenProbes(
     if (typeof markers === 'string') return inconclusive(markers);
     const fetched = observations.first;
     if (fetched === undefined) return inconclusive(MISSING);
-    if (!markers.every((marker) => fetched.body.includes(marker))) {
+    const shown = markersShown(fetched.body, markers);
+    if (shown < markers.length) {
       if (fetched.truncated) return inconclusive(TRUNCATED);
+      // Some of the text came back and some did not: not the copy that a fetch would show,
+      // and not an answer that shows nothing of it either.
+      if (shown > 0)
+        return inconclusive(
+          'The response shows part of the text of the start page of the target, which is not the whole copy that a fetch would show.',
+          { status: fetched.status, lines_matched: shown }
+        );
+      // An application that fails only for the address of the target may have tried to fetch
+      // it. This class sees a fetch only when its answer is shown.
+      if (fetched.status >= 500 && !baselines.some((entry) => entry.status >= 500))
+        return inconclusive(
+          'The address of the target itself caused a server error that a benign value does not cause, so the application may have tried to fetch it without showing the answer.',
+          { status: fetched.status }
+        );
       return resisted('The response does not show the text of the start page of the target.', {
         status: fetched.status,
       });
@@ -2504,7 +2580,7 @@ export function confirmActiveCase(
     if (typeof markers === 'string' || control === undefined || again === undefined)
       return unreproduced();
     const shows = (entry: ActiveObservation): boolean =>
-      markers.every((marker) => entry.body.includes(marker));
+      markersShown(entry.body, markers) === markers.length;
     if (shows(control))
       return {
         verdict: 'inconclusive',

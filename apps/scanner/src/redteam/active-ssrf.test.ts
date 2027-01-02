@@ -264,6 +264,10 @@ describe('active checks for a request that the target makes itself', () => {
         const checks = await ssrfChecks(owner, workflowId);
         expect(checks.get('/tools/preview')).toMatchObject({ review_status: 'pending' });
         expect(checks.get('/tools/link')).toMatchObject({ status: 'pass' });
+        // A pass says what this class cannot see: a request whose answer is never shown.
+        expect(checks.get('/tools/link')!.note).toContain(
+          'A request that the application makes without showing the answer was not tested.'
+        );
         // A page that shows the start page anyway cannot be judged, and is not passed.
         expect(checks.get('/portal')!.status).not.toBe('pass');
         expect(checks.get('/portal')!.note).toMatch(/no text that the tested page does not show/);
