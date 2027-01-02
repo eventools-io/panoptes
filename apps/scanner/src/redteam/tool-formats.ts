@@ -4,7 +4,7 @@
 // against a new upstream release. Tool output is untrusted: every field is bounded, URLs lose
 // their credentials and query strings, and nothing here is executed or followed.
 
-import type { RedteamTemplateProfile } from '@panoptes/core';
+import { isMethodOverrideName, type RedteamTemplateProfile } from '@panoptes/core';
 
 /** Template directories, relative to the bundled snapshot root, that each profile runs. */
 export const TEMPLATE_PROFILE_DIRECTORIES: Readonly<Record<RedteamTemplateProfile, string>> = {
@@ -142,7 +142,13 @@ function cleanUrl(value: unknown): URL | null {
 }
 
 function validName(name: string): boolean {
-  return name.length > 0 && name.length <= 200 && name.trim().length > 0 && !name.includes('\0');
+  return (
+    name.length > 0 &&
+    name.length <= 200 &&
+    name.trim().length > 0 &&
+    !name.includes('\0') &&
+    !isMethodOverrideName(name)
+  );
 }
 
 function endpointKey(entry: ToolEndpoint): string {

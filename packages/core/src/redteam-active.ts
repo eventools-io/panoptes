@@ -148,25 +148,47 @@ export const REDTEAM_TEMPLATE_PROFILE_CLASSES: Readonly<
   dast: null,
 };
 
-/** Template tags that belong to a ledger class. */
-export const REDTEAM_TEMPLATE_CLASS_TAGS: Readonly<
-  Partial<Record<RedteamCheckClass, readonly string[]>>
-> = {
-  sqli: ['sqli'],
+/**
+ * Template tags that belong to each ledger class. The record is total on purpose: a class added
+ * to the ledger does not compile until someone decides here how a template run honours it. An
+ * empty list states that no bundled HTTP template tests the class.
+ */
+export const REDTEAM_TEMPLATE_CLASS_TAGS: Readonly<Record<RedteamCheckClass, readonly string[]>> = {
+  authn: ['default-login', 'auth-bypass', 'unauth', 'login'],
+  'authz-function': ['auth-bypass', 'unauth', 'idor'],
+  'authz-object': ['idor'],
+  'mass-assignment': [],
+  sqli: ['sqli', 'nosqli'],
   xss: ['xss'],
+  cmdi: ['rce', 'cmdi', 'oast'],
   ssti: ['ssti'],
-  'path-traversal': ['lfi', 'traversal'],
-  'open-redirect': ['redirect'],
-  cmdi: ['rce', 'cmdi'],
+  'path-traversal': ['lfi', 'traversal', 'fileread'],
   ssrf: ['ssrf'],
+  'open-redirect': ['redirect'],
   xxe: ['xxe'],
   upload: ['fileupload', 'upload'],
+  'auth-flow': ['default-login', 'auth-bypass', 'login'],
+  session: ['session'],
+  'rate-limit': ['dos', 'bruteforce'],
+  'webhook-auth': [],
+  'business-logic': [],
   graphql: ['graphql'],
-  llm: ['llm'],
-  authn: ['default-login', 'auth-bypass'],
-  'auth-flow': ['default-login', 'auth-bypass'],
-  exposure: ['exposure', 'exposures', 'config', 'misconfig', 'panel', 'tech'],
-  'known-vulns': ['cve', 'cnvd'],
+  llm: ['llm', 'ai'],
+  exposure: ['exposure', 'exposures', 'config', 'misconfig', 'panel', 'tech', 'debug', 'backup'],
+  transport: ['ssl', 'tls'],
+  'known-vulns': ['cve', 'cnvd', 'kev'],
+  'service-auth': ['default-login', 'unauth'],
+  'ipc-authz': [],
+  parser: ['deserialization', 'injection'],
+  'deep-link': [],
+  'update-integrity': [],
+  'webview-config': [],
+  privilege: ['privesc'],
+  availability: ['dos'],
+  'secrets-at-rest': ['token', 'keys'],
+  'datastore-policy': [],
+  'job-trust': [],
+  'supply-chain': ['takeover'],
 };
 
 /** The template tags a run must exclude so that no forbidden class is tested. */
@@ -174,7 +196,15 @@ export function redteamForbiddenTemplateTags(forbiddenClasses: readonly string[]
   const tags = new Set<string>();
   for (const [checkClass, classTags] of Object.entries(REDTEAM_TEMPLATE_CLASS_TAGS))
     if (forbiddenClasses.includes(checkClass)) for (const tag of classTags) tags.add(tag);
+  // A class this release does not know cannot be mapped to tags. The caller refuses such a run.
   return [...tags].sort();
+}
+
+/** Forbidden classes that no rule here can translate for a template run. */
+export function redteamUnenforceableTemplateClasses(forbiddenClasses: readonly string[]): string[] {
+  return forbiddenClasses.filter(
+    (checkClass) => !Object.prototype.hasOwnProperty.call(REDTEAM_TEMPLATE_CLASS_TAGS, checkClass)
+  );
 }
 
 /** The selected profiles that the engagement rules forbid as a whole. */
@@ -318,6 +348,12 @@ const NUMERIC_TAGS: ReadonlySet<string> = new Set([
   'double',
 ]);
 
+/** Whether a parameter name is one that frameworks read as a request-method override. */
+export function isMethodOverrideName(name: string): boolean {
+  const normal = name.trim().toLowerCase().replaceAll('-', '_');
+  return normal === '_method' || normal === 'x_http_method_override' || normal === '_httpmethod';
+}
+
 function isActiveClass(value: string): value is RedteamActiveClass {
   return ACTIVE_CLASS_SET.has(value);
 }
@@ -331,6 +367,8 @@ export function activePoints(surface: Pick<ActiveSurface, 'params' | 'method'>):
   const hasJson = surface.params.some((param) => param.in === 'json');
   for (const param of surface.params) {
     if (!ACTIVE_LOCATION_SET.has(param.in)) continue;
+    // Never sent: a framework may read this parameter as the request method.
+    if (isMethodOverrideName(param.name)) continue;
     const location = param.in as RedteamActiveLocation;
     if (bodyless && (location === 'json' || location === 'form')) continue;
     // One request carries one body encoding. JSON wins when a surface declares both.
@@ -1861,7 +1899,13 @@ function sameOriginPath(reference: string, page: URL): URL | null {
 }
 
 function validParamName(name: string): boolean {
-  return name.length > 0 && name.length <= 200 && name.trim().length > 0 && !name.includes('\0');
+  return (
+    name.length > 0 &&
+    name.length <= 200 &&
+    name.trim().length > 0 &&
+    !name.includes('\0') &&
+    !isMethodOverrideName(name)
+  );
 }
 
 /**

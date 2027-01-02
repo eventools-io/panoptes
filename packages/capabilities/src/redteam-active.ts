@@ -12,6 +12,7 @@ import {
   redteamCrawlInputSchema,
   redteamForbiddenTemplateProfiles,
   redteamRecords,
+  redteamUnenforceableTemplateClasses,
   redteamTemplatesInputSchema,
   type RedteamTemplateProfile,
 } from '@panoptes/core';
@@ -87,6 +88,14 @@ async function admitActiveRun(db: TransactionSql, input: RunSelection) {
     throw new PanoptesError(
       'invalid_input',
       'The engagement rules forbid the check class of a selected template profile.'
+    );
+  if (
+    input.profiles !== undefined &&
+    redteamUnenforceableTemplateClasses(workflow.forbidden_classes).length > 0
+  )
+    throw new PanoptesError(
+      'invalid_input',
+      'The workflow forbids a check class that a template run cannot honour.'
     );
   const [scope] = await db<{ count: number }[]>`
     select count(*)::int as count from redteam_scope_rules

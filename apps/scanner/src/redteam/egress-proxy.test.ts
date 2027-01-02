@@ -405,7 +405,17 @@ describe('egress proxy: plain HTTP', SLOW, () => {
         'X-HTTP-Method-Override': 'DELETE',
         'X-HTTP-Method': 'DELETE',
         'X-Method-Override': 'DELETE',
+        // Variants: underscores, other prefixes and the forwarded family.
+        X_Original_URL: '/admin/purge',
+        'X-Forwarded-Uri': '/admin/purge',
+        'X-Forwarded-Prefix': '/admin',
+        'X-Forwarded-Method': 'DELETE',
+        'X-Envoy-Original-Path': '/admin/purge',
+        'X-MS-Original-URL': '/admin/purge',
+        'X-Custom-Rewrite-Path': '/admin/purge',
+        'Http-Method-Override': 'DELETE',
         'X-Kept': 'yes',
+        'X-Forwarded-For': '203.0.113.9',
       },
     });
     expect(reply.status).toBe(200);
@@ -414,7 +424,17 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect(hit.method).toBe('GET');
     expect(hit.url).toBe('/public');
     expect(hit.headers['x-kept']).toBe('yes');
+    // A client address hint names no other path or method, so it is left alone.
+    expect(hit.headers['x-forwarded-for']).toBe('203.0.113.9');
     for (const name of [
+      'x_original_url',
+      'x-forwarded-uri',
+      'x-forwarded-prefix',
+      'x-forwarded-method',
+      'x-envoy-original-path',
+      'x-ms-original-url',
+      'x-custom-rewrite-path',
+      'http-method-override',
       'x-original-url',
       'x-original-uri',
       'x-rewrite-url',
@@ -424,6 +444,71 @@ describe('egress proxy: plain HTTP', SLOW, () => {
       'x-method-override',
     ])
       expect(hit.headers, name).not.toHaveProperty(name);
+    await proxy.close();
+    await upstream.close();
+  });
+
+  it('shows admission every method override of the query string and of the body', async () => {
+    const upstream = await startUpstream((_hit, res) => res.end('ok'));
+    const seen: string[][] = [];
+    const { proxy } = await startProxy({
+      admit: (info) => {
+        seen.push([...info.methodOverrides]);
+        return Promise.resolve({
+          allow: true,
+          addresses: [{ address: '127.0.0.1', family: 4 }],
+        });
+      },
+    });
+    const target = `http://127.0.0.1:${upstream.port}/items`;
+    const post = (body: string, type: string, query = '') =>
+      viaProxy(proxy, `${target}${query}`, {
+        method: 'POST',
+        body,
+        headers: { 'Content-Type': type },
+      });
+    const form = 'application/x-www-form-urlencoded';
+    expect(
+      (await post('a=1&_method=DELETE&_method=put', form, '?_method=PATCH&_method=get')).status
+    ).toBe(200);
+    expect(
+      (await post('{"_method":"DELETE","a":1}', 'application/json; charset=utf-8')).status
+    ).toBe(200);
+    expect(
+      (
+        await post(
+          '--b\r\nContent-Disposition: form-data; name="_method"\r\n\r\nDELETE\r\n--b--\r\n',
+          'multipart/form-data; boundary=b'
+        )
+      ).status
+    ).toBe(200);
+    expect((await post('a=1&b=2', form)).status).toBe(200);
+    expect((await post('_method=DELETE', 'text/plain')).status).toBe(200);
+    expect(seen).toEqual([
+      ['PATCH', 'get', 'DELETE', 'put'],
+      ['DELETE'],
+      ['DELETE'],
+      [],
+      // A body type no framework parses for an override is streamed and not inspected.
+      [],
+    ]);
+    // The inspected body still arrives whole, with its exact length.
+    expect(upstream.hits[0]?.body.toString('utf8')).toBe('a=1&_method=DELETE&_method=put');
+    expect(upstream.hits[0]?.headers['content-length']).toBe('30');
+    expect(upstream.hits[0]?.headers).not.toHaveProperty('transfer-encoding');
+    // What cannot be judged is not sent.
+    const before = upstream.hits.length;
+    for (const [body, type] of [
+      ['{"_method":"DELETE"', 'application/json'],
+      ['{"_method":["DELETE"]}', 'application/json'],
+      ['["_method"]', 'application/json'],
+      [
+        '--b\r\nContent-Disposition: form-data; name=_method\r\n\r\nDELETE\r\n--b--',
+        'multipart/form-data; boundary=b',
+      ],
+    ] as const)
+      expect((await post(body, type)).status, body).toBe(400);
+    expect(upstream.hits.length).toBe(before);
     await proxy.close();
     await upstream.close();
   });

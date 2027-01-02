@@ -32,6 +32,11 @@ export interface EgressRequestInfo {
   readonly url: URL;
   readonly method: string;
   readonly intercepted: boolean;
+  /**
+   * Every `_method` value of the query string and of a form, multipart or JSON body. A framework
+   * may act on one of them instead of the request method, so admission must judge them all.
+   */
+  readonly methodOverrides: readonly string[];
 }
 
 export interface EgressReceipt {
@@ -114,15 +119,72 @@ const HOP_BY_HOP = new Set([
 ]);
 // Headers that ask a target to act on another path or method than the request line names.
 // Admission judged the request line, so these never travel with it.
-const OVERRIDE_HEADERS = [
-  'x-original-url',
-  'x-original-uri',
-  'x-rewrite-url',
-  'x-override-url',
-  'x-http-method-override',
+const OVERRIDE_HEADERS = new Set([
   'x-http-method',
-  'x-method-override',
-];
+  'x-method',
+  'x-request-uri',
+  'request-uri',
+  'x-proxy-url',
+  'x-waws-unencoded-url',
+  'x-envoy-original-path',
+  'x-ms-original-url',
+]);
+const OVERRIDE_PATTERN =
+  /(?:^|-)(?:original|rewrite|rewritten|override|forwarded)-(?:url|uri|path|prefix|method)$/;
+const MAX_METHOD_OVERRIDES = 8;
+
+/** Whether a header could make the target act on another path or method. */
+function overridesTarget(name: string): boolean {
+  const normal = name.toLowerCase().replaceAll('_', '-');
+  return (
+    OVERRIDE_HEADERS.has(normal) ||
+    OVERRIDE_PATTERN.test(normal) ||
+    normal.includes('method-override')
+  );
+}
+
+/** Body types in which a framework may read a method override. */
+function inspectableBody(req: IncomingMessage): 'form' | 'multipart' | 'json' | null {
+  const type = (req.headers['content-type'] ?? '').toLowerCase();
+  if (type.includes('application/x-www-form-urlencoded')) return 'form';
+  if (type.includes('multipart/form-data')) return 'multipart';
+  if (type.includes('json')) return 'json';
+  return null;
+}
+
+/**
+ * The `_method` values a body carries, or null when the body names one that cannot be read
+ * reliably. Such a request is refused: what cannot be judged is not sent.
+ */
+function bodyMethodOverrides(body: Buffer, kind: 'form' | 'multipart' | 'json'): string[] | null {
+  const text = body.toString('latin1');
+  if (!text.toLowerCase().includes('_method')) return [];
+  if (kind === 'form') return new URLSearchParams(text).getAll('_method');
+  if (kind === 'json') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body.toString('utf8'));
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const value = (parsed as Record<string, unknown>)._method;
+    if (value === undefined) return [];
+    return typeof value === 'string' ? [value] : null;
+  }
+  const values: string[] = [];
+  const lower = text.toLowerCase();
+  const needle = 'name="_method"';
+  for (let found = lower.indexOf(needle); found >= 0; found = lower.indexOf(needle, found + 1)) {
+    const start = text.indexOf('\r\n\r\n', found);
+    const end = start === -1 ? -1 : text.indexOf('\r\n', start + 4);
+    if (start === -1 || end === -1 || end - start > 64) return null;
+    values.push(text.slice(start + 4, end));
+  }
+  // The name was present but not as a quoted form field: it cannot be judged.
+  return values.length === 0 ? null : values;
+}
+
 // Fixed reply bodies. Nothing from the request, the admission reason or an error is echoed.
 const REPLY_TEXT: Readonly<Record<number, string>> = {
   400: 'Request target not accepted by the egress proxy.',
@@ -225,18 +287,18 @@ function injectedHeaders(candidate: unknown, secure: boolean): ReadonlyMap<strin
 function upstreamHeaders(
   req: IncomingMessage,
   hostHeader: string,
-  injected: ReadonlyMap<string, string>
+  injected: ReadonlyMap<string, string>,
+  bufferedLength?: number
 ): HeaderBag {
   const drop = hopByHop(req);
   // The authority comes from the admitted URL, the proxy answered `Expect: 100-continue` itself,
   // and body framing is restated below from what the parser enforced.
   drop.add('host').add('expect').add('content-length');
-  for (const name of OVERRIDE_HEADERS) drop.add(name);
   const grouped = new Map<string, { name: string; values: string[] }>();
   for (let index = 0; index + 1 < req.rawHeaders.length; index += 2) {
     const name = req.rawHeaders[index] ?? '';
     const lower = name.toLowerCase();
-    if (drop.has(lower)) continue;
+    if (drop.has(lower) || overridesTarget(lower)) continue;
     const entry = grouped.get(lower) ?? { name, values: [] };
     entry.values.push(req.rawHeaders[index + 1] ?? '');
     grouped.set(lower, entry);
@@ -253,7 +315,9 @@ function upstreamHeaders(
   // Connection header must not get the body forwarded unframed, where the target would parse it
   // as a second request that admission never saw.
   const declared = declaredLength(req);
-  if (req.headers['transfer-encoding'] !== undefined)
+  // A body that was read for inspection is sent with its exact length.
+  if (bufferedLength !== undefined) entries.push(['content-length', String(bufferedLength)]);
+  else if (req.headers['transfer-encoding'] !== undefined)
     entries.push(['transfer-encoding', 'chunked']);
   else if (declared !== null) entries.push(['content-length', String(declared)]);
   // fromEntries defines own properties, so a header named `__proto__` stays an ordinary header.
@@ -394,6 +458,8 @@ class Exchange {
   private responseBytes = 0;
   private upstream: ClientRequest | undefined;
   private deadline: NodeJS.Timeout | undefined;
+  /** A body read before admission so that it could be inspected. */
+  private body: Buffer | undefined;
 
   constructor(
     private readonly proxy: ProxyContext,
@@ -441,6 +507,28 @@ class Exchange {
       return;
     }
 
+    const overrides = url.searchParams.getAll('_method');
+    const kind = this.hasBody ? inspectableBody(req) : null;
+    if (kind !== null) {
+      const body = await this.readBody();
+      if (body === null) {
+        // Too large (already answered) or the client left before finishing.
+        this.abort('client closed');
+        return;
+      }
+      const found = bodyMethodOverrides(body, kind);
+      if (found === null) {
+        this.refuse(400, 'request body not accepted');
+        return;
+      }
+      this.body = body;
+      overrides.push(...found);
+    }
+    if (overrides.length > MAX_METHOD_OVERRIDES) {
+      this.refuse(400, 'request target not accepted');
+      return;
+    }
+
     let admission: EgressAdmission;
     try {
       // Admission gets its own URL object; the request below is built from `target` only.
@@ -448,6 +536,7 @@ class Exchange {
         url: new URL(target.href),
         method: this.method,
         intercepted: tunnel !== undefined,
+        methodOverrides: overrides,
       });
     } catch {
       this.refuse(403, 'admission failed');
@@ -483,6 +572,34 @@ class Exchange {
     this.forward(target, addresses, injected);
   }
 
+  /** Reads the whole request body within the cap. Null when it was too large or cut short. */
+  private readBody(): Promise<Buffer | null> {
+    const { req, proxy } = this;
+    return new Promise((resolve) => {
+      const declared = declaredLength(req);
+      if (declared !== null && declared > proxy.limits.maxRequestBodyBytes) {
+        this.fail(413, 'request body too large');
+        resolve(null);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => {
+        if (this.settled) return;
+        if (this.requestBytes + chunk.length > proxy.limits.maxRequestBodyBytes) {
+          this.fail(413, 'request body too large');
+          resolve(null);
+          return;
+        }
+        this.requestBytes += chunk.length;
+        chunks.push(chunk);
+      });
+      req.on('end', () => resolve(this.settled ? null : Buffer.concat(chunks)));
+      req.on('close', () => {
+        if (!req.complete) resolve(null);
+      });
+    });
+  }
+
   /** Ends the exchange without a reply, for a vanished client or a closing proxy. */
   abort(reason: string): void {
     if (!this.settle('failed', null, reason)) return;
@@ -506,7 +623,7 @@ class Exchange {
       port: target.port,
       method: this.method,
       path: target.path,
-      headers: upstreamHeaders(req, target.hostHeader, injected),
+      headers: upstreamHeaders(req, target.hostHeader, injected, this.body?.length),
       lookup: pinnedLookup(addresses),
       agent: false,
       setHost: false,
@@ -536,6 +653,10 @@ class Exchange {
     upstream.on('response', (response) => this.relay(response));
     if (!this.hasBody) {
       upstream.end();
+      return;
+    }
+    if (this.body !== undefined) {
+      upstream.end(this.body);
       return;
     }
     req.on('data', (chunk: Buffer) => {

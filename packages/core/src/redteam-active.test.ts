@@ -12,8 +12,10 @@ import {
   REDTEAM_TEMPLATE_PROFILES,
   REDTEAM_TEMPLATE_PROFILE_CLASSES,
   redteamCrawlInputSchema,
+  isMethodOverrideName,
   redteamForbiddenTemplateProfiles,
   redteamForbiddenTemplateTags,
+  redteamUnenforceableTemplateClasses,
   redteamTemplatesInputSchema,
   activeBaseValue,
   activeCaseCost,
@@ -279,6 +281,33 @@ describe('active request building', () => {
       value: "x' AND '1'='1&admin=1",
     });
     expect(query.location).toBe("/files/welcome.txt?q=x'%20AND%20'1'%3D'1%26admin%3D1");
+  });
+
+  it('never sends a parameter that a framework reads as the request method', () => {
+    for (const name of ['_method', '_METHOD', ' _method ', 'X-HTTP-Method-Override', '_httpMethod'])
+      expect(isMethodOverrideName(name), name).toBe(true);
+    for (const name of ['method', 'payment_method', '_methods'])
+      expect(isMethodOverrideName(name)).toBe(false);
+    const target = surface({
+      method: 'POST',
+      params: [
+        { name: '_method', in: 'form', tags: ['example:DELETE'] },
+        { name: '_method', in: 'query', tags: ['example:DELETE'] },
+        { name: 'note', in: 'form', tags: [] },
+      ],
+    });
+    expect(activePoints(target)).toEqual([{ name: 'note', in: 'form' }]);
+    const request = buildActiveRequest(target, new Map([['form:note', 'hello']]));
+    expect(request.location).toBe('/api/accounts');
+    expect(request.body).toBe('note=hello');
+    const found = discoverActiveLinks(
+      '<a href="/x?_method=DELETE&id=1">x</a><form method="post" action="/y"><input name="_method" value="DELETE"><input name="title"></form>',
+      'http://127.0.0.1:4000/'
+    );
+    expect(found.map((entry) => entry.params.map((param) => param.name))).toEqual([
+      ['id'],
+      ['title'],
+    ]);
   });
 
   it('builds JSON and form bodies only for body methods', () => {
@@ -837,9 +866,21 @@ describe('full coverage and tool inputs', () => {
   it('maps forbidden check classes to the profiles and tags a template run must leave out', () => {
     expect(redteamForbiddenTemplateTags([])).toEqual([]);
     expect(redteamForbiddenTemplateTags(['sqli', 'path-traversal', 'not-a-class'])).toEqual([
+      'fileread',
       'lfi',
+      'nosqli',
       'sqli',
       'traversal',
+    ]);
+    // Every ledger class has an explicit decision; a class this release does not know is named
+    // so that the caller can refuse the run.
+    expect(Object.keys(REDTEAM_TEMPLATE_CLASS_TAGS).sort()).toEqual(
+      [...REDTEAM_CHECK_CLASSES].sort()
+    );
+    expect(redteamUnenforceableTemplateClasses([...REDTEAM_CHECK_CLASSES])).toEqual([]);
+    expect(redteamUnenforceableTemplateClasses(['sqli', 'future-class', 'constructor'])).toEqual([
+      'future-class',
+      'constructor',
     ]);
     expect(redteamForbiddenTemplateTags(['exposure'])).toEqual(
       expect.arrayContaining(['exposure', 'misconfig', 'panel'])
@@ -862,7 +903,7 @@ describe('full coverage and tool inputs', () => {
     for (const name of Object.values(REDTEAM_TEMPLATE_PROFILE_CLASSES))
       expect(name === null || ledger.has(name)).toBe(true);
     for (const tags of Object.values(REDTEAM_TEMPLATE_CLASS_TAGS))
-      for (const tag of tags ?? []) expect(tag).toMatch(/^[a-z0-9-]{1,40}$/);
+      for (const tag of tags) expect(tag).toMatch(/^[a-z0-9-]{1,40}$/);
   });
 
   it('bounds crawl and template runs and ties sign-in templates to the write opt-in', () => {

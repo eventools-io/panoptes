@@ -36,6 +36,8 @@ export type Admission =
       readonly addresses: readonly LookupAddress[];
       readonly slot: Date;
       readonly method: RedteamHttpMethod;
+      /** The check classes the workflow forbids, as read for this request. */
+      readonly forbiddenClasses: readonly string[];
     }
   | { readonly allow: false; readonly reason: string };
 
@@ -44,6 +46,8 @@ export interface AdmissionRequest {
   readonly method: string;
   /** True when the request carries the selected principal's authorization value. */
   readonly credentialed?: boolean;
+  /** `_method` values found in the request body. Those of the query string are read here. */
+  readonly overrides?: readonly string[];
 }
 
 export interface AdmissionConfig {
@@ -134,8 +138,12 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     const url = request.url;
     // Some frameworks let a `_method` parameter replace the request method. The target would
     // then act on that method, so it has to pass every rule the request line has to pass.
-    const override = url.searchParams.get('_method');
-    const methods = override === null ? [method] : [method, override.trim().toUpperCase()];
+    const methods = [
+      method,
+      ...[...url.searchParams.getAll('_method'), ...(request.overrides ?? [])].map((value) =>
+        value.trim().toUpperCase()
+      ),
+    ];
     for (const effective of methods) {
       if (!METHODS.has(effective)) return refuse(ADMISSION_REFUSALS.method);
       if (effective === 'DELETE') return refuse(ADMISSION_REFUSALS.neverDelete);
@@ -215,7 +223,13 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (config.signal.aborted) return refuse(ADMISSION_REFUSALS.cancelled);
     if (used >= config.maxRequests) return refuse(ADMISSION_REFUSALS.budget);
     used += 1;
-    return { allow: true, addresses, slot, method: method as RedteamHttpMethod };
+    return {
+      allow: true,
+      addresses,
+      slot,
+      method: method as RedteamHttpMethod,
+      forbiddenClasses: final.workflow.forbidden_classes,
+    };
   };
   return {
     admit,

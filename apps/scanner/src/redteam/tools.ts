@@ -26,6 +26,7 @@ import {
   redteamCrawlInputSchema,
   redteamForbiddenTemplateTags,
   redteamRecords,
+  redteamUnenforceableTemplateClasses,
   redteamScopeAllows,
   redteamSurfaceParamSchema,
   redteamTemplatesInputSchema,
@@ -73,6 +74,7 @@ const TOOL_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_STORED_SURFACES = 500;
 const MAX_CANDIDATES = 200;
 const MAX_UNANSWERED = 20_000;
+const RULES_CHANGED = 'The engagement rules changed during the run.';
 /** The interception authority of one run, written into the tool's scratch home. */
 export const EGRESS_CA_FILE = 'egress-ca.pem';
 /** Refusals after which a tool would only spin: the run ends and its output is dropped. */
@@ -213,6 +215,11 @@ interface Lane {
   readonly unanswered: Set<string>;
   readonly now: () => Date;
   ended(): string | null;
+  /**
+   * Sets what the running tool depends on in the engagement rules. Each admitted request calls
+   * it with the classes forbidden right now; a sentence it returns ends the run with that reason.
+   */
+  watchRules(check: ((forbidden: readonly string[]) => string | null) | null): void;
   close(): Promise<void>;
 }
 
@@ -307,6 +314,7 @@ async function openLane(
   const refusals = new Map<string, number>();
   const unanswered = new Set<string>();
   let ended: string | null = null;
+  let rules: ((forbidden: readonly string[]) => string | null) | null = null;
   const proxy = await startEgressProxy({
     signal,
     token: randomBytes(24).toString('base64url'),
@@ -315,11 +323,12 @@ async function openLane(
       if (receipt.outcome === 'forwarded' || receipt.origin === '') return;
       if (unanswered.size < MAX_UNANSWERED) unanswered.add(`${receipt.origin}${receipt.path}`);
     },
-    admit: async ({ url, method }) => {
+    admit: async ({ url, method, methodOverrides }) => {
       const admission = await gate.admit({
         url,
         method,
         credentialed: authorization !== undefined,
+        overrides: methodOverrides,
       });
       if (!admission.allow) {
         refusals.set(admission.reason, (refusals.get(admission.reason) ?? 0) + 1);
@@ -328,6 +337,16 @@ async function openLane(
           stop.abort();
         }
         return { allow: false, reason: admission.reason };
+      }
+      // The rules may have changed since the tool was started with its fixed arguments.
+      const veto = rules?.(admission.forbiddenClasses) ?? null;
+      if (veto !== null) {
+        refusals.set(veto, (refusals.get(veto) ?? 0) + 1);
+        if (ended === null) {
+          ended = veto;
+          stop.abort();
+        }
+        return { allow: false, reason: veto };
       }
       return {
         allow: true,
@@ -362,6 +381,9 @@ async function openLane(
       unanswered,
       now,
       ended: () => ended,
+      watchRules: (check) => {
+        rules = check;
+      },
       close: async () => {
         await proxy.close();
         await rm(home, { recursive: true, force: true });
@@ -788,11 +810,25 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         // was queued is neither run as a profile nor reached through its tags.
         const forbidden = await forbiddenClasses(lane);
         const profileClass = REDTEAM_TEMPLATE_PROFILE_CLASSES[group.profile];
-        if (forbidden === null || (profileClass !== null && forbidden.includes(profileClass))) {
+        if (
+          forbidden === null ||
+          (profileClass !== null && forbidden.includes(profileClass)) ||
+          redteamUnenforceableTemplateClasses(forbidden).length > 0
+        ) {
           exits.push(`${group.directory}: excluded by the engagement rules`);
           excluded.push(group.directory);
           continue;
         }
+        // The tool gets its exclusions once, as arguments. If the rules change while it runs,
+        // the next request ends it; nothing it found under the old rules is stored.
+        const startedWith = redteamForbiddenTemplateTags(forbidden).join(',');
+        lane.watchRules((now) =>
+          (profileClass !== null && now.includes(profileClass)) ||
+          redteamUnenforceableTemplateClasses(now).length > 0 ||
+          redteamForbiddenTemplateTags(now).join(',') !== startedWith
+            ? RULES_CHANGED
+            : null
+        );
         const dast = group.profile === 'dast';
         if (dast && fuzzTargets.length === 0) {
           exits.push(`${group.directory}: no parameterised target`);
@@ -816,9 +852,20 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           timeoutMs: remainingMs,
           signal: lane.signal,
         });
+        lane.watchRules(null);
         if (exit.kind === 'missing') throw new Error('the nuclei binary is not installed');
         exits.push(`${group.directory}: ${exitLabel(exit)}`);
         if (lane.ended() !== null) break;
+        // Read the rules once more before anything is stored.
+        const after = await forbiddenClasses(lane);
+        if (
+          after === null ||
+          (profileClass !== null && after.includes(profileClass)) ||
+          redteamForbiddenTemplateTags(after).join(',') !== startedWith
+        ) {
+          stopped = RULES_CHANGED;
+          break;
+        }
         const parsed = parseNucleiActiveOutput(exit.stdout);
         malformed += parsed.malformed;
         matches += parsed.items.length;
@@ -827,7 +874,7 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           parsed.items,
           group.directory,
           totals,
-          redteamForbiddenTemplateTags((await forbiddenClasses(lane)) ?? forbidden)
+          redteamForbiddenTemplateTags(after)
         );
         // A group counts as covered only when the tool ran it to the end inside the budget.
         const exhausted = (lane.refusals.get(ADMISSION_REFUSALS.budget) ?? 0) > 0;
