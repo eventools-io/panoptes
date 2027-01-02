@@ -392,6 +392,42 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect(proxy.url).toBe(`http://panoptes:${TOKEN}@127.0.0.1:${proxy.port}`);
   });
 
+  it('never forwards a header that names another path or method than the request line', async () => {
+    const upstream = await startUpstream((_hit, res) => res.end('ok'));
+    const { proxy, admitted } = await startProxy();
+    const target = `http://127.0.0.1:${upstream.port}/public`;
+    const reply = await viaProxy(proxy, target, {
+      headers: {
+        'X-Original-URL': '/admin/purge',
+        'x-original-uri': '/admin/purge',
+        'X-Rewrite-URL': '/admin/purge',
+        'X-Override-URL': '/admin/purge',
+        'X-HTTP-Method-Override': 'DELETE',
+        'X-HTTP-Method': 'DELETE',
+        'X-Method-Override': 'DELETE',
+        'X-Kept': 'yes',
+      },
+    });
+    expect(reply.status).toBe(200);
+    expect(admitted).toEqual([{ href: target, method: 'GET', intercepted: false }]);
+    const hit = upstream.hits[0]!;
+    expect(hit.method).toBe('GET');
+    expect(hit.url).toBe('/public');
+    expect(hit.headers['x-kept']).toBe('yes');
+    for (const name of [
+      'x-original-url',
+      'x-original-uri',
+      'x-rewrite-url',
+      'x-override-url',
+      'x-http-method-override',
+      'x-http-method',
+      'x-method-override',
+    ])
+      expect(hit.headers, name).not.toHaveProperty(name);
+    await proxy.close();
+    await upstream.close();
+  });
+
   it('forwards request bodies with a content-length and with chunked encoding', async () => {
     const upstream = await startUpstream((hit, res) => {
       res.writeHead(201, { 'content-type': 'application/octet-stream' });

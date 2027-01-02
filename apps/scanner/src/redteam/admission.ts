@@ -131,10 +131,17 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (config.signal.aborted) return refuse(ADMISSION_REFUSALS.cancelled);
     if (used >= config.maxRequests) return refuse(ADMISSION_REFUSALS.budget);
     const method = request.method.toUpperCase();
-    if (!METHODS.has(method)) return refuse(ADMISSION_REFUSALS.method);
-    if (method === 'DELETE') return refuse(ADMISSION_REFUSALS.neverDelete);
-    if (MUTATING.has(method) && !config.includeMutating) return refuse(ADMISSION_REFUSALS.mutating);
     const url = request.url;
+    // Some frameworks let a `_method` parameter replace the request method. The target would
+    // then act on that method, so it has to pass every rule the request line has to pass.
+    const override = url.searchParams.get('_method');
+    const methods = override === null ? [method] : [method, override.trim().toUpperCase()];
+    for (const effective of methods) {
+      if (!METHODS.has(effective)) return refuse(ADMISSION_REFUSALS.method);
+      if (effective === 'DELETE') return refuse(ADMISSION_REFUSALS.neverDelete);
+      if (MUTATING.has(effective) && !config.includeMutating)
+        return refuse(ADMISSION_REFUSALS.mutating);
+    }
     if (
       (url.protocol !== 'http:' && url.protocol !== 'https:') ||
       url.username !== '' ||
@@ -146,7 +153,7 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (credentialed && url.protocol !== 'https:') return refuse(ADMISSION_REFUSALS.https);
     const first = await currentPolicy(config.db, started.id);
     if (first === null || !consents(first.workflow)) return refuse(ADMISSION_REFUSALS.consent);
-    if (first.workflow.forbidden_methods.includes(method))
+    if (methods.some((effective) => first.workflow.forbidden_methods.includes(effective)))
       return refuse(ADMISSION_REFUSALS.forbidden);
     if (!redteamScopeAllows(first.scopes, url.toString()).allowed)
       return refuse(ADMISSION_REFUSALS.scope);

@@ -90,6 +90,79 @@ Repository build scripts are arbitrary code. They require Linux with the bundled
 
 If a provider is disabled, unconfigured, held, over budget, or returns an invalid answer, the agent run fails with a sanitized reason. It never turns that failure into a pass or a confirmed finding.
 
+## Active checks and bundled tools
+
+In `offensive` mode, three lanes test a target without a person approving each request. An administrator, or an API token that an active administrator owns, starts each run with an acknowledgement. Every request of every lane passes the same admission gate first, and everything a lane reports waits for human review.
+
+| Lane            | Operation                 | What it does                                                                                               | What it records                                     |
+| --------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Active checks   | `redteam.active_queue`    | Sends the built-in catalog `panoptes-active-v1` to the reviewed surfaces and decides with proof predicates | Check outcomes, evidence, candidate findings        |
+| Crawl           | `redteam.crawl_queue`     | Runs the bundled katana crawler over the in-scope origins. It reads pages and never submits a form         | Surfaces that wait for review                       |
+| Template checks | `redteam.templates_queue` | Runs bundled nuclei templates over the in-scope origins and the mapped parameters                          | Candidate findings, each marked as a template match |
+
+### The admission gate
+
+The gate reads the workflow, its scope rules and the selected principal again for each request. Nothing is cached between requests.
+
+- **Consent and mode:** the workflow must still have the active-testing acknowledgement and the `offensive` mode, and its base URL must be unchanged. Revoking consent stops the next request. A bundled tool is then stopped and its output is discarded.
+- **Scope:** the exact URL must pass the include and exclude rules, and only origins selected at the start of the run are addressed. A payload that would move a path outside the scope is not sent.
+- **Network:** DNS answers are validated and pinned to the connection. A private, loopback or reserved address needs an explicit IP scope or an explicit local loopback scope.
+- **Methods:** a `DELETE` request is never sent. `POST`, `PUT` and `PATCH` are sent only when the run has `include_mutating`. Methods the workflow forbids are refused. A `_method` query parameter is judged as the method it names, and the proxy removes headers that ask a target to act on another path or method (`X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override` and their variants). A method override inside a request body is not inspected; it can occur only in a run that has `include_mutating`.
+- **Check classes:** classes the workflow forbids are not tested. Active checks skip them, including the sensitive-path sweep for `exposure`. A template profile whose class is forbidden is refused when it is queued and skipped if the rule is added later, and the template tags of every forbidden class are excluded.
+- **Rate and budget:** the shared per-workflow, per-host rate ledger applies. Each run has a request budget (`max_requests`) and a time limit. A refused request costs nothing.
+- **Principals:** a sealed principal is used only over HTTPS, and a changed principal stops the run.
+
+### Active checks
+
+The catalog proves a weakness with a deterministic signal and then reproduces it with fresh random values. A status code, a changed length or a reflected value alone is never a finding.
+
+| Check class      | Technique                                                             | Proof                                                                                                                    |
+| ---------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `sqli`           | Error text after a single or double quote                             | Database error text that the baseline does not show, twice                                                               |
+| `sqli`           | Boolean differential                                                  | A true condition keeps a stable baseline and a false condition changes it, with two different pairs                      |
+| `xss`            | Inert marker element or attribute                                     | The markup arrives unencoded in an HTML response, twice. Script execution in a browser is not demonstrated               |
+| `ssti`           | Arithmetic in four template syntaxes                                  | The product of two random numbers appears, twice with different numbers                                                  |
+| `cmdi`           | Arithmetic through a shell separator                                  | The product of two random numbers appears, twice with different numbers                                                  |
+| `path-traversal` | One world-readable system file                                        | The file signature appears and the baseline does not contain it, twice                                                   |
+| `open-redirect`  | A host under the reserved `.invalid` domain                           | The `Location` header names that host, twice. The redirect is not followed                                               |
+| `exposure`       | An `Origin` header under `.invalid`, and `null`                       | The origin is allowed together with credentials, twice                                                                   |
+| `exposure`       | Twenty well-known sensitive paths, such as `/.git/config` and `/.env` | The response has the structure of that file, twice. An application that answers every path with one page is not reported |
+
+The payloads are fixed and non-destructive. SQL payloads only narrow a query with `AND`; none uses `OR`, `UNION`, a stacked statement or a delay. Command and template payloads multiply two integers. Nothing is extracted and response bodies are not stored. Evidence holds the technique, the parameter, response status, byte count and SHA-256 digest.
+
+Other properties:
+
+- **Coverage:** `coverage: "full"` (the default) plans every class of the catalog for every path, query, JSON and form parameter of a reviewed route. `coverage: "ledger"` tests only the checks that the planner derived from parameter names.
+- **Baselines:** each surface is requested twice with benign values before any payload. The run first reads the start page and uses the parameter values that the application's own links carry. A blind injection can be proven only from a value that returns data; add an `example:<value>` tag to a parameter to supply one.
+- **Outcomes:** a proven weakness becomes a candidate and sets the check review to `pending`. A check that resisted every case becomes `pass` with a note that names the catalog and the tested parameters; it is not an application-wide verdict. An unstable baseline, a truncated response or an unreproduced signal leaves the check `todo`. A refusal by the gate leaves it `blocked` with the reason. A run that ends at its budget never passes a check it did not finish.
+- **Discovery:** links and forms found in responses that no surface maps are stored as surfaces with review `pending`. They are not tested until a person accepts them.
+- **Recheck:** `recheck: true` also tests checks that are `pass` or `finding`. It never clears an open finding.
+- **Selected surfaces:** with `surface_ids`, only those surfaces are tested. The sweep of well-known sensitive paths then does not run, because it looks beyond the mapped surfaces.
+
+### Crawl and template checks
+
+A bundled binary sends its own requests. Each run therefore starts a loopback proxy that exists for that run only, requires a per-run credential and intercepts HTTPS with an in-memory certificate authority. The tool is started with that proxy and with no other network configuration. The proxy address and its credential are passed in a private file in the run's scratch directory, not on the command line. The proxy asks the admission gate about each request, including each request inside HTTPS, verifies the target's certificate itself and never follows a redirect. The selected principal's authorization value is added by the proxy over HTTPS, so the tool never holds the credential.
+
+- **Crawl (katana):** depth one to five, request budget up to 5,000. Automatic form filling, the headless browser and secret validation are never enabled. Pages the target reports as not found are left out.
+- **Template checks (nuclei):** profiles `exposures`, `misconfiguration`, `exposed-panels`, `technologies`, `cves`, `vulnerabilities`, `default-logins` and `dast`. Only HTTP templates run, because other protocols would not pass the proxy. The out-of-band service, update checks, the headless browser and code templates are disabled, and templates tagged `dos` or `bruteforce` are excluded. Templates tagged `intrusive` and the `default-logins` profile need `include_mutating`. The `dast` profile fuzzes the mapped GET parameters.
+- **Large profiles:** a profile is run in groups, for example one group per year of `cves`, newest first. A run that reaches its budget or time limit records the groups it covered, and the next run of the same profiles continues with the rest. Raise the workflow request rate for a large profile.
+- **Matches:** a template match is stored as a candidate with confidence `likely` and the words "A template match is evidence to verify". A match on a request that the proxy refused is discarded, because the tool saw the proxy's answer and not the target's. A match that the active checks already proved for the same surface is not stored again. A match for a class that the active checks resisted carries a caution.
+- **Availability:** the scanner image bundles katana and a pinned template snapshot. A scanner without them fails the job with a fixed message; it does not fall back to another tool or download templates.
+
+### Candidate review
+
+`redteam.finding_review` accepts or rejects a candidate with the `triage` scope. Accepting files it into the linked PTaaS finding lifecycle and marks its check as a finding. Rejecting files nothing and releases the check once no other candidate or agent draft waits on it. A decided candidate cannot be decided again. A later run does not raise a rejected candidate again unless it is a recheck.
+
+### Measuring the lanes
+
+`scripts/redteam-range` is a synthetic target with fourteen planted weaknesses, ten decoys and a fixed mode. It binds to loopback only and emulates file reads and command execution, so it cannot harm its host.
+
+```sh
+pnpm exec vitest run scripts/redteam-range
+```
+
+The benchmark runs the real scanner handler against a real database and fails on any missed weakness, any false positive, any request to the excluded area or any write without the opt-in. Set `PANOPTES_TEST_REDTEAM_TOOLS=1` with `PANOPTES_SCANNER_KATANA_BIN`, `PANOPTES_SCANNER_NUCLEI_BIN` and `PANOPTES_SCANNER_NUCLEI_TEMPLATES` to also run the real binaries against the range.
+
 ## Coverage status
 
 | Status    | Meaning                                                                                                    |
@@ -104,9 +177,9 @@ Agent output is always a draft until human review. `not_run`, `blocked`, and `to
 
 ## API and MCP boundaries
 
-The capability registry includes `redteam.workflow_create`, `redteam.workflow_update`, `redteam.workflow_scopes_set`, `redteam.principal_upsert`, `redteam.workflow_start`, `redteam.workflow_test`, `redteam.offensive_queue`, `redteam.agent_queue`, `redteam.surface_create`, `redteam.surface_review`, `redteam.check_update`, `redteam.finding_create`, `redteam.agent_review`, `redteam.artifact_create`, `redteam.artifact_update`, `redteam.workflow_report`, `redteam.workflow_get`, and `redteam.workflow_list`.
+The capability registry includes `redteam.workflow_create`, `redteam.workflow_update`, `redteam.workflow_scopes_set`, `redteam.principal_upsert`, `redteam.workflow_start`, `redteam.workflow_test`, `redteam.offensive_queue`, `redteam.agent_queue`, `redteam.surface_create`, `redteam.surface_review`, `redteam.check_update`, `redteam.finding_create`, `redteam.agent_review`, `redteam.artifact_create`, `redteam.artifact_update`, `redteam.workflow_report`, `redteam.workflow_get`, `redteam.workflow_list`, `redteam.active_queue`, `redteam.crawl_queue`, `redteam.templates_queue`, and `redteam.finding_review`.
 
-Read operations are available with `read` scope. `redteam.workflow_get` accepts separate `surface_limit` / `surface_cursor`, `check_limit` / `check_cursor`, `evidence_limit` / `evidence_cursor`, `finding_limit` / `finding_cursor`, and `artifact_limit` / `artifact_cursor` inputs. Return each corresponding `surfaces_next_cursor`, `checks_next_cursor`, `evidence_next_cursor`, `findings_next_cursor`, or `artifacts_next_cursor` unchanged on the next page; a null cursor means that list is exhausted. Agent runs retain their own pagination. A first page is never the full ledger unless every cursor is null. Draft surface creation and report generation use `triage`. Workflow creation and execution-rule updates, execution start, safe-probe, offensive-action, and agent queue operations require an active signed-in administrator and are account-only. Principal-secret writes, surface/check decisions, finding creation, agent review, and artifact creation/cleanup are account-only and excluded from MCP; a signed-in member can perform the human review actions with `triage`. Use the signed-in Pentests screen for the review actions it provides. Principal-secret writes require the account-only `redteam.principal_upsert` capability; see Backup and recovery. Do not put principal authorization values in logs or shell history.
+Read operations are available with `read` scope. `redteam.workflow_get` accepts separate `surface_limit` / `surface_cursor`, `check_limit` / `check_cursor`, `evidence_limit` / `evidence_cursor`, `finding_limit` / `finding_cursor`, and `artifact_limit` / `artifact_cursor` inputs. Return each corresponding `surfaces_next_cursor`, `checks_next_cursor`, `evidence_next_cursor`, `findings_next_cursor`, or `artifacts_next_cursor` unchanged on the next page; a null cursor means that list is exhausted. Agent runs retain their own pagination. A first page is never the full ledger unless every cursor is null. Draft surface creation and report generation use `triage`. Workflow creation and execution-rule updates, execution start, safe-probe, offensive-action, and agent queue operations require an active signed-in administrator and are account-only. Principal-secret writes, surface/check decisions, finding creation, agent review, and artifact creation/cleanup are account-only and excluded from MCP; a signed-in member can perform the human review actions with `triage`. Use the signed-in Pentests screen for the review actions it provides. The four active-testing operations are the exception: `redteam.active_queue`, `redteam.crawl_queue` and `redteam.templates_queue` accept an active administrator or an API token with the `admin` scope whose owner is an active administrator, and `redteam.finding_review` accepts any caller with `triage`. They are offered over MCP, so an automation agent can start runs and review candidates. A token acts for its owner: revoking it, or disabling or demoting the owner, ends that authority with the next call. Principal-secret writes require the account-only `redteam.principal_upsert` capability; see Backup and recovery. Do not put principal authorization values in logs or shell history.
 
 ## Backup and recovery
 

@@ -149,9 +149,11 @@ function fakeTool(
 ): (run: ToolRun) => Promise<ToolExit> {
   return async (run) => {
     recorded.push({ command: run.command, args: run.args, home: run.home });
+    // nuclei gets a file that holds the proxy URL, katana a configuration file that names it.
     const flag = run.args.indexOf('-proxy');
-    const value = run.args[flag + 1] ?? '';
-    const proxyUrl = value.startsWith('http') ? value : (await readFile(value, 'utf8')).trim();
+    const file = run.args[(flag === -1 ? run.args.indexOf('-config') : flag) + 1] ?? '';
+    const text = (await readFile(file, 'utf8')).trim();
+    const proxyUrl = text.startsWith('proxy: ') ? (JSON.parse(text.slice(7)) as string) : text;
     if (run.signal.aborted) return { kind: 'aborted', stdout: '' };
     const stdout = await behave(proxyUrl, run);
     if (run.signal.aborted) return { kind: 'aborted', stdout };
@@ -228,6 +230,10 @@ describe('red-team crawl lane', () => {
             ['other-port', `http://127.0.0.1:${target.port + 1}/x`, 'GET'],
             ['write', `${target.origin}/api/feedback`, 'POST'],
             ['delete', `${target.origin}/reports/summary`, 'DELETE'],
+            // A framework would treat these as another method; they are judged as that method.
+            ['override-delete', `${target.origin}/reports/summary?_method=DELETE`, 'GET'],
+            ['override-put', `${target.origin}/reports/summary?_method=put`, 'GET'],
+            ['override-unknown', `${target.origin}/reports/summary?_method=TRACE`, 'GET'],
           ] as const)
             statuses[name] = await throughProxy(proxyUrl, url, method);
           return [
@@ -264,6 +270,9 @@ describe('red-team crawl lane', () => {
           'other-port': 403,
           write: 403,
           delete: 403,
+          'override-delete': 403,
+          'override-put': 403,
+          'override-unknown': 403,
         });
         expect(target.seen.map((entry) => `${entry.method} ${entry.path}`)).toEqual([
           'GET /',
@@ -275,14 +284,15 @@ describe('red-team crawl lane', () => {
           halted: null,
           requests: 2,
           forwarded: 2,
-          refused: 5,
+          refused: 8,
           surfaces_for_review: 4,
         });
         expect(summary.refusal_reasons).toEqual({
           'The target is outside the engagement scope.': 1,
           'The target is outside the origins selected for this run.': 2,
-          'Write methods need the include_mutating option.': 1,
-          'DELETE is never sent by active checks.': 1,
+          'Write methods need the include_mutating option.': 2,
+          'DELETE is never sent by active checks.': 2,
+          'The method is not one a red-team workflow may send.': 1,
         });
         const stored = await owner<
           {
@@ -322,6 +332,7 @@ describe('red-team crawl lane', () => {
         expect(recorded).toHaveLength(1);
         expect(recorded[0]?.command).toBe('/opt/fake/katana');
         expect(recorded[0]?.args).toContain('-fx');
+        expect(recorded[0]?.args.join(' ')).not.toContain('panoptes:');
         expect(recorded[0]?.args).not.toContain('-aff');
         expect(recorded[0]?.args[recorded[0].args.indexOf('-d') + 1]).toBe('2');
         expect(await readdir(scratchDir)).toEqual([]);
@@ -796,6 +807,70 @@ describe('red-team template lane', () => {
         expect(stored[1]?.reproduction).toContain(
           'Caution: the native active check for this class on this surface resisted'
         );
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('never runs a profile or reports a class that the engagement rules forbid', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'http/cves/2026', 'dast']);
+        await owner`update redteam_workflows set forbidden_classes = array['exposure', 'sqli']
+          where id = ${workflowId}`;
+        const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
+          await throughProxy(proxyUrl, `${target.origin}/search?q=x`);
+          // The rules change while the run is busy: the next group must see the change.
+          if (toolRun.args.includes('-dast'))
+            await owner`update redteam_workflows
+              set forbidden_classes = array['exposure', 'sqli', 'known-vulns'] where id = ${workflowId}`;
+          return [
+            line({
+              'template-id': 'mislabelled-sqli',
+              info: {
+                name: 'Error based SQL Injection',
+                severity: 'critical',
+                tags: ['dast', 'sqli'],
+              },
+              'matched-at': `${target.origin}/search?q=x`,
+            }),
+            line({
+              'template-id': 'reflection',
+              info: { name: 'Reflected value', severity: 'medium', tags: ['dast', 'crlf'] },
+              'matched-at': `${target.origin}/search?q=x`,
+            }),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, { profiles: ['exposures', 'dast', 'cves'] }),
+          context(scanner)
+        )) as Summary;
+        // Only the fuzzing group ran. The exposure profile was forbidden from the start and the
+        // known-vulnerability profile became forbidden before its turn.
+        expect(recorded).toHaveLength(1);
+        expect(recorded[0]?.args).toContain('-dast');
+        const etags = recorded[0]?.args[(recorded[0]?.args.indexOf('-etags') ?? 0) + 1] ?? '';
+        expect(etags.split(',')).toEqual(expect.arrayContaining(['sqli', 'exposure', 'misconfig']));
+        expect(summary).toMatchObject({
+          exits: [
+            'http/exposures: excluded by the engagement rules',
+            'dast: exited 0',
+            'http/cves/2026: excluded by the engagement rules',
+          ],
+          excluded_groups: ['http/exposures', 'http/cves/2026'],
+          completed_groups: ['dast'],
+          remaining_groups: 0,
+          excluded_matches: 1,
+          candidates_created: 1,
+        });
+        const titles = await owner<{ title: string }[]>`
+          select title from redteam_findings where workflow_id = ${workflowId}`;
+        expect(titles).toEqual([{ title: `Reflected value at ${target.origin}/search` }]);
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });

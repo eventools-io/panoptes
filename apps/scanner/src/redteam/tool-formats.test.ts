@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   TEMPLATE_PROFILE_DIRECTORIES,
   katanaArgs,
+  katanaConfig,
   nucleiActiveArgs,
   originScopePattern,
   parseKatanaOutput,
@@ -13,7 +14,7 @@ const line = (value: unknown): string => JSON.stringify(value);
 describe('katana arguments', () => {
   const args = katanaArgs({
     listFile: '/scratch/seeds.txt',
-    proxyUrl: 'http://panoptes:token@127.0.0.1:4000',
+    configFile: '/scratch/katana.yaml',
     origins: ['https://app.example.test', 'http://127.0.0.1:43121'],
     depth: 3,
     maxPages: 300,
@@ -25,9 +26,19 @@ describe('katana arguments', () => {
     expect(args.slice(0, 4)).toEqual([
       '-list',
       '/scratch/seeds.txt',
-      '-proxy',
-      'http://panoptes:token@127.0.0.1:4000',
+      '-config',
+      '/scratch/katana.yaml',
     ]);
+    // The proxy credential is in the private config file, never on the argument list.
+    expect(args).not.toContain('-proxy');
+    expect(args.join(' ')).not.toContain('panoptes:');
+    expect(katanaConfig('http://panoptes:token-_.~@127.0.0.1:4000')).toBe(
+      'proxy: "http://panoptes:token-_.~@127.0.0.1:4000"\n'
+    );
+    for (const foreign of ['http://panoptes:t@proxy.example.test:4000', 'https://127.0.0.1:1'])
+      expect(() => katanaConfig(foreign)).toThrow(
+        'the crawl proxy must be the loopback proxy of this run'
+      );
     const scopes = args.filter((_value, index) => args[index - 1] === '-cs');
     expect(scopes).toEqual([
       '^https://app\\.example\\.test(:443)?(/|$)',
@@ -235,6 +246,18 @@ describe('nuclei arguments', () => {
       );
     expect(() => nucleiActiveArgs({ ...base, directories: [] })).toThrow(
       'a template run needs at least one template directory'
+    );
+  });
+
+  it('excludes the tags of forbidden check classes and ignores a malformed tag', () => {
+    const args = nucleiActiveArgs({
+      ...base,
+      directories: ['dast'],
+      dast: true,
+      forbiddenTags: ['sqli', 'lfi', 'Bad Tag,evil', 'xss'],
+    });
+    expect(args[args.indexOf('-etags') + 1]).toBe(
+      'dos,bruteforce,local,txt-service,intrusive,sqli,lfi,xss'
     );
   });
 

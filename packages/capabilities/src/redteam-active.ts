@@ -10,8 +10,10 @@ import {
   PanoptesError,
   redteamActiveInputSchema,
   redteamCrawlInputSchema,
+  redteamForbiddenTemplateProfiles,
   redteamRecords,
   redteamTemplatesInputSchema,
+  type RedteamTemplateProfile,
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
 import { z } from 'zod';
@@ -65,6 +67,7 @@ interface RunSelection {
   readonly workflow_id: string;
   readonly surface_ids?: readonly string[] | undefined;
   readonly principal_id?: string | undefined;
+  readonly profiles?: readonly RedteamTemplateProfile[] | undefined;
 }
 
 /** Checks everything about a run that can be known before the scanner starts it. */
@@ -76,6 +79,14 @@ async function admitActiveRun(db: TransactionSql, input: RunSelection) {
     throw new PanoptesError(
       'invalid_input',
       'Active checks need the offensive execution mode on this workflow.'
+    );
+  if (
+    input.profiles !== undefined &&
+    redteamForbiddenTemplateProfiles(input.profiles, workflow.forbidden_classes).length > 0
+  )
+    throw new PanoptesError(
+      'invalid_input',
+      'The engagement rules forbid the check class of a selected template profile.'
     );
   const [scope] = await db<{ count: number }[]>`
     select count(*)::int as count from redteam_scope_rules

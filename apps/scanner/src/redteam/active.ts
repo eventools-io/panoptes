@@ -699,6 +699,10 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
   for (const origin of origins) {
     for (const file of ACTIVE_EXPOSED_FILES) {
       if (run.halted !== null) return sweep;
+      // The sweep is an exposure test like any other: the rules are read again for each path.
+      const [current] = await run.db<{ forbidden_classes: string[] }[]>`
+        select forbidden_classes from redteam_workflows where id = ${run.workflow.id}`;
+      if (current === undefined || current.forbidden_classes.includes('exposure')) return sweep;
       if (run.gate.remaining() < 2) {
         run.halted = ADMISSION_REFUSALS.budget;
         return sweep;
@@ -944,8 +948,12 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         if (sent.ok) learn(run, sent.response, sent.url);
       }
     }
+    // The sweep looks beyond the mapped surfaces, so a run restricted to selected surfaces
+    // does not include it.
     const sweep =
-      plan.tasks.length > 0 && (input.check_classes ?? ['exposure']).includes('exposure')
+      plan.tasks.length > 0 &&
+      input.surface_ids === undefined &&
+      (input.check_classes ?? ['exposure']).includes('exposure')
         ? await sweepExposedFiles(run, origins)
         : { tested: 0, candidates: 0, requests: 0 };
     const baselines = new Map<string, Baseline>();

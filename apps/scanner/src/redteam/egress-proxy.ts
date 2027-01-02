@@ -112,6 +112,17 @@ const HOP_BY_HOP = new Set([
   'transfer-encoding',
   'upgrade',
 ]);
+// Headers that ask a target to act on another path or method than the request line names.
+// Admission judged the request line, so these never travel with it.
+const OVERRIDE_HEADERS = [
+  'x-original-url',
+  'x-original-uri',
+  'x-rewrite-url',
+  'x-override-url',
+  'x-http-method-override',
+  'x-http-method',
+  'x-method-override',
+];
 // Fixed reply bodies. Nothing from the request, the admission reason or an error is echoed.
 const REPLY_TEXT: Readonly<Record<number, string>> = {
   400: 'Request target not accepted by the egress proxy.',
@@ -220,6 +231,7 @@ function upstreamHeaders(
   // The authority comes from the admitted URL, the proxy answered `Expect: 100-continue` itself,
   // and body framing is restated below from what the parser enforced.
   drop.add('host').add('expect').add('content-length');
+  for (const name of OVERRIDE_HEADERS) drop.add(name);
   const grouped = new Map<string, { name: string; values: string[] }>();
   for (let index = 0; index + 1 < req.rawHeaders.length; index += 2) {
     const name = req.rawHeaders[index] ?? '';

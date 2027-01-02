@@ -20,7 +20,11 @@ import {
   activeDiscoveredSurface,
   buildActiveRequest,
   matchActiveLocation,
+  REDTEAM_ACTIVE_CLASSES,
+  REDTEAM_TEMPLATE_CLASS_TAGS,
+  REDTEAM_TEMPLATE_PROFILE_CLASSES,
   redteamCrawlInputSchema,
+  redteamForbiddenTemplateTags,
   redteamRecords,
   redteamScopeAllows,
   redteamSurfaceParamSchema,
@@ -41,6 +45,7 @@ import { redteamProbeInternals } from './probe.js';
 import {
   TEMPLATE_PROFILE_DIRECTORIES,
   katanaArgs,
+  katanaConfig,
   nucleiActiveArgs,
   parseKatanaOutput,
   parseNucleiActiveOutput,
@@ -483,11 +488,13 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
       for (const url of surfaceUrls(lane, false)) seeds.add(url);
       const listFile = path.join(lane.home, 'seeds.txt');
       await writeFile(listFile, `${[...seeds].slice(0, 500).join('\n')}\n`, { mode: 0o600 });
+      const configFile = path.join(lane.home, 'katana.yaml');
+      await writeFile(configFile, katanaConfig(lane.proxy.url), { mode: 0o600 });
       const exit = await run({
         command: config.katanaBin,
         args: katanaArgs({
           listFile,
-          proxyUrl: lane.proxy.url,
+          configFile,
           origins: [...lane.origins],
           depth: input.depth,
           maxPages: Math.min(input.max_requests, 2000),
@@ -528,21 +535,21 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
   };
 }
 
-/** Template tags that name a class the native catalog proves itself. */
-const TAG_CLASSES: readonly (readonly [string, RedteamActiveClass])[] = [
-  ['sqli', 'sqli'],
-  ['xss', 'xss'],
-  ['ssti', 'ssti'],
-  ['lfi', 'path-traversal'],
-  ['traversal', 'path-traversal'],
-  ['redirect', 'open-redirect'],
-  ['rce', 'cmdi'],
-  ['cmdi', 'cmdi'],
-];
-
+/** The class of the native catalog that a template's tags name, if any. */
 function nativeClass(match: NucleiMatch): RedteamActiveClass | null {
-  for (const [tag, checkClass] of TAG_CLASSES) if (match.tags.includes(tag)) return checkClass;
+  for (const checkClass of REDTEAM_ACTIVE_CLASSES) {
+    if (checkClass === 'exposure') continue;
+    const tags = REDTEAM_TEMPLATE_CLASS_TAGS[checkClass] ?? [];
+    if (tags.some((tag) => match.tags.includes(tag))) return checkClass;
+  }
   return null;
+}
+
+/** The engagement rules as they are now, not as they were when the run started. */
+async function forbiddenClasses(lane: Lane): Promise<string[] | null> {
+  const [current] = await lane.db<{ forbidden_classes: string[] }[]>`
+    select forbidden_classes from redteam_workflows where id = ${lane.workflow.id}`;
+  return current?.forbidden_classes ?? null;
 }
 
 function candidateFor(
@@ -588,13 +595,15 @@ interface Stored {
   foreign: number;
   unanswered: number;
   corroborated: number;
+  excluded: number;
 }
 
 async function storeMatches(
   lane: Lane,
   matches: readonly NucleiMatch[],
   label: string,
-  totals: Stored
+  totals: Stored,
+  forbiddenTags: readonly string[]
 ): Promise<void> {
   for (const match of matches) {
     // The tool cannot tell the proxy's refusal from the target's answer. A match on a request
@@ -615,6 +624,11 @@ async function storeMatches(
       continue;
     }
     if (totals.created >= MAX_CANDIDATES) break;
+    // A template that a forbidden class names is not reported, even if its own tags got it run.
+    if (forbiddenTags.some((tag) => match.tags.includes(tag))) {
+      totals.excluded += 1;
+      continue;
+    }
     const surface = knownSurface(lane, { method: 'GET', origin: match.origin, path: match.path });
     const checkClass = nativeClass(match);
     let caution: string | null = null;
@@ -747,11 +761,13 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         foreign: 0,
         unanswered: 0,
         corroborated: 0,
+        excluded: 0,
       };
       const completed = [...done].filter((group) =>
         groups.some((entry) => entry.directory === group)
       );
       const exits: string[] = [];
+      const excluded: string[] = [];
       let matches = 0;
       let malformed = 0;
       let stopped: string | null = null;
@@ -767,6 +783,15 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         if (lane.gate.remaining() === 0) {
           stopped = ADMISSION_REFUSALS.budget;
           break;
+        }
+        // The engagement rules are read again for each group. A class forbidden since the run
+        // was queued is neither run as a profile nor reached through its tags.
+        const forbidden = await forbiddenClasses(lane);
+        const profileClass = REDTEAM_TEMPLATE_PROFILE_CLASSES[group.profile];
+        if (forbidden === null || (profileClass !== null && forbidden.includes(profileClass))) {
+          exits.push(`${group.directory}: excluded by the engagement rules`);
+          excluded.push(group.directory);
+          continue;
         }
         const dast = group.profile === 'dast';
         if (dast && fuzzTargets.length === 0) {
@@ -784,6 +809,7 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
             proxyFile,
             rate: lane.workflow.rate_limit,
             includeIntrusive: input.include_mutating,
+            forbiddenTags: redteamForbiddenTemplateTags(forbidden),
           }),
           cwd: lane.home,
           home: lane.home,
@@ -796,7 +822,13 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         const parsed = parseNucleiActiveOutput(exit.stdout);
         malformed += parsed.malformed;
         matches += parsed.items.length;
-        await storeMatches(lane, parsed.items, group.directory, totals);
+        await storeMatches(
+          lane,
+          parsed.items,
+          group.directory,
+          totals,
+          redteamForbiddenTemplateTags((await forbiddenClasses(lane)) ?? forbidden)
+        );
         // A group counts as covered only when the tool ran it to the end inside the budget.
         const exhausted = (lane.refusals.get(ADMISSION_REFUSALS.budget) ?? 0) > 0;
         if (exit.kind === 'exited' && !exhausted) completed.push(group.directory);
@@ -810,7 +842,9 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           break;
         }
       }
-      const remaining = groups.filter((entry) => !completed.includes(entry.directory)).length;
+      const remaining = groups.filter(
+        (entry) => !completed.includes(entry.directory) && !excluded.includes(entry.directory)
+      ).length;
       const summary = {
         tool: 'nuclei',
         workflow_id: lane.workflow.id,
@@ -819,12 +853,14 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         halted: lane.ended(),
         stopped,
         completed_groups: completed,
+        excluded_groups: excluded,
         remaining_groups: remaining,
         resumed_groups: done.size,
         matches,
         candidates_created: totals.created,
         candidates_existing: totals.existing,
         corroborated_matches: totals.corroborated,
+        excluded_matches: totals.excluded,
         informational_matches: totals.informational,
         out_of_scope_matches: totals.foreign,
         unanswered_matches: totals.unanswered,

@@ -8,7 +8,12 @@ import {
   activeExposedFileCase,
   exposedFileAt,
   exposedFileMatches,
+  REDTEAM_TEMPLATE_CLASS_TAGS,
+  REDTEAM_TEMPLATE_PROFILES,
+  REDTEAM_TEMPLATE_PROFILE_CLASSES,
   redteamCrawlInputSchema,
+  redteamForbiddenTemplateProfiles,
+  redteamForbiddenTemplateTags,
   redteamTemplatesInputSchema,
   activeBaseValue,
   activeCaseCost,
@@ -827,6 +832,37 @@ describe('full coverage and tool inputs', () => {
       risk_score: 30,
       priority: 'low',
     });
+  });
+
+  it('maps forbidden check classes to the profiles and tags a template run must leave out', () => {
+    expect(redteamForbiddenTemplateTags([])).toEqual([]);
+    expect(redteamForbiddenTemplateTags(['sqli', 'path-traversal', 'not-a-class'])).toEqual([
+      'lfi',
+      'sqli',
+      'traversal',
+    ]);
+    expect(redteamForbiddenTemplateTags(['exposure'])).toEqual(
+      expect.arrayContaining(['exposure', 'misconfig', 'panel'])
+    );
+    expect(
+      redteamForbiddenTemplateProfiles([...REDTEAM_TEMPLATE_PROFILES], ['exposure', 'authn'])
+    ).toEqual([
+      'exposures',
+      'misconfiguration',
+      'exposed-panels',
+      'technologies',
+      'default-logins',
+    ]);
+    expect(redteamForbiddenTemplateProfiles(['cves', 'dast'], ['known-vulns', 'sqli'])).toEqual([
+      'cves',
+    ]);
+    const ledger = new Set<string>(REDTEAM_CHECK_CLASSES);
+    for (const name of Object.keys(REDTEAM_TEMPLATE_CLASS_TAGS))
+      expect(ledger.has(name)).toBe(true);
+    for (const name of Object.values(REDTEAM_TEMPLATE_PROFILE_CLASSES))
+      expect(name === null || ledger.has(name)).toBe(true);
+    for (const tags of Object.values(REDTEAM_TEMPLATE_CLASS_TAGS))
+      for (const tag of tags ?? []) expect(tag).toMatch(/^[a-z0-9-]{1,40}$/);
   });
 
   it('bounds crawl and template runs and ties sign-in templates to the write opt-in', () => {

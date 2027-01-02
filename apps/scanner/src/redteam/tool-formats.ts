@@ -39,9 +39,18 @@ export function originScopePattern(origin: string): string {
   return `^${escapeRegex(`${url.protocol}//${url.hostname}`)}${port}(/|$)`;
 }
 
+/** The content of the katana configuration file for one run. */
+export function katanaConfig(proxyUrl: string): string {
+  const url = new URL(proxyUrl);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1')
+    throw new Error('the crawl proxy must be the loopback proxy of this run');
+  return `proxy: ${JSON.stringify(proxyUrl)}\n`;
+}
+
 export interface KatanaArgsOptions {
   readonly listFile: string;
-  readonly proxyUrl: string;
+  /** A private file written with `katanaConfig`, so the proxy credential stays off the argument list. */
+  readonly configFile: string;
   readonly origins: readonly string[];
   readonly depth: number;
   readonly maxPages: number;
@@ -55,7 +64,7 @@ export interface KatanaArgsOptions {
  * ignores ports.
  */
 export function katanaArgs(options: KatanaArgsOptions): string[] {
-  const args = ['-list', options.listFile, '-proxy', options.proxyUrl];
+  const args = ['-list', options.listFile, '-config', options.configFile];
   for (const origin of options.origins) args.push('-cs', originScopePattern(origin));
   args.push(
     '-fs',
@@ -241,6 +250,8 @@ export interface NucleiArgsOptions {
   readonly proxyFile: string;
   readonly rate: number;
   readonly includeIntrusive: boolean;
+  /** Tags of check classes the engagement rules forbid. */
+  readonly forbiddenTags?: readonly string[];
 }
 
 const PROFILE_ROOTS: readonly string[] = Object.values(TEMPLATE_PROFILE_DIRECTORIES);
@@ -250,6 +261,14 @@ function insideProfile(directory: string): boolean {
   if (directory.split('/').some((part) => part === '' || part === '.' || part === '..'))
     return false;
   return PROFILE_ROOTS.some((root) => directory === root || directory.startsWith(`${root}/`));
+}
+
+function excludedTags(options: NucleiArgsOptions): string[] {
+  return [
+    ...TEMPLATE_EXCLUDED_TAGS,
+    ...(options.includeIntrusive ? [] : TEMPLATE_INTRUSIVE_TAGS),
+    ...(options.forbiddenTags ?? []).filter((tag) => /^[a-z0-9-]{1,40}$/.test(tag)),
+  ];
 }
 
 /**
@@ -274,9 +293,7 @@ export function nucleiActiveArgs(options: NucleiArgsOptions): string[] {
     '-pt',
     'http',
     '-etags',
-    [...TEMPLATE_EXCLUDED_TAGS, ...(options.includeIntrusive ? [] : TEMPLATE_INTRUSIVE_TAGS)].join(
-      ','
-    ),
+    excludedTags(options).join(','),
     '-proxy',
     options.proxyFile,
     '-ni',

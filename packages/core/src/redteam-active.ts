@@ -15,6 +15,7 @@
 import { z } from 'zod';
 import {
   REDTEAM_CHECK_CLASS_WEIGHTS,
+  type RedteamCheckClass,
   type RedteamFindingInput,
   type RedteamHttpMethod,
   type RedteamSurfaceInput,
@@ -129,6 +130,63 @@ export const REDTEAM_TEMPLATE_PROFILES = [
   'dast',
 ] as const;
 export type RedteamTemplateProfile = (typeof REDTEAM_TEMPLATE_PROFILES)[number];
+
+/**
+ * The ledger class a template profile tests as a whole. A workflow that forbids the class
+ * forbids the profile. Fuzzing spans several classes and is narrowed by tags instead.
+ */
+export const REDTEAM_TEMPLATE_PROFILE_CLASSES: Readonly<
+  Record<RedteamTemplateProfile, RedteamCheckClass | null>
+> = {
+  exposures: 'exposure',
+  misconfiguration: 'exposure',
+  'exposed-panels': 'exposure',
+  technologies: 'exposure',
+  cves: 'known-vulns',
+  vulnerabilities: 'known-vulns',
+  'default-logins': 'authn',
+  dast: null,
+};
+
+/** Template tags that belong to a ledger class. */
+export const REDTEAM_TEMPLATE_CLASS_TAGS: Readonly<
+  Partial<Record<RedteamCheckClass, readonly string[]>>
+> = {
+  sqli: ['sqli'],
+  xss: ['xss'],
+  ssti: ['ssti'],
+  'path-traversal': ['lfi', 'traversal'],
+  'open-redirect': ['redirect'],
+  cmdi: ['rce', 'cmdi'],
+  ssrf: ['ssrf'],
+  xxe: ['xxe'],
+  upload: ['fileupload', 'upload'],
+  graphql: ['graphql'],
+  llm: ['llm'],
+  authn: ['default-login', 'auth-bypass'],
+  'auth-flow': ['default-login', 'auth-bypass'],
+  exposure: ['exposure', 'exposures', 'config', 'misconfig', 'panel', 'tech'],
+  'known-vulns': ['cve', 'cnvd'],
+};
+
+/** The template tags a run must exclude so that no forbidden class is tested. */
+export function redteamForbiddenTemplateTags(forbiddenClasses: readonly string[]): string[] {
+  const tags = new Set<string>();
+  for (const [checkClass, classTags] of Object.entries(REDTEAM_TEMPLATE_CLASS_TAGS))
+    if (forbiddenClasses.includes(checkClass)) for (const tag of classTags) tags.add(tag);
+  return [...tags].sort();
+}
+
+/** The selected profiles that the engagement rules forbid as a whole. */
+export function redteamForbiddenTemplateProfiles(
+  profiles: readonly RedteamTemplateProfile[],
+  forbiddenClasses: readonly string[]
+): RedteamTemplateProfile[] {
+  return profiles.filter((profile) => {
+    const checkClass = REDTEAM_TEMPLATE_PROFILE_CLASSES[profile];
+    return checkClass !== null && forbiddenClasses.includes(checkClass);
+  });
+}
 
 export const REDTEAM_TOOL_LIMITS = {
   crawlDefaultRequests: 1000,

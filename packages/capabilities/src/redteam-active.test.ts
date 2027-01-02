@@ -257,6 +257,23 @@ describe('active red-team capabilities', () => {
           call(app, admin, 'redteam.templates_queue', { ...base, ...bad }),
           'invalid_input'
         );
+      // A profile whose whole class the engagement rules forbid is refused before it is queued.
+      const ruled = await seed(owner);
+      await owner`update redteam_workflows set forbidden_classes = array['known-vulns']
+        where id = ${ruled.workflowId}`;
+      const ruledBase = { workflow_id: ruled.workflowId, acknowledged: true };
+      await expectCode(
+        call(app, admin, 'redteam.templates_queue', {
+          ...ruledBase,
+          profiles: ['exposures', 'cves'],
+        }),
+        'invalid_input'
+      );
+      const allowed = (await call(app, admin, 'redteam.templates_queue', {
+        ...ruledBase,
+        profiles: ['exposures', 'dast'],
+      })) as { scan_job: { kind: string } };
+      expect(allowed.scan_job.kind).toBe('redteam.templates');
       const member: Actor = {
         kind: 'account',
         id: await insertAccount(owner, { role: 'member' }),

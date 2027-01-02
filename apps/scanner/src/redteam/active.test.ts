@@ -851,6 +851,41 @@ describe('active red-team checks', () => {
       expect(candidates?.count).toBe(0);
     }));
 
+  it('keeps the sensitive-path sweep inside the selected surfaces and the engagement rules', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const swept = (): number =>
+          app.log.filter((entry) => entry.path === '/.git/config' || entry.path === '/.env').length;
+        const selected = await seed(owner, app.origin, ['me']);
+        const restricted = await runActive(scanner, selected.workflowId, {
+          surface_ids: [selected.surfaces.me],
+        });
+        expect(restricted).toMatchObject({ exposed_files_tested: 0, exposed_file_candidates: 0 });
+        expect(swept()).toBe(0);
+        const ruled = await seed(owner, app.origin, ['accounts']);
+        await owner`update redteam_workflows set forbidden_classes = array['exposure']
+          where id = ${ruled.workflowId}`;
+        const forbidden = await runActive(scanner, ruled.workflowId);
+        expect(forbidden).toMatchObject({ exposed_files_tested: 0, exposed_file_candidates: 0 });
+        expect(swept()).toBe(0);
+        // The rule is read again for each path: forbidding the class mid-sweep ends it there.
+        const late = await seed(owner, app.origin, ['accounts']);
+        const { activeRequest } = await import('./active-transport.js');
+        const request: ActiveRequest = async (options) => {
+          if (options.url.pathname === '/.git/config')
+            await owner`update redteam_workflows set forbidden_classes = array['exposure']
+              where id = ${late.workflowId}`;
+          return activeRequest(options);
+        };
+        const stopped = await runActive(scanner, late.workflowId, {}, { request });
+        expect(stopped.exposed_files_tested).toBe(1);
+        expect(app.log.filter((entry) => entry.path === '/.env')).toEqual([]);
+      } finally {
+        await app.close();
+      }
+    }));
+
   it('adds the checks full coverage needs and only the planned ones in ledger coverage', () =>
     withScannerTestDb(async (scanner, owner) => {
       const app = await startApp('vulnerable');
