@@ -9,8 +9,9 @@
 import {
   PanoptesError,
   redteamActiveInputSchema,
+  redteamCrawlInputSchema,
   redteamRecords,
-  type RedteamActiveInput,
+  redteamTemplatesInputSchema,
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
 import { z } from 'zod';
@@ -22,7 +23,7 @@ import {
   redteamWorkflowFromRow,
   redteamWorkflowSchema,
 } from './redteam.js';
-import { REDTEAM_ACTIVE, enqueueScanJob } from './scan-queue.js';
+import { REDTEAM_ACTIVE, REDTEAM_CRAWL, REDTEAM_TEMPLATES, enqueueScanJob } from './scan-queue.js';
 
 const uuid = z.guid();
 const workflowRow = redteamRecords.redteam_workflows.row;
@@ -60,8 +61,14 @@ async function lockWorkflow(db: TransactionSql, id: string) {
   return workflowRow.parse(row);
 }
 
+interface RunSelection {
+  readonly workflow_id: string;
+  readonly surface_ids?: readonly string[] | undefined;
+  readonly principal_id?: string | undefined;
+}
+
 /** Checks everything about a run that can be known before the scanner starts it. */
-async function admitActiveRun(db: TransactionSql, input: RedteamActiveInput) {
+async function admitActiveRun(db: TransactionSql, input: RunSelection) {
   const workflow = await lockWorkflow(db, input.workflow_id);
   if (!workflow.write_acknowledged)
     throw new PanoptesError('invalid_input', 'Active tests are not acknowledged on this workflow.');
@@ -78,7 +85,7 @@ async function admitActiveRun(db: TransactionSql, input: RedteamActiveInput) {
   if (input.surface_ids !== undefined) {
     const [found] = await db<{ count: number }[]>`
       select count(*)::int as count from redteam_surfaces
-      where workflow_id = ${workflow.id} and id = any(${input.surface_ids}::uuid[])
+      where workflow_id = ${workflow.id} and id = any(${[...input.surface_ids]}::uuid[])
         and review_status not in ('pending', 'rejected')`;
     if (found?.count !== input.surface_ids.length)
       throw new PanoptesError(
@@ -116,27 +123,61 @@ export const redteamActiveQueue = defineCapability({
   write: true,
   input: redteamActiveInputSchema,
   output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
-  async handler(ctx, input) {
-    await requireRedteamOperator(ctx);
-    const workflow = await admitActiveRun(ctx.db, input);
-    // One run per workflow at a time: two runs would share, and so halve, one rate allowance
-    // while doubling the load a person agreed to.
-    const job = await enqueueScanJob(
-      { db: ctx.db, actor: ctx.actor, now: ctx.now() },
-      {
-        kind: REDTEAM_ACTIVE,
-        payload: input,
-        dedupe_key: `redteam:active:${workflow.id}`,
-        priority: 10,
-        max_attempts: 1,
-        lease_seconds: 1800,
-      }
-    );
-    const [saved] = await ctx.db`
-      update redteam_workflows set stage = case when stage = 'planned' then 'testing' else stage end,
-        updated_at = ${ctx.now()} where id = ${workflow.id} returning *`;
-    return { workflow: redteamWorkflowFromRow(saved), scan_job: job };
-  },
+  // One run per workflow at a time: two runs would share, and so halve, one rate allowance
+  // while doubling the load a person agreed to.
+  handler: (ctx, input) => queueRun(ctx, REDTEAM_ACTIVE, input),
+});
+
+/**
+ * Queues one job of a kind for a workflow and moves a planned workflow to testing. The dedupe
+ * key allows one queued or running job of each kind per workflow.
+ */
+async function queueRun(
+  ctx: HandlerCtx,
+  kind: typeof REDTEAM_ACTIVE | typeof REDTEAM_CRAWL | typeof REDTEAM_TEMPLATES,
+  input: RunSelection & Record<string, unknown>
+) {
+  await requireRedteamOperator(ctx);
+  const workflow = await admitActiveRun(ctx.db, input);
+  const job = await enqueueScanJob(
+    { db: ctx.db, actor: ctx.actor, now: ctx.now() },
+    {
+      kind,
+      payload: input,
+      dedupe_key: `${kind.replace('.', ':')}:${workflow.id}`,
+      priority: 10,
+      max_attempts: 1,
+      lease_seconds: 1800,
+    }
+  );
+  const [saved] = await ctx.db`
+    update redteam_workflows set stage = case when stage = 'planned' then 'testing' else stage end,
+      updated_at = ${ctx.now()} where id = ${workflow.id} returning *`;
+  return { workflow: redteamWorkflowFromRow(saved), scan_job: job };
+}
+
+export const redteamCrawlQueue = defineCapability({
+  name: 'redteam.crawl_queue',
+  title: 'Queue a red-team crawl',
+  description:
+    'Queues one bounded crawl of the in-scope origins of an offensive-mode workflow with the bundled katana crawler. Every request passes the scope-enforcing proxy and no form is submitted. Endpoints it finds are stored as surfaces that wait for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
+  scope: 'admin',
+  write: true,
+  input: redteamCrawlInputSchema,
+  output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
+  handler: (ctx, input) => queueRun(ctx, REDTEAM_CRAWL, input),
+});
+
+export const redteamTemplatesQueue = defineCapability({
+  name: 'redteam.templates_queue',
+  title: 'Queue red-team template checks',
+  description:
+    'Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. Matches are stored as candidates that wait for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
+  scope: 'admin',
+  write: true,
+  input: redteamTemplatesInputSchema,
+  output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
+  handler: (ctx, input) => queueRun(ctx, REDTEAM_TEMPLATES, input),
 });
 
 export const redteamFindingReview = defineCapability({
@@ -255,4 +296,9 @@ export const redteamFindingReview = defineCapability({
   },
 });
 
-export const redteamActiveCapabilities = [redteamActiveQueue, redteamFindingReview] as const;
+export const redteamActiveCapabilities = [
+  redteamActiveQueue,
+  redteamCrawlQueue,
+  redteamTemplatesQueue,
+  redteamFindingReview,
+] as const;

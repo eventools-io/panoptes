@@ -44,6 +44,7 @@ export const REDTEAM_ACTIVE_TECHNIQUES = [
   'redirect-external',
   'cmdi-arithmetic',
   'cors-credentialed',
+  'exposure-file',
 ] as const;
 export type RedteamActiveTechnique = (typeof REDTEAM_ACTIVE_TECHNIQUES)[number];
 
@@ -115,6 +116,75 @@ export const redteamActiveInputSchema = z
       context.addIssue({ code: 'custom', message: 'A check class may be selected only once.' });
   });
 export type RedteamActiveInput = z.output<typeof redteamActiveInputSchema>;
+
+/** Groups of bundled nuclei templates a template run can select. */
+export const REDTEAM_TEMPLATE_PROFILES = [
+  'exposures',
+  'misconfiguration',
+  'exposed-panels',
+  'technologies',
+  'cves',
+  'vulnerabilities',
+  'default-logins',
+  'dast',
+] as const;
+export type RedteamTemplateProfile = (typeof REDTEAM_TEMPLATE_PROFILES)[number];
+
+export const REDTEAM_TOOL_LIMITS = {
+  crawlDefaultRequests: 1000,
+  crawlMaxRequests: 5000,
+  crawlDefaultDepth: 3,
+  crawlMaxDepth: 5,
+  templatesDefaultRequests: 3000,
+  templatesMaxRequests: 20_000,
+} as const;
+
+/** A crawl with the bundled katana binary. It reads pages; it never submits a form. */
+export const redteamCrawlInputSchema = z.strictObject({
+  workflow_id: z.guid(),
+  acknowledged: z.literal(true),
+  principal_id: z.guid().optional(),
+  depth: z
+    .int()
+    .min(1)
+    .max(REDTEAM_TOOL_LIMITS.crawlMaxDepth)
+    .default(REDTEAM_TOOL_LIMITS.crawlDefaultDepth),
+  max_requests: z
+    .int()
+    .min(REDTEAM_ACTIVE_LIMITS.minRequests)
+    .max(REDTEAM_TOOL_LIMITS.crawlMaxRequests)
+    .default(REDTEAM_TOOL_LIMITS.crawlDefaultRequests),
+});
+export type RedteamCrawlInput = z.output<typeof redteamCrawlInputSchema>;
+
+/** A run of bundled nuclei templates. Default-login templates send credentials, so they need the opt-in. */
+export const redteamTemplatesInputSchema = z
+  .strictObject({
+    workflow_id: z.guid(),
+    acknowledged: z.literal(true),
+    principal_id: z.guid().optional(),
+    profiles: z
+      .array(z.enum(REDTEAM_TEMPLATE_PROFILES))
+      .min(1)
+      .max(REDTEAM_TEMPLATE_PROFILES.length)
+      .default(['exposures', 'misconfiguration']),
+    include_mutating: z.boolean().default(false),
+    max_requests: z
+      .int()
+      .min(REDTEAM_ACTIVE_LIMITS.minRequests)
+      .max(REDTEAM_TOOL_LIMITS.templatesMaxRequests)
+      .default(REDTEAM_TOOL_LIMITS.templatesDefaultRequests),
+  })
+  .superRefine((input, context) => {
+    if (new Set(input.profiles).size !== input.profiles.length)
+      context.addIssue({ code: 'custom', message: 'A profile may be selected only once.' });
+    if (input.profiles.includes('default-logins') && !input.include_mutating)
+      context.addIssue({
+        code: 'custom',
+        message: 'The default-logins profile sends sign-in requests and needs include_mutating.',
+      });
+  });
+export type RedteamTemplatesInput = z.output<typeof redteamTemplatesInputSchema>;
 
 export interface ActiveSurface {
   readonly id: string;
@@ -496,7 +566,8 @@ export type ActiveOracle =
   | { readonly kind: 'arithmetic'; readonly products: readonly [string, string] }
   | { readonly kind: 'file-signature'; readonly file: 'passwd' | 'win-ini' }
   | { readonly kind: 'redirect'; readonly hosts: readonly [string, string] }
-  | { readonly kind: 'cors'; readonly origins: readonly [string, string] };
+  | { readonly kind: 'cors'; readonly origins: readonly [string, string] }
+  | { readonly kind: 'exposed-file'; readonly file: string };
 
 export interface ActiveCase {
   readonly id: string;
@@ -571,6 +642,251 @@ function arithmeticCases(
   });
 }
 
+export interface ActiveExposedFile {
+  readonly id: string;
+  /** The exact path, from the origin root. */
+  readonly path: string;
+  readonly name: string;
+  readonly severity: RedteamFindingInput['severity'];
+  /** Whether the file is normally served as an HTML page. */
+  readonly html: boolean;
+  /** Every group must have one of its strings in the lower-cased body. */
+  readonly signature: readonly (readonly string[])[];
+}
+
+/**
+ * Files that must never be served. Each is recognised by content that only the real file has, so
+ * an application that answers every path with the same page is never reported.
+ */
+export const ACTIVE_EXPOSED_FILES: readonly ActiveExposedFile[] = [
+  {
+    id: 'git-config',
+    path: '/.git/config',
+    name: 'Git repository configuration',
+    severity: 'medium',
+    html: false,
+    signature: [['[core]'], ['repositoryformatversion', '[remote ', 'bare =']],
+  },
+  {
+    id: 'env-file',
+    path: '/.env',
+    name: 'Environment file',
+    severity: 'high',
+    html: false,
+    signature: [['=']],
+  },
+  {
+    id: 'svn-database',
+    path: '/.svn/wc.db',
+    name: 'Subversion working copy database',
+    severity: 'medium',
+    html: false,
+    signature: [['sqlite format 3']],
+  },
+  {
+    id: 'htpasswd',
+    path: '/.htpasswd',
+    name: 'Password file',
+    severity: 'high',
+    html: false,
+    signature: [[':$apr1$', ':{sha}', ':$2y$', ':$2a$', ':$6$']],
+  },
+  {
+    id: 'aws-credentials',
+    path: '/.aws/credentials',
+    name: 'Cloud credentials file',
+    severity: 'critical',
+    html: false,
+    signature: [['aws_access_key_id'], ['aws_secret_access_key']],
+  },
+  {
+    id: 'private-key',
+    path: '/id_rsa',
+    name: 'Private key',
+    severity: 'critical',
+    html: false,
+    signature: [['-----begin'], ['private key-----']],
+  },
+  {
+    id: 'npmrc',
+    path: '/.npmrc',
+    name: 'Package registry credentials',
+    severity: 'high',
+    html: false,
+    signature: [['_authtoken=', '_auth=', '_password=']],
+  },
+  {
+    id: 'docker-config',
+    path: '/.docker/config.json',
+    name: 'Container registry credentials',
+    severity: 'high',
+    html: false,
+    signature: [['"auths"'], ['"auth"']],
+  },
+  {
+    id: 'git-credentials',
+    path: '/.git-credentials',
+    name: 'Git credential store',
+    severity: 'critical',
+    html: false,
+    signature: [['https://', 'http://'], ['@']],
+  },
+  {
+    id: 'database-dump',
+    path: '/backup.sql',
+    name: 'Database dump',
+    severity: 'high',
+    html: false,
+    signature: [['create table'], ['insert into']],
+  },
+  {
+    id: 'database-dump-2',
+    path: '/dump.sql',
+    name: 'Database dump',
+    severity: 'high',
+    html: false,
+    signature: [['create table'], ['insert into']],
+  },
+  {
+    id: 'wordpress-config-backup',
+    path: '/wp-config.php.bak',
+    name: 'Application configuration backup',
+    severity: 'high',
+    html: false,
+    signature: [['db_password'], ['db_name']],
+  },
+  {
+    id: 'rails-database-config',
+    path: '/config/database.yml',
+    name: 'Database configuration',
+    severity: 'high',
+    html: false,
+    signature: [['adapter:'], ['password:']],
+  },
+  {
+    id: 'web-config',
+    path: '/web.config',
+    name: 'Server configuration file',
+    severity: 'medium',
+    html: false,
+    signature: [['<configuration'], ['<system.web', '<connectionstrings', '<appsettings']],
+  },
+  {
+    id: 'spring-env',
+    path: '/actuator/env',
+    name: 'Application environment endpoint',
+    severity: 'high',
+    html: false,
+    signature: [['"propertysources"']],
+  },
+  {
+    id: 'php-info',
+    path: '/phpinfo.php',
+    name: 'PHP configuration page',
+    severity: 'medium',
+    html: true,
+    signature: [['phpinfo()'], ['php version']],
+  },
+  {
+    id: 'apache-status',
+    path: '/server-status',
+    name: 'Web server status page',
+    severity: 'low',
+    html: true,
+    signature: [['apache server status'], ['server uptime', 'total accesses']],
+  },
+  {
+    id: 'go-profiler',
+    path: '/debug/pprof/',
+    name: 'Runtime profiler',
+    severity: 'medium',
+    html: true,
+    signature: [['types of profiles available'], ['goroutine']],
+  },
+  {
+    id: 'elmah',
+    path: '/elmah.axd',
+    name: 'Application error log',
+    severity: 'medium',
+    html: true,
+    signature: [['error log for'], ['elmah']],
+  },
+  {
+    id: 'ds-store',
+    path: '/.DS_Store',
+    name: 'Directory metadata file',
+    severity: 'low',
+    html: false,
+    signature: [['bud1']],
+  },
+];
+
+const ENV_LINE = /^[A-Za-z][A-Za-z0-9_]{1,60}=[^\n]{0,2000}$/;
+const CREDENTIAL_URL_LINE = /^https?:\/\/[^\s:@/]{1,200}:[^\s@/]{1,500}@[^\s/]{1,300}/;
+
+/** Whether a response is the named file and not an error page or a catch-all answer. */
+export function exposedFileMatches(
+  file: ActiveExposedFile,
+  observation: ActiveObservation
+): boolean {
+  if (observation.status !== 200 || observation.body.length === 0) return false;
+  // A configuration file served as an HTML page is a page about it, not the file.
+  const servedAsHtml = (observation.headers['content-type'] ?? '').toLowerCase().includes('html');
+  if (servedAsHtml !== file.html) return false;
+  const lower = observation.body.toLowerCase();
+  // An HTML document is a page, whatever content type it was sent with.
+  const start = lower.trimStart();
+  if (!file.html && (start.startsWith('<!doctype html') || start.startsWith('<html'))) return false;
+  if (!file.signature.every((group) => group.some((needle) => lower.includes(needle))))
+    return false;
+  if (file.id !== 'env-file' && file.id !== 'git-credentials') return true;
+  const lines = observation.body
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  if (lines.length === 0 || lines.length > 2000) return false;
+  if (file.id === 'git-credentials') return lines.every((line) => CREDENTIAL_URL_LINE.test(line));
+  // An environment file is assignments and comments, nothing else.
+  return (
+    lines.length >= 2 &&
+    lines.every((line) => ENV_LINE.test(line.startsWith('export ') ? line.slice(7) : line))
+  );
+}
+
+/** The sensitive file a surface location names, if it names one exactly. */
+export function exposedFileAt(location: string): ActiveExposedFile | undefined {
+  let path = location;
+  if (/^https?:\/\//i.test(location)) {
+    try {
+      path = new URL(location).pathname;
+    } catch {
+      return undefined;
+    }
+  }
+  const cut = path.search(/[?#]/);
+  const bare = cut === -1 ? path : path.slice(0, cut);
+  return ACTIVE_EXPOSED_FILES.find((file) => file.path === bare);
+}
+
+function exposedFileCase(file: ActiveExposedFile): ActiveCase {
+  return {
+    id: caseId('exposure-file', file.id, null),
+    check_class: 'exposure',
+    technique: 'exposure-file',
+    variant: file.id,
+    point: null,
+    base: '',
+    primary: [{ id: 'first' }],
+    confirm: [{ id: 'second' }],
+    oracle: { kind: 'exposed-file', file: file.id },
+  };
+}
+
+/** The case that tests one sensitive path of an origin. The caller sends the request there. */
+export function activeExposedFileCase(file: ActiveExposedFile): ActiveCase {
+  return exposedFileCase(file);
+}
+
 /**
  * The test cases for one injection point of one check class. `point` is null for a check that
  * tests the surface as a whole.
@@ -579,9 +895,11 @@ export function activeCases(
   checkClass: RedteamActiveClass,
   point: ActivePoint | null,
   base: string,
-  random: ActiveRandom
+  random: ActiveRandom,
+  location?: string
 ): ActiveCase[] {
   if (checkClass === 'exposure') {
+    const file = location === undefined ? undefined : exposedFileAt(location);
     const origins: [string, string] = [
       `https://${random.token()}.cors-check.invalid`,
       `https://${random.token()}.cors-check.invalid`,
@@ -609,6 +927,7 @@ export function activeCases(
         confirm: [{ id: 'second', headers: { origin: 'null' } }],
         oracle: { kind: 'cors', origins: ['null', 'null'] },
       },
+      ...(file === undefined ? [] : [exposedFileCase(file)]),
     ];
   }
   if (point === null) return [];
@@ -1066,6 +1385,17 @@ export function screenActiveCase(
       status: first.status,
     });
   }
+  if (oracle.kind === 'exposed-file') {
+    const file = ACTIVE_EXPOSED_FILES.find((entry) => entry.id === oracle.file);
+    if (file === undefined || !exposedFileMatches(file, first)) {
+      if (first.truncated && first.status === 200) return inconclusive(TRUNCATED);
+      return resisted('The path does not serve the sensitive file.', { status: first.status });
+    }
+    return candidate(`The path serves a file with the content of a ${file.name.toLowerCase()}.`, {
+      status: first.status,
+      file: file.id,
+    });
+  }
   const allowed = first.headers['access-control-allow-origin'];
   const credentials = (first.headers['access-control-allow-credentials'] ?? '').toLowerCase();
   if (allowed !== oracle.origins[0] || credentials !== 'true')
@@ -1150,6 +1480,10 @@ export function confirmActiveCase(
     return hasFileSignature(second.body, oracle.file) ? vulnerable() : unreproduced();
   if (oracle.kind === 'redirect')
     return redirectHost(second) === oracle.hosts[1] ? vulnerable() : unreproduced();
+  if (oracle.kind === 'exposed-file') {
+    const file = ACTIVE_EXPOSED_FILES.find((entry) => entry.id === oracle.file);
+    return file !== undefined && exposedFileMatches(file, second) ? vulnerable() : unreproduced();
+  }
   const allowed = second.headers['access-control-allow-origin'];
   const credentials = (second.headers['access-control-allow-credentials'] ?? '').toLowerCase();
   return allowed === oracle.origins[1] && credentials === 'true' ? vulnerable() : unreproduced();
@@ -1240,6 +1574,17 @@ const FINDING_TEXT: Readonly<Record<RedteamActiveTechnique, FindingText>> = {
     limits:
       'The payload asked the shell to print the product of two random integers; no other command was sent.',
   },
+  'exposure-file': {
+    name: 'Sensitive file exposed',
+    severity: 'medium',
+    confidence: 'confirmed',
+    impact:
+      'A file that holds configuration, source history or credentials is served to anyone who requests its path. Depending on the file, an attacker can read secrets, reconstruct source code or learn how the system is built.',
+    remediation:
+      'Remove the file from the web root or deny access to it in the web server, and rotate any credential it contained. Review the deployment so that repository metadata, backups and configuration are never published.',
+    limits:
+      'The file was requested twice and only recognised by its structure; its content was not stored.',
+  },
   'cors-credentialed': {
     name: 'Cross-origin access with credentials for any origin',
     severity: 'medium',
@@ -1279,7 +1624,15 @@ export function activeFinding(
   evaluation: ActiveEvaluation,
   context: ActiveFindingContext
 ): RedteamFindingInput {
-  const text = FINDING_TEXT[testCase.technique];
+  const file =
+    testCase.oracle.kind === 'exposed-file'
+      ? ACTIVE_EXPOSED_FILES.find(
+          (entry) => entry.id === (testCase.oracle as { file: string }).file
+        )
+      : undefined;
+  const base = FINDING_TEXT[testCase.technique];
+  const text =
+    file === undefined ? base : { ...base, name: `${file.name} exposed`, severity: file.severity };
   const where =
     testCase.point === null
       ? `${context.method} ${context.location}`
@@ -1294,7 +1647,9 @@ export function activeFinding(
     const detail =
       probe.value !== undefined
         ? `set the parameter to ${printable(probe.value)}`
-        : `send the header Origin: ${probe.headers?.origin ?? ''}`;
+        : probe.headers?.origin !== undefined
+          ? `send the header Origin: ${probe.headers.origin}`
+          : 'request the path as it is';
     steps.push(`${index + 1}. Request "${probe.id}": ${detail}.`);
   });
   steps.push(`Observed: ${evaluation.reason}`);

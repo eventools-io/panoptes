@@ -68,6 +68,8 @@ describe('active red-team capabilities', () => {
     }
     expect(redteamActiveCapabilities.map((entry) => [entry.name, entry.scope])).toEqual([
       ['redteam.active_queue', 'admin'],
+      ['redteam.crawl_queue', 'admin'],
+      ['redteam.templates_queue', 'admin'],
       ['redteam.finding_review', 'triage'],
     ]);
   });
@@ -189,6 +191,85 @@ describe('active red-team capabilities', () => {
       const [jobs] = await owner<{ count: number }[]>`
         select count(*)::int as count from scan_jobs where kind = 'redteam.active'`;
       expect(jobs?.count).toBe(0);
+    }));
+
+  it('queues a crawl and a template run under the same admission, one of each at a time', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const { workflowId } = await seed(owner);
+      const adminId = await insertAccount(owner);
+      const admin: Actor = { kind: 'account', id: adminId, scopes: ['admin'] };
+      const agent = tokenActor(randomUUID(), ['admin'], { ownerAccountId: adminId });
+      const base = { workflow_id: workflowId, acknowledged: true };
+      const crawl = (await call(app, agent, 'redteam.crawl_queue', base)) as {
+        scan_job: { id: string; kind: string; deduplicated: boolean };
+      };
+      expect(crawl.scan_job).toMatchObject({ kind: 'redteam.crawl', deduplicated: false });
+      const templates = (await call(app, admin, 'redteam.templates_queue', {
+        ...base,
+        profiles: ['exposures', 'dast'],
+        max_requests: 500,
+      })) as { scan_job: { id: string; kind: string } };
+      expect(templates.scan_job.kind).toBe('redteam.templates');
+      const again = (await call(app, admin, 'redteam.crawl_queue', { ...base, depth: 2 })) as {
+        scan_job: { id: string; deduplicated: boolean };
+      };
+      expect(again.scan_job).toMatchObject({ id: crawl.scan_job.id, deduplicated: true });
+      const queued = await owner<{ kind: string; payload: Record<string, unknown> }[]>`
+        select kind, payload from scan_jobs where kind like 'redteam.%' order by kind`;
+      expect(queued).toEqual([
+        {
+          kind: 'redteam.crawl',
+          payload: { workflow_id: workflowId, acknowledged: true, depth: 3, max_requests: 1000 },
+        },
+        {
+          kind: 'redteam.templates',
+          payload: {
+            workflow_id: workflowId,
+            acknowledged: true,
+            profiles: ['exposures', 'dast'],
+            include_mutating: false,
+            max_requests: 500,
+          },
+        },
+      ]);
+      // Default sign-in templates send credentials; they need the explicit write opt-in.
+      await expectCode(
+        call(app, admin, 'redteam.templates_queue', { ...base, profiles: ['default-logins'] }),
+        'invalid_input'
+      );
+      for (const bad of [
+        { depth: 6 },
+        { max_requests: 5001 },
+        { acknowledged: false },
+        { templates: ['x'] },
+      ])
+        await expectCode(
+          call(app, admin, 'redteam.crawl_queue', { ...base, ...bad }),
+          'invalid_input'
+        );
+      for (const bad of [
+        { profiles: [] },
+        { profiles: ['cves', 'cves'] },
+        { profiles: ['made-up'] },
+        { max_requests: 20_001 },
+      ])
+        await expectCode(
+          call(app, admin, 'redteam.templates_queue', { ...base, ...bad }),
+          'invalid_input'
+        );
+      const member: Actor = {
+        kind: 'account',
+        id: await insertAccount(owner, { role: 'member' }),
+        scopes: ['read', 'triage', 'run'],
+      };
+      for (const name of ['redteam.crawl_queue', 'redteam.templates_queue'])
+        await expectCode(call(app, member, name, base), 'forbidden');
+      const hybrid = await seed(owner, { mode: 'hybrid' });
+      for (const name of ['redteam.crawl_queue', 'redteam.templates_queue'])
+        await expectCode(
+          call(app, admin, name, { workflow_id: hybrid.workflowId, acknowledged: true }),
+          'invalid_input'
+        );
     }));
 
   it('files an accepted candidate once and links the check to it', () =>

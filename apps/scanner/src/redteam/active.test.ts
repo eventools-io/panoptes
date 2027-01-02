@@ -158,6 +158,10 @@ async function startApp(mode: Mode): Promise<App> {
     }
     if (url.pathname === '/go') {
       const next = param('next');
+      if (/[\r\n\0]/.test(next)) {
+        send(response, 400, 'text/plain', 'invalid redirect');
+        return;
+      }
       const safe = /^\/[^/\\]/.test(next) ? next : '/';
       send(response, 302, 'text/plain', '', { location: weak ? next : safe });
       return;
@@ -211,6 +215,14 @@ async function startApp(mode: Mode): Promise<App> {
         'text/html; charset=utf-8',
         `<html><p>Thanks: ${weak ? message : escapeHtml(message)}</p></html>`
       );
+      return;
+    }
+    if (weak && url.pathname === '/.git/config') {
+      send(response, 200, 'text/plain', '[core]\n\trepositoryformatversion = 0\n\tbare = false\n');
+      return;
+    }
+    if (weak && url.pathname === '/.env') {
+      send(response, 200, 'text/plain', 'APP_ENV=lab\nEXAMPLE_SETTING=not-a-secret\n');
       return;
     }
     if (url.pathname === '/private') {
@@ -329,6 +341,9 @@ interface Summary {
   not_run: number;
   skipped: number;
   discovered_surfaces: number;
+  exposed_files_tested: number;
+  exposed_file_candidates: number;
+  checks_added: number;
   halted: string | null;
   reason?: string;
   results: { check_class: string; verdict: string; technique: string | null; reason: string }[];
@@ -406,7 +421,22 @@ describe('active red-team checks', () => {
           }[]
         >`select title, review_status, finding_id, confidence, reproduction
           from redteam_findings where workflow_id = ${workflowId} order by title`;
-        expect(findings).toHaveLength(PLANTED.length);
+        // Two more come from the sweep of well-known sensitive paths that no surface maps.
+        expect(findings).toHaveLength(PLANTED.length + 2);
+        expect(summary).toMatchObject({ exposed_files_tested: 20, exposed_file_candidates: 2 });
+        const unmapped = await owner<
+          { title: string; severity: string; surface_id: string | null }[]
+        >`
+          select title, severity, surface_id from redteam_findings
+          where workflow_id = ${workflowId} and check_id is null order by title`;
+        expect(unmapped).toEqual([
+          { title: 'Environment file exposed at GET /.env', severity: 'high', surface_id: null },
+          {
+            title: 'Git repository configuration exposed at GET /.git/config',
+            severity: 'medium',
+            surface_id: null,
+          },
+        ]);
         for (const finding of findings) {
           expect(finding.review_status).toBe('pending');
           expect(finding.finding_id).toBeNull();
@@ -432,6 +462,7 @@ describe('active red-team checks', () => {
         const stored = JSON.stringify(evidence);
         expect(stored).not.toContain('root:x:0:0');
         expect(stored).not.toContain('SQLITE_ERROR');
+        expect(stored).not.toContain('not-a-secret');
         expect(stored).toContain('body_sha256');
         expect(evidence.some((row) => row.summary.startsWith('Active checks run:'))).toBe(true);
         // The unmapped endpoint is offered for review; excluded and foreign links are not.
@@ -468,6 +499,7 @@ describe('active red-team checks', () => {
         const summary = await runActive(scanner, workflowId, { max_requests: 800 });
         expect(summary.vulnerable).toBe(0);
         expect(summary.halted).toBeNull();
+        expect(summary).toMatchObject({ exposed_files_tested: 20, exposed_file_candidates: 0 });
         const [candidates] = await owner<{ count: number }[]>`
           select count(*)::int as count from redteam_findings where workflow_id = ${workflowId}`;
         expect(candidates?.count).toBe(0);
@@ -786,6 +818,70 @@ describe('active red-team checks', () => {
       expect(summary.requests).toBe(0);
       expect(summary.results.every((entry) => entry.verdict === 'blocked')).toBe(true);
       expect(summary.results[0]?.reason).toBe('DNS or private-address policy refused the target.');
+    }));
+
+  it('reports no exposed file on a target that answers every path with the same page', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId } = await seed(owner, 'https://shell.example.test', ['me'], {
+        scopes: [{ pattern: 'shell.example.test' }],
+      });
+      const paths: string[] = [];
+      const request: ActiveRequest = (options) => {
+        paths.push(options.url.pathname);
+        return Promise.resolve({
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+          body: '<!doctype html><html><div id="app">[core] repositoryformatversion APP_ENV=x</div></html>',
+          truncated: false,
+          body_bytes: 80,
+          body_sha256: 'b'.repeat(64),
+        });
+      };
+      const summary = await runActive(
+        scanner,
+        workflowId,
+        { check_classes: ['exposure'] },
+        { request, resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]) }
+      );
+      expect(summary).toMatchObject({ exposed_files_tested: 20, exposed_file_candidates: 0 });
+      expect(paths).toContain('/.git/config');
+      expect(paths).toContain('/.env');
+      const [candidates] = await owner<{ count: number }[]>`
+        select count(*)::int as count from redteam_findings where workflow_id = ${workflowId}`;
+      expect(candidates?.count).toBe(0);
+    }));
+
+  it('adds the checks full coverage needs and only the planned ones in ledger coverage', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        // The parameter is called `host` and carries no hint, so the planner derives no
+        // command-injection check for it.
+        const { workflowId, surfaces } = await seed(owner, app.origin, ['lookup']);
+        await owner`update redteam_surfaces set params = ${owner.json([{ name: 'host', in: 'query', tags: [] }])}
+          where id = ${surfaces.lookup!}`;
+        await owner`delete from redteam_checks where workflow_id = ${workflowId} and check_class = 'cmdi'`;
+        const ledger = await runActive(scanner, workflowId, {
+          coverage: 'ledger',
+          check_classes: ['cmdi'],
+        });
+        expect(ledger).toMatchObject({ checks_added: 0, requests: 0, vulnerable: 0 });
+        const full = await runActive(scanner, workflowId, { check_classes: ['cmdi'] });
+        expect(full).toMatchObject({ checks_added: 1, vulnerable: 1 });
+        expect(full.results).toMatchObject([{ check_class: 'cmdi', technique: 'cmdi-arithmetic' }]);
+        const [added] = await owner<
+          { rationale: string; risk_score: number; auto_probe: string }[]
+        >`
+          select rationale, risk_score, auto_probe from redteam_checks
+          where workflow_id = ${workflowId} and check_class = 'cmdi'`;
+        expect(added).toEqual({
+          rationale: 'cmdi: full active coverage of route anyone GET',
+          risk_score: 64,
+          auto_probe: 'none',
+        });
+      } finally {
+        await app.close();
+      }
     }));
 
   it('resolves targets without credentials, fragments or foreign schemes', () => {

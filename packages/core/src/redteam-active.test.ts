@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ACTIVE_EXPOSED_FILES,
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
+  activeCheckRisk,
+  activeCoverageClasses,
+  activeExposedFileCase,
+  exposedFileAt,
+  exposedFileMatches,
+  redteamCrawlInputSchema,
+  redteamTemplatesInputSchema,
   activeBaseValue,
   activeCaseCost,
   activeCases,
@@ -699,6 +707,153 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
       const testCase = activeCases(name, POINT, 'x', sequence())[0]!;
       expect(screenActiveCase(testCase, baseline, { first: cut }).outcome).toBe('inconclusive');
     }
+  });
+});
+
+describe('exposed file proof', () => {
+  const plain = (body: string, status = 200): ActiveObservation =>
+    observed(body, status, { 'content-type': 'text/plain; charset=utf-8' });
+  const file = (id: string) => ACTIVE_EXPOSED_FILES.find((entry) => entry.id === id)!;
+
+  it('recognises a file by its structure, not by a 200 answer', () => {
+    const git = file('git-config');
+    expect(
+      exposedFileMatches(git, plain('[core]\n\trepositoryformatversion = 0\n\tbare = false\n'))
+    ).toBe(true);
+    for (const body of [
+      '',
+      'not found',
+      '[core] only',
+      '<html>[core] repositoryformatversion</html>',
+    ])
+      expect(exposedFileMatches(git, plain(body))).toBe(false);
+    expect(exposedFileMatches(git, plain('[core]\nrepositoryformatversion = 0', 404))).toBe(false);
+    // The same text inside an HTML page is a page about the file.
+    expect(exposedFileMatches(git, observed('[core]\nrepositoryformatversion = 0'))).toBe(false);
+    const env = file('env-file');
+    expect(
+      exposedFileMatches(
+        env,
+        plain('APP_ENV=lab\n# comment\nexport EXAMPLE_SETTING=not-a-secret\n')
+      )
+    ).toBe(true);
+    expect(exposedFileMatches(env, plain('APP_ENV=lab'))).toBe(false);
+    expect(exposedFileMatches(env, plain('a=b\nThis page explains x=y settings.\n'))).toBe(false);
+    const credentials = file('git-credentials');
+    expect(
+      exposedFileMatches(credentials, plain('https://user:example-token@example.test\n'))
+    ).toBe(true);
+    expect(exposedFileMatches(credentials, plain('See https://example.test/@user\n'))).toBe(false);
+    const status = file('apache-status');
+    expect(
+      exposedFileMatches(status, observed('<h1>Apache Server Status</h1> Server uptime: 1 day'))
+    ).toBe(true);
+    expect(exposedFileMatches(status, plain('Apache Server Status Server uptime'))).toBe(false);
+  });
+
+  it('needs the file twice and never a catch-all page', () => {
+    const testCase = activeExposedFileCase(file('git-config'));
+    const real = plain('[core]\n\trepositoryformatversion = 0\n');
+    const shell = observed('<html><div id="app"></div></html>');
+    expect(confirmActiveCase(testCase, [real], { first: real, second: real })).toMatchObject({
+      verdict: 'vulnerable',
+      facts: { file: 'git-config', reproduced: true },
+    });
+    expect(
+      confirmActiveCase(testCase, [real], { first: real, second: plain('gone', 404) }).verdict
+    ).toBe('inconclusive');
+    expect(screenActiveCase(testCase, [shell], { first: shell }).outcome).toBe('resisted');
+    expect(
+      screenActiveCase(testCase, [shell], { first: { ...plain('[core]'), truncated: true } })
+        .outcome
+    ).toBe('inconclusive');
+  });
+
+  it('tests a mapped sensitive path with its own check and names the file in the finding', () => {
+    expect(exposedFileAt('/.git/config')?.id).toBe('git-config');
+    expect(exposedFileAt('https://example.test/.env?x=1')?.id).toBe('env-file');
+    expect(exposedFileAt('/static/.env.example')).toBeUndefined();
+    expect(exposedFileAt('/.git/config/extra')).toBeUndefined();
+    const plainCases = activeCases('exposure', null, '', sequence(), '/api/me');
+    const mapped = activeCases('exposure', null, '', sequence(), '/.env');
+    expect(plainCases.map((entry) => entry.technique)).toEqual([
+      'cors-credentialed',
+      'cors-credentialed',
+    ]);
+    expect(mapped.map((entry) => entry.technique)).toEqual([
+      'cors-credentialed',
+      'cors-credentialed',
+      'exposure-file',
+    ]);
+    const finding = activeFinding(
+      mapped[2]!,
+      { verdict: 'vulnerable', reason: 'Observed.', facts: { file: 'env-file' } },
+      { method: 'GET', location: '/.env', authenticated: false }
+    );
+    expect(finding).toMatchObject({
+      title: 'Environment file exposed at GET /.env',
+      severity: 'high',
+      confidence: 'confirmed',
+    });
+    expect(finding.reproduction).toContain('request the path as it is');
+    expect(new Set(ACTIVE_EXPOSED_FILES.map((entry) => entry.id)).size).toBe(
+      ACTIVE_EXPOSED_FILES.length
+    );
+    expect(new Set(ACTIVE_EXPOSED_FILES.map((entry) => entry.path)).size).toBe(
+      ACTIVE_EXPOSED_FILES.length
+    );
+    for (const entry of ACTIVE_EXPOSED_FILES) {
+      expect(entry.path.startsWith('/')).toBe(true);
+      expect(entry.path.includes('..')).toBe(false);
+      for (const group of entry.signature)
+        for (const needle of group) expect(needle).toBe(needle.toLowerCase());
+    }
+  });
+});
+
+describe('full coverage and tool inputs', () => {
+  it('plans every class on a route with parameters and only exposure without', () => {
+    expect(activeCoverageClasses(surface())).toEqual([...REDTEAM_ACTIVE_CLASSES]);
+    expect(activeCoverageClasses(surface({ params: [] }))).toEqual(['exposure']);
+    expect(activeCoverageClasses(surface({ kind: 'service' }))).toEqual([]);
+    expect(activeCoverageClasses(surface({ method: 'DELETE' }))).toEqual([]);
+    expect(activeCoverageClasses(surface({ method: 'HEAD' }))).toEqual([]);
+    expect(activeCheckRisk('sqli', { reach: 'anyone', method: 'GET' })).toEqual({
+      risk_score: 62,
+      priority: 'high',
+    });
+    expect(activeCheckRisk('cmdi', { reach: 'anyone', method: 'POST' }).risk_score).toBe(68);
+    expect(activeCheckRisk('open-redirect', { reach: 'unknown', method: null })).toEqual({
+      risk_score: 30,
+      priority: 'low',
+    });
+  });
+
+  it('bounds crawl and template runs and ties sign-in templates to the write opt-in', () => {
+    const base = { workflow_id: WORKFLOW, acknowledged: true };
+    expect(redteamCrawlInputSchema.parse(base)).toMatchObject({ depth: 3, max_requests: 1000 });
+    expect(redteamTemplatesInputSchema.parse(base)).toMatchObject({
+      profiles: ['exposures', 'misconfiguration'],
+      include_mutating: false,
+      max_requests: 3000,
+    });
+    for (const bad of [{ depth: 0 }, { depth: 6 }, { max_requests: 5001 }, { acknowledged: false }])
+      expect(redteamCrawlInputSchema.safeParse({ ...base, ...bad }).success).toBe(false);
+    for (const bad of [
+      { profiles: [] },
+      { profiles: ['cves', 'cves'] },
+      { profiles: ['network'] },
+      { profiles: ['default-logins'] },
+      { max_requests: 20_001 },
+    ])
+      expect(redteamTemplatesInputSchema.safeParse({ ...base, ...bad }).success).toBe(false);
+    expect(
+      redteamTemplatesInputSchema.safeParse({
+        ...base,
+        profiles: ['default-logins'],
+        include_mutating: true,
+      }).success
+    ).toBe(true);
   });
 });
 

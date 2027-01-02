@@ -12,6 +12,7 @@ import { createHash, randomBytes, randomInt } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import {
+  ACTIVE_EXPOSED_FILES,
   REDTEAM_ACTIVE_CATALOG_VERSION,
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
@@ -21,6 +22,7 @@ import {
   activeCheckRisk,
   activeCoverageClasses,
   activeDiscoveredSurface,
+  activeExposedFileCase,
   activeFinding,
   activePoints,
   buildActiveRequest,
@@ -436,27 +438,29 @@ async function settleCheck(run: Run, check: Check, change: CheckChange): Promise
   return updated.length > 0;
 }
 
-/** Records one candidate per proven weakness. A repeated run does not duplicate it. */
+/**
+ * Records one candidate per proven weakness. A repeated run does not duplicate it. A candidate
+ * for a path that no surface maps has no check; it is then unique by its title in the workflow.
+ */
 async function recordCandidate(
   run: Run,
-  check: Check,
-  surface: Surface,
-  outcome: CaseOutcome
+  check: Check | null,
+  surface: Surface | null,
+  outcome: CaseOutcome,
+  place: { readonly method: string; readonly location: string }
 ): Promise<{ id: string; created: boolean }> {
   const finding = activeFinding(
     outcome.testCase,
     { verdict: 'vulnerable', reason: outcome.reason, facts: outcome.facts },
-    {
-      method: surface.method ?? 'GET',
-      location: surface.location,
-      authenticated: run.authorization !== undefined,
-    }
+    { ...place, authenticated: run.authorization !== undefined }
   );
+  const lockKey = `redteam-active:${check?.id ?? run.workflow.id}`;
   return run.db.begin('isolation level read committed', async (tx) => {
-    await tx`select pg_advisory_xact_lock(hashtextextended(${`redteam-active:${check.id}`}, 0))`;
+    await tx`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
     const [existing] = await tx<{ id: string; review_status: string }[]>`
       select id, review_status from redteam_findings
-      where check_id = ${check.id} and title = ${finding.title}
+      where workflow_id = ${run.workflow.id} and title = ${finding.title}
+        and check_id is not distinct from ${check?.id ?? null}
       order by created_at desc, id desc limit 1`;
     if (
       existing !== undefined &&
@@ -470,9 +474,9 @@ async function recordCandidate(
         (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
          remediation, finding_id, agent_run_id, rechecked, review_status, created_at, updated_at)
       values
-        (${run.workflow.id}, ${check.id}, ${surface.id}, ${finding.title}, ${finding.severity},
-         ${finding.confidence}, ${finding.reproduction}, ${finding.impact}, ${finding.remediation},
-         null, null, false, 'pending', ${now}, ${now})
+        (${run.workflow.id}, ${check?.id ?? null}, ${surface?.id ?? null}, ${finding.title},
+         ${finding.severity}, ${finding.confidence}, ${finding.reproduction}, ${finding.impact},
+         ${finding.remediation}, null, null, false, 'pending', ${now}, ${now})
       returning id`;
     if (saved === undefined) throw new Error('the candidate finding could not be stored');
     return { id: saved.id, created: true };
@@ -542,7 +546,7 @@ async function runTask(
   const targets = task.points.length === 0 ? [null] : task.points;
   for (const point of targets) {
     const base = point === null ? '' : (baseline.bases.get(`${point.in}:${point.name}`) ?? '');
-    const cases = activeCases(task.check_class, point, base, run.random);
+    const cases = activeCases(task.check_class, point, base, run.random, surface.location);
     planned += cases.length;
     for (const testCase of cases) {
       if (run.halted !== null) {
@@ -610,7 +614,10 @@ async function runTask(
   if (vulnerable.length > 0) {
     const titles: string[] = [];
     for (const outcome of vulnerable) {
-      const candidate = await recordCandidate(run, check, surface, outcome);
+      const candidate = await recordCandidate(run, check, surface, outcome, {
+        method: surface.method ?? 'GET',
+        location: surface.location,
+      });
       titles.push(
         `${caseLabel(outcome.testCase)}${candidate.created ? '' : ' (already recorded)'}`
       );
@@ -671,6 +678,85 @@ async function runTask(
     unblock_reason: allBlocked ? first.reason : null,
   });
   return result(allBlocked ? 'blocked' : 'inconclusive', reason, requests);
+}
+
+interface Sweep {
+  tested: number;
+  candidates: number;
+  requests: number;
+}
+
+/**
+ * Requests the well-known sensitive paths that no surface maps, once per origin. A mapped path
+ * is tested with its own ledger check instead, so nothing is requested twice.
+ */
+async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promise<Sweep> {
+  const sweep: Sweep = { tested: 0, candidates: 0, requests: 0 };
+  const base =
+    run.workflow.base_url === null
+      ? null
+      : (resolveTarget(run.workflow.base_url, null)?.origin ?? null);
+  for (const origin of origins) {
+    for (const file of ACTIVE_EXPOSED_FILES) {
+      if (run.halted !== null) return sweep;
+      if (run.gate.remaining() < 2) {
+        run.halted = ADMISSION_REFUSALS.budget;
+        return sweep;
+      }
+      const mapped = run.surfaces.some(
+        (surface) =>
+          surfaceOrigin(surface, run.workflow.base_url) === origin &&
+          matchActiveLocation(surface.location, file.path) !== null
+      );
+      if (mapped) continue;
+      const spec = { method: 'GET' as const, location: `${origin}${file.path}` };
+      const first = await send(run, spec);
+      if (!first.ok) continue;
+      sweep.tested += 1;
+      sweep.requests += 1;
+      const testCase = activeExposedFileCase(file);
+      const baseline = [observation(first.response)];
+      const observations: Record<string, ActiveObservation> = {
+        first: observation(first.response),
+      };
+      if (screenActiveCase(testCase, baseline, observations).outcome !== 'candidate') continue;
+      const second = await send(run, spec);
+      if (!second.ok) continue;
+      sweep.requests += 1;
+      observations.second = observation(second.response);
+      const evaluation = confirmActiveCase(testCase, baseline, observations);
+      if (evaluation.verdict !== 'vulnerable') continue;
+      const outcome: CaseOutcome = {
+        testCase,
+        verdict: 'vulnerable',
+        reason: evaluation.reason,
+        facts: evaluation.facts,
+        receipts: [receipt('first', first.response), receipt('second', second.response)],
+        requests: 2,
+      };
+      const location = origin === base ? file.path : `${origin}${file.path}`;
+      const saved = await recordCandidate(run, null, null, outcome, { method: 'GET', location });
+      if (saved.created) sweep.candidates += 1;
+      await recordEvidence(
+        run,
+        null,
+        `Active check exposure-file (${file.id}) at ${origin}${file.path}: vulnerable. ${evaluation.reason}`,
+        {
+          catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
+          check_class: 'exposure',
+          technique: 'exposure-file',
+          variant: file.id,
+          target: `${origin}${file.path}`,
+          method: 'GET',
+          principal: run.principal?.name ?? 'anonymous',
+          principal_fingerprint: run.principal?.authorization_fingerprint ?? null,
+          requests: 2,
+        },
+        { verdict: 'vulnerable', facts: evaluation.facts, responses: outcome.receipts }
+      );
+    }
+  }
+  return sweep;
 }
 
 async function storeDiscovered(run: Run): Promise<number> {
@@ -858,6 +944,10 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         if (sent.ok) learn(run, sent.response, sent.url);
       }
     }
+    const sweep =
+      plan.tasks.length > 0 && (input.check_classes ?? ['exposure']).includes('exposure')
+        ? await sweepExposedFiles(run, origins)
+        : { tested: 0, candidates: 0, requests: 0 };
     const baselines = new Map<string, Baseline>();
     const results: RedteamActiveResult[] = [];
     for (const task of plan.tasks) {
@@ -908,6 +998,8 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
       skipped: plan.skipped.length,
       coverage: input.coverage,
       checks_added: added,
+      exposed_files_tested: sweep.tested,
+      exposed_file_candidates: sweep.candidates,
       discovered_surfaces: discovered,
       halted: run.halted,
     };
