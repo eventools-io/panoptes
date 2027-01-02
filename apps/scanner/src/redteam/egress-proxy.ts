@@ -12,6 +12,7 @@ import https from 'node:https';
 import { BlockList, isIP, type AddressInfo, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
+import { namesMethodOverride } from '@panoptes/core';
 import { pinnedLookup } from '../net.js';
 import { createEgressAuthority } from './egress-cert.js';
 
@@ -32,11 +33,6 @@ export interface EgressRequestInfo {
   readonly url: URL;
   readonly method: string;
   readonly intercepted: boolean;
-  /**
-   * Every `_method` value of the query string and of a form, multipart or JSON body. A framework
-   * may act on one of them instead of the request method, so admission must judge them all.
-   */
-  readonly methodOverrides: readonly string[];
 }
 
 export interface EgressReceipt {
@@ -131,8 +127,6 @@ const OVERRIDE_HEADERS = new Set([
 ]);
 const OVERRIDE_PATTERN =
   /(?:^|-)(?:original|rewrite|rewritten|override|forwarded)-(?:url|uri|path|prefix|method)$/;
-const MAX_METHOD_OVERRIDES = 8;
-
 /** Whether a header could make the target act on another path or method. */
 function overridesTarget(name: string): boolean {
   const normal = name.toLowerCase().replaceAll('_', '-');
@@ -141,48 +135,6 @@ function overridesTarget(name: string): boolean {
     OVERRIDE_PATTERN.test(normal) ||
     normal.includes('method-override')
   );
-}
-
-/** Body types in which a framework may read a method override. */
-function inspectableBody(req: IncomingMessage): 'form' | 'multipart' | 'json' | null {
-  const type = (req.headers['content-type'] ?? '').toLowerCase();
-  if (type.includes('application/x-www-form-urlencoded')) return 'form';
-  if (type.includes('multipart/form-data')) return 'multipart';
-  if (type.includes('json')) return 'json';
-  return null;
-}
-
-/**
- * The `_method` values a body carries, or null when the body names one that cannot be read
- * reliably. Such a request is refused: what cannot be judged is not sent.
- */
-function bodyMethodOverrides(body: Buffer, kind: 'form' | 'multipart' | 'json'): string[] | null {
-  const text = body.toString('latin1');
-  if (!text.toLowerCase().includes('_method')) return [];
-  if (kind === 'form') return new URLSearchParams(text).getAll('_method');
-  if (kind === 'json') {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body.toString('utf8'));
-    } catch {
-      return null;
-    }
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-    const value = (parsed as Record<string, unknown>)._method;
-    if (value === undefined) return [];
-    return typeof value === 'string' ? [value] : null;
-  }
-  const values: string[] = [];
-  const lower = text.toLowerCase();
-  const needle = 'name="_method"';
-  for (let found = lower.indexOf(needle); found >= 0; found = lower.indexOf(needle, found + 1)) {
-    const start = text.indexOf('\r\n\r\n', found);
-    const end = start === -1 ? -1 : text.indexOf('\r\n', start + 4);
-    if (start === -1 || end === -1 || end - start > 64) return null;
-    values.push(text.slice(start + 4, end));
-  }
-  // The name was present but not as a quoted form field: it cannot be judged.
-  return values.length === 0 ? null : values;
 }
 
 // Fixed reply bodies. Nothing from the request, the admission reason or an error is echoed.
@@ -458,7 +410,7 @@ class Exchange {
   private responseBytes = 0;
   private upstream: ClientRequest | undefined;
   private deadline: NodeJS.Timeout | undefined;
-  /** A body read before admission so that it could be inspected. */
+  /** The request body, read whole before admission so that it could be inspected. */
   private body: Buffer | undefined;
 
   constructor(
@@ -507,26 +459,30 @@ class Exchange {
       return;
     }
 
-    const overrides = url.searchParams.getAll('_method');
-    const kind = this.hasBody ? inspectableBody(req) : null;
-    if (kind !== null) {
+    // A parameter that a framework reads as the request method would make the target act on a
+    // method nobody judged. Whatever encoding names it, such a request is not sent. The body is
+    // read whole for this, whatever its declared type, and then forwarded as it was read.
+    if (namesMethodOverride(url.search)) {
+      this.refuse(403, 'method override not sent');
+      return;
+    }
+    if (this.hasBody) {
+      const encoding = (req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
+      if (encoding !== 'identity' && encoding !== '') {
+        this.refuse(400, 'request body not accepted');
+        return;
+      }
       const body = await this.readBody();
       if (body === null) {
         // Too large (already answered) or the client left before finishing.
         this.abort('client closed');
         return;
       }
-      const found = bodyMethodOverrides(body, kind);
-      if (found === null) {
-        this.refuse(400, 'request body not accepted');
+      if (namesMethodOverride(body.toString('latin1'))) {
+        this.refuse(403, 'method override not sent');
         return;
       }
       this.body = body;
-      overrides.push(...found);
-    }
-    if (overrides.length > MAX_METHOD_OVERRIDES) {
-      this.refuse(400, 'request target not accepted');
-      return;
     }
 
     let admission: EgressAdmission;
@@ -536,7 +492,6 @@ class Exchange {
         url: new URL(target.href),
         method: this.method,
         intercepted: tunnel !== undefined,
-        methodOverrides: overrides,
       });
     } catch {
       this.refuse(403, 'admission failed');
@@ -655,25 +610,7 @@ class Exchange {
       upstream.end();
       return;
     }
-    if (this.body !== undefined) {
-      upstream.end(this.body);
-      return;
-    }
-    req.on('data', (chunk: Buffer) => {
-      if (this.settled) return;
-      if (this.requestBytes + chunk.length > proxy.limits.maxRequestBodyBytes) {
-        this.fail(413, 'request body too large');
-        return;
-      }
-      this.requestBytes += chunk.length;
-      if (!upstream.write(chunk)) {
-        req.pause();
-        upstream.once('drain', () => req.resume());
-      }
-    });
-    req.on('end', () => {
-      if (!this.settled) upstream.end();
-    });
+    upstream.end(this.body);
   }
 
   private relay(response: IncomingMessage): void {

@@ -448,67 +448,66 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     await upstream.close();
   });
 
-  it('shows admission every method override of the query string and of the body', async () => {
+  it('does not send a request that names a method override, in any encoding', async () => {
     const upstream = await startUpstream((_hit, res) => res.end('ok'));
-    const seen: string[][] = [];
-    const { proxy } = await startProxy({
-      admit: (info) => {
-        seen.push([...info.methodOverrides]);
-        return Promise.resolve({
-          allow: true,
-          addresses: [{ address: '127.0.0.1', family: 4 }],
-        });
-      },
-    });
+    const { proxy, admitted } = await startProxy();
     const target = `http://127.0.0.1:${upstream.port}/items`;
-    const post = (body: string, type: string, query = '') =>
-      viaProxy(proxy, `${target}${query}`, {
+    const form = 'application/x-www-form-urlencoded';
+    const post = (body: string | Buffer, type?: string, extra: Record<string, string> = {}) =>
+      viaProxy(proxy, target, {
         method: 'POST',
         body,
-        headers: { 'Content-Type': type },
+        headers: { ...(type === undefined ? {} : { 'Content-Type': type }), ...extra },
       });
-    const form = 'application/x-www-form-urlencoded';
-    expect(
-      (await post('a=1&_method=DELETE&_method=put', form, '?_method=PATCH&_method=get')).status
-    ).toBe(200);
-    expect(
-      (await post('{"_method":"DELETE","a":1}', 'application/json; charset=utf-8')).status
-    ).toBe(200);
-    expect(
-      (
-        await post(
-          '--b\r\nContent-Disposition: form-data; name="_method"\r\n\r\nDELETE\r\n--b--\r\n',
-          'multipart/form-data; boundary=b'
-        )
-      ).status
-    ).toBe(200);
-    expect((await post('a=1&b=2', form)).status).toBe(200);
-    expect((await post('_method=DELETE', 'text/plain')).status).toBe(200);
-    expect(seen).toEqual([
-      ['PATCH', 'get', 'DELETE', 'put'],
-      ['DELETE'],
-      ['DELETE'],
-      [],
-      // A body type no framework parses for an override is streamed and not inspected.
-      [],
+    // Ordinary parameters whose names merely contain the word are sent, body intact.
+    for (const body of [
+      'payment_method=card&method=GET',
+      '{"payment_method":"card","x_methods":1}',
+    ])
+      expect((await post(body, body.startsWith('{') ? 'application/json' : form)).status).toBe(200);
+    expect(upstream.hits.map((hit) => hit.body.toString('utf8'))).toEqual([
+      'payment_method=card&method=GET',
+      '{"payment_method":"card","x_methods":1}',
     ]);
-    // The inspected body still arrives whole, with its exact length.
-    expect(upstream.hits[0]?.body.toString('utf8')).toBe('a=1&_method=DELETE&_method=put');
     expect(upstream.hits[0]?.headers['content-length']).toBe('30');
-    expect(upstream.hits[0]?.headers).not.toHaveProperty('transfer-encoding');
-    // What cannot be judged is not sent.
-    const before = upstream.hits.length;
-    for (const [body, type] of [
-      ['{"_method":"DELETE"', 'application/json'],
-      ['{"_method":["DELETE"]}', 'application/json'],
-      ['["_method"]', 'application/json'],
-      [
-        '--b\r\nContent-Disposition: form-data; name=_method\r\n\r\nDELETE\r\n--b--',
-        'multipart/form-data; boundary=b',
-      ],
-    ] as const)
-      expect((await post(body, type)).status, body).toBe(400);
-    expect(upstream.hits.length).toBe(before);
+    const sent = upstream.hits.length;
+    const admittedBefore = admitted.length;
+    // Query strings.
+    for (const query of [
+      '?_method=DELETE',
+      '?a=1&%5Fmethod=DELETE',
+      '?%255Fmethod=DELETE',
+      '?_METHOD=put',
+      '?X-HTTP-Method-Override=DELETE',
+      '?user[_method]=delete',
+      '?_httpMethod=DELETE',
+    ])
+      expect((await viaProxy(proxy, `${target}${query}`)).status, query).toBe(403);
+    // Bodies, whatever type they claim.
+    const multipart = (name: string): string =>
+      `--b\r\nContent-Disposition: form-data; name=${name}\r\n\r\nDELETE\r\n--b--\r\n`;
+    const cases: [string | Buffer, string | undefined][] = [
+      ['a=1&_method=DELETE', form],
+      ['%5Fmethod=DELETE', form],
+      ['a=1&%255Fmethod=DELETE', form],
+      ['{"_method":"DELETE"}', 'application/json'],
+      ['{"\\u005fmethod":"DELETE"}', 'application/json'],
+      ['{"a":{"_method":"DELETE"}', 'application/json'],
+      [multipart('"_method"'), 'multipart/form-data; boundary=b'],
+      [multipart('_method'), 'multipart/form-data; boundary=b'],
+      [multipart("_method*=UTF-8''x"), 'multipart/form-data; boundary=b'],
+      ['_method=DELETE', 'text/plain'],
+      ['_method=DELETE', undefined],
+      [Buffer.from('_method=DELETE', 'utf16le'), form],
+      ['_Method=DELETE', form],
+    ];
+    for (const [body, type] of cases)
+      expect((await post(body, type)).status, `${String(body)} as ${type ?? 'no type'}`).toBe(403);
+    // A compressed body cannot be read here, so it is not sent either.
+    expect((await post('a=1', form, { 'Content-Encoding': 'gzip' })).status).toBe(400);
+    expect(upstream.hits.length).toBe(sent);
+    // Admission is not even asked about such a request.
+    expect(admitted.length).toBe(admittedBefore);
     await proxy.close();
     await upstream.close();
   });
@@ -543,8 +542,9 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect(first!.headers).not.toHaveProperty('expect');
     expect(second!.method).toBe('PUT');
     expect(second!.body.equals(body)).toBe(true);
-    expect(second!.headers['transfer-encoding']).toBe('chunked');
-    expect(second!.headers).not.toHaveProperty('content-length');
+    // A body is read whole before admission, so it always leaves with its exact length.
+    expect(second!.headers['content-length']).toBe(String(body.length));
+    expect(second!.headers).not.toHaveProperty('transfer-encoding');
     expect(third!.method).toBe('DELETE');
     expect(third!.body).toHaveLength(0);
     expect(admitted.map((entry) => entry.method)).toEqual(['POST', 'PUT', 'DELETE']);
@@ -586,7 +586,8 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect(upstream.hits.map((hit) => hit.url)).toEqual(new Array(4).fill('/admitted'));
     for (const hit of upstream.hits) expect(hit.body.toString()).toBe(smuggled);
     expect(upstream.hits[0]!.headers['content-length']).toBe(String(smuggled.length));
-    expect(upstream.hits[3]!.headers['transfer-encoding']).toBe('chunked');
+    expect(upstream.hits[3]!.headers['content-length']).toBe(String(smuggled.length));
+    expect(upstream.hits[3]!.headers).not.toHaveProperty('transfer-encoding');
     expect(admitted).toHaveLength(4);
   });
 
@@ -669,7 +670,6 @@ describe('egress proxy: plain HTTP', SLOW, () => {
         path: '/private',
         status: null,
         outcome: 'refused',
-        request_bytes: 0,
         response_bytes: 0,
       });
     }

@@ -274,6 +274,158 @@ export const redteamTemplatesInputSchema = z
   });
 export type RedteamTemplatesInput = z.output<typeof redteamTemplatesInputSchema>;
 
+export const REDTEAM_ASSESSMENT_STAGES = ['crawl', 'active', 'templates'] as const;
+export type RedteamAssessmentStage = (typeof REDTEAM_ASSESSMENT_STAGES)[number];
+
+/**
+ * One acknowledged request for the whole chain: crawl, then active checks, then template checks.
+ * Each stage is a job of its own with its own budget, and each passes the admission gate for
+ * every request. With `accept_discovered`, in-scope endpoints a stage finds are accepted as
+ * surfaces at once, so the following stages test them; without it they wait for review.
+ */
+export const redteamAssessmentInputSchema = z
+  .strictObject({
+    workflow_id: z.guid(),
+    acknowledged: z.literal(true),
+    principal_id: z.guid().optional(),
+    stages: z
+      .array(z.enum(REDTEAM_ASSESSMENT_STAGES))
+      .min(1)
+      .max(REDTEAM_ASSESSMENT_STAGES.length)
+      .default([...REDTEAM_ASSESSMENT_STAGES]),
+    accept_discovered: z.boolean().default(false),
+    include_mutating: z.boolean().default(false),
+    coverage: z.enum(REDTEAM_ACTIVE_COVERAGE).default('full'),
+    depth: z
+      .int()
+      .min(1)
+      .max(REDTEAM_TOOL_LIMITS.crawlMaxDepth)
+      .default(REDTEAM_TOOL_LIMITS.crawlDefaultDepth),
+    profiles: z
+      .array(z.enum(REDTEAM_TEMPLATE_PROFILES))
+      .min(1)
+      .max(REDTEAM_TEMPLATE_PROFILES.length)
+      .default(['exposures', 'misconfiguration', 'dast']),
+    crawl_max_requests: z
+      .int()
+      .min(REDTEAM_ACTIVE_LIMITS.minRequests)
+      .max(REDTEAM_TOOL_LIMITS.crawlMaxRequests)
+      .default(REDTEAM_TOOL_LIMITS.crawlDefaultRequests),
+    active_max_requests: z
+      .int()
+      .min(REDTEAM_ACTIVE_LIMITS.minRequests)
+      .max(REDTEAM_ACTIVE_LIMITS.maxRequests)
+      .default(REDTEAM_ACTIVE_LIMITS.maxRequests),
+    templates_max_requests: z
+      .int()
+      .min(REDTEAM_ACTIVE_LIMITS.minRequests)
+      .max(REDTEAM_TOOL_LIMITS.templatesMaxRequests)
+      .default(REDTEAM_TOOL_LIMITS.templatesDefaultRequests),
+  })
+  .superRefine((input, context) => {
+    if (new Set(input.stages).size !== input.stages.length)
+      context.addIssue({ code: 'custom', message: 'A stage may be selected only once.' });
+    if (new Set(input.profiles).size !== input.profiles.length)
+      context.addIssue({ code: 'custom', message: 'A profile may be selected only once.' });
+    if (
+      input.stages.includes('templates') &&
+      input.profiles.includes('default-logins') &&
+      !input.include_mutating
+    )
+      context.addIssue({
+        code: 'custom',
+        message: 'The default-logins profile sends sign-in requests and needs include_mutating.',
+      });
+  });
+export type RedteamAssessmentInput = z.output<typeof redteamAssessmentInputSchema>;
+
+const pipelineStepSchema = z.discriminatedUnion('stage', [
+  z.strictObject({
+    stage: z.literal('active'),
+    coverage: z.enum(REDTEAM_ACTIVE_COVERAGE),
+    include_mutating: z.boolean(),
+    max_requests: z.int().min(1).max(REDTEAM_ACTIVE_LIMITS.maxRequests),
+  }),
+  z.strictObject({
+    stage: z.literal('templates'),
+    profiles: z.array(z.enum(REDTEAM_TEMPLATE_PROFILES)).min(1),
+    include_mutating: z.boolean(),
+    max_requests: z.int().min(1).max(REDTEAM_TOOL_LIMITS.templatesMaxRequests),
+  }),
+]);
+
+/** What a stage of an assessment carries so that the scanner can queue the stage after it. */
+export const redteamPipelineSchema = z.strictObject({
+  accept_discovered: z.boolean(),
+  steps: z.array(pipelineStepSchema).max(REDTEAM_ASSESSMENT_STAGES.length),
+});
+export type RedteamPipeline = z.output<typeof redteamPipelineSchema>;
+
+/**
+ * The stages of an assessment in their fixed order, as the first job to queue and the pipeline
+ * that job carries. The order is not the caller's to change: discovery comes before testing.
+ */
+export function redteamAssessmentPlan(input: RedteamAssessmentInput): {
+  first: { stage: RedteamAssessmentStage; payload: Record<string, unknown> };
+  stages: RedteamAssessmentStage[];
+} {
+  const stages = REDTEAM_ASSESSMENT_STAGES.filter((stage) => input.stages.includes(stage));
+  const shared = {
+    workflow_id: input.workflow_id,
+    acknowledged: true as const,
+    ...(input.principal_id === undefined ? {} : { principal_id: input.principal_id }),
+  };
+  const steps: RedteamPipeline['steps'] = [];
+  for (const stage of stages.slice(1)) {
+    if (stage === 'active')
+      steps.push({
+        stage,
+        coverage: input.coverage,
+        include_mutating: input.include_mutating,
+        max_requests: input.active_max_requests,
+      });
+    else if (stage === 'templates')
+      steps.push({
+        stage,
+        profiles: input.profiles,
+        include_mutating: input.include_mutating,
+        max_requests: input.templates_max_requests,
+      });
+  }
+  const pipeline: RedteamPipeline = { accept_discovered: input.accept_discovered, steps };
+  const head = stages[0] ?? 'active';
+  const payload =
+    head === 'crawl'
+      ? { ...shared, depth: input.depth, max_requests: input.crawl_max_requests, pipeline }
+      : head === 'active'
+        ? {
+            ...shared,
+            coverage: input.coverage,
+            include_mutating: input.include_mutating,
+            max_requests: input.active_max_requests,
+            pipeline,
+          }
+        : {
+            ...shared,
+            profiles: input.profiles,
+            include_mutating: input.include_mutating,
+            max_requests: input.templates_max_requests,
+            pipeline,
+          };
+  return { first: { stage: head, payload }, stages };
+}
+
+/** The job payloads of the three lanes: the public input plus the pipeline the job continues. */
+export const redteamActiveJobSchema = redteamActiveInputSchema.safeExtend({
+  pipeline: redteamPipelineSchema.optional(),
+});
+export const redteamCrawlJobSchema = redteamCrawlInputSchema.safeExtend({
+  pipeline: redteamPipelineSchema.optional(),
+});
+export const redteamTemplatesJobSchema = redteamTemplatesInputSchema.safeExtend({
+  pipeline: redteamPipelineSchema.optional(),
+});
+
 export interface ActiveSurface {
   readonly id: string;
   readonly kind: string;
@@ -352,6 +504,29 @@ const NUMERIC_TAGS: ReadonlySet<string> = new Set([
 export function isMethodOverrideName(name: string): boolean {
   const normal = name.trim().toLowerCase().replaceAll('-', '_');
   return normal === '_method' || normal === 'x_http_method_override' || normal === '_httpmethod';
+}
+
+const METHOD_OVERRIDE_TEXT =
+  /(?:^|[^a-z0-9])_(?:http)?method(?:[^a-z0-9_]|$)|http[-_]method[-_]override/;
+
+/**
+ * Whether a query string or a request body names a parameter that frameworks read as the
+ * request method. The text is normalised first (percent-encoding, JSON escapes, NUL bytes and
+ * case, repeatedly), because the target's parser, not this one, decides what the name is. The
+ * answer errs towards yes: a request it flags is not sent, it is never rewritten.
+ */
+export function namesMethodOverride(text: string): boolean {
+  let normal = text.replaceAll('\0', '').toLowerCase();
+  for (let round = 0; round < 3; round += 1) {
+    const next = normal
+      .replace(/%([0-9a-f]{2})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\u([0-9a-f]{4})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replaceAll('\0', '')
+      .toLowerCase();
+    if (next === normal) break;
+    normal = next;
+  }
+  return METHOD_OVERRIDE_TEXT.test(normal);
 }
 
 function isActiveClass(value: string): value is RedteamActiveClass {

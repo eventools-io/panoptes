@@ -67,6 +67,7 @@ describe('active red-team capabilities', () => {
       expect(exposedOverMcp(capability)).toBe(true);
     }
     expect(redteamActiveCapabilities.map((entry) => [entry.name, entry.scope])).toEqual([
+      ['redteam.assessment_queue', 'admin'],
       ['redteam.active_queue', 'admin'],
       ['redteam.crawl_queue', 'admin'],
       ['redteam.templates_queue', 'admin'],
@@ -287,6 +288,105 @@ describe('active red-team capabilities', () => {
           call(app, admin, name, { workflow_id: hybrid.workflowId, acknowledged: true }),
           'invalid_input'
         );
+    }));
+
+  it('queues an assessment as its first stage, carrying the stages that follow', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const { workflowId } = await seed(owner);
+      const adminId = await insertAccount(owner);
+      const agent = tokenActor(randomUUID(), ['admin'], { ownerAccountId: adminId });
+      const base = { workflow_id: workflowId, acknowledged: true };
+      const queued = (await call(app, agent, 'redteam.assessment_queue', {
+        ...base,
+        accept_discovered: true,
+      })) as { stages: string[]; scan_job: { id: string; kind: string } };
+      expect(queued.stages).toEqual(['crawl', 'active', 'templates']);
+      expect(queued.scan_job.kind).toBe('redteam.crawl');
+      const [job] = await owner<{ payload: { pipeline: unknown }; max_attempts: number }[]>`
+        select payload, max_attempts from scan_jobs where id = ${queued.scan_job.id}`;
+      expect(job?.max_attempts).toBe(1);
+      expect(job?.payload.pipeline).toEqual({
+        accept_discovered: true,
+        steps: [
+          { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 2000 },
+          {
+            stage: 'templates',
+            profiles: ['exposures', 'misconfiguration', 'dast'],
+            include_mutating: false,
+            max_requests: 3000,
+          },
+        ],
+      });
+      const testing = await seed(owner);
+      const partial = (await call(app, agent, 'redteam.assessment_queue', {
+        workflow_id: testing.workflowId,
+        acknowledged: true,
+        stages: ['templates', 'active'],
+      })) as { stages: string[]; scan_job: { kind: string } };
+      expect(partial.stages).toEqual(['active', 'templates']);
+      expect(partial.scan_job.kind).toBe('redteam.active');
+      // The same admission as each lane: role, consent, mode, scope and forbidden profiles.
+      const member: Actor = {
+        kind: 'account',
+        id: await insertAccount(owner, { role: 'member' }),
+        scopes: ['read', 'triage', 'run'],
+      };
+      await expectCode(call(app, member, 'redteam.assessment_queue', base), 'forbidden');
+      const ruled = await seed(owner);
+      await owner`update redteam_workflows set forbidden_classes = array['exposure']
+        where id = ${ruled.workflowId}`;
+      const ruledBase = { workflow_id: ruled.workflowId, acknowledged: true };
+      await expectCode(call(app, agent, 'redteam.assessment_queue', ruledBase), 'invalid_input');
+      // Without the template stage the forbidden profile does not matter.
+      const crawlOnly = (await call(app, agent, 'redteam.assessment_queue', {
+        ...ruledBase,
+        stages: ['crawl', 'active'],
+      })) as { stages: string[] };
+      expect(crawlOnly.stages).toEqual(['crawl', 'active']);
+      const hybrid = await seed(owner, { mode: 'hybrid' });
+      await expectCode(
+        call(app, agent, 'redteam.assessment_queue', {
+          workflow_id: hybrid.workflowId,
+          acknowledged: true,
+        }),
+        'invalid_input'
+      );
+    }));
+
+  it('keeps a review note as evidence, also for a candidate without a check', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const [row] = await owner<{ id: string }[]>`
+        insert into redteam_findings
+          (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+           remediation, review_status)
+        values
+          (${ids.workflowId}, null, null, 'Git Configuration - Detect at https://example.test/.git/config',
+           'medium', 'likely', 'Nuclei template git-config matched.', 'Synthetic impact.',
+           'Synthetic remediation.', 'pending')
+        returning id`;
+      const reviewer = tokenActor(randomUUID(), ['read', 'triage']);
+      await call(app, reviewer, 'redteam.finding_review', {
+        id: row!.id,
+        decision: 'rejected',
+        note: 'The path serves a public sample repository.',
+      });
+      const evidence = await owner<
+        { kind: string; summary: string; check_id: string | null; request_meta: unknown }[]
+      >`select kind, summary, check_id, request_meta from redteam_evidence
+        where workflow_id = ${ids.workflowId}`;
+      expect(evidence).toEqual([
+        {
+          kind: 'manual',
+          summary: 'Candidate rejected in review: The path serves a public sample repository.',
+          check_id: null,
+          request_meta: {
+            redteam_finding_id: row!.id,
+            decision: 'rejected',
+            reviewed_by_kind: 'token',
+          },
+        },
+      ]);
     }));
 
   it('files an accepted candidate once and links the check to it', () =>

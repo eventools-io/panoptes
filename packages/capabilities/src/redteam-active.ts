@@ -6,9 +6,13 @@
 // run the same workflow. A token acts for its owner and is accepted for execution only while
 // that owner is an active administrator.
 
+import { createHash } from 'node:crypto';
 import {
   PanoptesError,
+  REDTEAM_ASSESSMENT_STAGES,
   redteamActiveInputSchema,
+  redteamAssessmentInputSchema,
+  redteamAssessmentPlan,
   redteamCrawlInputSchema,
   redteamForbiddenTemplateProfiles,
   redteamRecords,
@@ -155,10 +159,11 @@ export const redteamActiveQueue = defineCapability({
 async function queueRun(
   ctx: HandlerCtx,
   kind: typeof REDTEAM_ACTIVE | typeof REDTEAM_CRAWL | typeof REDTEAM_TEMPLATES,
-  input: RunSelection & Record<string, unknown>
+  input: RunSelection & Record<string, unknown>,
+  selection: RunSelection = input
 ) {
   await requireRedteamOperator(ctx);
-  const workflow = await admitActiveRun(ctx.db, input);
+  const workflow = await admitActiveRun(ctx.db, selection);
   const job = await enqueueScanJob(
     { db: ctx.db, actor: ctx.actor, now: ctx.now() },
     {
@@ -200,6 +205,41 @@ export const redteamTemplatesQueue = defineCapability({
   handler: (ctx, input) => queueRun(ctx, REDTEAM_TEMPLATES, input),
 });
 
+export const redteamAssessmentQueue = defineCapability({
+  name: 'redteam.assessment_queue',
+  title: 'Queue an autonomous red-team assessment',
+  description:
+    'Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. Everything the stages find waits for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
+  scope: 'admin',
+  write: true,
+  input: redteamAssessmentInputSchema,
+  output: z.object({
+    workflow: redteamWorkflowSchema,
+    scan_job: scanJobSchema,
+    stages: z.array(z.enum(REDTEAM_ASSESSMENT_STAGES)),
+  }),
+  async handler(ctx, input) {
+    const plan = redteamAssessmentPlan(input);
+    const kind =
+      plan.first.stage === 'crawl'
+        ? REDTEAM_CRAWL
+        : plan.first.stage === 'active'
+          ? REDTEAM_ACTIVE
+          : REDTEAM_TEMPLATES;
+    const queued = await queueRun(
+      ctx,
+      kind,
+      { ...plan.first.payload, workflow_id: input.workflow_id },
+      {
+        workflow_id: input.workflow_id,
+        principal_id: input.principal_id,
+        ...(plan.stages.includes('templates') ? { profiles: input.profiles } : {}),
+      }
+    );
+    return { ...queued, stages: plan.stages };
+  },
+});
+
 export const redteamFindingReview = defineCapability({
   name: 'redteam.finding_review',
   title: 'Review a candidate red-team finding',
@@ -233,6 +273,17 @@ export const redteamFindingReview = defineCapability({
       check = row === undefined ? null : checkRow.parse(row);
     }
     const note = input.note === undefined || input.note.length === 0 ? null : input.note;
+    // The note is kept with the evidence, so it survives for a candidate that has no check.
+    if (note !== null) {
+      const summary = `Candidate ${input.decision} in review: ${note}`.slice(0, 10_000);
+      await ctx.db`
+        insert into redteam_evidence
+          (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)
+        values
+          (${workflow.id}, ${check?.id ?? null}, 'manual', ${summary},
+           ${ctx.db.json({ redteam_finding_id: candidate.id, decision: input.decision, reviewed_by_kind: ctx.actor.kind })},
+           '{}'::jsonb, ${createHash('sha256').update(summary, 'utf8').digest('hex')}, ${now})`;
+    }
     if (input.decision === 'rejected') {
       const [saved] = await ctx.db`
         update redteam_findings set review_status = 'rejected', updated_at = ${now}
@@ -317,6 +368,7 @@ export const redteamFindingReview = defineCapability({
 });
 
 export const redteamActiveCapabilities = [
+  redteamAssessmentQueue,
   redteamActiveQueue,
   redteamCrawlQueue,
   redteamTemplatesQueue,

@@ -8,6 +8,7 @@
 import type { LookupAddress } from 'node:dns';
 import {
   REDTEAM_HTTP_METHODS,
+  namesMethodOverride,
   redteamRecords,
   redteamScopeAllows,
   type RedteamHttpMethod,
@@ -46,8 +47,6 @@ export interface AdmissionRequest {
   readonly method: string;
   /** True when the request carries the selected principal's authorization value. */
   readonly credentialed?: boolean;
-  /** `_method` values found in the request body. Those of the query string are read here. */
-  readonly overrides?: readonly string[];
 }
 
 export interface AdmissionConfig {
@@ -78,6 +77,7 @@ export const ADMISSION_REFUSALS = {
   method: 'The method is not one a red-team workflow may send.',
   neverDelete: 'DELETE is never sent by active checks.',
   mutating: 'Write methods need the include_mutating option.',
+  override: 'A request that names a method override is not sent.',
   target: 'The target is outside the origins selected for this run.',
   consent: 'The workflow consent, mode or target changed.',
   forbidden: 'The engagement rules forbid this method.',
@@ -136,20 +136,12 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (used >= config.maxRequests) return refuse(ADMISSION_REFUSALS.budget);
     const method = request.method.toUpperCase();
     const url = request.url;
-    // Some frameworks let a `_method` parameter replace the request method. The target would
-    // then act on that method, so it has to pass every rule the request line has to pass.
-    const methods = [
-      method,
-      ...[...url.searchParams.getAll('_method'), ...(request.overrides ?? [])].map((value) =>
-        value.trim().toUpperCase()
-      ),
-    ];
-    for (const effective of methods) {
-      if (!METHODS.has(effective)) return refuse(ADMISSION_REFUSALS.method);
-      if (effective === 'DELETE') return refuse(ADMISSION_REFUSALS.neverDelete);
-      if (MUTATING.has(effective) && !config.includeMutating)
-        return refuse(ADMISSION_REFUSALS.mutating);
-    }
+    if (!METHODS.has(method)) return refuse(ADMISSION_REFUSALS.method);
+    if (method === 'DELETE') return refuse(ADMISSION_REFUSALS.neverDelete);
+    if (MUTATING.has(method) && !config.includeMutating) return refuse(ADMISSION_REFUSALS.mutating);
+    // Some frameworks let a parameter replace the request method. The target would then act on
+    // a method that no rule here judged, so such a request is not sent at all.
+    if (namesMethodOverride(url.search)) return refuse(ADMISSION_REFUSALS.override);
     if (
       (url.protocol !== 'http:' && url.protocol !== 'https:') ||
       url.username !== '' ||
@@ -161,7 +153,7 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (credentialed && url.protocol !== 'https:') return refuse(ADMISSION_REFUSALS.https);
     const first = await currentPolicy(config.db, started.id);
     if (first === null || !consents(first.workflow)) return refuse(ADMISSION_REFUSALS.consent);
-    if (methods.some((effective) => first.workflow.forbidden_methods.includes(effective)))
+    if (first.workflow.forbidden_methods.includes(method))
       return refuse(ADMISSION_REFUSALS.forbidden);
     if (!redteamScopeAllows(first.scopes, url.toString()).allowed)
       return refuse(ADMISSION_REFUSALS.scope);

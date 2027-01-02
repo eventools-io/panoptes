@@ -30,7 +30,7 @@ import {
   discoverActiveLinks,
   matchActiveLocation,
   planActiveChecks,
-  redteamActiveInputSchema,
+  redteamActiveJobSchema,
   redteamRecords,
   redteamScopeAllows,
   redteamSurfaceParamSchema,
@@ -54,6 +54,7 @@ import type { JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { activeRequest, type ActiveRequest, type ActiveResponse } from './active-transport.js';
 import { ADMISSION_REFUSALS, createAdmissionGate, type AdmissionGate } from './admission.js';
+import { continuePipeline } from './pipeline.js';
 import { redteamProbeInternals } from './probe.js';
 
 const workflowRow = redteamRecords.redteam_workflows.row;
@@ -763,8 +764,8 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
   return sweep;
 }
 
-async function storeDiscovered(run: Run): Promise<number> {
-  let stored = 0;
+async function storeDiscovered(run: Run): Promise<string[]> {
+  const stored: string[] = [];
   for (const [key, entry] of run.discovered) {
     const draft = activeDiscoveredSurface(entry);
     const origin = key.slice(key.indexOf(' ') + 1, key.length - entry.path.length);
@@ -773,7 +774,7 @@ async function storeDiscovered(run: Run): Promise<number> {
         ? draft.location
         : `${origin}${draft.location}`;
     const now = run.now();
-    const inserted = await run.db`
+    const inserted = await run.db<{ id: string }[]>`
       insert into redteam_surfaces
         (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
          source_path, source_line, origin, review_status, created_at, updated_at)
@@ -785,7 +786,7 @@ async function storeDiscovered(run: Run): Promise<number> {
          ${draft.source}, null, null, 'deterministic', 'pending', ${now}, ${now})
       on conflict (dedupe_key) do nothing
       returning id`;
-    stored += inserted.length;
+    for (const row of inserted) stored.push(row.id);
   }
   return stored;
 }
@@ -845,7 +846,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
     config.sleep ??
     ((ms: number) => new Promise<void>((resolveSleep) => setTimeout(resolveSleep, ms)));
   return async (job, ctx) => {
-    const input = readPayload(job.payload.text, redteamActiveInputSchema);
+    const { pipeline, ...input } = readPayload(job.payload.text, redteamActiveJobSchema);
     const [rawWorkflow] =
       await ctx.db`select * from redteam_workflows where id = ${input.workflow_id}`;
     if (!rawWorkflow) return { skipped: 1 };
@@ -990,7 +991,24 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
       }
       results.push(await runTask(run, task, check, surface, baselines));
     }
-    const discovered = run.halted === ADMISSION_REFUSALS.consent ? 0 : await storeDiscovered(run);
+    const ended =
+      ctx.signal.aborted ||
+      run.halted === ADMISSION_REFUSALS.consent ||
+      run.halted === ADMISSION_REFUSALS.cancelled ||
+      run.halted === ADMISSION_REFUSALS.policy ||
+      run.halted === ADMISSION_REFUSALS.principal;
+    const discoveredIds = ended ? [] : await storeDiscovered(run);
+    const discovered = discoveredIds.length;
+    // An assessment continues with its next stage unless this one lost its authority.
+    const continued = ended
+      ? { accepted_surfaces: 0, next_stage: null }
+      : await continuePipeline(ctx.db, {
+          workflowId: workflow.id,
+          principalId: input.principal_id,
+          pipeline,
+          discovered: discoveredIds,
+          now: now(),
+        });
     const tally = (verdict: RedteamActiveResult['verdict']): number =>
       results.filter((entry) => entry.verdict === verdict).length;
     const summary = {
@@ -1009,6 +1027,8 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
       exposed_files_tested: sweep.tested,
       exposed_file_candidates: sweep.candidates,
       discovered_surfaces: discovered,
+      accepted_surfaces: continued.accepted_surfaces,
+      next_stage: continued.next_stage,
       halted: run.halted,
     };
     await recordEvidence(

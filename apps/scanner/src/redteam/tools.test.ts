@@ -230,7 +230,7 @@ describe('red-team crawl lane', () => {
             ['other-port', `http://127.0.0.1:${target.port + 1}/x`, 'GET'],
             ['write', `${target.origin}/api/feedback`, 'POST'],
             ['delete', `${target.origin}/reports/summary`, 'DELETE'],
-            // A framework would treat these as another method; they are judged as that method.
+            // A framework could act on the named method, so none of these is sent.
             ['override-delete', `${target.origin}/reports/summary?_method=DELETE`, 'GET'],
             ['override-put', `${target.origin}/reports/summary?_method=put`, 'GET'],
             ['override-unknown', `${target.origin}/reports/summary?_method=TRACE`, 'GET'],
@@ -297,9 +297,8 @@ describe('red-team crawl lane', () => {
         expect(summary.refusal_reasons).toEqual({
           'The target is outside the engagement scope.': 1,
           'The target is outside the origins selected for this run.': 2,
-          'Write methods need the include_mutating option.': 2,
-          'DELETE is never sent by active checks.': 3,
-          'The method is not one a red-team workflow may send.': 1,
+          'Write methods need the include_mutating option.': 1,
+          'DELETE is never sent by active checks.': 1,
         });
         const stored = await owner<
           {
@@ -348,6 +347,94 @@ describe('red-team crawl lane', () => {
         expect(evidence?.summary).toBe(
           'Crawl with katana: 2 requests, 7 endpoints seen, 4 new surfaces stored for review.'
         );
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('continues an assessment: accepts what it found when asked and queues the next stage', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const run = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          return line({
+            request: { method: 'GET', endpoint: `${target.origin}/reports/summary?year=2026` },
+          });
+        });
+        const handler = redteamCrawl({ scratchDir, katanaBin: '/opt/fake/katana', run });
+        const steps = [
+          { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 500 },
+          {
+            stage: 'templates',
+            profiles: ['exposures'],
+            include_mutating: false,
+            max_requests: 900,
+          },
+        ];
+        const accepting = await seed(owner, target.origin);
+        const summary = (await handler(
+          job(accepting, { pipeline: { accept_discovered: true, steps } }),
+          context(scanner)
+        )) as Summary;
+        expect(summary).toMatchObject({
+          surfaces_for_review: 1,
+          accepted_surfaces: 1,
+          next_stage: 'active',
+        });
+        const [surface] = await owner<{ id: string; review_status: string }[]>`
+          select id, review_status from redteam_surfaces
+          where workflow_id = ${accepting} and source = 'katana'`;
+        expect(surface?.review_status).toBe('accepted');
+        // An accepted surface is planned at once, so the next stage has checks to run.
+        const [planned] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_checks where surface_id = ${surface!.id}`;
+        expect(planned?.count).toBeGreaterThan(0);
+        const queued = await owner<{ kind: string; payload: unknown; max_attempts: number }[]>`
+          select kind, payload, max_attempts from scan_jobs where kind like 'redteam.%'`;
+        expect(queued).toEqual([
+          {
+            kind: 'redteam.active',
+            max_attempts: 1,
+            payload: {
+              workflow_id: accepting,
+              acknowledged: true,
+              coverage: 'full',
+              include_mutating: false,
+              max_requests: 500,
+              pipeline: { accept_discovered: true, steps: [steps[1]] },
+            },
+          },
+        ]);
+        // Without the opt-in the discovery waits for a person, and the chain still continues.
+        const reviewing = await seed(owner, target.origin);
+        const held = (await handler(
+          job(reviewing, { pipeline: { accept_discovered: false, steps: [steps[1]] } }),
+          context(scanner)
+        )) as Summary;
+        expect(held).toMatchObject({ accepted_surfaces: 0, next_stage: 'templates' });
+        const [pending] = await owner<{ review_status: string }[]>`
+          select review_status from redteam_surfaces
+          where workflow_id = ${reviewing} and source = 'katana'`;
+        expect(pending?.review_status).toBe('pending');
+        // A stage that lost its consent neither accepts nor continues.
+        const revoked = await seed(owner, target.origin);
+        const late = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          await owner`update redteam_workflows set execution_mode = 'hybrid' where id = ${revoked}`;
+          return line({ request: { method: 'GET', endpoint: `${target.origin}/late` } });
+        });
+        const stoppedRun = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: late })(
+          job(revoked, { pipeline: { accept_discovered: true, steps } }),
+          context(scanner)
+        )) as Summary;
+        expect(stoppedRun).toMatchObject({ accepted_surfaces: 0, next_stage: null });
+        const [jobs] = await owner<{ count: number }[]>`
+          select count(*)::int as count from scan_jobs
+          where kind like 'redteam.%' and payload ->> 'workflow_id' = ${revoked}`;
+        expect(jobs?.count).toBe(0);
       } finally {
         await target.close();
         await rm(scratchDir, { recursive: true, force: true });
@@ -478,6 +565,13 @@ describe('red-team crawl lane', () => {
           })(job(workflowId), context(scanner))
         ).rejects.toThrow('the katana binary is not installed');
         expect(await readdir(scratchDir)).toEqual([]);
+        // The workflow says why nothing ran; the operator does not have to find the failed job.
+        const notes = await owner<{ summary: string }[]>`
+          select summary from redteam_evidence where workflow_id = ${workflowId} order by created_at`;
+        expect(notes.map((entry) => entry.summary)).toEqual([
+          'Crawl with katana could not start: the katana binary is not configured for this scanner.',
+          'Crawl with katana could not start: the katana binary is not installed.',
+        ]);
       } finally {
         await rm(scratchDir, { recursive: true, force: true });
       }

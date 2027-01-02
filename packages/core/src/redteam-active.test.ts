@@ -13,6 +13,7 @@ import {
   REDTEAM_TEMPLATE_PROFILE_CLASSES,
   redteamCrawlInputSchema,
   isMethodOverrideName,
+  namesMethodOverride,
   redteamForbiddenTemplateProfiles,
   redteamForbiddenTemplateTags,
   redteamUnenforceableTemplateClasses,
@@ -30,6 +31,10 @@ import {
   matchActiveLocation,
   planActiveChecks,
   redteamActiveInputSchema,
+  redteamActiveJobSchema,
+  redteamAssessmentInputSchema,
+  redteamAssessmentPlan,
+  redteamCrawlJobSchema,
   screenActiveCase,
   sqlErrorEngine,
   type ActiveCase,
@@ -308,6 +313,43 @@ describe('active request building', () => {
       ['id'],
       ['title'],
     ]);
+  });
+
+  it('recognises a method override name in any encoding and no ordinary parameter', () => {
+    for (const text of [
+      '?_method=DELETE',
+      'a=1&_method=put',
+      '%5Fmethod=DELETE',
+      '%255Fmethod=DELETE',
+      '%25255fMETHOD=x',
+      '{"_method":"DELETE"}',
+      '{"\\u005fmethod":"x"}',
+      'name="_method"',
+      'name=_method',
+      'user[_method]=delete',
+      '_\0m\0e\0t\0h\0o\0d\0=x',
+      '_me%00thod=x',
+      'X-HTTP-Method-Override=DELETE',
+      'x_http_method_override=DELETE',
+      '_httpMethod=DELETE',
+      '_method',
+    ])
+      expect(namesMethodOverride(text), text).toBe(true);
+    for (const text of [
+      '',
+      'payment_method=card',
+      '{"payment_method":"card"}',
+      'method=GET',
+      'x_methods=1',
+      '_methods=1',
+      'my_method_name=1',
+      'q=how+to+override+a+method',
+    ])
+      expect(namesMethodOverride(text), text).toBe(false);
+    const started = Date.now();
+    // Deeply nested encoding is not unwrapped forever; whatever it decides, it decides quickly.
+    expect(typeof namesMethodOverride(`${'%25'.repeat(200_000)}5fmethod`)).toBe('boolean');
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it('builds JSON and form bodies only for body methods', () => {
@@ -904,6 +946,67 @@ describe('full coverage and tool inputs', () => {
       expect(name === null || ledger.has(name)).toBe(true);
     for (const tags of Object.values(REDTEAM_TEMPLATE_CLASS_TAGS))
       for (const tag of tags) expect(tag).toMatch(/^[a-z0-9-]{1,40}$/);
+  });
+
+  it('plans an assessment in a fixed order, whatever order the caller names', () => {
+    const base = { workflow_id: WORKFLOW, acknowledged: true };
+    const full = redteamAssessmentPlan(
+      redteamAssessmentInputSchema.parse({
+        ...base,
+        stages: ['templates', 'crawl', 'active'],
+        accept_discovered: true,
+        principal_id: SURFACE,
+      })
+    );
+    expect(full.stages).toEqual(['crawl', 'active', 'templates']);
+    expect(full.first).toEqual({
+      stage: 'crawl',
+      payload: {
+        workflow_id: WORKFLOW,
+        acknowledged: true,
+        principal_id: SURFACE,
+        depth: 3,
+        max_requests: 1000,
+        pipeline: {
+          accept_discovered: true,
+          steps: [
+            { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 2000 },
+            {
+              stage: 'templates',
+              profiles: ['exposures', 'misconfiguration', 'dast'],
+              include_mutating: false,
+              max_requests: 3000,
+            },
+          ],
+        },
+      },
+    });
+    // The first job's payload is exactly what that lane's job schema reads.
+    expect(redteamCrawlJobSchema.safeParse(full.first.payload).success).toBe(true);
+    const testing = redteamAssessmentPlan(
+      redteamAssessmentInputSchema.parse({ ...base, stages: ['templates', 'active'] })
+    );
+    expect(testing.first.stage).toBe('active');
+    expect(redteamActiveJobSchema.safeParse(testing.first.payload).success).toBe(true);
+    expect((testing.first.payload.pipeline as { steps: { stage: string }[] }).steps).toEqual([
+      expect.objectContaining({ stage: 'templates' }),
+    ]);
+    for (const bad of [
+      { stages: [] },
+      { stages: ['crawl', 'crawl'] },
+      { stages: ['report'] },
+      { profiles: ['default-logins'] },
+      { acknowledged: false },
+      { active_max_requests: 2001 },
+    ])
+      expect(redteamAssessmentInputSchema.safeParse({ ...base, ...bad }).success).toBe(false);
+    // A pipeline is a job detail. The public lane inputs do not take one.
+    expect(
+      redteamCrawlInputSchema.safeParse({
+        ...base,
+        pipeline: { accept_discovered: true, steps: [] },
+      }).success
+    ).toBe(false);
   });
 
   it('bounds crawl and template runs and ties sign-in templates to the write opt-in', () => {

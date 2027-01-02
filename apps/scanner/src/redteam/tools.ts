@@ -23,13 +23,13 @@ import {
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_TEMPLATE_CLASS_TAGS,
   REDTEAM_TEMPLATE_PROFILE_CLASSES,
-  redteamCrawlInputSchema,
+  redteamCrawlJobSchema,
   redteamForbiddenTemplateTags,
   redteamRecords,
   redteamUnenforceableTemplateClasses,
   redteamScopeAllows,
   redteamSurfaceParamSchema,
-  redteamTemplatesInputSchema,
+  redteamTemplatesJobSchema,
   type RedteamActiveClass,
   type RedteamSurfaceParam,
   type RedteamTemplateProfile,
@@ -42,6 +42,7 @@ import type { JobContext, JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { ADMISSION_REFUSALS, createAdmissionGate, type AdmissionGate } from './admission.js';
 import { startEgressProxy, type EgressProxy } from './egress-proxy.js';
+import { continuePipeline } from './pipeline.js';
 import { redteamProbeInternals } from './probe.js';
 import {
   TEMPLATE_PROFILE_DIRECTORIES,
@@ -323,12 +324,11 @@ async function openLane(
       if (receipt.outcome === 'forwarded' || receipt.origin === '') return;
       if (unanswered.size < MAX_UNANSWERED) unanswered.add(`${receipt.origin}${receipt.path}`);
     },
-    admit: async ({ url, method, methodOverrides }) => {
+    admit: async ({ url, method }) => {
       const admission = await gate.admit({
         url,
         method,
         credentialed: authorization !== undefined,
-        overrides: methodOverrides,
       });
       if (!admission.allow) {
         refusals.set(admission.reason, (refusals.get(admission.reason) ?? 0) + 1);
@@ -392,6 +392,31 @@ async function openLane(
   };
 }
 
+/**
+ * Records, where the operator will see it, that a run could not start, and returns the error
+ * to throw. A job that only failed would otherwise leave the workflow silent about why.
+ */
+async function unavailable(
+  ctx: JobContext,
+  workflowId: string,
+  tool: 'katana' | 'nuclei',
+  message: string
+): Promise<Error> {
+  const lane = tool === 'katana' ? 'Crawl with katana' : 'Template run with nuclei';
+  const summary = `${lane} could not start: ${message}.`;
+  try {
+    await ctx.db`
+      insert into redteam_evidence
+        (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)
+      select id, null, 'probe', ${summary}, ${ctx.db.json({ tool })},
+        ${ctx.db.json({ started: false })}, ${sha256(summary)}, now()
+      from redteam_workflows where id = ${workflowId}`;
+  } catch {
+    // The job error below still reports the cause.
+  }
+  return new Error(message);
+}
+
 function exitLabel(exit: ToolExit): string {
   return exit.kind === 'exited' ? `exited ${exit.code ?? 0}` : exit.kind;
 }
@@ -436,11 +461,11 @@ function knownSurface(
   });
 }
 
-async function storeEndpoints(lane: Lane, endpoints: readonly ToolEndpoint[]): Promise<number> {
+async function storeEndpoints(lane: Lane, endpoints: readonly ToolEndpoint[]): Promise<string[]> {
   const base = lane.workflow.base_url === null ? null : new URL(lane.workflow.base_url).origin;
-  let stored = 0;
+  const stored: string[] = [];
   for (const entry of endpoints) {
-    if (stored >= MAX_STORED_SURFACES) break;
+    if (stored.length >= MAX_STORED_SURFACES) break;
     if (!lane.origins.has(entry.origin)) continue;
     if (!redteamScopeAllows(lane.scopes, `${entry.origin}${entry.path}`).allowed) continue;
     if (knownSurface(lane, entry) !== undefined) continue;
@@ -450,7 +475,7 @@ async function storeEndpoints(lane: Lane, endpoints: readonly ToolEndpoint[]): P
       params: entry.params,
     });
     const now = lane.now();
-    const inserted = await lane.db`
+    const inserted = await lane.db<{ id: string }[]>`
       insert into redteam_surfaces
         (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
          source_path, source_line, origin, review_status, created_at, updated_at)
@@ -464,7 +489,7 @@ async function storeEndpoints(lane: Lane, endpoints: readonly ToolEndpoint[]): P
          'deterministic', 'pending', ${now}, ${now})
       on conflict (dedupe_key) do nothing
       returning id`;
-    stored += inserted.length;
+    for (const row of inserted) stored.push(row.id);
   }
   return stored;
 }
@@ -499,9 +524,14 @@ function surfaceUrls(lane: Lane, parameterised: boolean): string[] {
 export function redteamCrawl(config: RedteamToolConfig): JobHandler {
   const run = config.run ?? runTool;
   return async (job, ctx) => {
-    const input = readPayload(job.payload.text, redteamCrawlInputSchema);
+    const { pipeline, ...input } = readPayload(job.payload.text, redteamCrawlJobSchema);
     if (config.katanaBin === undefined)
-      throw new Error('the katana binary is not configured for this scanner');
+      throw await unavailable(
+        ctx,
+        input.workflow_id,
+        'katana',
+        'the katana binary is not configured for this scanner'
+      );
     const opened = await openLane(ctx, { ...input, include_mutating: false }, config);
     if ('skipped' in opened) return { skipped: 1, reason: opened.skipped };
     const lane = opened.lane;
@@ -528,10 +558,27 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
         timeoutMs: CRAWL_TIMEOUT_MS,
         signal: lane.signal,
       });
-      if (exit.kind === 'missing') throw new Error('the katana binary is not installed');
+      if (exit.kind === 'missing')
+        throw await unavailable(
+          ctx,
+          input.workflow_id,
+          'katana',
+          'the katana binary is not installed'
+        );
       const ended = lane.ended();
       const parsed = parseKatanaOutput(ended === null ? exit.stdout : '');
-      const stored = ended === null ? await storeEndpoints(lane, parsed.items) : 0;
+      const storedIds = ended === null ? await storeEndpoints(lane, parsed.items) : [];
+      const stored = storedIds.length;
+      const continued =
+        ended === null && !lane.signal.aborted
+          ? await continuePipeline(lane.db, {
+              workflowId: lane.workflow.id,
+              principalId: input.principal_id,
+              pipeline,
+              discovered: storedIds,
+              now: lane.now(),
+            })
+          : { accepted_surfaces: 0, next_stage: null };
       const summary = {
         tool: 'katana',
         workflow_id: lane.workflow.id,
@@ -542,6 +589,8 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
         output_malformed: parsed.malformed,
         output_truncated: parsed.truncated,
         surfaces_for_review: stored,
+        accepted_surfaces: continued.accepted_surfaces,
+        next_stage: continued.next_stage,
         ...traffic(lane),
       };
       await recordEvidence(
@@ -749,15 +798,17 @@ async function completedGroups(lane: Lane, profiles: readonly string[]): Promise
 export function redteamTemplates(config: RedteamToolConfig): JobHandler {
   const run = config.run ?? runTool;
   return async (job, ctx) => {
-    const input = readPayload(job.payload.text, redteamTemplatesInputSchema);
+    const { pipeline, ...input } = readPayload(job.payload.text, redteamTemplatesJobSchema);
+    const fail = (message: string): Promise<Error> =>
+      unavailable(ctx, input.workflow_id, 'nuclei', message);
     if (config.nucleiBin === undefined)
-      throw new Error('the nuclei binary is not configured for this scanner');
+      throw await fail('the nuclei binary is not configured for this scanner');
     const root = config.templatesRoot?.replace(/\/+$/, '');
     if (root === undefined || !(await directoryExists(root)))
-      throw new Error('the template snapshot is not installed in this scanner');
+      throw await fail('the template snapshot is not installed in this scanner');
     for (const profile of input.profiles)
       if (!(await directoryExists(path.join(root, TEMPLATE_PROFILE_DIRECTORIES[profile]))))
-        throw new Error('a selected template profile is not part of the installed snapshot');
+        throw await fail('a selected template profile is not part of the installed snapshot');
     const opened = await openLane(ctx, input, config);
     if ('skipped' in opened) return { skipped: 1, reason: opened.skipped };
     const lane = opened.lane;
@@ -853,7 +904,7 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           signal: lane.signal,
         });
         lane.watchRules(null);
-        if (exit.kind === 'missing') throw new Error('the nuclei binary is not installed');
+        if (exit.kind === 'missing') throw await fail('the nuclei binary is not installed');
         exits.push(`${group.directory}: ${exitLabel(exit)}`);
         if (lane.ended() !== null) break;
         // Read the rules once more before anything is stored.
@@ -889,6 +940,16 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           break;
         }
       }
+      const continued =
+        lane.ended() === null && !lane.signal.aborted
+          ? await continuePipeline(lane.db, {
+              workflowId: lane.workflow.id,
+              principalId: input.principal_id,
+              pipeline,
+              discovered: [],
+              now: lane.now(),
+            })
+          : { accepted_surfaces: 0, next_stage: null };
       const remaining = groups.filter(
         (entry) => !completed.includes(entry.directory) && !excluded.includes(entry.directory)
       ).length;
@@ -912,6 +973,7 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         out_of_scope_matches: totals.foreign,
         unanswered_matches: totals.unanswered,
         output_malformed: malformed,
+        next_stage: continued.next_stage,
         ...traffic(lane),
       };
       await recordEvidence(
