@@ -121,7 +121,9 @@ describe('offensive red-team capabilities', () => {
       };
       const [job] = await app<{ payload: unknown }[]>`
         select payload from scan_jobs where id = ${queued.scan_job.id}`;
-      expect(job?.payload).toEqual(input);
+      // The job names the administrator who queued it. The scanner asks for every request
+      // whether that administrator is still one.
+      expect(job?.payload).toEqual({ ...input, requested_by: { account_id: admin.id } });
       const invalid = {
         ...input,
         acknowledged: false,

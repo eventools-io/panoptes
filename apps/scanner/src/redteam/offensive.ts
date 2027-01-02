@@ -11,9 +11,10 @@ import path from 'node:path';
 import {
   redteamRecords,
   redteamScopeAllows,
-  redteamOffensiveInputSchema,
+  redteamOffensiveJobSchema,
   type RedteamHttpMethod,
   type RedteamOffensiveInput,
+  type RedteamRequester,
 } from '@panoptes/core';
 import { readModelKeyEncryptionKey } from '@panoptes/models';
 import type { Sql } from '@panoptes/db';
@@ -22,6 +23,7 @@ import { isWatchableUrl } from '@panoptes/capabilities';
 import { fetchBranch } from '../inventory/git.js';
 import type { JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
+import { requesterActive } from './admission.js';
 import { redteamProbeInternals, type RedteamResponse } from './probe.js';
 import {
   assertBuildSandbox,
@@ -264,9 +266,14 @@ async function recordEvidence(
        ${sha256(summary)}, ${now})`;
 }
 
+const REQUESTER_INACTIVE = 'the administrator who queued this action is no longer active';
+const PRINCIPAL_ORIGIN_ONLY =
+  'principal authorization is sent only to the origin of the workflow base URL';
+
 async function sendOne(
   db: Sql,
   ctx: { signal: AbortSignal },
+  requester: RedteamRequester,
   workflow: Workflow,
   surface: Surface,
   target: URL,
@@ -297,6 +304,14 @@ async function sendOne(
     );
     return { ok: false, step, error: reason, principal_fingerprint: fingerprint };
   };
+  // A principal belongs to the application at the base URL. Its value, as a header or in a
+  // body, goes to no other origin, whoever reviewed the surface there.
+  if (
+    principal !== null &&
+    target.origin !== redteamProbeInternals.principalOrigin(workflow.base_url)
+  )
+    return blocked(PRINCIPAL_ORIGIN_ONLY);
+  if (!(await requesterActive(db, requester))) return blocked(REQUESTER_INACTIVE);
   let admission = await freshAdmission(db, workflow, surface, target, method);
   if (admission === null) return blocked('the workflow, surface or scope changed');
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -331,6 +346,9 @@ async function sendOne(
     if (!sameNetworkPolicy(beforeReservation, final))
       return blocked('the workflow policy changed', slot);
     if (ctx.signal.aborted) return blocked('the offensive job was cancelled', slot);
+    // Asked last, after every wait: an account that was disabled or demoted meanwhile no
+    // longer answers for this request.
+    if (!(await requesterActive(db, requester))) return blocked(REQUESTER_INACTIVE, slot);
     if (authorization !== undefined && target.protocol !== 'https:')
       return blocked('principal authorization requires HTTPS', slot);
     if (principal !== null) {
@@ -389,9 +407,15 @@ async function sendOne(
   return blocked('the workflow policy kept changing');
 }
 
+/** Whether a principal may be used for this target: only at the origin of the base URL. */
+function principalBound(workflow: Workflow, target: URL): boolean {
+  return target.origin === redteamProbeInternals.principalOrigin(workflow.base_url);
+}
+
 async function executeNetwork(
   db: Sql,
   ctx: { signal: AbortSignal },
+  requester: RedteamRequester,
   workflow: Workflow,
   surface: Surface,
   principals: Principal[],
@@ -415,17 +439,23 @@ async function executeNetwork(
         const step = steps[index];
         if (step === undefined) continue;
         const principal = selected.length === 0 ? null : selected[index % selected.length]!;
+        const target = targetForStep(surface, workflow.base_url, step.path);
+        // For another origin nothing is decrypted or rendered: sendOne refuses the step.
+        const bound = principalBound(workflow, target);
         const authorization =
-          principal === null
+          principal === null || !bound
             ? undefined
             : redteamProbeInternals.decryptAuthorization(principal, workflow.id, key);
-        if (principal !== null && authorization === undefined)
+        if (principal !== null && bound && authorization === undefined)
           throw new Error('a selected principal did not decrypt to an authorization value');
-        const target = targetForStep(surface, workflow.base_url, step.path);
-        const body = renderOffensiveBody(step.body_template, principal, authorization);
+        const body =
+          principal !== null && !bound
+            ? undefined
+            : renderOffensiveBody(step.body_template, principal, authorization);
         const result = await sendOne(
           db,
           ctx,
+          requester,
           workflow,
           surface,
           target,
@@ -453,19 +483,23 @@ async function executeNetwork(
         input.action === 'credential_stuffing' ? selected.length : (input.attempts ?? 10);
       for (let index = 0; index < attempts; index += 1) {
         const principal = selected[index % selected.length]!;
-        const authorization = redteamProbeInternals.decryptAuthorization(
-          principal,
-          workflow.id,
-          key
-        );
-        if (authorization === undefined)
+        // For another origin nothing is decrypted or rendered: sendOne refuses the attempt.
+        const bound = principalBound(workflow, target);
+        const authorization = bound
+          ? redteamProbeInternals.decryptAuthorization(principal, workflow.id, key)
+          : undefined;
+        if (bound && authorization === undefined)
           throw new Error('a selected principal did not decrypt to an authorization value');
         const round = Math.floor(index / selected.length);
-        const candidate = round === 0 ? authorization : `${authorization}:${round}`;
-        const body = renderOffensiveBody(input.body_template, principal, candidate);
+        const candidate =
+          authorization === undefined || round === 0 ? authorization : `${authorization}:${round}`;
+        const body = bound
+          ? renderOffensiveBody(input.body_template, principal, candidate)
+          : undefined;
         const result = await sendOne(
           db,
           ctx,
+          requester,
           workflow,
           surface,
           target,
@@ -645,8 +679,11 @@ type BuildSource = { id: string; url: string; branches: string[]; enabled: boole
 async function assertBuildAdmission(
   db: Sql,
   expected: Workflow,
+  requester: RedteamRequester,
   source?: BuildSource
 ): Promise<void> {
+  if (!(await requesterActive(db, requester)))
+    throw new Error('the administrator who queued this build is no longer active');
   const [current] = await db<
     {
       write_acknowledged: boolean;
@@ -682,6 +719,7 @@ async function assertBuildAdmission(
 
 async function runRepositoryBuild(
   ctx: { db: Sql; signal: AbortSignal },
+  requester: RedteamRequester,
   workflow: Workflow,
   input: RedteamOffensiveInput,
   config: RedteamOffensiveConfig,
@@ -694,7 +732,15 @@ async function runRepositoryBuild(
       ? await createBuildCgroup((config.env ?? process.env).PANOPTES_SCANNER_REDTEAM_BUILD_CGROUP)
       : undefined;
   try {
-    return await runRepositoryBuildWithResources(ctx, workflow, input, config, now, resources);
+    return await runRepositoryBuildWithResources(
+      ctx,
+      requester,
+      workflow,
+      input,
+      config,
+      now,
+      resources
+    );
   } finally {
     await resources?.cleanup();
   }
@@ -702,6 +748,7 @@ async function runRepositoryBuild(
 
 async function runRepositoryBuildWithResources(
   ctx: { db: Sql; signal: AbortSignal },
+  requester: RedteamRequester,
   workflow: Workflow,
   input: RedteamOffensiveInput,
   config: RedteamOffensiveConfig,
@@ -719,7 +766,7 @@ async function runRepositoryBuildWithResources(
   if (config.runBuild === undefined)
     await assertBuildSandbox(runBuildCommand, ctx.signal, scratchLimit);
   const fetch = config.fetchBranch ?? fetchBranch;
-  await assertBuildAdmission(ctx.db, workflow);
+  await assertBuildAdmission(ctx.db, workflow, requester);
   const [source] = await ctx.db<BuildSource[]>`
     select id, url, branches, enabled from repos
     where (name = ${workflow.source_repo} or url = ${workflow.source_repo}) and enabled = true
@@ -733,7 +780,7 @@ async function runRepositoryBuildWithResources(
       'The repository build source and branch must be enabled in the watched repository list.'
     );
   const token = source.url.startsWith('https://github.com/') ? await config.token?.() : undefined;
-  await assertBuildAdmission(ctx.db, workflow, source);
+  await assertBuildAdmission(ctx.db, workflow, requester, source);
   const fetched = await fetch({
     scratchDir: config.scratchDir,
     url: source.url,
@@ -752,15 +799,15 @@ async function runRepositoryBuildWithResources(
       fetched.files.reduce((bytes, file) => bytes + file.size, 0) > scratchLimit
     )
       throw new Error('The expanded repository exceeds the private build scratch limit.');
-    await assertBuildAdmission(ctx.db, workflow, source);
+    await assertBuildAdmission(ctx.db, workflow, requester, source);
     await mkdir(config.scratchDir, { recursive: true });
     checkoutRoot = await mkdtemp(path.join(config.scratchDir, 'redteam-build-'));
-    await assertBuildAdmission(ctx.db, workflow, source);
+    await assertBuildAdmission(ctx.db, workflow, requester, source);
     const checkoutDir = path.resolve(checkoutRoot, 'repo');
     // The real runner reads the bare source into its private, size-limited tmpfs. It
     // never expands a repository-controlled tree onto the scanner scratch volume.
     if (config.runBuild !== undefined) await fetched.checkout(checkoutDir);
-    await assertBuildAdmission(ctx.db, workflow, source);
+    await assertBuildAdmission(ctx.db, workflow, requester, source);
     const command = buildCommandFor(input.command ?? '');
     const runBuild = config.runBuild ?? runBuildCommand;
     if (config.runBuild === undefined && fetched.directory === undefined)
@@ -780,7 +827,7 @@ async function runRepositoryBuildWithResources(
             resourceDirectory: resources.directory,
             beforeStart: async (pid: number) => {
               await resources.verifyAttached(pid);
-              await assertBuildAdmission(ctx.db, workflow, source);
+              await assertBuildAdmission(ctx.db, workflow, requester, source);
             },
           }),
     });
@@ -837,14 +884,20 @@ export function redteamOffensive(config: RedteamOffensiveConfig = {}): JobHandle
   const timeoutMs = config.requestTimeoutMs ?? 10_000;
   const networkConfig = { request, resolve, now, sleep } as const;
   return async (job, ctx) => {
-    const input = readPayload(job.payload.text, redteamOffensiveInputSchema);
+    const { requested_by: requester, ...input } = readPayload(
+      job.payload.text,
+      redteamOffensiveJobSchema
+    );
     const [rawWorkflow] =
       await ctx.db`select * from redteam_workflows where id = ${input.workflow_id}`;
     if (!rawWorkflow) return { skipped: 1 };
     const workflow = workflowRow.parse(rawWorkflow);
     if (!workflow.write_acknowledged) return { skipped: 1, reason: 'write_not_acknowledged' };
+    // The account that queued the action was disabled or demoted before the job began.
+    if (!(await requesterActive(ctx.db, requester)))
+      return { skipped: 1, reason: 'requester_inactive' };
     if (input.action === 'repository_build')
-      return runRepositoryBuild(ctx, workflow, input, config, now);
+      return runRepositoryBuild(ctx, requester, workflow, input, config, now);
     if (input.surface_id === undefined) throw new Error('an offensive request needs a surface');
     const [rawSurface, rawPrincipals] = await Promise.all([
       ctx.db`select * from redteam_surfaces where id = ${input.surface_id} and workflow_id = ${workflow.id}`,
@@ -861,6 +914,7 @@ export function redteamOffensive(config: RedteamOffensiveConfig = {}): JobHandle
     return executeNetwork(
       ctx.db,
       ctx,
+      requester,
       workflow,
       surface,
       principals,

@@ -249,6 +249,24 @@ async function defaultRequest(options: RedteamRequestOptions): Promise<RedteamRe
   });
 }
 
+/**
+ * The one origin a test principal is sent to: that of the workflow base URL. Another origin in
+ * scope may be run by someone else, and a reviewed surface there is no reason to hand it a
+ * credential of the application under test. A workflow without a base URL has no such origin.
+ */
+function principalOrigin(baseUrl: string | null): string | null {
+  if (baseUrl === null) return null;
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export const PRINCIPAL_ORIGIN_ONLY =
+  'A test principal is sent only to the origin of the workflow base URL; no request was sent.';
+
 function choosePrincipals(
   principals: readonly Principal[],
   requirement: 'none' | 'one' | 'two' | 'roles'
@@ -568,6 +586,17 @@ export function redteamProbe(config: RedteamProbeConfig = {}): JobHandler {
         results.push({ check_id: check.id, status });
         continue;
       }
+      if (
+        selected.some((principal) => principal?.authorization_ciphertext != null) &&
+        target.origin !== principalOrigin(workflow.base_url)
+      ) {
+        const status = await blockCheck(ctx.db, check, PRINCIPAL_ORIGIN_ONLY, now(), {
+          check_class: check.check_class,
+          target: `${target.origin}${target.pathname}`,
+        });
+        results.push({ check_id: check.id, status });
+        continue;
+      }
       if (check.auto_probe === 'tls' && target.protocol !== 'https:') {
         const status = await blockCheck(
           ctx.db,
@@ -853,6 +882,7 @@ export function redteamProbe(config: RedteamProbeConfig = {}): JobHandler {
 // Exported for focused synthetic tests; no network is opened by these helpers.
 export const redteamProbeInternals = {
   choosePrincipals,
+  principalOrigin,
   targetFor,
   explicitPrivateScope,
   validatedAddresses,

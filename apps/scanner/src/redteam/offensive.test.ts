@@ -31,6 +31,9 @@ async function resultOf(handler: JobHandler, ...args: Parameters<JobHandler>) {
   return (await handler(...args)) as OffensiveTestResult;
 }
 
+/** The administrator who queued the actions of each seeded workflow. */
+const requesters = new Map<string, string>();
+
 async function seed(owner: Sql) {
   await owner`insert into repos (name, url, branches, enabled)
     values ('demo/api-service', 'https://github.com/example/demo.git', array['main'], true)`;
@@ -51,13 +54,22 @@ async function seed(owner: Sql) {
     values
       (${workflow!.id}, ${`surface-${randomUUID()}`}, 'route', '/login', 'POST', 'user', 'test')
     returning id`;
-  return { workflowId: workflow!.id, surfaceId: surface!.id };
+  const [account] = await owner<{ id: string }[]>`
+    insert into accounts (email, display_name, role)
+    values (${`${randomUUID()}@example.com`}, 'Synthetic operator', 'admin') returning id`;
+  requesters.set(workflow!.id, account!.id);
+  return { workflowId: workflow!.id, surfaceId: surface!.id, accountId: account!.id };
 }
 
 function job(workflowId: string, input: Record<string, unknown>): Job {
   return {
     payload: {
-      text: JSON.stringify({ workflow_id: workflowId, acknowledged: true, ...input }),
+      text: JSON.stringify({
+        workflow_id: workflowId,
+        acknowledged: true,
+        requested_by: { account_id: requesters.get(workflowId) },
+        ...input,
+      }),
     },
   } as unknown as Job;
 }
@@ -380,6 +392,208 @@ describe('offensive red-team actions', () => {
         }
       })
   );
+
+  it('sends a principal only to the origin of the workflow base URL', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId, surfaceId } = await seed(owner);
+      const synthetic = await syntheticKey();
+      try {
+        const principalId = await addPrincipal(
+          owner,
+          workflowId,
+          'alice',
+          'first-secret',
+          synthetic.key
+        );
+        // A second origin is in scope and has a reviewed surface. The rule does not ask who runs
+        // it: the principal belongs to the application at the base URL.
+        await owner`insert into redteam_scope_rules (workflow_id, pattern) values (${workflowId}, 'api.example.test')`;
+        const [other] = await owner<{ id: string }[]>`
+          insert into redteam_surfaces
+            (workflow_id, dedupe_key, kind, location, method, reach, source)
+          values (${workflowId}, ${`surface-${randomUUID()}`}, 'route',
+            'https://api.example.test/login', 'POST', 'user', 'test')
+          returning id`;
+        const sent: { url: string; credentialed: boolean }[] = [];
+        const handler = redteamOffensive({
+          env: synthetic.env,
+          now: () => NOW,
+          sleep: async () => {},
+          resolve: () => Promise.resolve(PUBLIC_ADDRESS),
+          request: (options) => {
+            sent.push({
+              url: options.url.toString(),
+              credentialed: options.authorization !== undefined,
+            });
+            return Promise.resolve(response());
+          },
+        });
+        const chain = (surface: string, principals: string[]) =>
+          resultOf(
+            handler,
+            job(workflowId, {
+              action: 'exploit_chain',
+              surface_id: surface,
+              ...(principals.length === 0 ? {} : { principal_ids: principals }),
+              steps: [{ method: 'POST', path: '/api/one' }],
+            }),
+            context(scanner)
+          );
+        const refused = await chain(other!.id, [principalId]);
+        expect(sent).toEqual([]);
+        expect(refused.results[0]).toMatchObject({
+          ok: false,
+          error: 'principal authorization is sent only to the origin of the workflow base URL',
+        });
+        // Without a principal the other origin is tested, and the base origin gets the principal.
+        await chain(other!.id, []);
+        await chain(surfaceId, [principalId]);
+        expect(sent).toEqual([
+          { url: 'https://api.example.test/api/one', credentialed: false },
+          { url: 'https://example.test/api/one', credentialed: true },
+        ]);
+        // A stuffing action carries its credential in the body, and is held to the same rule.
+        const stuffed = await resultOf(
+          handler,
+          job(workflowId, {
+            action: 'credential_stuffing',
+            surface_id: other!.id,
+            principal_ids: [principalId],
+            body_template: 'user={{principal}}&password={{authorization}}',
+            content_type: 'application/x-www-form-urlencoded',
+          }),
+          context(scanner)
+        );
+        expect(sent).toHaveLength(2);
+        expect(stuffed.results[0]).toMatchObject({ ok: false });
+        // A workflow without a base URL has no origin that a principal belongs to.
+        await owner`update redteam_workflows set base_url = null where id = ${workflowId}`;
+        const unbound = await chain(other!.id, [principalId]);
+        expect(sent).toHaveLength(2);
+        expect(unbound.results[0]).toMatchObject({ ok: false });
+      } finally {
+        await rm(synthetic.directory, { recursive: true, force: true });
+      }
+    }));
+
+  it.each(['demoted', 'disabled', 'during admission'] as const)(
+    'runs no action for a requester who is no longer an active administrator (%s)',
+    (change) =>
+      withScannerTestDb(async (scanner, owner) => {
+        const { workflowId, surfaceId, accountId } = await seed(owner);
+        const lose = async (): Promise<void> => {
+          if (change === 'disabled')
+            await owner`update accounts set disabled_at = now() where id = ${accountId}`;
+          else await owner`update accounts set role = 'member' where id = ${accountId}`;
+        };
+        if (change !== 'during admission') await lose();
+        let requests = 0;
+        const handler = redteamOffensive({
+          now: () => NOW,
+          sleep: async () => {},
+          resolve: async () => {
+            if (change === 'during admission') await lose();
+            return PUBLIC_ADDRESS;
+          },
+          request: () => {
+            requests += 1;
+            return Promise.resolve(response());
+          },
+        });
+        const result = await resultOf(
+          handler,
+          job(workflowId, {
+            action: 'exploit_chain',
+            surface_id: surfaceId,
+            steps: [{ method: 'POST', path: '/api/one' }],
+          }),
+          context(scanner)
+        );
+        expect(requests, change).toBe(0);
+        if (change === 'during admission')
+          expect(result.results[0], change).toMatchObject({
+            ok: false,
+            error: 'the administrator who queued this action is no longer active',
+          });
+        else expect(result, change).toMatchObject({ skipped: 1, reason: 'requester_inactive' });
+      })
+  );
+
+  it('refuses a job that names no requester', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId, surfaceId } = await seed(owner);
+      let requests = 0;
+      const handler = redteamOffensive({
+        now: () => NOW,
+        sleep: async () => {},
+        resolve: () => Promise.resolve(PUBLIC_ADDRESS),
+        request: () => {
+          requests += 1;
+          return Promise.resolve(response());
+        },
+      });
+      const unsigned = {
+        payload: {
+          text: JSON.stringify({
+            workflow_id: workflowId,
+            acknowledged: true,
+            action: 'exploit_chain',
+            surface_id: surfaceId,
+            steps: [{ method: 'POST', path: '/api/one' }],
+          }),
+        },
+      } as unknown as Job;
+      await expect(handler(unsigned, context(scanner))).rejects.toThrow();
+      expect(requests).toBe(0);
+    }));
+
+  it('does not build for a requester who loses the administrator role during the fetch', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId, accountId } = await seed(owner);
+      const directory = await mkdtemp(join(tmpdir(), 'redteam-offensive-requester-'));
+      let cleaned = false;
+      let built = false;
+      const fetched = {
+        commit: 'a'.repeat(40),
+        checkout: async (destination: string) => {
+          await mkdir(destination, { recursive: true });
+        },
+        cleanup: () => {
+          cleaned = true;
+          return Promise.resolve();
+        },
+      } as unknown as FetchedBranch;
+      const handler = redteamOffensive({
+        scratchDir: directory,
+        fetchBranch: async () => {
+          await owner`update accounts set role = 'member' where id = ${accountId}`;
+          return fetched;
+        },
+        runBuild: () => {
+          built = true;
+          return Promise.resolve({
+            exitCode: 0,
+            stdoutBytes: 0,
+            stderrBytes: 0,
+            timedOut: false,
+            tooLarge: false,
+          });
+        },
+      });
+      try {
+        await expect(
+          resultOf(
+            handler,
+            job(workflowId, { action: 'repository_build', command: 'pnpm build' }),
+            context(scanner)
+          )
+        ).rejects.toThrow('the administrator who queued this build is no longer active');
+        expect(built).toBe(false);
+        expect(cleaned).toBe(true);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }));
 
   it('sends nothing when the current scope no longer admits the target', () =>
     withScannerTestDb(async (scanner, owner) => {

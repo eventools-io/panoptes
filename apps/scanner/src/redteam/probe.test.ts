@@ -356,6 +356,95 @@ describe('red-team scoped probes', () => {
       expect(check?.status).toBe('blocked');
     }));
 
+  it('sends a principal only to the origin of the workflow base URL', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const workflowId = await seed(owner);
+      await oneRoute(owner, workflowId, { classes: ['authn'] });
+      const key = Buffer.alloc(32, 7);
+      const sealed = sealOpaqueSecret(
+        `redteam-principal:${workflowId}:user-a`,
+        'Bearer synthetic-principal',
+        key
+      );
+      const directory = await mkdtemp(join(tmpdir(), 'redteam-probe-key-'));
+      const path = join(directory, 'key');
+      const previous = process.env.PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE;
+      await writeFile(path, key, { mode: 0o400 });
+      process.env.PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE = path;
+      try {
+        await owner`
+          insert into redteam_principals (workflow_id, name, role, tenant, authorization_iv, authorization_ciphertext,
+            authorization_auth_tag, authorization_masked, authorization_fingerprint)
+          values (${workflowId}, 'user-a', 'user', 'tenant-a', ${sealed.iv}, ${sealed.ciphertext},
+            ${sealed.authTag}, 'Configured', ${sealed.secretFingerprint})`;
+        // A second origin is in scope and has a reviewed surface. The rule does not ask who runs
+        // it: the principal belongs to the application at the base URL.
+        await owner`insert into redteam_scope_rules (workflow_id, pattern) values (${workflowId}, 'api.example.test')`;
+        const [other] = await owner<{ id: string }[]>`
+          insert into redteam_surfaces (workflow_id, dedupe_key, kind, location, method, reach, source)
+          values (${workflowId}, 'other-route', 'route', 'https://api.example.test/probe', 'GET', 'user', 'test')
+          returning id`;
+        await owner`
+          insert into redteam_checks
+            (workflow_id, surface_id, check_class, risk_score, priority, rationale, required_principals, auto_probe)
+          values
+            (${workflowId}, ${other!.id}, 'authn', 80, 'high', 'Synthetic check', 'one', 'http'),
+            (${workflowId}, ${other!.id}, 'exposure', 70, 'high', 'Synthetic check', 'none', 'http')`;
+        await owner`update redteam_checks set required_principals = 'one'
+          where workflow_id = ${workflowId} and check_class = 'authn'`;
+        await owner`update redteam_workflows set base_url = 'https://example.test' where id = ${workflowId}`;
+        const sent: { url: string; credentialed: boolean }[] = [];
+        const handler = redteamProbe({
+          now: () => NOW,
+          sleep: async () => {},
+          resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
+          request: (options) => {
+            sent.push({
+              url: options.url.toString(),
+              credentialed: options.authorization !== undefined,
+            });
+            return Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() });
+          },
+        });
+        await handler(probeJob(workflowId), probeContext(scanner));
+        // The base origin gets the principal. The other origin is asked only without one.
+        expect(sent.sort((left, right) => left.url.localeCompare(right.url))).toEqual([
+          { url: 'https://api.example.test/probe', credentialed: false },
+          { url: 'https://example.test/probe', credentialed: true },
+        ]);
+        const checks = await owner<
+          { location: string; check_class: string; status: string; unblock_reason: string | null }[]
+        >`
+          select s.location, c.check_class, c.status, c.unblock_reason
+          from redteam_checks c join redteam_surfaces s on s.id = c.surface_id
+          where c.workflow_id = ${workflowId} order by s.location, c.check_class`;
+        expect(checks[0]).toMatchObject({
+          location: 'https://api.example.test/probe',
+          check_class: 'authn',
+          status: 'blocked',
+        });
+        expect(checks[0]?.unblock_reason).toBe(
+          'A test principal is sent only to the origin of the workflow base URL; no request was sent.'
+        );
+        // A workflow without a base URL has no origin that a principal belongs to.
+        await owner`update redteam_workflows set base_url = null where id = ${workflowId}`;
+        await owner`update redteam_checks set status = 'todo', unblock_reason = null
+          where workflow_id = ${workflowId} and check_class = 'authn'`;
+        const before = sent.length;
+        await handler(probeJob(workflowId), probeContext(scanner));
+        expect(sent.slice(before).some((entry) => entry.credentialed)).toBe(false);
+        const unbound = await owner<{ status: string }[]>`
+          select status from redteam_checks
+          where workflow_id = ${workflowId} and check_class = 'authn'`;
+        expect(unbound.map((check) => check.status)).toEqual(['blocked', 'blocked']);
+      } finally {
+        if (previous === undefined) delete process.env.PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE;
+        else process.env.PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE = previous;
+        key.fill(0);
+        await rm(directory, { recursive: true, force: true });
+      }
+    }));
+
   it('refreshes the rolling rate window while reservation retries wait', () =>
     withScannerTestDb(async (scanner, owner) => {
       const workflowId = await seed(owner);
@@ -506,6 +595,8 @@ describe('red-team scoped probes', () => {
     withScannerTestDb(async (scanner, owner) => {
       const workflowId = await seed(owner);
       await oneRoute(owner, workflowId, { classes: ['authn'] });
+      // The surface is at the origin of the base URL, where a principal may be sent.
+      await owner`update redteam_workflows set base_url = 'https://example.test' where id = ${workflowId}`;
       const key = Buffer.alloc(32, 7);
       const sealed = sealOpaqueSecret(
         `redteam-principal:${workflowId}:user-a`,

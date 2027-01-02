@@ -492,7 +492,8 @@ function validateStartScopes(
   }
 }
 
-async function requireActiveAdmin(ctx: HandlerCtx): Promise<void> {
+/** Refuses every caller but an active administrator account, and returns that account's id. */
+async function requireActiveAdmin(ctx: HandlerCtx): Promise<string> {
   if (ctx.actor.kind !== 'account' || !ctx.actor.scopes.includes('admin')) {
     throw new PanoptesError(
       'forbidden',
@@ -508,6 +509,7 @@ async function requireActiveAdmin(ctx: HandlerCtx): Promise<void> {
       'Active red-team execution requires an active administrator account.'
     );
   }
+  return ctx.actor.id;
 }
 
 async function queueExecutionJob(
@@ -910,7 +912,7 @@ export const redteamOffensiveQueue = defineCapability({
         'Use sealed test principals and {{authorization}} placeholders instead of credential literals in offensive requests.'
       );
     }
-    await requireActiveAdmin(ctx);
+    const adminId = await requireActiveAdmin(ctx);
     const workflow = await loadWorkflowForUpdate(ctx.db, input.workflow_id);
     if (!workflow.write_acknowledged)
       throw new PanoptesError('invalid_input', 'Active offensive actions are not acknowledged.');
@@ -970,7 +972,9 @@ export const redteamOffensiveQueue = defineCapability({
     }
     const job = await queueExecutionJob(ctx, {
       kind: 'redteam.offensive',
-      payload: input,
+      // The administrator who queued the action answers for it. The scanner asks again, for
+      // every request and build step, whether this account is still an active administrator.
+      payload: { ...input, requested_by: { account_id: adminId } },
       dedupe_key: `redteam:offensive:${input.workflow_id}:${randomUUID()}`,
       priority: 10,
       max_attempts: 1,
