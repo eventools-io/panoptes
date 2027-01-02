@@ -180,7 +180,13 @@ async function startLoopbackLab() {
       path,
       proxied: req.headers['x-panoptes-compat-proxy'] === viaProxy,
     });
-    const page = req.method === 'GET' ? pages[path] : undefined;
+    // One page shows the value of its query parameter, for the synthetic fuzzing template.
+    const echoed = (new URL(req.url, 'http://127.0.0.1').searchParams.get('name') ?? '').replace(
+      /[^a-z0-9]/gi,
+      ''
+    );
+    const page =
+      req.method !== 'GET' ? undefined : path === '/echo' ? `<p>echo ${echoed}</p>` : pages[path];
     res.writeHead(page === undefined ? 404 : 200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(
       page === undefined
@@ -480,10 +486,53 @@ async function templateSnapshotCompat(parsers, lab, work, snapshot) {
     join(directory, 'panoptes-compat-intrusive.yaml'),
     template('panoptes-compat-intrusive', 'panoptes,intrusive')
   );
+  // A synthetic fuzzing template. It adds a marker to a query parameter, and the page that
+  // shows the value makes it match.
+  const fuzzDirectory = join(root, 'dast');
+  mkdirSync(fuzzDirectory, { recursive: true });
+  writeFileSync(
+    join(fuzzDirectory, 'panoptes-compat-fuzz.yaml'),
+    [
+      'id: panoptes-compat-fuzz',
+      '',
+      'info:',
+      '  name: Panoptes compatibility fuzzing marker',
+      '  author: panoptes',
+      '  severity: low',
+      '  description: Synthetic fuzzing template of the scanner compatibility check.',
+      '  tags: panoptes,dast',
+      '',
+      'http:',
+      '  - pre-condition:',
+      '      - type: dsl',
+      '        dsl:',
+      '          - \'method == "GET"\'',
+      '    payloads:',
+      '      marker:',
+      '        - "pnxcompat"',
+      '    fuzzing:',
+      '      - part: query',
+      '        type: postfix',
+      '        mode: single',
+      '        fuzz:',
+      '          - "{{marker}}"',
+      '    stop-at-first-match: true',
+      '    matchers:',
+      '      - type: word',
+      '        part: body',
+      '        words:',
+      '          - "echo ledgerpnxcompat"',
+      '',
+    ].join('\n')
+  );
+  const fuzzFile = join(home, 'fuzz.txt');
+  writeFileSync(fuzzFile, `${lab.origin}/echo?name=ledger\n`);
+  chmodSync(fuzzDirectory, 0o555);
   chmodSync(directory, 0o555);
   chmodSync(join(root, 'http'), 0o555);
   chmodSync(root, 0o555);
   let res;
+  let fuzzed;
   try {
     lab.reset();
     res = await runLaneTool(
@@ -496,26 +545,52 @@ async function templateSnapshotCompat(parsers, lab, work, snapshot) {
       }),
       home
     );
+    fuzzed = await runLaneTool(
+      'nuclei',
+      parsers.nucleiActiveArgs({
+        ...common,
+        listFile: fuzzFile,
+        templatesRoot: root,
+        directories: ['dast'],
+        dast: true,
+      }),
+      home
+    );
   } finally {
     chmodSync(root, 0o755);
     chmodSync(join(root, 'http'), 0o755);
     chmodSync(directory, 0o755);
+    chmodSync(fuzzDirectory, 0o755);
   }
   assert.equal(res.code, 0, `nuclei exited ${res.code}: ${res.tail}`);
   const parsed = parsers.parseNucleiActiveOutput(res.stdout);
   assert.equal(parsed.malformed, 0, 'nuclei had malformed output lines');
-  // The method is part of the proof that a match belongs to a request that reached the target.
-  // A release that stops reporting it must fail here, not store every match with a caution.
   assert.deepEqual(
-    parsed.items.map((item) => [
+    parsed.items.map((item) => [item.template_id, item.origin, item.path, item.severity]),
+    [['panoptes-compat-marker', lab.origin, '/about', 'info']],
+    `expected one match from the template that is not intrusive: ${res.stdout.slice(0, 2000)}`
+  );
+  // A classic match need not name its method: some releases leave the request out when raw
+  // output is omitted, and the lane then judges the match by its URL alone, which refuses
+  // more. The detail below says which it was.
+  const classicMethod = parsed.items[0]?.method ?? 'not reported';
+  // A fuzzing match must say where the fuzzed input is, which parameter it is and which
+  // method the request had. The lane compares a match with a native proof by exactly these,
+  // so a release that stops reporting them must fail here.
+  assert.equal(fuzzed.code, 0, `nuclei -dast exited ${fuzzed.code}: ${fuzzed.tail}`);
+  const fuzzing = parsers.parseNucleiActiveOutput(fuzzed.stdout);
+  assert.equal(fuzzing.malformed, 0, 'nuclei -dast had malformed output lines');
+  assert.deepEqual(
+    fuzzing.items.map((item) => [
       item.template_id,
       item.origin,
       item.path,
-      item.severity,
+      item.parameter,
+      item.position,
       item.method,
     ]),
-    [['panoptes-compat-marker', lab.origin, '/about', 'info', 'GET']],
-    `expected one match from the template that is not intrusive, with its method: ${res.stdout.slice(0, 2000)}`
+    [['panoptes-compat-fuzz', lab.origin, '/echo', 'name', 'query', 'GET']],
+    `expected one fuzzing match with its parameter, position and method: ${fuzzed.stdout.slice(0, 2000)}`
   );
   assert.ok(
     lab.seen.site.some((request) => request.path === '/about'),
@@ -528,7 +603,7 @@ async function templateSnapshotCompat(parsers, lab, work, snapshot) {
     tool: snapshot.name,
     tag: snapshot.tag,
     version: `${counted.files} files, sha256:${snapshot.sha256.slice(0, 12)}`,
-    detail: `${profiles.length} profile directories loaded offline, ${flags.size} template flags, 1 match through the proxy (${refused} probes refused)`,
+    detail: `${profiles.length} profile directories loaded offline, ${flags.size} template flags, 1 match and 1 fuzzing match through the proxy (${refused} probes refused), method of a classic match: ${classicMethod}`,
     durationMs: Date.now() - start,
   };
 }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { RedteamPipeline } from '@panoptes/core';
 import { withScannerTestDb, type Sql } from '@panoptes/db';
-import { continuePipeline, type PipelineStep } from './pipeline.js';
+import { continuePipeline, skipStage, withPipeline, type PipelineStep } from './pipeline.js';
 
 const STEPS: RedteamPipeline['steps'] = [
   { stage: 'templates', profiles: ['exposures'], include_mutating: false, max_requests: 900 },
@@ -166,6 +166,101 @@ describe('red-team assessment chain', () => {
             notes: [cancelled('active', left)],
           });
         }
+    }));
+
+  it('binds a queued stage to the job that queued it, and runs it only when that job finished', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId, accountId } = await seed(owner);
+      const parentOf = async (): Promise<unknown> => {
+        const [row] = await owner<{ parent: string | null }[]>`
+          select payload -> 'pipeline' ->> 'parent_job' as parent from scan_jobs
+          where state = 'queued' and kind = 'redteam.templates'
+            and payload ->> 'workflow_id' = ${workflowId}`;
+        return row?.parent ?? null;
+      };
+      const step = async (): Promise<PipelineStep> => ({
+        workflowId,
+        stage: 'active',
+        principalId: undefined,
+        requester: { account_id: accountId },
+        pipeline: { accept_discovered: false, steps: STEPS },
+        discovered: [],
+        now: new Date(),
+        jobId: await stageJob(owner, workflowId, 'claimed'),
+      });
+      // The successor names the job of the stage that queued it.
+      const handing = await step();
+      await continuePipeline(scanner, handing);
+      expect(await parentOf()).toBe(handing.jobId);
+      await owner`delete from scan_jobs where kind = 'redteam.templates'`;
+      // A stage that could not start fails its own job and the chain goes on all the same,
+      // so its successor is not bound to it.
+      await skipStage(scanner, await step());
+      expect(await parentOf()).toBeNull();
+
+      const ran = async (
+        parent: string | undefined
+      ): Promise<{ result: string; calls: number }> => {
+        let calls = 0;
+        const result = await withPipeline(
+          scanner,
+          {
+            workflowId,
+            stage: 'templates',
+            principalId: undefined,
+            requester: { account_id: accountId },
+            pipeline: {
+              accept_discovered: false,
+              steps: [],
+              ...(parent === undefined ? {} : { parent_job: parent }),
+            },
+            parentWaitMs: 700,
+          },
+          () => {
+            calls += 1;
+            return Promise.resolve('ran');
+          }
+        ).catch((error: unknown) => (error as Error).message);
+        return { result, calls };
+      };
+      // A stage without a parent, and one whose parent finished, run.
+      expect(await ran(undefined)).toEqual({ result: 'ran', calls: 1 });
+      expect(await ran(await stageJob(owner, workflowId, 'done'))).toEqual({
+        result: 'ran',
+        calls: 1,
+      });
+      // A parent that failed or was interrupted, one that is gone, one that went back to the
+      // queue and one that is still claimed when the wait ends did not finish. The stage
+      // sends nothing and the chain ends with a note.
+      const unfinished = [
+        await stageJob(owner, workflowId, 'failed'),
+        randomUUID(),
+        await stageJob(owner, workflowId, 'queued'),
+        await stageJob(owner, workflowId, 'claimed'),
+      ];
+      for (const parent of unfinished)
+        expect(await ran(parent), parent).toEqual({
+          result: 'The stage before this one did not finish.',
+          calls: 0,
+        });
+      const notes = await owner<{ summary: string }[]>`
+        select summary from redteam_evidence
+        where workflow_id = ${workflowId} and summary like '%did not finish.%'`;
+      expect(notes).toHaveLength(unfinished.length);
+      expect(notes[0]?.summary).toContain(
+        'The assessment ended at the templates stage: The stage before this one did not finish.'
+      );
+      // A parent that is settled a moment after its successor was claimed.
+      const settling = await stageJob(owner, workflowId, 'claimed');
+      const settle = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          void owner`update scan_jobs set state = 'done' where id = ${settling}`.then(() =>
+            resolve()
+          );
+        }, 150);
+      });
+      expect(await ran(settling)).toEqual({ result: 'ran', calls: 1 });
+      await settle;
     }));
 
   it('ends the chain when the place of the round it needs is taken by another assessment', () =>

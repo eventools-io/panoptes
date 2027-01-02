@@ -374,6 +374,11 @@ export const redteamPipelineSchema = z.strictObject({
   steps: z.array(pipelineStepSchema).max(REDTEAM_ASSESSMENT_STAGES.length),
   /** How many times the active stage has already run again for surfaces it accepted itself. */
   active_rounds: z.int().min(0).max(REDTEAM_ASSESSMENT_ACTIVE_ROUNDS).optional(),
+  /**
+   * The scan job of the stage that queued this one. A stage runs only when that job finished:
+   * a stage that was interrupted in the moment of its handoff leaves no running successor.
+   */
+  parent_job: z.guid().optional(),
 });
 export type RedteamPipeline = z.output<typeof redteamPipelineSchema>;
 
@@ -1836,6 +1841,14 @@ export const ACTIVE_BASELINE_SIGNAL_REASONS = [
   'The baseline response already contains the file signature.',
 ] as const;
 
+/**
+ * What the note of a check says when one of those reasons left it open. The note is written
+ * anew each time a run settles the check, so it speaks for the run that produced the check's
+ * current state and for no earlier one.
+ */
+export const ACTIVE_BASELINE_SIGNAL_NOTE =
+  'The benign answer shows the signal of this class without any payload.';
+
 function inconclusive(reason: string, facts: ActiveFacts = {}): ActiveScreening {
   return { outcome: 'inconclusive', reason, facts };
 }
@@ -1863,26 +1876,29 @@ function turnedAway(status: number): boolean {
  * Why a response cannot carry negative evidence, or null when it can. "The control does not
  * show the signal" counts only for a complete, decoded answer that the application gave
  * itself. A cut body may hide the signal behind the cut, an undecoded body was not read, and
- * a throttle or a refusal that the benign request does not get is the answer of a filter.
+ * a throttle or a refusal is the answer of a filter, whatever the benign request got: a
+ * handler that sometimes refuses the benign request is no better a witness.
  */
-function unusableControl(
-  control: ActiveObservation,
-  baselines: readonly ActiveObservation[]
-): string | null {
+function unusableControl(control: ActiveObservation): string | null {
   if (control.undecoded === true) return 'arrived in a content encoding that was not decoded';
   if (control.truncated) return 'was cut at the size limit';
-  if (turnedAway(control.status) && !baselines.some((entry) => entry.status === control.status))
-    return `was turned away with HTTP ${control.status}`;
+  if (turnedAway(control.status)) return `was turned away with HTTP ${control.status}`;
   return null;
 }
 
-/** The same for the benign answers, which a proof compares with: a cut or undecoded one. */
+/**
+ * The same for the benign answers that a proof compares with: every one must have been read
+ * whole and decoded, and none may be a throttle.
+ */
 function unreadBaseline(baselines: readonly ActiveObservation[]): boolean {
-  return baselines.some((entry) => entry.truncated || entry.undecoded === true);
+  return baselines.some(
+    (entry) =>
+      entry.truncated || entry.undecoded === true || entry.status === 429 || entry.status === 503
+  );
 }
 
 const UNREAD_BASELINE =
-  'A benign response was cut at the size limit or not decoded, so it does not show that the page is free of the signal.';
+  'A benign response was cut at the size limit, not decoded or throttled, so it does not show that the page is free of the signal.';
 
 /**
  * Why "resisted" would say nothing about the application: the benign request never reached a
@@ -1974,7 +1990,7 @@ function screenProbes(
       });
     // That the balanced pair and the benign answers are silent is half of this proof. It
     // counts only for answers that were read whole and that the application gave itself.
-    const unusable = unusableControl(balanced, baselines);
+    const unusable = unusableControl(balanced);
     if (unusable !== null)
       return inconclusive(
         `The answer to the balanced quotes ${unusable}, so it does not show that the error comes from the added quote.`,
@@ -2201,7 +2217,7 @@ export function confirmActiveCase(
       };
     // A control that was cut, not decoded, throttled or refused does not show that a file
     // name that cannot exist stays silent. A plain "not found" does.
-    const unusable = unusableControl(control, baselines);
+    const unusable = unusableControl(control);
     if (unusable !== null)
       return {
         verdict: 'inconclusive',

@@ -110,12 +110,12 @@ describe('the live compatibility check', () => {
       JSON.stringify({
         'template-id': 'panoptes-compat-marker',
         'matched-at': 'http://127.0.0.1:18081/about',
-        'curl-command': "curl -X 'GET' -H 'Accept: */*' 'http://127.0.0.1:18081/about'",
         info: { name: 'Panoptes compatibility marker', severity: 'info', tags: ['panoptes'] },
       })
     );
     expect(parsed.malformed).toBe(0);
-    // The same five fields that the live check compares, the method among them.
+    // A classic match as nuclei 3.12 writes it with raw output omitted: no request, so no
+    // method. The live check accepts that and reports it.
     expect(
       parsed.items.map((item) => [
         item.template_id,
@@ -124,6 +124,29 @@ describe('the live compatibility check', () => {
         item.severity,
         item.method,
       ])
-    ).toEqual([['panoptes-compat-marker', 'http://127.0.0.1:18081', '/about', 'info', 'GET']]);
+    ).toEqual([['panoptes-compat-marker', 'http://127.0.0.1:18081', '/about', 'info', null]]);
+    // A fuzzing match, with the six fields that the live check requires.
+    const fuzzed = parsers.parseNucleiActiveOutput(
+      JSON.stringify({
+        'template-id': 'panoptes-compat-fuzz',
+        'matched-at': 'http://127.0.0.1:18081/echo?name=ledgerpnxcompat',
+        fuzzing_method: 'GET',
+        fuzzing_parameter: 'name',
+        fuzzing_position: 'query',
+        info: { name: 'Panoptes compatibility fuzzing marker', severity: 'low', tags: ['dast'] },
+      })
+    );
+    expect(
+      fuzzed.items.map((item) => [
+        item.template_id,
+        item.origin,
+        item.path,
+        item.parameter,
+        item.position,
+        item.method,
+      ])
+    ).toEqual([
+      ['panoptes-compat-fuzz', 'http://127.0.0.1:18081', '/echo', 'name', 'query', 'GET'],
+    ]);
   });
 });

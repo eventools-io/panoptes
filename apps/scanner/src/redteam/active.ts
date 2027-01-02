@@ -12,6 +12,8 @@ import { createHash, randomInt } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import {
+  ACTIVE_BASELINE_SIGNAL_NOTE,
+  ACTIVE_BASELINE_SIGNAL_REASONS,
   ACTIVE_EXPOSED_FILES,
   REDTEAM_ACTIVE_CATALOG_VERSION,
   REDTEAM_ACTIVE_CLASSES,
@@ -364,16 +366,21 @@ async function baselineFor(run: Run, surface: Surface): Promise<Baseline> {
     learn(run, sent.response, sent.url);
   }
   const status = responses[0]!.status;
-  if (status === 401 || status === 403)
+  if (status === 401 || status === 403) {
+    // What this target got, not what the run has: another origin is asked without the
+    // principal, so its refusal is not a refusal of the principal.
+    const carried = principalAt(run, surfaceOrigin(surface, run.workflow.base_url)) !== null;
     return {
       bases,
       responses,
-      blocked:
-        run.principal === null
+      blocked: carried
+        ? `The surface answered HTTP ${status} to the selected test principal.`
+        : run.principal === null
           ? `The surface answered HTTP ${status} without credentials; select a test principal.`
-          : `The surface answered HTTP ${status} to the selected test principal.`,
+          : `The surface answered HTTP ${status} without credentials. The selected test principal is sent only to the origin of the base URL.`,
       requests,
     };
+  }
   if (responses.some((entry) => entry.undecoded === true))
     return {
       bases,
@@ -907,6 +914,14 @@ async function runTask(
   const first = untested[0]!;
   const allBlocked = untested.length === outcomes.length && count('inconclusive') === 0;
   const reason = `${caseLabel(first.testCase)}: ${first.reason}`;
+  // Said in fixed words, whichever case comes first in the note: the template lane reads it
+  // to know that this page shows the signal of the class anyway. The note is written anew by
+  // every run, so it never speaks for an earlier one.
+  const shown = untested.some(
+    (outcome) =>
+      outcome.verdict === 'inconclusive' &&
+      (ACTIVE_BASELINE_SIGNAL_REASONS as readonly string[]).includes(outcome.reason)
+  );
   await settle(run, check, {
     status:
       allBlocked && (check.status === 'todo' || check.status === 'blocked')
@@ -915,7 +930,7 @@ async function runTask(
           ? 'todo'
           : check.status,
     review_status: check.review_status,
-    note: `Active check needs review. ${tally} First open case: ${reason}`,
+    note: `Active check needs review. ${tally} First open case: ${reason}${shown ? ` ${ACTIVE_BASELINE_SIGNAL_NOTE}` : ''}`,
     unblock_reason: allBlocked ? first.reason : null,
   });
   return result(allBlocked ? 'blocked' : 'inconclusive', reason, requests);

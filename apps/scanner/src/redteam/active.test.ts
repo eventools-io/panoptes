@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -861,12 +861,31 @@ describe('active red-team checks', () => {
           values (${secure.workflowId}, ${`surface-${randomUUID()}`}, 'route',
             'https://files.example.test/api/accounts', 'GET', 'anyone',
             ${owner.json([{ name: 'name', in: 'query', tags: ['string'] }])}, 'test')`;
+        // A third origin in scope that wants credentials of its own.
+        await owner`insert into redteam_scope_rules (workflow_id, pattern)
+          values (${secure.workflowId}, 'locked.example.test')`;
+        await owner`
+          insert into redteam_surfaces
+            (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${secure.workflowId}, ${`surface-${randomUUID()}`}, 'route',
+            'https://locked.example.test/api/accounts', 'GET', 'anyone',
+            ${owner.json([{ name: 'name', in: 'query', tags: ['string'] }])}, 'test')`;
+        await planRedteamWorkflow(owner, secure.workflowId);
         const seen: (string | undefined)[] = [];
         const elsewhere: (string | undefined)[] = [];
         const request: ActiveRequest = (options) => {
           (options.url.host === 'range.example.test' ? seen : elsewhere).push(
             options.authorization
           );
+          if (options.url.host === 'locked.example.test')
+            return Promise.resolve({
+              status: 401,
+              headers: { 'content-type': 'application/json' },
+              body: '{"error":"sign in"}',
+              truncated: false,
+              body_bytes: 19,
+              body_sha256: 'b'.repeat(64),
+            });
           // One unbalanced quote breaks the statement; a balanced pair does not.
           const broken = (options.url.search.split('%27').length - 1) % 2 === 1;
           return Promise.resolve({
@@ -910,6 +929,14 @@ describe('active red-team checks', () => {
         expect(
           findings.some((entry) => entry.reproduction.includes('Sent without credentials.'))
         ).toBe(true);
+        // So does the reason of the origin that refused: it refused a request without
+        // credentials, not the principal, which it never saw.
+        expect(summary.results.filter((entry) => entry.verdict === 'blocked')).toMatchObject([
+          {
+            reason:
+              'The surface answered HTTP 401 without credentials. The selected test principal is sent only to the origin of the base URL.',
+          },
+        ]);
         // A principal has one home: the workflow's base URL. Without one it is not used at all.
         const homeless = await seed(owner, 'https://range.example.test', ['accounts'], {
           scopes: [{ pattern: 'range.example.test' }],
@@ -927,6 +954,106 @@ describe('active red-team checks', () => {
         await app.close();
         await rm(directory, { recursive: true, force: true });
       }
+    }));
+
+  it('stores no observed secret, marks a page that shows the signal, and repeats the benign request as it was', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const origin = 'https://range.example.test';
+      const { workflowId } = await seed(owner, origin, ['accounts', 'invoices'], {
+        scopes: [{ pattern: 'range.example.test' }],
+      });
+      // A write endpoint with a numeric value in a JSON body.
+      await owner`
+        insert into redteam_surfaces
+          (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+        values (${workflowId}, ${`surface-${randomUUID()}`}, 'route', '/api/ledger', 'POST',
+          'anyone', ${owner.json([{ name: 'id', in: 'json', tags: ['example:7'] }])}, 'test')`;
+      await planRedteamWorkflow(owner, workflowId);
+      const token = 'T0kenValue1234567890abcdef';
+      const sqlite = 'SQLITE_ERROR: unrecognized token';
+      const bodies: string[] = [];
+      const answer = (body: string, status = 200, type = 'application/json') =>
+        Promise.resolve({
+          status,
+          headers: { 'content-type': type },
+          body,
+          truncated: false,
+          body_bytes: body.length,
+          body_sha256: createHash('sha256').update(body).digest('hex'),
+        });
+      const request: ActiveRequest = (options) => {
+        const path = options.url.pathname;
+        // The start page carries a hidden field for the accounts search, as a sign-in or a
+        // saved filter would.
+        if (path === '/')
+          return answer(
+            `<html><body><form action="/api/accounts" method="get"><input type="hidden" name="name" value="${token}"><button>Go</button></form></body></html>`,
+            200,
+            'text/html; charset=utf-8'
+          );
+        if (path === '/api/accounts') {
+          const quotes = (options.url.searchParams.get('name') ?? '').split("'").length - 1;
+          return quotes % 2 === 1 ? answer(sqlite, 500) : answer('[]');
+        }
+        // This page shows database error text whatever the request says.
+        if (path === '/api/invoices') return answer(`Example of an error: ${sqlite}`);
+        if (path === '/api/ledger') {
+          const body = Buffer.from(options.body ?? '').toString('utf8');
+          bodies.push(body);
+          const id = (JSON.parse(body) as { id: unknown }).id;
+          if (typeof id === 'number') return answer('[{"id":7,"name":"ledger"}]');
+          const condition = /^7 AND (\d+)=(\d+)$/.exec(String(id));
+          return answer(
+            condition !== null && condition[1] !== condition[2]
+              ? '[]'
+              : '[{"id":7,"name":"ledger"}]'
+          );
+        }
+        return answer('not found', 404);
+      };
+      const summary = await runActive(
+        scanner,
+        workflowId,
+        { check_classes: ['sqli'], include_mutating: true },
+        { request, resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]) }
+      );
+      expect(summary.vulnerable).toBe(2);
+      // The hidden value was the benign value of the tested parameter. It is in no stored row.
+      const findings = await owner<{ title: string; reproduction: string }[]>`
+        select title, reproduction from redteam_findings where workflow_id = ${workflowId}
+        order by title`;
+      expect(findings.length).toBe(2);
+      const accounts = findings.find((entry) => entry.title.includes('/api/accounts'));
+      expect(findings.some((entry) => entry.title.includes('/api/ledger'))).toBe(true);
+      expect(accounts?.reproduction).toContain('<observed value>');
+      const stored = JSON.stringify([
+        findings,
+        await owner`select * from redteam_evidence where workflow_id = ${workflowId}`,
+        await owner`select note from redteam_checks where workflow_id = ${workflowId}`,
+      ]);
+      expect(stored).not.toContain(token);
+      // The page that shows error text anyway stays open, and its note says so in the fixed
+      // words that the template lane reads.
+      const checks = await checksOf(owner, workflowId);
+      const shown = checks.find(
+        (entry) => entry.location === '/api/invoices' && entry.check_class === 'sqli'
+      );
+      expect(shown?.status).toBe('todo');
+      expect(shown?.note).toContain('Active check needs review.');
+      expect(shown?.note).toContain(
+        'The benign answer shows the signal of this class without any payload.'
+      );
+      expect(
+        checks.filter(
+          (entry) =>
+            entry.location !== '/api/invoices' && (entry.note ?? '').includes('benign answer')
+        )
+      ).toEqual([]);
+      // The benign repeat after the boolean pairs is the baseline request itself: the number
+      // stays a number. Sent as text it would be another request, and could be another answer.
+      expect(bodies.filter((body) => body === '{"id":7}').length).toBeGreaterThanOrEqual(3);
+      expect(bodies).not.toContain('{"id":"7"}');
+      expect(bodies.at(-1)).toBe('{"id":7}');
     }));
 
   it('refuses a private address that no scope rule names', () =>

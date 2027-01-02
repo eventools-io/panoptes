@@ -18,7 +18,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  ACTIVE_BASELINE_SIGNAL_REASONS,
+  ACTIVE_BASELINE_SIGNAL_NOTE,
   activeBaseValue,
   activeDiscoveredSurfaces,
   buildActiveRequest,
@@ -122,8 +122,8 @@ const TRACKING_FULL =
 const THROTTLED =
   'The rate limit, the DNS policy or the connection limit of the proxy refused requests of a template group.';
 const UNREACHED = 'No request of a template group reached the target.';
-const PATH_REFUSAL_CAUTION =
-  'Another request to this path was refused by the proxy during the run. Verify before accepting.';
+/** Why a group with more matches than one run stores is not covered yet. */
+const CANDIDATE_LIMIT = 'Matches of the group were left out at the candidate limit of one run.';
 const UNRECORDED_REFUSAL_CAUTION =
   'The proxy refused requests of the run whose target is not on record. Verify before accepting.';
 const OTHER_INPUT_CAUTION =
@@ -374,13 +374,7 @@ class RequestLog {
    */
   verdict(
     match: NucleiMatch
-  ):
-    | 'reached'
-    | 'beside_path_refusal'
-    | 'beside_unrecorded_refusal'
-    | 'ambiguous'
-    | 'refused'
-    | 'unknown' {
+  ): 'reached' | 'beside_unrecorded_refusal' | 'ambiguous' | 'refused' | 'unknown' {
     // With a method, only that method's request counts. Without one, any request to the URL.
     const method = match.method;
     const forwardedAs = (url: string): boolean =>
@@ -400,7 +394,9 @@ class RequestLog {
     // The tool may spell a URL differently from the request it sent. The path then decides,
     // but only while the record is complete: an unrecorded refusal could be this request.
     if (!this.complete || !this.forwardedPaths.has(match.path_sha256)) return 'unknown';
-    if (this.refusedPaths.has(match.path_sha256)) return 'beside_path_refusal';
+    // A refused request to that path may be the one the match is on: the path does not tell
+    // the two apart.
+    if (this.refusedPaths.has(match.path_sha256)) return 'ambiguous';
     return this.unread ? 'beside_unrecorded_refusal' : 'reached';
   }
 }
@@ -1058,6 +1054,18 @@ function namesQueryParameter(title: string, name: string): boolean {
   return title.endsWith(`(query parameter ${name})`);
 }
 
+/**
+ * Whether a template proves its class by the signal that a page can show without any payload:
+ * database error text for an error-based SQL injection template, which nuclei tags `error`,
+ * and the content of a system file for a file inclusion template. A template that times an
+ * answer or compares two answers relies on something else.
+ */
+function readsPageSignal(match: NucleiMatch, checkClass: RedteamActiveClass): boolean {
+  if (checkClass === 'sqli') return match.tags.includes('error');
+  if (checkClass === 'path-traversal') return match.tags.includes('lfi');
+  return false;
+}
+
 /** A tool-reported name as printable ASCII of a bounded length. */
 function printable(value: string, max: number): string {
   return value
@@ -1183,25 +1191,12 @@ async function storeMatches(
     const cautions: string[] = [];
     if (surface !== undefined && classes.length > 0) {
       const native = await lane.db<
-        {
-          check_class: string;
-          status: string;
-          note: string | null;
-          proven: string[];
-          baseline_signal: boolean;
-        }[]
+        { check_class: string; status: string; note: string | null; proven: string[] }[]
       >`
         select c.check_class, c.status, c.note, array(
           select f.title from redteam_findings f
           where f.check_id = c.id and f.review_status in ('pending', 'accepted')
-        ) as proven, exists (
-          -- From the run that last settled the check: a job runs for half an hour at most.
-          select 1 from redteam_evidence e
-          where e.check_id = c.id and e.kind = 'probe'
-            and e.response_meta ->> 'verdict' = 'inconclusive'
-            and e.response_meta ->> 'reason' = any(${[...ACTIVE_BASELINE_SIGNAL_REASONS]}::text[])
-            and e.created_at >= c.updated_at - interval '45 minutes'
-        ) as baseline_signal
+        ) as proven
         from redteam_checks c
         where c.surface_id = ${surface.id} and c.check_class = any(${classes}::text[])`;
       const proven = native.flatMap((check) => check.proven);
@@ -1229,9 +1224,16 @@ async function storeMatches(
           (check.note ?? '').startsWith('Active check needs review.')
       );
       // The native check found that this page shows the signal of the class without any
-      // payload, and left the class open for a person for that reason. A template reads no
-      // baseline, so its match on this page is that signal and no evidence of its own.
-      if (undecided.some((check) => check.baseline_signal)) {
+      // payload, and left the class open for a person for that reason. Its note says so, and
+      // the note is the word of the run that produced the check's current state. A template
+      // that proves its class by that same signal reads no baseline, so its match on this
+      // page is that signal and no evidence of its own. A template that relies on another
+      // signal, a delay for example, is stored with the caution below.
+      if (
+        checkClass !== null &&
+        readsPageSignal(match, checkClass) &&
+        undecided.some((check) => (check.note ?? '').includes(ACTIVE_BASELINE_SIGNAL_NOTE))
+      ) {
         totals.baseline += 1;
         continue;
       }
@@ -1259,7 +1261,6 @@ async function storeMatches(
       // that signal.
       else if (undecided.length > 0) cautions.push(UNDECIDED_CAUTION);
     }
-    if (verdict === 'beside_path_refusal') cautions.push(PATH_REFUSAL_CAUTION);
     if (verdict === 'beside_unrecorded_refusal') cautions.push(UNRECORDED_REFUSAL_CAUTION);
     // The native catalog proves an exposed sensitive file by its content: in the sweep of
     // well-known paths, or with the ledger check of the path when a surface maps it. A template
@@ -1688,6 +1689,7 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           malformed += parsed.malformed;
           matches += parsed.items.length;
           truncated ||= parsed.truncated;
+          const overBefore = totals.overLimit;
           await storeMatches(
             lane,
             log,
@@ -1727,6 +1729,9 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
             uncovered(group.directory, endedEarly(exitLabel(exit)));
           else if (throttled(lane) > throttledBefore) uncovered(group.directory, THROTTLED);
           else if (forwarded === 0) uncovered(group.directory, UNREACHED);
+          // Matches of this group were left out at the limit of one run. The group runs again
+          // next time, so that they are reported then.
+          else if (totals.overLimit > overBefore) uncovered(group.directory, CANDIDATE_LIMIT);
           else {
             completed.push(group.directory);
             unfit.delete(group.directory);
@@ -1801,13 +1806,15 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
                 ? null
                 : `The tool ended abnormally (${abnormal.slice(0, 3).join('; ')}).`,
               // An abnormal exit is named above, with its group.
+              // The candidate limit is named below, with its number.
               ...[...reasons, ...(limit === null ? [] : [limit])].filter(
-                (reason, index, all) => !broke.has(reason) && all.indexOf(reason) === index
+                (reason, index, all) =>
+                  reason !== CANDIDATE_LIMIT && !broke.has(reason) && all.indexOf(reason) === index
               ),
               limitNote,
               totals.overLimit === 0
                 ? null
-                : `${totals.overLimit} more matches were left out at the limit of ${MAX_CANDIDATES} new candidates for one run.`,
+                : `${totals.overLimit} more matches were left out at the limit of ${MAX_CANDIDATES} new candidates for one run. Their groups are not covered and run again next time.`,
               truncated ? 'The tool reported more matches than one template group may.' : null,
               totals.baseline === 0
                 ? null

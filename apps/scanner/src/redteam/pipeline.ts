@@ -34,6 +34,8 @@ export interface PipelineStage {
   readonly signal?: AbortSignal | undefined;
   /** The scan job of this stage. A job that lost its claim hands nothing on. */
   readonly jobId?: string | undefined;
+  /** How long a stage waits for the job that queued it to be settled. For tests. */
+  readonly parentWaitMs?: number | undefined;
 }
 
 export interface PipelineStep extends PipelineStage {
@@ -49,6 +51,11 @@ export interface PipelineStep extends PipelineStage {
     readonly include_mutating: boolean;
     readonly max_requests: number;
   };
+  /**
+   * True when this stage's own job ends as failed although the chain goes on: a stage that
+   * could not start. Its successor is then not bound to it.
+   */
+  readonly unfinishedParent?: boolean;
 }
 
 export interface PipelineResult {
@@ -59,6 +66,9 @@ export interface PipelineResult {
 const NOTHING: PipelineResult = { accepted_surfaces: 0, next_stage: null };
 export const STAGE_FAILED = 'The stage failed. The scan job has the reason.';
 const STAGE_TAKEN = 'A run of the next stage was already queued or running for this workflow.';
+export const PARENT_UNFINISHED = 'The stage before this one did not finish.';
+/** The handoff is the last thing a stage does, so its job is settled a moment later. */
+const PARENT_WAIT_MS = 30_000;
 
 /** Thrown by a stage that has already left its note and continued or ended the chain. */
 export class PipelineSettled extends Error {}
@@ -169,6 +179,10 @@ async function decide(
   step: PipelineStep,
   pipeline: RedteamPipeline
 ): Promise<PipelineResult> {
+  // The successor names this stage's job. It runs only when that job finished, which closes
+  // the one gap that no check in here can: an interruption while this transaction commits.
+  const parent =
+    step.unfinishedParent === true || step.jobId === undefined ? {} : { parent_job: step.jobId };
   const [workflow] = await tx<{ write_acknowledged: boolean; execution_mode: string }[]>`
       select write_acknowledged, execution_mode from redteam_workflows where id = ${step.workflowId}`;
   // Consent was withdrawn while this stage ran: neither accept nor continue.
@@ -223,7 +237,7 @@ async function decide(
           acknowledged: true,
           ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
           ...step.again,
-          pipeline: { ...pipeline, active_rounds: rounds + 1 },
+          pipeline: { ...pipeline, active_rounds: rounds + 1, ...parent },
           requested_by: step.requester,
         },
         dedupe_key: `redteam:active:${step.workflowId}:round:${rounds + 1}`,
@@ -264,7 +278,7 @@ async function decide(
         acknowledged: true,
         ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
         ...options,
-        pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest },
+        pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest, ...parent },
         requested_by: step.requester,
       },
       dedupe_key: `redteam:${stage}:${step.workflowId}`,
@@ -300,7 +314,28 @@ export async function skipStage(db: Sql, step: PipelineStep): Promise<void> {
     `The ${step.stage} stage could not start. The assessment continues with the ${next.stage} stage.`,
     { next_stage: next.stage }
   );
-  await continuePipeline(db, { ...step, discovered: [] });
+  // This stage's job fails, and the chain goes on all the same.
+  await continuePipeline(db, { ...step, discovered: [], unfinishedParent: true });
+}
+
+/**
+ * Whether the stage that queued this one finished. Its job is settled right after its handoff,
+ * so a short wait covers a successor that another scanner claimed at once. A job that failed,
+ * was interrupted or is gone did not finish, and neither did one that is still claimed when
+ * the wait ends.
+ */
+async function parentFinished(db: Sql, stage: PipelineStage): Promise<boolean> {
+  const parent = stage.pipeline?.parent_job;
+  if (parent === undefined) return true;
+  const deadline = performance.now() + (stage.parentWaitMs ?? PARENT_WAIT_MS);
+  for (;;) {
+    const [job] = await db<{ state: string }[]>`
+      select state from scan_jobs where id = ${parent}`;
+    if (job?.state === 'done') return true;
+    if (job?.state !== 'claimed') return false;
+    if (stage.signal?.aborted === true || performance.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 }
 
 /**
@@ -312,6 +347,10 @@ export async function withPipeline<T>(
   stage: PipelineStage,
   body: () => Promise<T>
 ): Promise<T> {
+  if (!(await parentFinished(db, stage))) {
+    await endPipeline(db, stage, PARENT_UNFINISHED);
+    throw new PipelineSettled(PARENT_UNFINISHED);
+  }
   try {
     return await body();
   } catch (error) {

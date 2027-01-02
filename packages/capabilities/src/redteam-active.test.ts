@@ -583,6 +583,40 @@ describe('active red-team capabilities', () => {
           review_status: 'accepted',
         });
       }
+      // The same holds for a candidate and an agent draft of one check, whose review is
+      // another operation: an accepted candidate keeps the check accepted when the draft is
+      // rejected after it, and before it.
+      const admin: Actor = { kind: 'account', id: await insertAccount(owner), scopes: ['admin'] };
+      for (const draftFirst of [false, true]) {
+        const mixed = await seed(owner);
+        const lane = await candidate(owner, mixed);
+        const [draftRun] = await owner<{ id: string }[]>`
+          insert into redteam_agent_runs
+            (workflow_id, check_id, surface_id, role, state, output, review_status)
+          values (${mixed.workflowId}, ${mixed.checkId}, ${mixed.surfaceId}, 'hunt', 'done',
+            ${owner.json({
+              assessment: 'needs_evidence',
+              summary: 'Synthetic draft',
+              note: 'No finding is supported.',
+              new_surfaces: [],
+            })}, 'pending')
+          returning id`;
+        const accept = () =>
+          call(app, reviewer, 'redteam.finding_review', { id: lane, decision: 'accepted' });
+        const reject = () =>
+          call(app, admin, 'redteam.agent_review', { id: draftRun!.id, decision: 'rejected' });
+        await (draftFirst ? reject() : accept());
+        const [between] = await owner<{ review_status: string }[]>`
+          select review_status from redteam_checks where id = ${mixed.checkId}`;
+        expect(between?.review_status, String(draftFirst)).toBe('pending');
+        await (draftFirst ? accept() : reject());
+        const [settled] = await owner<{ status: string; review_status: string }[]>`
+          select status, review_status from redteam_checks where id = ${mixed.checkId}`;
+        expect(settled, String(draftFirst)).toEqual({
+          status: 'finding',
+          review_status: 'accepted',
+        });
+      }
       // Two rejections leave nothing to review and no finding.
       const none = await seed(owner);
       for (const title of ['Synthetic candidate one', 'Synthetic candidate two'])

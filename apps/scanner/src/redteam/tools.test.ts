@@ -7,7 +7,6 @@ import {
   readFile,
   readdir,
   rm,
-  stat,
   symlink,
   utimes,
   writeFile,
@@ -1878,20 +1877,30 @@ describe('red-team template lane', () => {
             'Reflected HTML injection in GET /reports (query parameter from)', 'medium',
             'likely', 'native', 'native', 'native', 'pending')`;
         // A class that the native check left open because the page shows the signal of the
-        // class without any payload. Its evidence says so.
-        const shown = await check(
+        // class without any payload. The note of the check says so in fixed words.
+        const shows = 'The benign answer shows the signal of this class without any payload.';
+        await check(
           'path-traversal',
           'todo',
-          'Active check needs review. 0 of 2 cases decided. First open case: The baseline response already contains the file signature.'
+          `Active check needs review. 0 of 2 cases decided. First open case: The baseline response already contains the file signature. ${shows}`
+        );
+        // The same class left open on another surface for another reason. An earlier run had
+        // found the signal there, and its evidence is still stored, but the note is the word
+        // of the run that produced the check's current state.
+        const stale = await check(
+          'sqli',
+          'todo',
+          'Active check needs review. 2 of 4 cases decided. First open case: An unbalanced quote caused a server error and a balanced quote did not, without database error text.',
+          reports!.id
         );
         await owner`
           insert into redteam_evidence
             (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256)
-          values (${workflowId}, ${shown}, 'probe', 'Active check: inconclusive.',
+          values (${workflowId}, ${stale}, 'probe', 'Active check: inconclusive.',
             ${owner.json({ catalog: 'panoptes-active-v1' })},
             ${owner.json({
               verdict: 'inconclusive',
-              reason: 'The baseline response already contains the file signature.',
+              reason: 'The baseline response already shows database error text.',
             })}, ${'0'.repeat(64)})`;
         // The sweep of sensitive paths proved an exposed file; a rejected proof counts for nothing.
         for (const [path, status] of [
@@ -1928,6 +1937,13 @@ describe('red-team template lane', () => {
           values (${workflowId}, ${provenItems}, ${items!.id},
             'Reflected HTML injection in GET /items/{id} (path parameter id)', 'medium',
             'likely', 'native', 'native', 'native', 'pending')`;
+        // A page that shows database error text anyway, on the surface with the path parameter.
+        await check(
+          'sqli',
+          'todo',
+          `Active check needs review. 0 of 4 cases decided. First open case: The baseline response already shows database error text. ${shows}`,
+          items!.id
+        );
         // A fuzzing match as nuclei 3.11.1 writes it: the method and the changed part of the
         // request always, the parameter unless every parameter of that part was changed.
         const match = (
@@ -1957,6 +1973,7 @@ describe('red-team template lane', () => {
             '/search?qq=x',
             '/search',
             '/reports',
+            '/reports?from=x',
             '/items/7?id=x',
             '/.env',
             '/.git/config',
@@ -1981,6 +1998,12 @@ describe('red-team template lane', () => {
             match('dom-xss', ['dast', 'xss'], '/reports'),
             // A match on a page that shows the signal of its class without any payload.
             match('lfi-linux', ['dast', 'lfi'], '/search'),
+            // On such a page an error-based template reads the signal that is there anyway.
+            // A template that times its answer relies on something else and is kept.
+            match('error-sqli', ['dast', 'sqli', 'error'], '/items/7?id=x', 'id'),
+            match('time-sqli', ['dast', 'sqli', 'blind'], '/items/7?id=x', 'id'),
+            // Where only an earlier run had found the signal, the match is kept as well.
+            match('error-sqli', ['dast', 'sqli', 'error'], '/reports?from=x', 'from'),
             match('error-sqli', ['dast', 'sqli']),
             match('ssti-arith', ['dast', 'ssti']),
             match('crlf', ['dast', 'crlf']),
@@ -1993,10 +2016,10 @@ describe('red-team template lane', () => {
           context(scanner)
         )) as Summary;
         expect(summary).toMatchObject({
-          matches: 14,
+          matches: 17,
           corroborated_matches: 3,
-          baseline_signal_matches: 1,
-          candidates_created: 10,
+          baseline_signal_matches: 2,
+          candidates_created: 12,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
           select title, reproduction from redteam_findings
@@ -2005,12 +2028,14 @@ describe('red-team template lane', () => {
         expect(stored.map((entry) => entry.title)).toEqual([
           `Template crlf at ${target.origin}/search (parameter q)`,
           `Template dom-xss at ${target.origin}/reports`,
+          `Template error-sqli at ${target.origin}/reports (parameter from)`,
           `Template error-sqli at ${target.origin}/search (parameter q)`,
           `Template git-config at ${target.origin}/.git/config`,
           `Template reflected-xss at ${target.origin}/items/7 (parameter id)`,
           `Template reflected-xss at ${target.origin}/search (parameter lang)`,
           `Template reflected-xss at ${target.origin}/search (parameter qq)`,
           `Template ssti-arith at ${target.origin}/search (parameter q)`,
+          `Template time-sqli at ${target.origin}/items/7 (parameter id)`,
           `Template xss-body at ${target.origin}/search (parameter q)`,
           `Template xss-unplaced at ${target.origin}/search (parameter q)`,
         ]);
@@ -2021,9 +2046,11 @@ describe('red-team template lane', () => {
           false,
           false,
           false,
+          false,
           true,
           true,
           true,
+          false,
           false,
           false,
           false,
@@ -2040,12 +2067,14 @@ describe('red-team template lane', () => {
           false,
           false,
           false,
+          false,
+          false,
           true,
           true,
         ]);
-        expect(stored[4]?.reproduction).toContain('Fuzzed part of the request: query.');
-        expect(stored[8]?.reproduction).toContain('Fuzzed part of the request: body.');
-        expect(stored[9]?.reproduction).not.toContain('Fuzzed part of the request');
+        expect(stored[5]?.reproduction).toContain('Fuzzed part of the request: query.');
+        expect(stored[10]?.reproduction).toContain('Fuzzed part of the request: body.');
+        expect(stored[11]?.reproduction).not.toContain('Fuzzed part of the request');
         expect(stored[1]?.reproduction).toContain(
           'The native check proved this class on this surface, and the template names no input.'
         );
@@ -2054,16 +2083,20 @@ describe('red-team template lane', () => {
           select summary from redteam_evidence
           where workflow_id = ${workflowId} and summary like 'Template run with nuclei%'`;
         expect(runNote?.summary).toContain(
-          '1 matches were not stored: the native check found that the page shows the same signal without any payload'
+          '2 matches were not stored: the native check found that the page shows the same signal without any payload'
         );
         expect(stored[0]?.reproduction).not.toContain('Caution:');
-        expect(stored[2]?.reproduction).toContain(
+        expect(stored[3]?.reproduction).toContain(
           'Caution: the native active check for this class on this surface resisted'
         );
-        expect(stored[7]?.reproduction).toContain(
-          'Caution: the native active check for this class on this surface could not decide'
-        );
-        expect(stored[7]?.reproduction).not.toContain('resisted');
+        const undecided =
+          'Caution: the native active check for this class on this surface could not decide';
+        expect(stored[8]?.reproduction).toContain(undecided);
+        expect(stored[8]?.reproduction).not.toContain('resisted');
+        // Kept with the caution: the match where only an earlier run had found the signal,
+        // and the match of a template that does not rely on that signal.
+        expect(stored[2]?.reproduction).toContain(undecided);
+        expect(stored[9]?.reproduction).toContain(undecided);
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -2280,35 +2313,27 @@ describe('red-team template lane', () => {
           stopped: null,
           completed_groups: ['http/exposures'],
           matches: 11,
-          candidates_created: 5,
+          candidates_created: 4,
           // Five are not on record as forwarded, one of them by the method that it names.
           unanswered_matches: 5,
-          // One is on a request that was forwarded once and refused once.
-          ambiguous_matches: 1,
+          // One is on a request that was forwarded once and refused once. One names a URL that
+          // is not on record, at a path where a request was forwarded and another was refused:
+          // the path does not tell the two apart.
+          ambiguous_matches: 2,
           out_of_scope_matches: 0,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
           select title, reproduction from redteam_findings
           where workflow_id = ${workflowId} order by title`;
+        // The match beside a refusal at its path is not among them. The start page match is
+        // certain: its own GET was forwarded and never refused.
         expect(stored.map((entry) => entry.title)).toEqual([
-          `Template beside-refusal at ${target.origin}/a`,
           `Template exact at ${target.origin}/a`,
           `Template other-spelling at ${target.origin}/b`,
           `Template payloads at ${target.origin}/d (parameter q)`,
           `Template start-page at ${target.origin}/`,
         ]);
-        const caution =
-          'Another request to this path was refused by the proxy during the run. Verify before accepting.';
-        // Only the match whose URL is not on record, at a path where another request was
-        // refused, carries the caution. The start page match is certain: its own GET was
-        // forwarded and never refused.
-        expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([
-          true,
-          false,
-          false,
-          false,
-          false,
-        ]);
+        expect(stored.some((entry) => entry.reproduction.includes('was refused'))).toBe(false);
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -2887,7 +2912,9 @@ describe('red-team template lane', () => {
         const moved = await snapshot(other, groups);
         // One template of the snapshot, so that its content can change.
         const templateFile = join(root, 'http', 'cves', '2026', 'synthetic.yaml');
+        const written = new Date('2026-05-01T00:00:00Z');
         await writeFile(templateFile, 'id: synthetic-one\n');
+        await utimes(templateFile, written, written);
         const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
           for (let index = 0; index < 6; index += 1)
             await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/${index}`);
@@ -2985,14 +3012,15 @@ describe('red-team template lane', () => {
         await owner`update redteam_workflows set forbidden_methods = '{}' where id = ${workflowId}`;
         // One template is edited in place, and its times are put back: the directories and
         // the file look as before, but the snapshot is another one.
-        const before = await stat(templateFile);
+        // The two texts have one length.
         await writeFile(templateFile, 'id: synthetic-two\n');
-        await utimes(templateFile, before.atime, before.mtime);
-        expect((await stat(templateFile)).size).toBe(before.size);
+        await utimes(templateFile, written, written);
+        expect('id: synthetic-two\n').toHaveLength('id: synthetic-one\n'.length);
         const edited = await attempt({ max_requests: 10 });
         expect(edited).toMatchObject({ resumed: 0, remaining: 1 });
         expect(edited.key).not.toBe(first.key);
         await writeFile(templateFile, 'id: synthetic-one\n');
+        await utimes(templateFile, written, written);
         // A directory that only has another time holds the same snapshot.
         const later = new Date('2026-06-01T00:00:00Z');
         await utimes(join(root, 'http', 'cves'), later, later);
@@ -3275,10 +3303,16 @@ describe('red-team template lane', () => {
           candidates_over_limit: 5,
           informational_matches: 295,
           output_truncated: true,
+          // A group of which matches were left out is not covered: a later run that
+          // continues this one must run it again, not skip it.
+          completed_groups: [],
+          incomplete_groups: [
+            'http/exposures: Matches of the group were left out at the candidate limit of one run.',
+          ],
         });
         const evidence = await laneEvidence(owner, workflowId);
         expect(evidence[1]?.summary).toBe(
-          'Template run with nuclei (exposures): 1 requests, 500 matches, 200 new candidates for review, 1 of 1 template groups covered. 5 more matches were left out at the limit of 200 new candidates for one run. The tool reported more matches than one template group may.'
+          'Template run with nuclei (exposures): 1 requests, 500 matches, 200 new candidates for review, 0 of 1 template groups covered. 5 more matches were left out at the limit of 200 new candidates for one run. Their groups are not covered and run again next time. The tool reported more matches than one template group may.'
         );
         expect(evidence[0]?.summary).toBe(
           'Template run with nuclei (dast): 2 requests, 4 matches, 4 new candidates for review, 1 of 1 template groups covered.'

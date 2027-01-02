@@ -1494,24 +1494,45 @@ export const redteamAgentReview = defineCapability({
         // Serialize sibling decisions before reading their committed state. Each reviewer
         // holds only its own run lock; this query never locks a sibling run.
         await tx`select id from redteam_checks where id = ${run.check_id} for update`;
-        const [other] = await tx<{ id: string }[]>`
-          select id from redteam_agent_runs
-          where workflow_id = ${run.workflow_id} and check_id = ${run.check_id}
-            and id <> ${run.id} and review_status = 'pending' limit 1`;
-        // A candidate from active checks holds the check for review in the same way.
-        const [candidate] = await tx<{ id: string }[]>`
-          select id from redteam_findings
-          where check_id = ${run.check_id} and review_status = 'pending' limit 1`;
-        const held = other !== undefined || candidate !== undefined;
+        // A candidate from active checks holds the check for review in the same way, and an
+        // accepted one keeps the check accepted when this draft is the last to be decided.
+        const review = await redteamCheckReviewAfter(tx, run.check_id, { agentRunId: run.id });
         await tx`
-          update redteam_checks set review_status = ${held ? 'pending' : 'not_required'},
-            updated_at = ${now}
+          update redteam_checks set review_status = ${review}, updated_at = ${now}
           where id = ${run.check_id} and review_status = 'pending'`;
       }
       return { run: redteamAgentRunFromRow(runSaved), finding };
     });
   },
 });
+
+/**
+ * The review state of a check after a rejection of one of its candidates or agent drafts. It
+ * stays `pending` while another candidate of the active-testing lanes or another agent draft
+ * waits. Once nothing waits, a check with an accepted lane candidate is `accepted`, whichever
+ * decision came last, and otherwise no review is required. Both review operations use it, so
+ * the outcome does not depend on their order.
+ */
+export async function redteamCheckReviewAfter(
+  tx: TransactionSql,
+  checkId: string,
+  decided: { readonly findingId?: string; readonly agentRunId?: string }
+): Promise<'pending' | 'accepted' | 'not_required'> {
+  const [state] = await tx<{ held: boolean; accepted: boolean }[]>`
+    select (
+      exists (select 1 from redteam_findings
+        where check_id = ${checkId} and review_status = 'pending'
+          and id is distinct from ${decided.findingId ?? null}::uuid)
+      or exists (select 1 from redteam_agent_runs
+        where check_id = ${checkId} and review_status = 'pending'
+          and id is distinct from ${decided.agentRunId ?? null}::uuid)
+    ) as held,
+    exists (select 1 from redteam_findings
+      where check_id = ${checkId} and agent_run_id is null and review_status = 'accepted'
+        and id is distinct from ${decided.findingId ?? null}::uuid) as accepted`;
+  if (state?.held === true) return 'pending';
+  return state?.accepted === true ? 'accepted' : 'not_required';
+}
 
 export const redteamArtifactCreate = defineCapability({
   name: 'redteam.artifact_create',

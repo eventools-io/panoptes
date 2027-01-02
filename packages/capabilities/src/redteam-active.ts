@@ -37,6 +37,7 @@ import {
 } from './define.js';
 import { fileFinding } from './findings.js';
 import {
+  redteamCheckReviewAfter,
   redteamFindingFromRow,
   redteamFindingSchema,
   redteamWorkflowFromRow,
@@ -356,22 +357,14 @@ export const redteamFindingReview = defineCapability({
         // The check stays held while another candidate or an agent draft still waits on it.
         // Once nothing waits, the outcome does not depend on the order of the decisions: a
         // check with an accepted candidate is accepted, whichever candidate was decided last.
-        const [others] = await ctx.db<{ held: boolean; accepted: boolean }[]>`
-          select (
-            exists (select 1 from redteam_findings
-              where check_id = ${check.id} and id <> ${candidate.id} and review_status = 'pending')
-            or exists (select 1 from redteam_agent_runs
-              where check_id = ${check.id} and review_status = 'pending')
-          ) as held,
-          exists (select 1 from redteam_findings
-            where check_id = ${check.id} and id <> ${candidate.id}
-              and agent_run_id is null and review_status = 'accepted') as accepted`;
-        const accepted = others?.accepted === true;
-        const review = others?.held === true ? 'pending' : accepted ? 'accepted' : 'not_required';
+        const review = await redteamCheckReviewAfter(ctx.db, check.id, {
+          findingId: candidate.id,
+        });
+        // A check that stays accepted keeps its note, unless the reviewer wrote one.
         await ctx.db`
           update redteam_checks set
             review_status = ${review},
-            note = ${note ?? (accepted ? check.note : 'A reviewer rejected the active check candidate.')},
+            note = ${note ?? (review === 'accepted' ? check.note : 'A reviewer rejected the active check candidate.')},
             updated_at = ${now}
           where id = ${check.id} and review_status = 'pending'`;
       }

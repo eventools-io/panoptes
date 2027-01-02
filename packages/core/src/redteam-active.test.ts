@@ -524,13 +524,24 @@ describe('sql injection proof', () => {
         screenActiveCase(testCase, baseline, { break: observed(sqlite, 500), balanced }),
         `${balanced.status} ${String(balanced.truncated)}`
       ).toMatchObject({ outcome: 'inconclusive', facts: { engine: 'SQLite' } });
-    // A refusal that the benign request gets as well is how this handler answers.
-    expect(
-      screenActiveCase(testCase, [observed('denied', 403), observed('denied', 403)], {
-        break: observed(sqlite, 500),
-        balanced: observed('denied', 403),
-      }).outcome
-    ).toBe('candidate');
+    // A refusal is no witness, also when the benign request is refused the same way, once
+    // or every time.
+    for (const refusing of [
+      [observed('denied', 403), observed('denied', 403)],
+      [baseline[0]!, observed('denied', 403)],
+    ])
+      expect(
+        screenActiveCase(testCase, refusing, {
+          break: observed(sqlite, 500),
+          balanced: observed('denied', 403),
+        }).outcome
+      ).toBe('inconclusive');
+    // A benign answer that was throttled does not show what the page looks like.
+    for (const status of [429, 503])
+      expect(
+        screenActiveCase(testCase, [baseline[0]!, observed('slow down', status)], primary).outcome,
+        String(status)
+      ).toBe('inconclusive');
     // A benign answer that was cut does not show that the page is free of error text.
     expect(
       screenActiveCase(testCase, [baseline[0]!, { ...baseline[1]!, truncated: true }], primary)
@@ -1019,6 +1030,18 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
     // A benign answer that was cut does not show that the page is free of the signature.
     expect(
       screenActiveCase(testCase, [{ ...baseline[0]!, truncated: true }], { first: passwd }).outcome
+    ).toBe('inconclusive');
+    // A control that is refused is no witness, also when a benign request was refused so.
+    expect(
+      confirmActiveCase(
+        testCase,
+        [baseline[0]!, observed('blocked', 403, { 'content-type': 'text/plain' })],
+        {
+          first: passwd,
+          second: passwd,
+          control: observed('blocked', 403, { 'content-type': 'text/plain' }),
+        }
+      ).verdict
     ).toBe('inconclusive');
     expect(confirmActiveCase(testCase, baseline, { first: passwd, second: passwd }).verdict).toBe(
       'inconclusive'
