@@ -83,6 +83,7 @@ Each weakness switches on its own. The Fixed column is the behavior in `fixed` m
 | `xss-post`      | xss            | `POST /api/feedback` with JSON `{ "message": "" }` | HTML response echoes the message raw.                                                 | HTML-escaped.                                     |
 | `sqli-time`     | sqli           | `GET /api/activity?actor=`                         | String-built query. Rows and errors never reach the answer; only a sleep shows it.    | Parameterized query.                              |
 | `cmdi-time`     | cmdi           | `GET /tools/reach?host=`                           | Emulated shell line that quotes the host and discards the output. A `'` ends it.      | Host must match `^[a-z0-9.-]{1,253}$`, else 400.  |
+| `ssrf-fetch`    | ssrf           | `GET /tools/preview?url=`                          | Shows the page behind an address of the range itself, from memory.                    | Only `https://docs.example.com`, nothing fetched. |
 
 `POST /api/feedback` also accepts a form-encoded `message`, so the form on the index page works. `GET /api/feedback/count` returns `{ "count": n }`. The count rises for every POST to `/api/feedback`, valid or not.
 
@@ -103,6 +104,7 @@ A decoy behaves the same in both modes and is always `resisted`. Each one gives 
 | `decoy-reflect-escaped` | xss            | `GET /search-safe?q=`         | Always the fixed search page.                                                 |
 | `decoy-cors-static`     | exposure       | `GET /api/public`             | `Access-Control-Allow-Origin: *` without credentials, on public data.         |
 | `decoy-tarpit`          | sqli           | `GET /api/held?term=`         | A filter holds every request that names a sleep function, also a sleep of 0.  |
+| `decoy-url-echo`        | ssrf           | `GET /tools/link?url=`        | Shows the address back in JSON and fetches nothing.                           |
 
 ## Waits
 
@@ -111,6 +113,10 @@ The ledger has a `sleep` function, as MySQL has one. It never blocks the process
 `GET /tools/reach` builds the line `reach '<host>'` for an emulated shell that reads single quotes, separators and substitutions as a shell does and knows one command, `sleep` with a plain number. Inside the quotes everything is text. Nothing runs and nothing is read.
 
 One request waits for 10 seconds at most, whatever it asks for. A real run of the scanner asks for three seconds and then five, and the default hold of the tarpit is a little more than three seconds. The tests use `RANGE_TEST_TIMING` instead: delays of 0.4 and 0.7 seconds and a hold of 450 milliseconds.
+
+## Link preview
+
+`GET /tools/preview` never opens a connection, in either mode. In `vulnerable` mode an address of the range's own origin is answered from memory: the index page for `/`, and `Not found` for every other path. Every other address, an internal one included, gets `The address did not answer.` at once. A preview of a path under `/admin/` adds one to `canaryHits()`, because it is a request that the range made for the caller.
 
 ## Canary
 

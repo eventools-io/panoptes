@@ -41,7 +41,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expectChain(score.ran);
       // Discovery and proof together: nothing was mapped before the request.
       const weaknesses = score.cases.filter((entry) => entry.kind === 'weakness');
-      expect(weaknesses.length).toBe(15);
+      expect(weaknesses.length).toBe(16);
       expect(score.undiscovered).toEqual([]);
       expect(weaknesses.filter((entry) => entry.outcome !== 'tp')).toEqual([]);
       expect(score.cases.filter((entry) => entry.outcome === 'fp')).toEqual([]);
@@ -50,7 +50,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expect(score.recall).toBe(1);
       expect(score.unexpected_template_candidates).toEqual([]);
       // Every proven weakness waits for review as a candidate; nothing is filed by the chain.
-      expect(score.candidates).toBe(15);
+      expect(score.candidates).toBe(16);
       expect(score.surfaces_accepted).toBeGreaterThan(0);
       expect(score.notes.at(-1)).toBe('The assessment finished with the templates stage.');
       // The excluded area was never requested, and no DELETE was sent.
@@ -108,7 +108,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expect(
         score.cases.filter((entry) => entry.kind === 'weakness' && entry.outcome !== 'tp')
       ).toEqual([]);
-      expect(score.tp).toBe(15);
+      expect(score.tp).toBe(16);
       // The template stage ran the default profiles, fuzzing included, and the fuzzing
       // templates did match. Each match repeats a weakness that the native checks had proven
       // for the same input, so none of them is a second candidate.
@@ -116,7 +116,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expect(score.templates?.stopped).toBeNull();
       expect(score.templates?.corroborated_matches).toBeGreaterThanOrEqual(5);
       expect(score.templates?.candidates_created).toBe(0);
-      expect(score.candidates).toBe(15);
+      expect(score.candidates).toBe(16);
     },
     TIMEOUT_MS
   );

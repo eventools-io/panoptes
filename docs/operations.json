@@ -46241,11 +46241,20 @@
           },
           "check_classes": {
             "minItems": 1,
-            "maxItems": 7,
+            "maxItems": 8,
             "type": "array",
             "items": {
               "type": "string",
-              "enum": ["sqli", "xss", "ssti", "path-traversal", "open-redirect", "cmdi", "exposure"]
+              "enum": [
+                "sqli",
+                "xss",
+                "ssti",
+                "path-traversal",
+                "open-redirect",
+                "cmdi",
+                "ssrf",
+                "exposure"
+              ]
             }
           },
           "principal_id": {

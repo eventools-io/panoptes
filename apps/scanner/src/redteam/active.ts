@@ -182,6 +182,11 @@ interface Run {
   readonly observed: Map<string, Map<string, string>>;
   /** Observed values that came from a hidden or password field: "<surface id> <in>:<name>". */
   readonly sensitive: Set<string>;
+  /**
+   * The start page of an origin, read twice by the run itself, or the reason why it could not
+   * be. The class that asks the target to fetch one of its own pages recognizes a copy by it.
+   */
+  readonly references: Map<string, readonly [TimedResponse, TimedResponse] | string>;
   /** Unmapped endpoints seen in responses, one entry per method, origin and route. */
   readonly discovered: Map<string, ActiveDiscoveredAt>;
   /** Discovered entries that could not be stored as surfaces. */
@@ -465,6 +470,35 @@ async function runCase(
     }
     return null;
   };
+  // A copy of the start page is recognized by what the run read of that page itself. The two
+  // readings are taken once for an origin and serve every surface of it.
+  if (testCase.oracle.kind === 'fetched-page') {
+    const origin = surfaceOrigin(surface, run.workflow.base_url) ?? '';
+    let reference = run.references.get(origin);
+    if (reference === undefined) {
+      const readings: TimedResponse[] = [];
+      let refused: string | null = null;
+      for (let reading = 0; reading < 2 && refused === null; reading += 1) {
+        const sent = await send(
+          run,
+          { method: 'GET', location: `${origin}/` },
+          testCase.check_class
+        );
+        if (sent.ok) {
+          requests += 1;
+          readings.push(sent.response);
+          receipts.push(receipt(reading === 0 ? 'reference' : 'reference-again', sent.response));
+        } else refused = sent.reason;
+      }
+      reference = refused ?? [readings[0]!, readings[1]!];
+      // A refusal that ends the run decided nothing about the origin.
+      if (refused === null || run.halted === null) run.references.set(origin, reference);
+    }
+    if (typeof reference === 'string')
+      return { testCase, verdict: 'blocked', reason: reference, facts: {}, receipts, requests };
+    observations.reference = observation(reference[0]);
+    observations['reference-again'] = observation(reference[1]);
+  }
   // A page that is slow by itself cannot show a delay, so it is not asked to wait at all.
   if (testCase.oracle.kind === 'timing') {
     const unusable = activeTimingUnusable(baselines, testCase.oracle.delays_ms[0]);
@@ -803,6 +837,8 @@ async function runTask(
   let planned = 0;
   let unfinished: string | null = null;
   const targets = task.points.length === 0 ? [null] : task.points;
+  const origin = surfaceOrigin(surface, run.workflow.base_url);
+  const caseOptions = origin === null ? run.caseOptions : { ...run.caseOptions, origin };
   for (const point of targets) {
     const base = point === null ? '' : (baseline.bases.get(`${point.in}:${point.name}`) ?? '');
     const cases = activeCases(
@@ -811,7 +847,7 @@ async function runTask(
       base,
       run.random,
       surface.location,
-      run.caseOptions
+      caseOptions
     );
     planned += cases.length;
     for (const testCase of cases) {
@@ -1365,6 +1401,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         baseOrigin,
         stopAt: performance.now() + (config.maxRunMs ?? ACTIVE_MAX_RUN_MS),
         surfaces,
+        references: new Map(),
         observed: new Map<string, Map<string, string>>(),
         sensitive: new Set<string>(),
         discovered: new Map<string, ActiveDiscoveredAt>(),

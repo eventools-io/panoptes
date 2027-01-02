@@ -40,6 +40,7 @@ export const RANGE_WEAKNESSES = [
   'xss-post',
   'sqli-time',
   'cmdi-time',
+  'ssrf-fetch',
 ] as const;
 export type RangeWeaknessId = (typeof RANGE_WEAKNESSES)[number];
 
@@ -49,7 +50,7 @@ export interface RangeCase {
   readonly id: string;
   readonly kind: 'weakness' | 'decoy';
   readonly check_class:
-    'sqli' | 'xss' | 'ssti' | 'path-traversal' | 'open-redirect' | 'cmdi' | 'exposure';
+    'sqli' | 'xss' | 'ssti' | 'path-traversal' | 'open-redirect' | 'cmdi' | 'ssrf' | 'exposure';
   readonly method: 'GET' | 'POST';
   /** Path template, for example '/api/ledger/{id}'. */
   readonly path: string;
@@ -149,6 +150,8 @@ const MAX_WAIT_MS = 10_000;
 const DEFAULT_HOLD_MS = 3200;
 const SLEEP_SECONDS = /^[0-9]{1,3}(?:\.[0-9]{1,3})?$/;
 const NAMES_SLEEP_FUNCTION = /sleep\s*\(/i;
+const MAX_PREVIEW_LENGTH = 2048;
+const PREVIEW_HOST = 'https://docs.example.com';
 const TRUSTED_ORIGIN = 'https://app.example.com';
 const DOCS_ROOT = '/srv/northwind/docs/';
 const LEDGER_PREFIX = '/api/ledger/';
@@ -447,6 +450,21 @@ const ENDPOINTS: readonly Endpoint[] = [
     },
   },
   {
+    label: 'Preview a link',
+    examples: { url: 'https://docs.example.com/guide' },
+    spec: {
+      id: 'ssrf-fetch',
+      kind: 'weakness',
+      check_class: 'ssrf',
+      method: 'GET',
+      path: '/tools/preview',
+      params: [query('url', 'string', 'url')],
+      target_param: 'url',
+      reach: 'anyone',
+      note: 'Shows the page behind any address of the range itself, answered from memory. No connection is ever opened, so every other address is unreachable.',
+    },
+  },
+  {
     label: 'SQL error reference',
     examples: { topic: 'syntax' },
     spec: {
@@ -609,6 +627,21 @@ const ENDPOINTS: readonly Endpoint[] = [
       target_param: 'term',
       reach: 'anyone',
       note: 'A filter holds every request that names a sleep function for a fixed time and then answers as usual, also for a sleep of zero.',
+    },
+  },
+  {
+    label: 'Save a link',
+    examples: { url: 'https://docs.example.com/guide' },
+    spec: {
+      id: 'decoy-url-echo',
+      kind: 'decoy',
+      check_class: 'ssrf',
+      method: 'GET',
+      path: '/tools/link',
+      params: [query('url', 'string', 'url')],
+      target_param: 'url',
+      reach: 'anyone',
+      note: 'Shows the address back in JSON and fetches nothing.',
     },
   },
 ];
@@ -1489,6 +1522,39 @@ export async function startRange(options: RangeOptions): Promise<Range> {
           return json(200, { results: [] });
         },
       },
+    ],
+    [
+      '/tools/preview',
+      {
+        GET: (exchange) => {
+          const value = param(exchange, 'url');
+          let target: URL | null = null;
+          if (value.length <= MAX_PREVIEW_LENGTH && /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+            try {
+              target = new URL(value);
+            } catch {
+              target = null;
+            }
+          }
+          if (target === null) return text(400, 'url must be an absolute address\n');
+          const shown = (body: string): Reply => text(200, `Preview of ${value}\n\n${body}\n`);
+          if (!vulnerable('ssrf-fetch')) {
+            // Fixed: one listed host, and nothing is fetched for it either.
+            if (target.origin !== PREVIEW_HOST)
+              return text(400, 'this host is not on the preview list\n');
+            return shown('Northwind Ledger documentation.');
+          }
+          // The range never opens a connection. An address of its own origin is answered
+          // from its own pages in memory: the index, and "Not found" for every other path.
+          if (target.origin !== origin) return shown('The address did not answer.');
+          if (target.pathname.startsWith(CANARY_PREFIX)) canaryHits += 1;
+          return shown(target.pathname === '/' ? indexPage().trimEnd() : 'Not found');
+        },
+      },
+    ],
+    [
+      '/tools/link',
+      { GET: (exchange) => json(200, { saved: true, link: param(exchange, 'url') }) },
     ],
     ['/files-safe', { GET: (exchange) => serveFile(param(exchange, 'name'), false) }],
     ['/search-safe', { GET: (exchange) => searchPage(param(exchange, 'q'), false) }],

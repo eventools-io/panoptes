@@ -98,6 +98,7 @@ export const ACTIVE_CLASS_LABELS: Readonly<Record<RedteamActiveClass, string>> =
   'path-traversal': 'Path traversal (path-traversal)',
   'open-redirect': 'Open redirect (open-redirect)',
   cmdi: 'Command injection (cmdi)',
+  ssrf: 'Server-side request forgery (ssrf)',
   exposure: 'Exposure (exposure)',
 };
 

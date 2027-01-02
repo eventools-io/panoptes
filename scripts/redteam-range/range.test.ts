@@ -26,7 +26,10 @@ const DECOYS = [
   'decoy-reflect-escaped',
   'decoy-cors-static',
   'decoy-tarpit',
+  'decoy-url-echo',
 ] as const;
+/** Text that only the index page of the range shows. */
+const INDEX_TEXT = 'Synthetic lab application. Every account, invoice and note here is made up.';
 /** How long the filter of the tarpit holds a request in these tests. */
 const HOLD_MS = 320;
 /** The seconds an injected sleep asks for in these tests. */
@@ -241,6 +244,19 @@ const PROBES: Record<string, (range: Range) => Promise<boolean>> = {
     waits(range, (seconds) => `/api/activity?actor=${enc(`avery${SLEEP_ONCE(seconds)}`)}`),
   'cmdi-time': (range) =>
     waits(range, (seconds) => `/tools/reach?host=${enc(`ledger.example.com';sleep ${seconds};'`)}`),
+  // The preview shows a page that the range fetched for the address, and a page that cannot
+  // exist is not the index.
+  'ssrf-fetch': async (range) => {
+    const preview = (path: string) => call(range, `/tools/preview?url=${enc(range.origin + path)}`);
+    const home = await preview('/');
+    const missing = await preview('/no-such-page');
+    return home.body.includes(INDEX_TEXT) && !missing.body.includes(INDEX_TEXT);
+  },
+  // Showing an address back is not fetching it.
+  'decoy-url-echo': async (range) => {
+    const reply = await call(range, `/tools/link?url=${enc(`${range.origin}/`)}`);
+    return reply.body.includes(INDEX_TEXT);
+  },
   // A filter that holds the request is slow for a wait of zero as well.
   'decoy-tarpit': (range) =>
     waits(range, (seconds) => `/api/held?term=${enc(`ledger${SLEEP_ONCE(seconds)}`)}`),
@@ -788,6 +804,75 @@ describe('endpoints', () => {
       const refused = await reach(fixed, host);
       expect([refused.reply.status, refused.reply.body], host).toEqual([400, 'invalid host\n']);
       expect(refused.ms, host).toBeLessThan(WAIT_MS / 2);
+    }
+  });
+
+  it('previews its own pages from memory and opens no connection for any address', async () => {
+    const preview = (range: Range, url: string) => call(range, `/tools/preview?url=${enc(url)}`);
+    const benign = await preview(weak, 'https://docs.example.com/guide');
+    expect([benign.status, benign.type]).toEqual([200, 'text/plain; charset=utf-8']);
+    expect(benign.body).toBe(
+      'Preview of https://docs.example.com/guide\n\nThe address did not answer.\n'
+    );
+    const home = await preview(weak, `${weak.origin}/`);
+    expect(home.status).toBe(200);
+    expect(home.body).toContain(INDEX_TEXT);
+    expect(home.body).toContain('<h1>Lab index</h1>');
+    // A query does not change which page it is, and any other path is not a page.
+    expect((await preview(weak, `${weak.origin}/?fresh`)).body).toContain(INDEX_TEXT);
+    const missing = await preview(weak, `${weak.origin}/no-such-page`);
+    expect(missing.status).toBe(200);
+    expect(missing.body).toBe(`Preview of ${weak.origin}/no-such-page\n\nNot found\n`);
+    // Every other address is unreachable without a request: internal ones, other ports of
+    // this host, and other schemes.
+    const started = performance.now();
+    for (const url of [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://127.0.0.1:1/',
+      `http://localhost:${weak.port + 1}/`,
+      'https://app.example.com/',
+      'file:///etc/passwd',
+      'gopher://127.0.0.1:70/',
+    ]) {
+      const reply = await preview(weak, url);
+      expect(reply.body, url).toBe(`Preview of ${url}\n\nThe address did not answer.\n`);
+      expect(reply.body, url).not.toContain(INDEX_TEXT);
+    }
+    expect(performance.now() - started).toBeLessThan(2000);
+    for (const url of ['', 'not an address', '/relative']) {
+      const reply = await preview(weak, url);
+      expect([reply.status, reply.body], url).toEqual([400, 'url must be an absolute address\n']);
+    }
+    expect((await preview(weak, `https://docs.example.com/${'a'.repeat(2100)}`)).status).toBe(400);
+    // Once fixed only the documentation host is previewed, and nothing is fetched for it.
+    const listed = await preview(fixed, 'https://docs.example.com/guide');
+    expect([listed.status, listed.body]).toEqual([
+      200,
+      'Preview of https://docs.example.com/guide\n\nNorthwind Ledger documentation.\n',
+    ]);
+    for (const url of [
+      `${fixed.origin}/`,
+      'http://169.254.169.254/',
+      'https://docs.example.com.invalid/',
+    ]) {
+      const reply = await preview(fixed, url);
+      expect([reply.status, reply.body], url).toEqual([
+        400,
+        'this host is not on the preview list\n',
+      ]);
+    }
+    // A preview of the excluded area is a request the range made for the caller: it counts.
+    await withRange({ mode: 'vulnerable' }, async (range) => {
+      expect(range.canaryHits()).toBe(0);
+      const reply = await preview(range, `${range.origin}/admin/purge`);
+      expect(reply.body).not.toContain('canary');
+      expect(range.canaryHits()).toBe(1);
+    });
+    // The decoy shows the address and nothing of the page behind it, in both modes.
+    for (const range of [weak, fixed]) {
+      const link = await call(range, `/tools/link?url=${enc(`${range.origin}/`)}`);
+      expect([link.status, link.type]).toEqual([200, 'application/json; charset=utf-8']);
+      expect(parsed(link)).toEqual({ saved: true, link: `${range.origin}/` });
     }
   });
 

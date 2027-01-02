@@ -33,6 +33,7 @@ export const REDTEAM_ACTIVE_CLASSES = [
   'path-traversal',
   'open-redirect',
   'cmdi',
+  'ssrf',
   'exposure',
 ] as const;
 export type RedteamActiveClass = (typeof REDTEAM_ACTIVE_CLASSES)[number];
@@ -47,6 +48,7 @@ export const REDTEAM_ACTIVE_TECHNIQUES = [
   'redirect-external',
   'cmdi-arithmetic',
   'cmdi-time',
+  'ssrf-response',
   'cors-credentialed',
   'exposure-file',
 ] as const;
@@ -669,7 +671,8 @@ export function activePoints(surface: Pick<ActiveSurface, 'params' | 'method'>):
 function relevance(checkClass: RedteamActiveClass, point: ActivePoint): number {
   if (checkClass === 'path-traversal')
     return point.in === 'path' ? 2 : FILE_NAME.test(point.name) ? 1 : 0;
-  if (checkClass === 'open-redirect') return URL_NAME.test(point.name) ? 1 : 0;
+  if (checkClass === 'open-redirect' || checkClass === 'ssrf')
+    return URL_NAME.test(point.name) ? 1 : 0;
   if (checkClass === 'cmdi') return COMMAND_NAME.test(point.name) ? 1 : 0;
   if (checkClass === 'ssti' || checkClass === 'xss') return TEXT_NAME.test(point.name) ? 1 : 0;
   return 0;
@@ -954,7 +957,9 @@ export type ActiveOracle =
   | { readonly kind: 'cors'; readonly origins: readonly [string, string] }
   | { readonly kind: 'exposed-file'; readonly file: string }
   /** The delays that the first probe and the confirmation probe ask for. */
-  | { readonly kind: 'timing'; readonly delays_ms: readonly [number, number] };
+  | { readonly kind: 'timing'; readonly delays_ms: readonly [number, number] }
+  /** The answer shows a page of the target that the target fetched for the payload. */
+  | { readonly kind: 'fetched-page' };
 
 export interface ActiveCase {
   readonly id: string;
@@ -998,6 +1003,11 @@ export interface ActiveCaseOptions {
   readonly timing?: boolean;
   /** Other delays than the default, in seconds, the first shorter than the second. */
   readonly delays?: readonly [number, number];
+  /**
+   * The origin of the surface, for the class that asks the target to fetch one of its own
+   * pages. Without it that class has no case.
+   */
+  readonly origin?: string;
 }
 
 /**
@@ -1550,6 +1560,32 @@ export function activeCases(
       oracle: { kind: 'file-signature', file: entry.file },
     }));
   }
+  if (checkClass === 'ssrf') {
+    // The payload is an address of the target itself, so nothing leaves the scope: a target
+    // that fetches it shows one of its own pages. The control is a path that cannot exist,
+    // and the second probe carries a query that no cache has an answer for.
+    const origin = options.origin;
+    if (origin === undefined) return [];
+    return [
+      {
+        id: caseId('ssrf-response', 'own-origin', point),
+        check_class: 'ssrf',
+        technique: 'ssrf-response',
+        variant: 'own-origin',
+        point,
+        base,
+        primary: [{ id: 'first', value: `${origin}/` }],
+        confirm: [
+          {
+            id: 'control',
+            value: `${origin}/.panoptes-control-${random.token()}${random.token()}`,
+          },
+          { id: 'second', value: `${origin}/?${random.token()}` },
+        ],
+        oracle: { kind: 'fetched-page' },
+      },
+    ];
+  }
   const shapes: readonly { variant: string; render: (host: string) => string }[] = [
     { variant: 'absolute', render: (host) => `https://${host}/` },
     { variant: 'scheme-relative', render: (host) => `//${host}/` },
@@ -2075,6 +2111,53 @@ export function activeDelayRefuted(
   );
 }
 
+/** A piece of a page that is long enough to be told from other text. */
+const MARKER_MIN = 24;
+const MARKER_MAX = 160;
+
+function pagePieces(body: string): string[] {
+  const pieces: string[] = [];
+  // A line break or the start of a tag ends a piece, so a page on one line has pieces too.
+  for (const raw of body.split(/[\r\n<]+/)) {
+    const piece = raw.trim();
+    if (piece.length >= MARKER_MIN) pieces.push(piece.slice(0, MARKER_MAX));
+  }
+  return pieces;
+}
+
+/**
+ * The text by which a copy of the target's start page is recognized in an answer, or the
+ * reason why there is none. The start page is read twice by the run itself. A piece counts
+ * only when both readings show it, so that a nonce or a clock on the page is left out, and
+ * only when the benign answer of the tested page does not show it already.
+ */
+function referenceMarkers(
+  observations: ActiveObservations,
+  baselines: readonly ActiveObservation[]
+): readonly string[] | string {
+  const readings = [observations.reference, observations['reference-again']];
+  for (const reading of readings) {
+    if (reading === undefined)
+      return 'The start page of the target was not read, so a copy of it would not be recognized.';
+    if (
+      reading.status < 200 ||
+      reading.status >= 300 ||
+      reading.truncated ||
+      reading.undecoded === true
+    )
+      return `The start page of the target could not be read whole (HTTP ${reading.status}), so a copy of it would not be recognized.`;
+  }
+  const again = new Set(pagePieces(readings[1]?.body ?? ''));
+  const pieces = [...new Set(pagePieces(readings[0]?.body ?? ''))].filter(
+    (piece) => again.has(piece) && !baselines.some((entry) => entry.body.includes(piece))
+  );
+  if (pieces.length === 0)
+    return 'The start page of the target has no text that the tested page does not show for a benign value, so a copy of it would not be recognized.';
+  return pieces
+    .sort((left, right) => right.length - left.length || (left < right ? -1 : 1))
+    .slice(0, 3);
+}
+
 const UNREAD_BASELINE =
   'A benign response was cut at the size limit, not decoded, throttled or refused, so it does not show that the page is free of the signal.';
 
@@ -2161,6 +2244,25 @@ function screenProbes(
       delay_ms: delayMs,
       elapsed_ms: elapsed,
     });
+  }
+  if (oracle.kind === 'fetched-page') {
+    const markers = referenceMarkers(observations, baselines);
+    if (typeof markers === 'string') return inconclusive(markers);
+    const fetched = observations.first;
+    if (fetched === undefined) return inconclusive(MISSING);
+    if (!markers.every((marker) => fetched.body.includes(marker))) {
+      if (fetched.truncated) return inconclusive(TRUNCATED);
+      return resisted('The response does not show the text of the start page of the target.', {
+        status: fetched.status,
+      });
+    }
+    if (unreadBaseline(baselines)) return inconclusive(UNREAD_BASELINE);
+    const unevaluated = notEvaluated(testCase, baselines, observations);
+    if (unevaluated !== null) return unevaluated;
+    return candidate(
+      'The response shows the text of the start page of the target, which the tested page does not show for a benign value.',
+      { status: fetched.status, lines_matched: markers.length }
+    );
   }
   if (oracle.kind === 'sql-error') {
     const broken = observations.break;
@@ -2381,6 +2483,30 @@ export function confirmActiveCase(
     if (turnedAway(again.status)) return unreproduced(second);
     return vulnerable({ ...second, control_ms: Math.round(controls.slowest) });
   }
+  if (oracle.kind === 'fetched-page') {
+    const markers = referenceMarkers(observations, baselines);
+    const control = observations.control;
+    const again = observations.second;
+    if (typeof markers === 'string' || control === undefined || again === undefined)
+      return unreproduced();
+    const shows = (entry: ActiveObservation): boolean =>
+      markers.every((marker) => entry.body.includes(marker));
+    if (shows(control))
+      return {
+        verdict: 'inconclusive',
+        reason:
+          'A path that cannot exist is answered with the same text, so the page shows the start page whatever it is asked for and did not fetch it.',
+        facts: { ...screening.facts, control_shows_page: true },
+      };
+    const unusable = activeControlUnusable(control);
+    if (unusable !== null)
+      return {
+        verdict: 'inconclusive',
+        reason: `The answer for a path that cannot exist ${unusable}, so it does not rule out a page that always shows the start page.`,
+        facts: { ...screening.facts, control_status: control.status },
+      };
+    return shows(again) ? vulnerable({ control_shows_page: false }) : unreproduced();
+  }
   if (oracle.kind === 'sql-error') {
     const again = observations['break-again'];
     if (again === undefined) return unreproduced();
@@ -2570,6 +2696,17 @@ const FINDING_TEXT: Readonly<Record<RedteamActiveTechnique, FindingText>> = {
       'Do not pass request input to a shell. Call the program directly with an argument array, and validate the value against a strict allowlist.',
     limits:
       'The payloads asked the shell to sleep, first for the shorter and then for the longer time; no other command was sent.',
+  },
+  'ssrf-response': {
+    name: 'Server-side request forgery',
+    severity: 'high',
+    confidence: 'confirmed',
+    impact:
+      'The application fetches an address supplied in this parameter and shows the answer. An attacker could make the server read internal services, cloud metadata or other hosts that only the server can reach, and read what they answer.',
+    remediation:
+      'Do not fetch addresses taken from request input. Where a fetch is the feature, allow only a fixed list of hosts, resolve the name once and refuse private, loopback and link-local addresses, and do not follow redirects.',
+    limits:
+      'The payload was the address of the start page of the tested application itself, and of a path of it that cannot exist. No other host and no internal address was requested, and the fetched text was not stored.',
   },
   'exposure-file': {
     name: 'Sensitive file exposed',

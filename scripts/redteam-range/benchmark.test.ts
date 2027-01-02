@@ -36,7 +36,7 @@ describe('active checks against the Northwind Ledger range', () => {
       const score = await runRangeBenchmark('vulnerable');
       await keep(score);
       const weaknesses = native(score).filter((entry) => entry.kind === 'weakness');
-      expect(weaknesses.length).toBe(16);
+      expect(weaknesses.length).toBe(17);
       expect(weaknesses.filter((entry) => entry.outcome !== 'tp')).toEqual([]);
       expect(score.cases.filter((entry) => entry.outcome === 'fp')).toEqual([]);
       expect(score.unexpected_candidates).toEqual([]);
