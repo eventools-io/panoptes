@@ -32,8 +32,10 @@ describe('engine registration', () => {
     expect(kinds({ PANOPTES_SCANNER_REDTEAM_ENABLED: 'true' })).toEqual([
       'redteam.active',
       'redteam.agent',
+      'redteam.crawl',
       'redteam.map',
       'redteam.offensive',
+      'redteam.templates',
       'redteam.test',
     ]);
     expect(kinds({ PANOPTES_SCANNER_REDTEAM_ENABLED: '1' })).toEqual([]);

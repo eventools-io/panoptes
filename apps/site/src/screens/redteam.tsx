@@ -35,6 +35,7 @@ import {
   type RedteamWorkflowDetail,
   type RedteamWorkflowItem,
 } from './redteam-api.js';
+import { RedteamActivePanel } from './redteam-active.js';
 
 const actionSchema = redteamActionResultSchema;
 const profileOptions = ['investigation', 'audit_review', 'triage', 'search', 'unit_rank'] as const;
@@ -1001,7 +1002,7 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
           </section>
           {pendingSurfaces.length > 0 ? (
             <section>
-              <h2 className="text-lg font-semibold">Agent-suggested surfaces</h2>
+              <h2 className="text-lg font-semibold">Discovered and agent-suggested surfaces</h2>
               {pendingSurfaces.map((surface) => (
                 <div
                   key={surface.id}
@@ -1011,6 +1012,7 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
                     {surface.kind} {text(surface.location)}
                   </span>
                   <span className="text-xs text-muted">{text(surface.note)}</span>
+                  <span className="text-xs text-muted">Source: {text(surface.source)}</span>
                   <Button
                     disabled={action.busy}
                     onClick={() => reviewSurface(surface.id, 'accepted')}
@@ -1026,6 +1028,15 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
                 </div>
               ))}
             </section>
+          ) : null}
+          {active ? (
+            <RedteamActivePanel
+              key={active.id}
+              workflow={active}
+              detail={detail}
+              busy={action.busy}
+              onChanged={reload}
+            />
           ) : null}
           <section>
             <div className="flex items-center justify-between gap-2">
@@ -1229,7 +1240,15 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
                 {detail.findings.map((finding) => (
                   <li key={finding.id} className="border-b border-line py-2">
                     <strong>{text(finding.title)}</strong> - {finding.severity} /{' '}
-                    {finding.confidence}
+                    {finding.confidence}{' '}
+                    <StatusPill tone={toneForStatus(finding.review_status)}>
+                      Review: {finding.review_status.replaceAll('_', ' ')}
+                    </StatusPill>
+                    {finding.review_status === 'pending' ? (
+                      <p className="text-xs text-muted">
+                        Candidate awaiting review. It is not filed as a finding.
+                      </p>
+                    ) : null}
                     <p className="text-muted">{text(finding.impact)}</p>
                     <p className="whitespace-pre-wrap">
                       Reproduction: {text(finding.reproduction)}

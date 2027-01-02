@@ -251,3 +251,17 @@ export const redteamReportResultSchema = z.object({
   report: outside,
 });
 export const redteamActionResultSchema = action;
+
+// Active testing. A queue call answers with the job it queued or found already waiting, never
+// with results. A candidate review answers with the red-team finding as the server stored it.
+export const redteamQueueResultSchema = z.object({
+  workflow: redteamWorkflowItemSchema,
+  scan_job: z.object({
+    id,
+    kind: z.string(),
+    state: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+export type RedteamQueueResult = z.infer<typeof redteamQueueResultSchema>;
+export const redteamFindingReviewResultSchema = z.object({ finding: redteamFindingItemSchema });
