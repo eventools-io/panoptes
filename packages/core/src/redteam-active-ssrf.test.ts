@@ -133,6 +133,85 @@ describe('server-side request proof', () => {
     expect(screening.outcome).toBe('resisted');
   });
 
+  it('recognizes a copy that the application shows encoded', () => {
+    const testCase = ssrfCase();
+    const escaped = (text: string): string =>
+      text
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;');
+    const quoted = (text: string): string => `{"preview":${JSON.stringify(text)}}`;
+    for (const encode of [escaped, quoted]) {
+      const evaluation = confirmActiveCase(testCase, baselines, {
+        ...reference,
+        first: page(framed(encode(START))),
+        control: page(framed(encode(NOT_FOUND))),
+        second: page(framed(encode(START))),
+      });
+      expect(evaluation.verdict).toBe('vulnerable');
+      // A control that shows the start page encoded is still a page that always shows it.
+      const always = confirmActiveCase(testCase, baselines, {
+        ...reference,
+        first: page(framed(encode(START))),
+        control: page(framed(encode(START))),
+        second: page(framed(encode(START))),
+      });
+      expect(always.verdict).toBe('inconclusive');
+      expect(always.facts).toMatchObject({ control_shows_page: true });
+    }
+  });
+
+  it('leaves a case open when the answer shows only part of the start page', () => {
+    const testCase = ssrfCase();
+    // One of the three pieces came back: not a copy, and not nothing either.
+    const partial = page(framed('<h1>Northwind Ledger operations console</h1>'));
+    const screening = screenActiveCase(testCase, baselines, { ...reference, first: partial });
+    expect(screening.outcome).toBe('inconclusive');
+    expect(screening.reason).toMatch(/shows part of the text of the start page/);
+    expect(screening.facts).toMatchObject({ lines_matched: 1 });
+  });
+
+  it('leaves a case open when the probe alone makes the application fail', () => {
+    const testCase = ssrfCase();
+    // The benign address is answered; the address of the target itself ends in a server error.
+    const failed = screenActiveCase(testCase, baselines, {
+      ...reference,
+      first: page('Bad gateway', 502),
+    });
+    expect(failed.outcome).toBe('inconclusive');
+    expect(failed.reason).toMatch(/server error/);
+    // An application that rejects the value has evaluated it.
+    const rejected = screenActiveCase(testCase, baselines, {
+      ...reference,
+      first: page('This host is not on the preview list.', 400),
+    });
+    expect(rejected.outcome).toBe('resisted');
+  });
+
+  it('tries a bounded number of pieces of a large start page, longest first', () => {
+    // Every long line of this start page is on the tested page as well. The lines that would
+    // tell the two apart are shorter, and there are more long ones than the check tries.
+    const shared = Array.from(
+      { length: 260 },
+      (_value, index) =>
+        `<p>Shared layout line number ${String(index).padStart(3, '0')} of the ledger shell</p>`
+    );
+    const own = ['<p>Only on the start page, one</p>', '<p>Only on the start page, two</p>'];
+    const start = [...shared, ...own].join('\n');
+    const shell = [page(shared.join('\n')), page(shared.join('\n'))];
+    const readings = { reference: page(start), 'reference-again': page(start) };
+    expect(activeReferenceUnusable(readings, shell)).toMatch(
+      /no text that the tested page does not show/
+    );
+    // With fewer shared lines the same two lines are found.
+    const small = [page(shared.slice(0, 50).join('\n')), page(shared.slice(0, 50).join('\n'))];
+    const smaller = [...shared.slice(0, 50), ...own].join('\n');
+    expect(
+      activeReferenceUnusable({ reference: page(smaller), 'reference-again': page(smaller) }, small)
+    ).toBeNull();
+  });
+
   it('does not judge a page that shows the text of the start page anyway', () => {
     const testCase = ssrfCase();
     const portal = [page(framed(START)), page(framed(START))];
