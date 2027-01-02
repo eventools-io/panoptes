@@ -23,7 +23,7 @@ import {
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
 import { z } from 'zod';
-import { defineCapability, storedTextSchema, type HandlerCtx } from './define.js';
+import { actorAllows, defineCapability, storedTextSchema, type HandlerCtx } from './define.js';
 import { fileFinding } from './findings.js';
 import {
   redteamFindingFromRow,
@@ -41,20 +41,29 @@ const surfaceRow = redteamRecords.redteam_surfaces.row;
 
 /**
  * Admits the caller to red-team execution: an active administrator, or an API token with the
- * admin scope whose owner is one. Revoking the token, or disabling or demoting its owner, ends
- * the authority with the next call.
+ * run scope whose owner is one. No token can hold the admin scope, so the run scope of a token
+ * that an administrator issued is the delegation, and the workflow's own consent (offensive
+ * mode with the acknowledgement, which only an administrator can give in a session) decides
+ * where it applies. Import, release and telemetry tokens are refused. Revoking the token, or
+ * disabling or demoting its owner, ends the authority with the next call. Returns the account
+ * that answers for the run. The platform itself is refused: a run without a named requester has
+ * nobody to answer for its traffic, and nothing could end its authority.
  */
-export async function requireRedteamOperator(ctx: HandlerCtx): Promise<string | null> {
+export async function requireRedteamOperator(ctx: HandlerCtx): Promise<string> {
   const actor = ctx.actor;
-  if (actor.kind === 'system') return null;
   const refuse = (): never => {
     throw new PanoptesError(
       'forbidden',
-      'Active red-team execution requires an active administrator, or an API token with the admin scope that one owns.'
+      'Active red-team execution requires an active administrator, or an API token with the run scope that one owns.'
     );
   };
-  if (!actor.scopes.includes('admin')) refuse();
-  if (actor.kind === 'token' && (actor.ci !== undefined || actor.collector !== undefined)) refuse();
+  if (actor.kind === 'system') return refuse();
+  if (actor.kind === 'account' && !actor.scopes.includes('admin')) refuse();
+  if (
+    actor.kind === 'token' &&
+    (!actorAllows(actor, 'run') || actor.ci !== undefined || actor.collector !== undefined)
+  )
+    refuse();
   const accountId = actor.kind === 'account' ? actor.id : actor.ownerAccountId;
   const [account] = await ctx.db<{ active: boolean }[]>`
     select role = 'admin' and disabled_at is null as active
@@ -143,8 +152,8 @@ export const redteamActiveQueue = defineCapability({
   name: 'redteam.active_queue',
   title: 'Queue active red-team checks',
   description:
-    'Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
-  scope: 'admin',
+    'Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
+  scope: 'run',
   write: true,
   input: redteamActiveInputSchema,
   output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
@@ -166,18 +175,17 @@ async function queueRun(
 ) {
   const accountId = await requireRedteamOperator(ctx);
   const workflow = await admitActiveRun(ctx.db, selection);
-  const requester: RedteamRequester | undefined =
-    accountId === null
-      ? undefined
-      : {
-          account_id: accountId,
-          ...(ctx.actor.kind === 'token' ? { token_id: ctx.actor.id } : {}),
-        };
+  const requester: RedteamRequester = {
+    account_id: accountId,
+    ...(ctx.actor.kind === 'token' ? { token_id: ctx.actor.id } : {}),
+  };
+  // The queue admits administrators and the platform. The caller was admitted above, by the
+  // rule for active testing, and the job names that caller as its requester.
   const job = await enqueueScanJob(
-    { db: ctx.db, actor: ctx.actor, now: ctx.now() },
+    { db: ctx.db, actor: { kind: 'system' }, now: ctx.now() },
     {
       kind,
-      payload: requester === undefined ? input : { ...input, requested_by: requester },
+      payload: { ...input, requested_by: requester },
       dedupe_key: `${kind.replace('.', ':')}:${workflow.id}`,
       priority: 10,
       max_attempts: 1,
@@ -194,8 +202,8 @@ export const redteamCrawlQueue = defineCapability({
   name: 'redteam.crawl_queue',
   title: 'Queue a red-team crawl',
   description:
-    'Queues one bounded crawl of the in-scope origins of an offensive-mode workflow with the bundled katana crawler. Every request passes the scope-enforcing proxy and no form is submitted. Endpoints it finds are stored as surfaces that wait for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
-  scope: 'admin',
+    'Queues one bounded crawl of the in-scope origins of an offensive-mode workflow with the bundled katana crawler. Every request passes the scope-enforcing proxy and no form is submitted. Endpoints it finds are stored as surfaces that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
+  scope: 'run',
   write: true,
   input: redteamCrawlInputSchema,
   output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
@@ -206,8 +214,8 @@ export const redteamTemplatesQueue = defineCapability({
   name: 'redteam.templates_queue',
   title: 'Queue red-team template checks',
   description:
-    'Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. Matches are stored as candidates that wait for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
-  scope: 'admin',
+    'Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. Matches are stored as candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
+  scope: 'run',
   write: true,
   input: redteamTemplatesInputSchema,
   output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
@@ -218,8 +226,8 @@ export const redteamAssessmentQueue = defineCapability({
   name: 'redteam.assessment_queue',
   title: 'Queue an autonomous red-team assessment',
   description:
-    'Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. Everything the stages find waits for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
-  scope: 'admin',
+    'Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
+  scope: 'run',
   write: true,
   input: redteamAssessmentInputSchema,
   output: z.object({

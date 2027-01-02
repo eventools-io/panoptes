@@ -781,7 +781,8 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
           Start requires an active administrator and explicit acknowledgement. Automatic probes are
           GET/HEAD only. Offensive actions are separate opt-in jobs with their own acknowledgement,
           scope checks, and one-attempt queues. Manual safe probes remain available in agents-only
-          mode.
+          mode. In offensive mode with the acknowledgement, active testing can also be started by an
+          API token with the run scope that an active administrator owns.
         </span>
       </div>
       {!isAdmin ? (

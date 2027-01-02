@@ -236,7 +236,7 @@ interface Lane {
 interface LaneInput {
   readonly workflow_id: string;
   readonly principal_id?: string | undefined;
-  readonly requested_by: RedteamRequester | undefined;
+  readonly requested_by: RedteamRequester;
   readonly max_requests: number;
   readonly include_mutating: boolean;
 }

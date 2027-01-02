@@ -359,6 +359,12 @@ describe('active request building', () => {
       '{"\\x5fmethod":"DELETE"}',
       'name="=5Fmethod"',
       '_\0m\0e\0t\0h\0o\0d\0=\0D',
+      // A decoding step must not hide what the plain reading shows: a parser that splits on
+      // ";" reads "_method" here, whatever "&#97;" decodes to.
+      'a=1&#97;_method=DELETE',
+      'a=1&%2397;_method=DELETE',
+      'a=1&%26%2395%3Bmethod=DELETE',
+      'a==41_method&_method=DELETE',
     ])
       expect(namesMethodOverride(text), text).toBe(true);
     for (const text of [
@@ -379,7 +385,11 @@ describe('active request building', () => {
     const started = Date.now();
     // Deeply nested encoding is not unwrapped forever; whatever it decides, it decides quickly.
     expect(typeof namesMethodOverride(`${'%25'.repeat(200_000)}5fmethod`)).toBe('boolean');
-    expect(Date.now() - started).toBeLessThan(2000);
+    // The search is linear: a megabyte of separators costs no more than any other megabyte.
+    for (const run of ['_', '.', '_.', ' +', 'http-', 'method_', '&#95;', '=5f'])
+      expect(namesMethodOverride(run.repeat(Math.ceil(1_048_576 / run.length))), run).toBe(false);
+    expect(namesMethodOverride(`${'_.'.repeat(524_288)}method=DELETE`)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 
   it('builds JSON and form bodies only for body methods', () => {
@@ -1047,13 +1057,21 @@ describe('full coverage and tool inputs', () => {
         },
       },
     });
-    // The first job's payload is exactly what that lane's job schema reads.
-    expect(redteamCrawlJobSchema.safeParse(full.first.payload).success).toBe(true);
+    // The first job's payload, with the requester the platform adds, is what that lane's job
+    // schema reads. A job without a requester is not a job.
+    const requested_by = { account_id: SURFACE };
+    expect(redteamCrawlJobSchema.safeParse({ ...full.first.payload, requested_by }).success).toBe(
+      true
+    );
+    expect(redteamCrawlJobSchema.safeParse(full.first.payload).success).toBe(false);
     const testing = redteamAssessmentPlan(
       redteamAssessmentInputSchema.parse({ ...base, stages: ['templates', 'active'] })
     );
     expect(testing.first.stage).toBe('active');
-    expect(redteamActiveJobSchema.safeParse(testing.first.payload).success).toBe(true);
+    expect(
+      redteamActiveJobSchema.safeParse({ ...testing.first.payload, requested_by }).success
+    ).toBe(true);
+    expect(redteamActiveJobSchema.safeParse(testing.first.payload).success).toBe(false);
     expect((testing.first.payload.pipeline as { steps: { stage: string }[] }).steps).toEqual([
       expect.objectContaining({ stage: 'templates' }),
     ]);

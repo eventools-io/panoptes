@@ -16,6 +16,7 @@ import type { Job } from '@panoptes/core';
 import { withScannerTestDb, type Sql } from '@panoptes/db';
 import { sealOpaqueSecret } from '@panoptes/models';
 import type { JobContext } from '../loop.js';
+import { redteamActive } from './active.js';
 import { createEgressAuthority } from './egress-cert.js';
 import {
   EGRESS_CA_FILE,
@@ -161,6 +162,17 @@ function fakeTool(
   };
 }
 
+/** The administrator who answers for the runs of each seeded workflow. */
+const requesters = new Map<string, string>();
+const UNKNOWN_REQUESTER = '00000000-0000-4000-8000-00000000a11d';
+
+async function requesterFor(owner: Sql, workflowId: string): Promise<void> {
+  const [row] = await owner<{ id: string }[]>`
+    insert into accounts (email, display_name, role)
+    values (${`${randomUUID()}@example.com`}, 'Synthetic operator', 'admin') returning id`;
+  requesters.set(workflowId, row!.id);
+}
+
 async function seed(
   owner: Sql,
   origin: string,
@@ -192,12 +204,16 @@ async function seed(
     insert into redteam_surfaces (workflow_id, dedupe_key, kind, location, method, reach, params, source)
     values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', '/search', 'GET', 'anyone',
       ${owner.json([{ name: 'q', in: 'query', tags: ['example:ledger'] }])}, 'test')`;
+  await requesterFor(owner, workflowId);
   return workflowId;
 }
 
 function job(workflowId: string, input: Record<string, unknown> = {}): Job {
+  const requested_by = { account_id: requesters.get(workflowId) ?? UNKNOWN_REQUESTER };
   return {
-    payload: { text: JSON.stringify({ workflow_id: workflowId, acknowledged: true, ...input }) },
+    payload: {
+      text: JSON.stringify({ workflow_id: workflowId, acknowledged: true, requested_by, ...input }),
+    },
   } as unknown as Job;
 }
 
@@ -646,6 +662,49 @@ describe('red-team crawl lane', () => {
       } finally {
         await target.close();
         await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('does not run a job that names no requester', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        await mkdir(join(root, 'http', 'exposures'), { recursive: true });
+        const run = fakeTool([], async (proxyUrl) => {
+          // A refusal that ends the run may close the proxy before it answers.
+          await throughProxy(proxyUrl, `${target.origin}/`).catch(() => 0);
+          return '';
+        });
+        const anonymous = {
+          payload: { text: JSON.stringify({ workflow_id: workflowId, acknowledged: true }) },
+        } as unknown as Job;
+        const config = {
+          scratchDir: join(root, 'scratch'),
+          katanaBin: '/opt/fake/katana',
+          nucleiBin: '/opt/fake/nuclei',
+          templatesRoot: root,
+          run,
+        };
+        for (const handler of [redteamCrawl(config), redteamTemplates(config), redteamActive()])
+          await expect(handler(anonymous, context(scanner))).rejects.toThrow(
+            'the job payload does not name what this job needs'
+          );
+        expect(target.seen).toEqual([]);
+        // A requester that does not exist is refused at the first request, and the run ends.
+        const unknown = (await redteamCrawl(config)(
+          job(workflowId, { requested_by: { account_id: randomUUID() } }),
+          context(scanner)
+        )) as Summary;
+        expect(unknown).toMatchObject({
+          halted: 'The requester of this run may no longer run active tests.',
+          surfaces_for_review: 0,
+        });
+        expect(target.seen).toEqual([]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
       }
     }));
 

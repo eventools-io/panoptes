@@ -172,7 +172,7 @@ describe('red-team database roles', () => {
             insert into api_tokens
               (name, owner_account_id, prefix, token_hash, scopes, expires_at, revoked_at)
             values ('synthetic', ${account}, 'Ab3dE6gH', ${`hash-${Math.random()}`},
-              ${extra.scopes ?? ['admin']}, now() + ${extra.expires ?? '1 hour'}::interval,
+              ${extra.scopes ?? ['run']}, now() + ${extra.expires ?? '1 hour'}::interval,
               ${extra.revoked === true ? owner`now()` : null})
             returning id`
         )[0]!.id;
@@ -187,9 +187,7 @@ describe('red-team database roles', () => {
       expect(await ask(gone, null)).toBe(false);
       expect(await ask(null, null)).toBe(false);
       expect(await ask('00000000-0000-4000-8000-000000000001', null)).toBe(false);
-      expect(await ask(admin, await token(admin, { scopes: ['read', 'triage', 'run'] }))).toBe(
-        false
-      );
+      expect(await ask(admin, await token(admin, { scopes: ['read', 'triage'] }))).toBe(false);
       expect(await ask(admin, await token(admin, { expires: '-1 second' }))).toBe(false);
       expect(await ask(admin, await token(admin, { revoked: true }))).toBe(false);
       // A token counts only with the account that owns it, and an unknown token never counts.

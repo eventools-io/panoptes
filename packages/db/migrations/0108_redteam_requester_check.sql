@@ -1,5 +1,6 @@
--- An active red-team run is started by an administrator, or by an API token with the admin scope
--- that one owns. The scanner sends the traffic later and cannot read accounts or api_tokens.
+-- An active red-team run is started by an administrator, or by an API token with the run scope
+-- that one owns. No token can hold the admin scope; import, release and telemetry tokens do not
+-- count. The scanner sends the traffic later and cannot read accounts or api_tokens.
 -- This function answers one question for it, and returns nothing else: may the requester of a
 -- run still run active tests? The admission gate asks it for every request, so revoking the
 -- token, or disabling or demoting its owner, stops a queued or running run at its next request.
@@ -23,7 +24,7 @@ as $$
           and owner_account_id = requester_account
           and revoked_at is null
           and expires_at > now()
-          and 'admin' = any (scopes)
+          and 'run' = any (scopes)
           and ci is null
           and collector is null
       )

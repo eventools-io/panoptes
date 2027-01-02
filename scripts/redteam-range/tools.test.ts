@@ -54,12 +54,27 @@ async function seed(owner: Sql, range: Range): Promise<string> {
       values
         (${workflowId}, ${`range-${randomUUID()}`}, 'route', ${entry.path}, ${entry.method},
          ${entry.reach}, ${owner.json(entry.params.map((param) => ({ ...param })))}, 'range')`;
+  await requesterFor(owner, workflowId);
   return workflowId;
 }
 
+/** The administrator who answers for the runs of each seeded workflow. */
+const requesters = new Map<string, string>();
+const UNKNOWN_REQUESTER = '00000000-0000-4000-8000-00000000a11d';
+
+async function requesterFor(owner: Sql, workflowId: string): Promise<void> {
+  const [row] = await owner<{ id: string }[]>`
+    insert into accounts (email, display_name, role)
+    values (${`${randomUUID()}@example.com`}, 'Synthetic operator', 'admin') returning id`;
+  requesters.set(workflowId, row!.id);
+}
+
 function job(workflowId: string, input: Record<string, unknown>): Job {
+  const requested_by = { account_id: requesters.get(workflowId) ?? UNKNOWN_REQUESTER };
   return {
-    payload: { text: JSON.stringify({ workflow_id: workflowId, acknowledged: true, ...input }) },
+    payload: {
+      text: JSON.stringify({ workflow_id: workflowId, acknowledged: true, requested_by, ...input }),
+    },
   } as unknown as Job;
 }
 

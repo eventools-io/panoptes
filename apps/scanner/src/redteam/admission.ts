@@ -60,11 +60,8 @@ export interface AdmissionConfig {
   /** Origins this job may address. Scope rules still decide each URL inside them. */
   readonly origins: ReadonlySet<string>;
   readonly principal: Principal | null;
-  /**
-   * Who asked for the run. Checked again for every request. Undefined only for a job that the
-   * platform queued itself, which no public operation can do.
-   */
-  readonly requester: RedteamRequester | undefined;
+  /** Who asked for the run. Checked again for every request; a run without one cannot exist. */
+  readonly requester: RedteamRequester;
   readonly includeMutating: boolean;
   readonly maxRequests: number;
   readonly signal: AbortSignal;
@@ -140,9 +137,8 @@ async function currentPolicy(
  */
 export async function requesterActive(
   db: Sql | TransactionSql,
-  requester: RedteamRequester | undefined
+  requester: RedteamRequester
 ): Promise<boolean> {
-  if (requester === undefined) return true;
   const [row] = await db<{ active: boolean | null }[]>`
     select redteam_requester_active(
       ${requester.account_id}::uuid, ${requester.token_id ?? null}::uuid) as active`;

@@ -23,7 +23,7 @@ export interface PipelineStage {
   /** The stage that is running, or has just run. */
   readonly stage: RedteamAssessmentStage;
   readonly principalId: string | undefined;
-  readonly requester: RedteamRequester | undefined;
+  readonly requester: RedteamRequester;
   readonly pipeline: RedteamPipeline | undefined;
 }
 
@@ -124,7 +124,7 @@ export async function continuePipeline(db: Sql, step: PipelineStep): Promise<Pip
           `The ${step.stage} stage accepted ${accepted} discovered surfaces, as the assessment asked.`,
           {
             accepted_surfaces: accepted,
-            requested_by_kind: step.requester?.token_id === undefined ? 'account' : 'token',
+            requested_by_kind: step.requester.token_id === undefined ? 'account' : 'token',
           }
         );
       }
@@ -148,7 +148,7 @@ export async function continuePipeline(db: Sql, step: PipelineStep): Promise<Pip
           ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
           ...options,
           pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest },
-          ...(step.requester === undefined ? {} : { requested_by: step.requester }),
+          requested_by: step.requester,
         },
         dedupe_key: `redteam:${stage}:${step.workflowId}`,
         priority: 10,

@@ -40,7 +40,7 @@ async function token(
   const [row] = await owner<{ id: string }[]>`
     insert into api_tokens (name, owner_account_id, prefix, token_hash, scopes, expires_at)
     values ('synthetic agent', ${accountId}, ${secret.slice(0, 8)},
-      ${createHash('sha256').update(secret).digest('hex')}, ${options.scopes ?? ['admin']},
+      ${createHash('sha256').update(secret).digest('hex')}, ${options.scopes ?? ['run']},
       now() + ${options.expires ?? '1 hour'}::interval)
     returning id`;
   return row!.id;
@@ -49,7 +49,7 @@ async function token(
 function gateFor(
   scanner: Sql,
   workflow: Awaited<ReturnType<typeof seed>>,
-  requester: RedteamRequester | undefined,
+  requester: RedteamRequester,
   includeMutating = true
 ) {
   return createAdmissionGate({
@@ -73,12 +73,10 @@ describe('red-team admission gate', () => {
       const admin = await account(owner);
       const member = await account(owner, 'member');
       const valid = await token(owner, admin);
-      const narrow = await token(owner, admin, { scopes: ['read', 'run'] });
+      const narrow = await token(owner, admin, { scopes: ['read', 'triage'] });
       const expired = await token(owner, admin, { expires: '-1 minute' });
       const foreign = await token(owner, member);
-      const cases: [RedteamRequester | undefined, boolean][] = [
-        // A job the platform queued itself has no requester to lose authority.
-        [undefined, true],
+      const cases: [RedteamRequester, boolean][] = [
         [{ account_id: admin }, true],
         [{ account_id: admin, token_id: valid }, true],
         [{ account_id: member }, false],
@@ -143,7 +141,7 @@ describe('red-team admission gate', () => {
   it('does not admit a request whose query or body names a method override', () =>
     withScannerTestDb(async (scanner, owner) => {
       const workflow = await seed(owner);
-      const gate = gateFor(scanner, workflow, undefined);
+      const gate = gateFor(scanner, workflow, { account_id: await account(owner) });
       const url = new URL(`${ORIGIN}/ledger`);
       for (const body of ['_method=DELETE', 'note=a&.method=PUT', '{"X-HTTP-Method":"DELETE"}'])
         expect(await gate.admit({ url, method: 'POST', body }), body).toEqual({

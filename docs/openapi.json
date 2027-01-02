@@ -265,7 +265,7 @@
     },
     {
       "name": "redteam",
-      "description": "Redteam capability operations (18 REST operations, 4 exposed over MCP)."
+      "description": "Redteam capability operations (23 REST operations, 9 exposed over MCP)."
     },
     {
       "name": "releases",
@@ -15016,7 +15016,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -20086,7 +20089,10 @@
                                 "redteam.map",
                                 "redteam.test",
                                 "redteam.agent",
-                                "redteam.offensive"
+                                "redteam.offensive",
+                                "redteam.active",
+                                "redteam.crawl",
+                                "redteam.templates"
                               ],
                               "type": "string"
                             },
@@ -21003,7 +21009,10 @@
                                 "redteam.map",
                                 "redteam.test",
                                 "redteam.agent",
-                                "redteam.offensive"
+                                "redteam.offensive",
+                                "redteam.active",
+                                "redteam.crawl",
+                                "redteam.templates"
                               ],
                               "type": "string"
                             },
@@ -30448,7 +30457,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -57272,7 +57284,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -61128,6 +61143,329 @@
         }
       }
     },
+    "/api/v1/capabilities/redteam.active_queue": {
+      "post": {
+        "description": "Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_active_queue\".",
+        "operationId": "redteam.active_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "acknowledged": { "const": true, "type": "boolean" },
+                  "check_classes": {
+                    "items": {
+                      "enum": [
+                        "sqli",
+                        "xss",
+                        "ssti",
+                        "path-traversal",
+                        "open-redirect",
+                        "cmdi",
+                        "exposure"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 7,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "coverage": { "default": "full", "enum": ["full", "ledger"], "type": "string" },
+                  "discover": { "default": true, "type": "boolean" },
+                  "include_mutating": { "default": false, "type": "boolean" },
+                  "max_requests": {
+                    "default": 400,
+                    "maximum": 2000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "principal_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  },
+                  "recheck": { "default": false, "type": "boolean" },
+                  "surface_ids": {
+                    "items": {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                      "type": "string"
+                    },
+                    "maxItems": 50,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "workflow_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  }
+                },
+                "required": ["workflow_id", "acknowledged"],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "result": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "scan_job": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "deduplicated": { "type": "boolean" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "kind": { "type": "string" },
+                            "state": { "type": "string" }
+                          },
+                          "required": ["id", "kind", "state", "deduplicated"],
+                          "type": "object"
+                        },
+                        "workflow": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "auto_advance": { "type": "boolean" },
+                            "base_url": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "budget_micros": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "created_at": { "format": "date-time", "type": "string" },
+                            "created_by": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "engagement_id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "environment": {
+                              "enum": ["local", "staging", "prod"],
+                              "type": "string"
+                            },
+                            "execution_mode": {
+                              "enum": ["scans", "agents", "hybrid", "offensive"],
+                              "type": "string"
+                            },
+                            "forbidden_classes": { "items": { "type": "string" }, "type": "array" },
+                            "forbidden_methods": { "items": { "type": "string" }, "type": "array" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "mode": { "enum": ["internal", "bounty"], "type": "string" },
+                            "name": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "rate_limit": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "report_digest_sha256": {
+                              "anyOf": [
+                                { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+                                { "type": "null" }
+                              ]
+                            },
+                            "report_markdown": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_branch": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_commit": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_repo": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "spent_micros": { "pattern": "^[0-9]+$", "type": "string" },
+                            "stage": {
+                              "enum": [
+                                "intake",
+                                "mapping",
+                                "planned",
+                                "testing",
+                                "review",
+                                "closing",
+                                "reported",
+                                "failed"
+                              ],
+                              "type": "string"
+                            },
+                            "summary": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "updated_at": { "format": "date-time", "type": "string" },
+                            "write_acknowledged": { "type": "boolean" }
+                          },
+                          "required": [
+                            "id",
+                            "engagement_id",
+                            "name",
+                            "mode",
+                            "environment",
+                            "source_repo",
+                            "source_branch",
+                            "source_commit",
+                            "base_url",
+                            "rate_limit",
+                            "forbidden_classes",
+                            "forbidden_methods",
+                            "write_acknowledged",
+                            "execution_mode",
+                            "auto_advance",
+                            "budget_micros",
+                            "spent_micros",
+                            "stage",
+                            "summary",
+                            "report_markdown",
+                            "report_digest_sha256",
+                            "created_by",
+                            "created_at",
+                            "updated_at"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": ["workflow", "scan_job"],
+                      "type": "object"
+                    }
+                  },
+                  "required": ["result"],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful capability execution wrapped in a result envelope."
+          },
+          "400": { "$ref": "#/components/responses/InvalidInput" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        },
+        "security": [{ "BearerAuth": [] }, { "SessionCookie": [] }],
+        "summary": "Queue active red-team checks",
+        "tags": ["redteam"],
+        "x-panoptes-capability": {
+          "account_only": false,
+          "mcp": true,
+          "mcp_name": "redteam_active_queue",
+          "name": "redteam.active_queue",
+          "roles": ["admin", "member"],
+          "scope": "run",
+          "service_token_allowed": true,
+          "write": true
+        }
+      }
+    },
     "/api/v1/capabilities/redteam.agent_queue": {
       "post": {
         "description": "Queues recon, hunt or verify work on a selected local or cloud model profile. Output remains a draft pending human review.\n\nScope: admin. Write operation (audited on success). Account-only (requires a signed-in browser session; API tokens cannot call this operation). Not exposed as an MCP tool.",
@@ -62882,6 +63220,344 @@
         }
       }
     },
+    "/api/v1/capabilities/redteam.assessment_queue": {
+      "post": {
+        "description": "Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_assessment_queue\".",
+        "operationId": "redteam.assessment_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "accept_discovered": { "default": false, "type": "boolean" },
+                  "acknowledged": { "const": true, "type": "boolean" },
+                  "active_max_requests": {
+                    "default": 2000,
+                    "maximum": 2000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "coverage": { "default": "full", "enum": ["full", "ledger"], "type": "string" },
+                  "crawl_max_requests": {
+                    "default": 1000,
+                    "maximum": 5000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "depth": { "default": 3, "maximum": 5, "minimum": 1, "type": "integer" },
+                  "include_mutating": { "default": false, "type": "boolean" },
+                  "principal_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  },
+                  "profiles": {
+                    "default": ["exposures", "misconfiguration", "dast"],
+                    "items": {
+                      "enum": [
+                        "exposures",
+                        "misconfiguration",
+                        "exposed-panels",
+                        "technologies",
+                        "cves",
+                        "vulnerabilities",
+                        "default-logins",
+                        "dast"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "stages": {
+                    "default": ["crawl", "active", "templates"],
+                    "items": { "enum": ["crawl", "active", "templates"], "type": "string" },
+                    "maxItems": 3,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "templates_max_requests": {
+                    "default": 3000,
+                    "maximum": 20000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "workflow_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  }
+                },
+                "required": ["workflow_id", "acknowledged"],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "result": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "scan_job": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "deduplicated": { "type": "boolean" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "kind": { "type": "string" },
+                            "state": { "type": "string" }
+                          },
+                          "required": ["id", "kind", "state", "deduplicated"],
+                          "type": "object"
+                        },
+                        "stages": {
+                          "items": { "enum": ["crawl", "active", "templates"], "type": "string" },
+                          "type": "array"
+                        },
+                        "workflow": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "auto_advance": { "type": "boolean" },
+                            "base_url": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "budget_micros": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "created_at": { "format": "date-time", "type": "string" },
+                            "created_by": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "engagement_id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "environment": {
+                              "enum": ["local", "staging", "prod"],
+                              "type": "string"
+                            },
+                            "execution_mode": {
+                              "enum": ["scans", "agents", "hybrid", "offensive"],
+                              "type": "string"
+                            },
+                            "forbidden_classes": { "items": { "type": "string" }, "type": "array" },
+                            "forbidden_methods": { "items": { "type": "string" }, "type": "array" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "mode": { "enum": ["internal", "bounty"], "type": "string" },
+                            "name": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "rate_limit": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "report_digest_sha256": {
+                              "anyOf": [
+                                { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+                                { "type": "null" }
+                              ]
+                            },
+                            "report_markdown": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_branch": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_commit": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_repo": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "spent_micros": { "pattern": "^[0-9]+$", "type": "string" },
+                            "stage": {
+                              "enum": [
+                                "intake",
+                                "mapping",
+                                "planned",
+                                "testing",
+                                "review",
+                                "closing",
+                                "reported",
+                                "failed"
+                              ],
+                              "type": "string"
+                            },
+                            "summary": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "updated_at": { "format": "date-time", "type": "string" },
+                            "write_acknowledged": { "type": "boolean" }
+                          },
+                          "required": [
+                            "id",
+                            "engagement_id",
+                            "name",
+                            "mode",
+                            "environment",
+                            "source_repo",
+                            "source_branch",
+                            "source_commit",
+                            "base_url",
+                            "rate_limit",
+                            "forbidden_classes",
+                            "forbidden_methods",
+                            "write_acknowledged",
+                            "execution_mode",
+                            "auto_advance",
+                            "budget_micros",
+                            "spent_micros",
+                            "stage",
+                            "summary",
+                            "report_markdown",
+                            "report_digest_sha256",
+                            "created_by",
+                            "created_at",
+                            "updated_at"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": ["workflow", "scan_job", "stages"],
+                      "type": "object"
+                    }
+                  },
+                  "required": ["result"],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful capability execution wrapped in a result envelope."
+          },
+          "400": { "$ref": "#/components/responses/InvalidInput" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        },
+        "security": [{ "BearerAuth": [] }, { "SessionCookie": [] }],
+        "summary": "Queue an autonomous red-team assessment",
+        "tags": ["redteam"],
+        "x-panoptes-capability": {
+          "account_only": false,
+          "mcp": true,
+          "mcp_name": "redteam_assessment_queue",
+          "name": "redteam.assessment_queue",
+          "roles": ["admin", "member"],
+          "scope": "run",
+          "service_token_allowed": true,
+          "write": true
+        }
+      }
+    },
     "/api/v1/capabilities/redteam.check_update": {
       "post": {
         "description": "Records a human check decision, review state and an explicit explanation for blocked or not-done work.\n\nScope: triage. Write operation (audited on success). Account-only (requires a signed-in browser session; API tokens cannot call this operation). Not exposed as an MCP tool.",
@@ -63102,6 +63778,299 @@
           "roles": ["admin", "member"],
           "scope": "triage",
           "service_token_allowed": false,
+          "write": true
+        }
+      }
+    },
+    "/api/v1/capabilities/redteam.crawl_queue": {
+      "post": {
+        "description": "Queues one bounded crawl of the in-scope origins of an offensive-mode workflow with the bundled katana crawler. Every request passes the scope-enforcing proxy and no form is submitted. Endpoints it finds are stored as surfaces that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_crawl_queue\".",
+        "operationId": "redteam.crawl_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "acknowledged": { "const": true, "type": "boolean" },
+                  "depth": { "default": 3, "maximum": 5, "minimum": 1, "type": "integer" },
+                  "max_requests": {
+                    "default": 1000,
+                    "maximum": 5000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "principal_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  },
+                  "workflow_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  }
+                },
+                "required": ["workflow_id", "acknowledged"],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "result": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "scan_job": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "deduplicated": { "type": "boolean" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "kind": { "type": "string" },
+                            "state": { "type": "string" }
+                          },
+                          "required": ["id", "kind", "state", "deduplicated"],
+                          "type": "object"
+                        },
+                        "workflow": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "auto_advance": { "type": "boolean" },
+                            "base_url": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "budget_micros": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "created_at": { "format": "date-time", "type": "string" },
+                            "created_by": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "engagement_id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "environment": {
+                              "enum": ["local", "staging", "prod"],
+                              "type": "string"
+                            },
+                            "execution_mode": {
+                              "enum": ["scans", "agents", "hybrid", "offensive"],
+                              "type": "string"
+                            },
+                            "forbidden_classes": { "items": { "type": "string" }, "type": "array" },
+                            "forbidden_methods": { "items": { "type": "string" }, "type": "array" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "mode": { "enum": ["internal", "bounty"], "type": "string" },
+                            "name": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "rate_limit": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "report_digest_sha256": {
+                              "anyOf": [
+                                { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+                                { "type": "null" }
+                              ]
+                            },
+                            "report_markdown": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_branch": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_commit": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_repo": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "spent_micros": { "pattern": "^[0-9]+$", "type": "string" },
+                            "stage": {
+                              "enum": [
+                                "intake",
+                                "mapping",
+                                "planned",
+                                "testing",
+                                "review",
+                                "closing",
+                                "reported",
+                                "failed"
+                              ],
+                              "type": "string"
+                            },
+                            "summary": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "updated_at": { "format": "date-time", "type": "string" },
+                            "write_acknowledged": { "type": "boolean" }
+                          },
+                          "required": [
+                            "id",
+                            "engagement_id",
+                            "name",
+                            "mode",
+                            "environment",
+                            "source_repo",
+                            "source_branch",
+                            "source_commit",
+                            "base_url",
+                            "rate_limit",
+                            "forbidden_classes",
+                            "forbidden_methods",
+                            "write_acknowledged",
+                            "execution_mode",
+                            "auto_advance",
+                            "budget_micros",
+                            "spent_micros",
+                            "stage",
+                            "summary",
+                            "report_markdown",
+                            "report_digest_sha256",
+                            "created_by",
+                            "created_at",
+                            "updated_at"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": ["workflow", "scan_job"],
+                      "type": "object"
+                    }
+                  },
+                  "required": ["result"],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful capability execution wrapped in a result envelope."
+          },
+          "400": { "$ref": "#/components/responses/InvalidInput" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        },
+        "security": [{ "BearerAuth": [] }, { "SessionCookie": [] }],
+        "summary": "Queue a red-team crawl",
+        "tags": ["redteam"],
+        "x-panoptes-capability": {
+          "account_only": false,
+          "mcp": true,
+          "mcp_name": "redteam_crawl_queue",
+          "name": "redteam.crawl_queue",
+          "roles": ["admin", "member"],
+          "scope": "run",
+          "service_token_allowed": true,
           "write": true
         }
       }
@@ -63338,6 +64307,208 @@
           "roles": ["admin", "member"],
           "scope": "triage",
           "service_token_allowed": false,
+          "write": true
+        }
+      }
+    },
+    "/api/v1/capabilities/redteam.finding_review": {
+      "post": {
+        "description": "Accepts or rejects a candidate that active checks recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again.\n\nScope: triage. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_finding_review\".",
+        "operationId": "redteam.finding_review",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "decision": { "enum": ["accepted", "rejected"], "type": "string" },
+                  "id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  },
+                  "note": { "maxLength": 10000, "minLength": 0, "type": "string" }
+                },
+                "required": ["id", "decision"],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "result": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "finding": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "agent_run_id": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "check_id": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "confidence": { "enum": ["confirmed", "likely"], "type": "string" },
+                            "created_at": { "format": "date-time", "type": "string" },
+                            "finding_id": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "impact": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "rechecked": { "type": "boolean" },
+                            "remediation": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "reproduction": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "review_status": {
+                              "enum": [
+                                "not_required",
+                                "pending",
+                                "accepted",
+                                "rejected",
+                                "superseded"
+                              ],
+                              "type": "string"
+                            },
+                            "severity": {
+                              "enum": ["critical", "high", "medium", "low", "info"],
+                              "type": "string"
+                            },
+                            "surface_id": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "title": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "updated_at": { "format": "date-time", "type": "string" },
+                            "workflow_id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "workflow_id",
+                            "check_id",
+                            "surface_id",
+                            "title",
+                            "severity",
+                            "confidence",
+                            "reproduction",
+                            "impact",
+                            "remediation",
+                            "finding_id",
+                            "agent_run_id",
+                            "rechecked",
+                            "review_status",
+                            "created_at",
+                            "updated_at"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": ["finding"],
+                      "type": "object"
+                    }
+                  },
+                  "required": ["result"],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful capability execution wrapped in a result envelope."
+          },
+          "400": { "$ref": "#/components/responses/InvalidInput" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        },
+        "security": [{ "BearerAuth": [] }, { "SessionCookie": [] }],
+        "summary": "Review a candidate red-team finding",
+        "tags": ["redteam"],
+        "x-panoptes-capability": {
+          "account_only": false,
+          "mcp": true,
+          "mcp_name": "redteam_finding_review",
+          "name": "redteam.finding_review",
+          "roles": ["admin", "member"],
+          "scope": "triage",
+          "service_token_allowed": true,
           "write": true
         }
       }
@@ -64469,6 +65640,318 @@
           "roles": ["admin", "member"],
           "scope": "triage",
           "service_token_allowed": false,
+          "write": true
+        }
+      }
+    },
+    "/api/v1/capabilities/redteam.templates_queue": {
+      "post": {
+        "description": "Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. Matches are stored as candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.\n\nScope: run. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_templates_queue\".",
+        "operationId": "redteam.templates_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "acknowledged": { "const": true, "type": "boolean" },
+                  "include_mutating": { "default": false, "type": "boolean" },
+                  "max_requests": {
+                    "default": 3000,
+                    "maximum": 20000,
+                    "minimum": 10,
+                    "type": "integer"
+                  },
+                  "principal_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  },
+                  "profiles": {
+                    "default": ["exposures", "misconfiguration"],
+                    "items": {
+                      "enum": [
+                        "exposures",
+                        "misconfiguration",
+                        "exposed-panels",
+                        "technologies",
+                        "cves",
+                        "vulnerabilities",
+                        "default-logins",
+                        "dast"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "workflow_id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                    "type": "string"
+                  }
+                },
+                "required": ["workflow_id", "acknowledged"],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "result": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "scan_job": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "deduplicated": { "type": "boolean" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "kind": { "type": "string" },
+                            "state": { "type": "string" }
+                          },
+                          "required": ["id", "kind", "state", "deduplicated"],
+                          "type": "object"
+                        },
+                        "workflow": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "auto_advance": { "type": "boolean" },
+                            "base_url": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "budget_micros": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "created_at": { "format": "date-time", "type": "string" },
+                            "created_by": {
+                              "anyOf": [
+                                {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                                  "type": "string"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "engagement_id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "environment": {
+                              "enum": ["local", "staging", "prod"],
+                              "type": "string"
+                            },
+                            "execution_mode": {
+                              "enum": ["scans", "agents", "hybrid", "offensive"],
+                              "type": "string"
+                            },
+                            "forbidden_classes": { "items": { "type": "string" }, "type": "array" },
+                            "forbidden_methods": { "items": { "type": "string" }, "type": "array" },
+                            "id": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+                              "type": "string"
+                            },
+                            "mode": { "enum": ["internal", "bounty"], "type": "string" },
+                            "name": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "text": { "type": "string" },
+                                "untrusted": { "const": true, "type": "boolean" }
+                              },
+                              "readOnly": true,
+                              "required": ["untrusted", "text"],
+                              "type": "object"
+                            },
+                            "rate_limit": {
+                              "maximum": 9007199254740991,
+                              "minimum": -9007199254740991,
+                              "type": "integer"
+                            },
+                            "report_digest_sha256": {
+                              "anyOf": [
+                                { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+                                { "type": "null" }
+                              ]
+                            },
+                            "report_markdown": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_branch": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_commit": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "source_repo": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "spent_micros": { "pattern": "^[0-9]+$", "type": "string" },
+                            "stage": {
+                              "enum": [
+                                "intake",
+                                "mapping",
+                                "planned",
+                                "testing",
+                                "review",
+                                "closing",
+                                "reported",
+                                "failed"
+                              ],
+                              "type": "string"
+                            },
+                            "summary": {
+                              "anyOf": [
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "text": { "type": "string" },
+                                    "untrusted": { "const": true, "type": "boolean" }
+                                  },
+                                  "readOnly": true,
+                                  "required": ["untrusted", "text"],
+                                  "type": "object"
+                                },
+                                { "type": "null" }
+                              ]
+                            },
+                            "updated_at": { "format": "date-time", "type": "string" },
+                            "write_acknowledged": { "type": "boolean" }
+                          },
+                          "required": [
+                            "id",
+                            "engagement_id",
+                            "name",
+                            "mode",
+                            "environment",
+                            "source_repo",
+                            "source_branch",
+                            "source_commit",
+                            "base_url",
+                            "rate_limit",
+                            "forbidden_classes",
+                            "forbidden_methods",
+                            "write_acknowledged",
+                            "execution_mode",
+                            "auto_advance",
+                            "budget_micros",
+                            "spent_micros",
+                            "stage",
+                            "summary",
+                            "report_markdown",
+                            "report_digest_sha256",
+                            "created_by",
+                            "created_at",
+                            "updated_at"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": ["workflow", "scan_job"],
+                      "type": "object"
+                    }
+                  },
+                  "required": ["result"],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful capability execution wrapped in a result envelope."
+          },
+          "400": { "$ref": "#/components/responses/InvalidInput" },
+          "401": { "$ref": "#/components/responses/Unauthenticated" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        },
+        "security": [{ "BearerAuth": [] }, { "SessionCookie": [] }],
+        "summary": "Queue red-team template checks",
+        "tags": ["redteam"],
+        "x-panoptes-capability": {
+          "account_only": false,
+          "mcp": true,
+          "mcp_name": "redteam_templates_queue",
+          "name": "redteam.templates_queue",
+          "roles": ["admin", "member"],
+          "scope": "run",
+          "service_token_allowed": true,
           "write": true
         }
       }
@@ -75075,7 +76558,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -75546,7 +77032,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -75894,7 +77383,10 @@
                             "redteam.map",
                             "redteam.test",
                             "redteam.agent",
-                            "redteam.offensive"
+                            "redteam.offensive",
+                            "redteam.active",
+                            "redteam.crawl",
+                            "redteam.templates"
                           ],
                           "type": "string"
                         },
@@ -76107,7 +77599,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -76205,7 +77700,10 @@
                       "redteam.map",
                       "redteam.test",
                       "redteam.agent",
-                      "redteam.offensive"
+                      "redteam.offensive",
+                      "redteam.active",
+                      "redteam.crawl",
+                      "redteam.templates"
                     ],
                     "type": "string"
                   },
@@ -76331,7 +77829,10 @@
                                   "redteam.map",
                                   "redteam.test",
                                   "redteam.agent",
-                                  "redteam.offensive"
+                                  "redteam.offensive",
+                                  "redteam.active",
+                                  "redteam.crawl",
+                                  "redteam.templates"
                                 ],
                                 "type": "string"
                               },
@@ -97997,7 +99498,7 @@
           "methods": ["initialize", "tools/list", "tools/call"],
           "protocol_version": "2025-11-25",
           "stateless": true,
-          "tool_count": 233,
+          "tool_count": 238,
           "transport": "streamable-http"
         }
       }

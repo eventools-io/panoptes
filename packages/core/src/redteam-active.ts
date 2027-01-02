@@ -427,12 +427,13 @@ export type RedteamRequester = z.output<typeof redteamRequesterSchema>;
 
 const jobExtras = {
   pipeline: redteamPipelineSchema.optional(),
-  requested_by: redteamRequesterSchema.optional(),
+  requested_by: redteamRequesterSchema,
 };
 
 /**
  * The job payloads of the three lanes: the public input, plus the requester and the pipeline
- * the job continues. The public inputs are strict, so a caller cannot supply either.
+ * the job continues. The public inputs are strict, so a caller cannot supply either. A job
+ * without a requester is not a valid job: nobody would answer for its traffic.
  */
 export const redteamActiveJobSchema = redteamActiveInputSchema.safeExtend(jobExtras);
 export const redteamCrawlJobSchema = redteamCrawlInputSchema.safeExtend(jobExtras);
@@ -517,42 +518,64 @@ const NUMERIC_TAGS: ReadonlySet<string> = new Set([
 // boundary, so "payment_method" is not one. The other two alternatives cover the header-style
 // names that some frameworks also read from a form or a query ("X-HTTP-Method-Override",
 // "X-HTTP-Method", "X-Method-Override", "_httpMethod").
+//
+// Nothing here repeats without a bound. One separator before "method" is enough: a separator
+// is itself a boundary, so a longer run adds nothing, and a run that the pattern had to walk
+// would make the search quadratic on a body made of separators.
 const METHOD_OVERRIDE_TEXT =
-  /(?:^|[^a-z0-9])[_.\s+[]+method(?:[^a-z0-9_]|$)|http[-_.\s+]*method|method[-_.\s+]*override/;
+  /(?:^|[^a-z0-9])[_.\s+[]method(?:[^a-z0-9_]|$)|http[-_.\s+]{0,8}method|method[-_.\s+]{0,8}override/;
 
 const fromHex = (_match: string, hex: string): string => String.fromCharCode(parseInt(hex, 16));
 
-/** One round of the encodings a target may undo before it reads a parameter name. */
-function decodeOnce(text: string): string {
-  return (
-    text
-      .replace(/%u([0-9a-f]{4})/g, fromHex)
-      .replace(/%([0-9a-f]{2})/g, fromHex)
-      .replace(/\\u([0-9a-f]{4})/g, fromHex)
-      .replace(/\\x([0-9a-f]{2})/g, fromHex)
-      .replace(/&#x([0-9a-f]{1,6});?/g, fromHex)
-      .replace(/&#([0-9]{1,7});?/g, (_match, digits: string) =>
-        String.fromCharCode(parseInt(digits, 10))
-      )
-      // An overlong two-byte UTF-8 sequence that a lenient decoder reads as an ASCII character.
-      // The lead byte is matched in both cases, because the text is lowercased between rounds.
-      .replace(/[\u00c0\u00c1\u00e0\u00e1][\u0080-\u00bf]/g, (pair) =>
-        String.fromCharCode(((pair.charCodeAt(0) & 0x01) << 6) | (pair.charCodeAt(1) & 0x3f))
-      )
-      .replaceAll('\0', '')
-      .normalize('NFKC')
-      .toLowerCase()
-  );
+/** NUL bytes, compatibility forms (full-width characters) and case never separate two names. */
+function fold(text: string): string {
+  return text.replaceAll('\0', '').normalize('NFKC').toLowerCase();
 }
 
-function unwrap(text: string): string {
-  let normal = decodeOnce(text);
+type Decoder = (text: string) => string;
+
+/** The escapes a target may undo before it reads a parameter name, one kind per step. */
+const ESCAPES: readonly Decoder[] = [
+  (text) => text.replace(/%u([0-9a-f]{4})/g, fromHex),
+  (text) => text.replace(/%([0-9a-f]{2})/g, fromHex),
+  (text) => text.replace(/\\u([0-9a-f]{4})/g, fromHex),
+  (text) => text.replace(/\\x([0-9a-f]{2})/g, fromHex),
+  // An overlong two-byte UTF-8 sequence that a lenient decoder reads as an ASCII character.
+  // The lead byte is matched in both cases, because the text is lowercased between steps.
+  (text) =>
+    text.replace(/[\u00c0\u00c1\u00e0\u00e1][\u0080-\u00bf]/g, (pair) =>
+      String.fromCharCode(((pair.charCodeAt(0) & 0x01) << 6) | (pair.charCodeAt(1) & 0x3f))
+    ),
+];
+const HTML_ENTITIES: Decoder = (text) =>
+  text
+    .replace(/&#x([0-9a-f]{1,6});?/g, fromHex)
+    .replace(/&#([0-9]{1,7});?/g, (_match, digits: string) =>
+      String.fromCharCode(parseInt(digits, 10))
+    );
+const QUOTED_PRINTABLE: Decoder = (text) => text.replace(/=([0-9a-f]{2})/g, fromHex);
+
+/**
+ * Whether any form of the text names an override: the text as it is, and the text after each
+ * single decoding step, for a few rounds. Every intermediate form is tested, because a step
+ * can hide a name as well as reveal one ("&#97;_method" reads as "a_method" once the entity is
+ * undone, while a parser that splits on ";" reads "_method"). Returns the last form when no
+ * form names one.
+ */
+function namedAfter(text: string, steps: readonly Decoder[]): string | true {
+  let form = fold(text);
+  if (METHOD_OVERRIDE_TEXT.test(form)) return true;
   for (let round = 0; round < 3; round += 1) {
-    const next = decodeOnce(normal);
-    if (next === normal) break;
-    normal = next;
+    const before = form;
+    for (const step of steps) {
+      const decoded = step(form);
+      if (decoded === form) continue;
+      form = fold(decoded);
+      if (METHOD_OVERRIDE_TEXT.test(form)) return true;
+    }
+    if (form === before) break;
   }
-  return normal;
+  return form;
 }
 
 /**
@@ -563,11 +586,19 @@ function unwrap(text: string): string {
  * request it flags is not sent, it is never rewritten.
  */
 export function namesMethodOverride(text: string): boolean {
-  const normal = unwrap(text);
-  if (METHOD_OVERRIDE_TEXT.test(normal)) return true;
-  // Quoted-printable ("=5F") is read separately: undoing it everywhere could also hide a name.
-  const printable = normal.replace(/=([0-9a-f]{2})/g, fromHex);
-  return printable !== normal && METHOD_OVERRIDE_TEXT.test(unwrap(printable));
+  const plain = namedAfter(text, ESCAPES);
+  if (plain === true) return true;
+  // HTML entities and quoted-printable are read as separate variants of what is left: undoing
+  // them everywhere could hide a name that the plain reading shows.
+  const entities = plain.includes('&#');
+  const printable = /=[0-9a-f]{2}/.test(plain);
+  if (entities && namedAfter(plain, [...ESCAPES, HTML_ENTITIES]) === true) return true;
+  if (printable && namedAfter(plain, [...ESCAPES, QUOTED_PRINTABLE]) === true) return true;
+  return (
+    entities &&
+    printable &&
+    namedAfter(plain, [...ESCAPES, HTML_ENTITIES, QUOTED_PRINTABLE]) === true
+  );
 }
 
 /** Whether a parameter name is one that frameworks read as a request-method override. */

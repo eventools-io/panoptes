@@ -6,7 +6,9 @@ import { exposedOverMcp } from './define.js';
 import { invokeWith } from './invoke.js';
 import { redteamCapabilities } from './redteam.js';
 import { redteamActiveCapabilities } from './redteam-active.js';
-import { auditRows, ctxFor, expectCode, insertAccount, tokenActor } from './test-support.js';
+import { NOW, auditRows, ctxFor, expectCode, insertAccount, tokenActor } from './test-support.js';
+import { authenticateToken } from './tokens.js';
+import { invoke } from './index.js';
 
 const capabilities = [...redteamCapabilities, ...redteamActiveCapabilities];
 
@@ -67,15 +69,15 @@ describe('active red-team capabilities', () => {
       expect(exposedOverMcp(capability)).toBe(true);
     }
     expect(redteamActiveCapabilities.map((entry) => [entry.name, entry.scope])).toEqual([
-      ['redteam.assessment_queue', 'admin'],
-      ['redteam.active_queue', 'admin'],
-      ['redteam.crawl_queue', 'admin'],
-      ['redteam.templates_queue', 'admin'],
+      ['redteam.assessment_queue', 'run'],
+      ['redteam.active_queue', 'run'],
+      ['redteam.crawl_queue', 'run'],
+      ['redteam.templates_queue', 'run'],
       ['redteam.finding_review', 'triage'],
     ]);
   });
 
-  it('queues one run per workflow for an active administrator or an admin token one owns', () =>
+  it('queues one run per workflow for an active administrator or a run token one owns', () =>
     withRuntimeTestDb(async (app, owner) => {
       const { workflowId, surfaceId } = await seed(owner);
       const adminId = await insertAccount(owner);
@@ -98,7 +100,7 @@ describe('active red-team capabilities', () => {
         recheck: false,
         max_requests: 400,
       });
-      const agent = tokenActor(randomUUID(), ['admin'], { ownerAccountId: adminId });
+      const agent = tokenActor(randomUUID(), ['read', 'run'], { ownerAccountId: adminId });
       const second = (await call(app, agent, 'redteam.active_queue', input)) as {
         scan_job: { id: string; deduplicated: boolean };
       };
@@ -108,24 +110,95 @@ describe('active red-team capabilities', () => {
       expect(jobs?.count).toBe(1);
     }));
 
+  it('admits a token exactly as an administrator can issue it, and no token can be issued admin', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const { workflowId } = await seed(owner);
+      const adminId = await insertAccount(owner);
+      const admin: Actor = { kind: 'account', id: adminId, scopes: ['admin'] };
+      // The invariant this design rests on: the admin scope cannot be given to a token.
+      await expectCode(
+        invoke(ctxFor(app, admin), 'tokens.create', {
+          name: 'Synthetic agent',
+          scopes: ['admin'],
+          expires_in_days: 1,
+        }),
+        'invalid_input'
+      );
+      const issue = async (scopes: string[]): Promise<Actor> => {
+        const created = (await invoke(ctxFor(app, admin), 'tokens.create', {
+          name: `Synthetic agent ${scopes.join(' ')}`,
+          scopes,
+          expires_in_days: 1,
+        })) as { token: string };
+        return authenticateToken(app, created.token, NOW);
+      };
+      const agent = await issue(['read', 'triage', 'run']);
+      const queued = (await invoke(ctxFor(app, agent), 'redteam.assessment_queue', {
+        workflow_id: workflowId,
+        acknowledged: true,
+      })) as { stages: string[]; scan_job: { id: string } };
+      expect(queued.stages).toEqual(['crawl', 'active', 'templates']);
+      const [job] = await owner<{ payload: { requested_by: unknown } }[]>`
+        select payload from scan_jobs where id = ${queued.scan_job.id}`;
+      expect(job?.payload.requested_by).toEqual({
+        account_id: adminId,
+        token_id: (agent as { id: string }).id,
+      });
+      // Without the run scope the same administrator's token starts nothing.
+      const reader = await issue(['read', 'triage']);
+      const other = await seed(owner);
+      await expectCode(
+        invoke(ctxFor(app, reader), 'redteam.active_queue', {
+          workflow_id: other.workflowId,
+          acknowledged: true,
+        }),
+        'forbidden'
+      );
+      // The token's authority is its owner's: demoting the owner ends it with the next call.
+      await owner`update accounts set role = 'member' where id = ${adminId}`;
+      await expectCode(
+        invoke(ctxFor(app, agent), 'redteam.active_queue', {
+          workflow_id: other.workflowId,
+          acknowledged: true,
+        }),
+        'forbidden'
+      );
+    }));
+
   it('refuses every caller that is not an active administrator or acting for one', () =>
     withRuntimeTestDb(async (app, owner) => {
       const { workflowId } = await seed(owner);
       const input = { workflow_id: workflowId, acknowledged: true };
+      const adminId = await insertAccount(owner);
       const triageId = await insertAccount(owner, { role: 'member' });
       const disabledId = await insertAccount(owner, { disabled: true });
       const demotedId = await insertAccount(owner, { role: 'member' });
       const refused: Actor[] = [
         { kind: 'account', id: triageId, scopes: ['read', 'triage', 'run'] },
         { kind: 'account', id: disabledId, scopes: ['admin'] },
+        // A token without the run scope, whoever owns it.
+        tokenActor(randomUUID(), ['read', 'triage'], { ownerAccountId: adminId }),
+        // A run token whose owner does not exist, is disabled, or is not an administrator.
         tokenActor(randomUUID(), ['read', 'triage', 'run']),
-        // An admin token whose owner does not exist, is disabled, or is no longer an admin.
-        tokenActor(randomUUID(), ['admin']),
-        tokenActor(randomUUID(), ['admin'], { ownerAccountId: disabledId }),
-        tokenActor(randomUUID(), ['admin'], { ownerAccountId: demotedId }),
+        tokenActor(randomUUID(), ['run'], { ownerAccountId: disabledId }),
+        tokenActor(randomUUID(), ['run'], { ownerAccountId: demotedId }),
+        tokenActor(randomUUID(), ['run'], { ownerAccountId: triageId }),
+        // A token issued for imports, release checks or telemetry is not a delegation to test.
+        {
+          ...tokenActor(randomUUID(), ['run'], { ownerAccountId: adminId }),
+          collector: 'ledger-api',
+        } as Actor,
+        // The platform itself: a run needs a named requester who answers for its traffic.
+        { kind: 'system' },
       ];
       for (const actor of refused)
         await expectCode(call(app, actor, 'redteam.active_queue', input), 'forbidden');
+      for (const name of [
+        'redteam.crawl_queue',
+        'redteam.templates_queue',
+        'redteam.assessment_queue',
+      ])
+        await expectCode(call(app, { kind: 'system' }, name, input), 'forbidden');
       const [jobs] = await owner<{ count: number }[]>`
         select count(*)::int as count from scan_jobs where kind = 'redteam.active'`;
       expect(jobs?.count).toBe(0);
@@ -200,7 +273,7 @@ describe('active red-team capabilities', () => {
       const adminId = await insertAccount(owner);
       const admin: Actor = { kind: 'account', id: adminId, scopes: ['admin'] };
       const agentId = randomUUID();
-      const agent = tokenActor(agentId, ['admin'], { ownerAccountId: adminId });
+      const agent = tokenActor(agentId, ['run'], { ownerAccountId: adminId });
       const base = { workflow_id: workflowId, acknowledged: true };
       const crawl = (await call(app, agent, 'redteam.crawl_queue', base)) as {
         scan_job: { id: string; kind: string; deduplicated: boolean };
@@ -316,7 +389,7 @@ describe('active red-team capabilities', () => {
       const { workflowId } = await seed(owner);
       const adminId = await insertAccount(owner);
       const agentId = randomUUID();
-      const agent = tokenActor(agentId, ['admin'], { ownerAccountId: adminId });
+      const agent = tokenActor(agentId, ['run'], { ownerAccountId: adminId });
       const base = { workflow_id: workflowId, acknowledged: true };
       const queued = (await call(app, agent, 'redteam.assessment_queue', {
         ...base,
