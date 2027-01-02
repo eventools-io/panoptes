@@ -279,6 +279,7 @@ describe('active-testing launch forms', () => {
         acknowledged: true,
         coverage: 'full',
         include_mutating: false,
+        include_timing: true,
         recheck: false,
         discover: true,
         max_requests: REDTEAM_ACTIVE_LIMITS.defaultRequests,
@@ -295,6 +296,7 @@ describe('active-testing launch forms', () => {
       principal_id: uuid(5001),
       coverage: 'ledger',
       include_mutating: true,
+      include_timing: false,
       recheck: true,
       discover: false,
       max_requests: '10',
@@ -310,6 +312,7 @@ describe('active-testing launch forms', () => {
         principal_id: uuid(5001),
         coverage: 'ledger',
         include_mutating: true,
+        include_timing: false,
         recheck: true,
         discover: false,
         max_requests: 10,
@@ -467,11 +470,12 @@ describe('active-testing launch forms', () => {
 });
 
 describe('full assessment launch form', () => {
-  it('starts with every stage and with both opt-ins off, and is not acknowledged', () => {
+  it('starts with every stage, both opt-ins off and delays on, and is not acknowledged', () => {
     expect(defaultAssessmentForm()).toEqual({
       stages: ['crawl', 'active', 'templates'],
       accept_discovered: false,
       include_mutating: false,
+      include_timing: true,
       profiles: ['exposures', 'misconfiguration', 'dast'],
       principal_id: '',
       acknowledged: false,
@@ -491,6 +495,7 @@ describe('full assessment launch form', () => {
         stages: ['crawl', 'active', 'templates'],
         accept_discovered: false,
         include_mutating: false,
+        include_timing: true,
         coverage: 'full',
         depth: REDTEAM_TOOL_LIMITS.crawlDefaultDepth,
         profiles: ['exposures', 'misconfiguration', 'dast'],
@@ -519,6 +524,8 @@ describe('full assessment launch form', () => {
       stages: ['templates', 'crawl', 'templates'],
       accept_discovered: true,
       include_mutating: true,
+      // The active stage is left out, so its delay option is not sent.
+      include_timing: false,
       profiles: ['default-logins', 'cves', 'cves'],
       principal_id: uuid(5001),
       acknowledged: true,
@@ -556,6 +563,7 @@ describe('full assessment launch form', () => {
         stages: ['active'],
         accept_discovered: false,
         include_mutating: false,
+        include_timing: true,
         coverage: 'full',
         active_max_requests: REDTEAM_ACTIVE_LIMITS.maxRequests,
       },

@@ -49,6 +49,7 @@ export interface PipelineStep extends PipelineStage {
   readonly again?: {
     readonly coverage: 'full' | 'ledger';
     readonly include_mutating: boolean;
+    readonly include_timing: boolean;
     readonly max_requests: number;
   };
   /**

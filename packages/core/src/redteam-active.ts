@@ -316,6 +316,8 @@ export const redteamAssessmentInputSchema = z
       .default([...REDTEAM_ASSESSMENT_STAGES]),
     accept_discovered: z.boolean().default(false),
     include_mutating: z.boolean().default(false),
+    /** Whether the active stage may send delay payloads. See the active input. */
+    include_timing: z.boolean().default(true),
     coverage: z.enum(REDTEAM_ACTIVE_COVERAGE).default('full'),
     depth: z
       .int()
@@ -365,6 +367,7 @@ const pipelineStepSchema = z.discriminatedUnion('stage', [
     stage: z.literal('active'),
     coverage: z.enum(REDTEAM_ACTIVE_COVERAGE),
     include_mutating: z.boolean(),
+    include_timing: z.boolean().default(true),
     max_requests: z.int().min(1).max(REDTEAM_ACTIVE_LIMITS.maxRequests),
   }),
   z.strictObject({
@@ -410,6 +413,7 @@ export function redteamAssessmentPlan(input: RedteamAssessmentInput): {
         stage,
         coverage: input.coverage,
         include_mutating: input.include_mutating,
+        include_timing: input.include_timing,
         max_requests: input.active_max_requests,
       });
     else if (stage === 'templates')
@@ -430,6 +434,7 @@ export function redteamAssessmentPlan(input: RedteamAssessmentInput): {
             ...shared,
             coverage: input.coverage,
             include_mutating: input.include_mutating,
+            include_timing: input.include_timing,
             max_requests: input.active_max_requests,
             pipeline,
           }

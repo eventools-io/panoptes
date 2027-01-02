@@ -1466,6 +1466,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
           catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
           principal: principal?.name ?? 'anonymous',
           include_mutating: input.include_mutating,
+          include_timing: input.include_timing,
           recheck: input.recheck,
           max_requests: input.max_requests,
         },
@@ -1484,6 +1485,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
               again: {
                 coverage: input.coverage,
                 include_mutating: input.include_mutating,
+                include_timing: input.include_timing,
                 max_requests: input.max_requests,
               },
             });

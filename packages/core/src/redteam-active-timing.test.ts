@@ -7,6 +7,8 @@ import {
   activeTimingUnusable,
   confirmActiveCase,
   redteamActiveInputSchema,
+  redteamAssessmentInputSchema,
+  redteamAssessmentPlan,
   screenActiveCase,
   type ActiveCase,
   type ActiveObservation,
@@ -74,6 +76,25 @@ describe('delay payloads', () => {
     expect(redteamActiveInputSchema.parse({ ...input, include_timing: false }).include_timing).toBe(
       false
     );
+  });
+
+  it('is switched off for every active stage of an assessment by one option', () => {
+    const workflow_id = '11111111-1111-4111-8111-111111111111';
+    const plan = (input: Record<string, unknown>) =>
+      redteamAssessmentPlan(
+        redteamAssessmentInputSchema.parse({ workflow_id, acknowledged: true, ...input })
+      );
+    // After a crawl the active stage is a step of the chain.
+    expect(plan({}).first.payload.pipeline).toMatchObject({
+      steps: [{ stage: 'active', include_timing: true }, { stage: 'templates' }],
+    });
+    expect(plan({ include_timing: false }).first.payload.pipeline).toMatchObject({
+      steps: [{ stage: 'active', include_timing: false }, { stage: 'templates' }],
+    });
+    // An assessment that starts at the active stage carries the option in its first job.
+    const direct = plan({ stages: ['active', 'templates'], include_timing: false });
+    expect(direct.first).toMatchObject({ stage: 'active', payload: { include_timing: false } });
+    expect(plan({ stages: ['active'] }).first.payload).toMatchObject({ include_timing: true });
   });
 
   it('asks a database to sleep once for the statement and never once for each row', () => {

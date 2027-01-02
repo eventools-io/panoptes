@@ -1501,6 +1501,7 @@ describe('active red-team checks', () => {
           job(first.workflowId, {
             check_classes: ['exposure'],
             max_requests: 300,
+            include_timing: false,
             pipeline: { accept_discovered: true, steps: [templates] },
           }),
           context(scanner)
@@ -1514,6 +1515,8 @@ describe('active red-team checks', () => {
             payload: expect.objectContaining({
               coverage: 'full',
               include_mutating: false,
+              // The round sends what the stage before it was allowed to send, and no more.
+              include_timing: false,
               max_requests: 300,
               // The chain after the stage is unchanged; only the round is counted.
               pipeline: { accept_discovered: true, steps: [templates], active_rounds: 1 },

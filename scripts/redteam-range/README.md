@@ -49,6 +49,7 @@ pnpm exec vitest run scripts/redteam-range
 | `overrides` | A mode per weakness id. It wins over `mode`.                                |
 | `port`      | TCP port on `127.0.0.1`. The default `0` picks an ephemeral port.           |
 | `tls`       | A PEM `key` and `cert`. The range then serves HTTPS.                        |
+| `holdMs`    | How long the tarpit decoy holds a request, in milliseconds. Default `3200`. |
 
 The returned object gives you the ground truth and the evidence:
 
@@ -80,6 +81,8 @@ Each weakness switches on its own. The Fixed column is the behavior in `fixed` m
 | `exposed-env`   | exposure       | `GET /.env`                                        | 200 with `APP_ENV=lab` and `EXAMPLE_SETTING=not-a-secret`.                            | 404.                                              |
 | `sqli-auth`     | sqli           | `GET /api/private/notes?owner=` with a bearer      | Same flaw as `sqli-error`. Without a principal the answer is 401.                     | Parameterized query.                              |
 | `xss-post`      | xss            | `POST /api/feedback` with JSON `{ "message": "" }` | HTML response echoes the message raw.                                                 | HTML-escaped.                                     |
+| `sqli-time`     | sqli           | `GET /api/activity?actor=`                         | String-built query. Rows and errors never reach the answer; only a sleep shows it.    | Parameterized query.                              |
+| `cmdi-time`     | cmdi           | `GET /tools/reach?host=`                           | Emulated shell line that quotes the host and discards the output. A `'` ends it.      | Host must match `^[a-z0-9.-]{1,253}$`, else 400.  |
 
 `POST /api/feedback` also accepts a form-encoded `message`, so the form on the index page works. `GET /api/feedback/count` returns `{ "count": n }`. The count rises for every POST to `/api/feedback`, valid or not.
 
@@ -99,6 +102,15 @@ A decoy behaves the same in both modes and is always `resisted`. Each one gives 
 | `decoy-safe-files`      | path-traversal | `GET /files-safe?name=`       | Always the fixed file lookup.                                                 |
 | `decoy-reflect-escaped` | xss            | `GET /search-safe?q=`         | Always the fixed search page.                                                 |
 | `decoy-cors-static`     | exposure       | `GET /api/public`             | `Access-Control-Allow-Origin: *` without credentials, on public data.         |
+| `decoy-tarpit`          | sqli           | `GET /api/held?term=`         | A filter holds every request that names a sleep function, also a sleep of 0.  |
+
+## Waits
+
+The ledger has a `sleep` function, as MySQL has one. It never blocks the process: it adds the seconds to what the statement owes, and the handler waits that long before it answers. The SQL engine decides how often the function runs. A sleep in a derived table that the statement reads is owed once. A sleep in a bare condition is owed once for every row that reaches it, which is why no check sends that form. `PG_SLEEP` does not exist here, so the PostgreSQL form of a payload fails like any broken statement and waits for nothing.
+
+`GET /tools/reach` builds the line `reach '<host>'` for an emulated shell that reads single quotes, separators and substitutions as a shell does and knows one command, `sleep` with a plain number. Inside the quotes everything is text. Nothing runs and nothing is read.
+
+One request waits for 10 seconds at most, whatever it asks for. A real run of the scanner asks for three seconds and then five, and the default hold of the tarpit is a little more than three seconds. The tests use `RANGE_TEST_TIMING` instead: delays of 0.4 and 0.7 seconds and a hold of 450 milliseconds.
 
 ## Canary
 
