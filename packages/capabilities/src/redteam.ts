@@ -1463,13 +1463,14 @@ export const redteamAgentReview = defineCapability({
       if (!runSaved) throw new PanoptesError('conflict', 'The agent review state changed.');
       if (input.decision === 'accepted' && output !== null) {
         if (run.check_id !== null) {
+          // Every review decision of a check takes its row first. An accept and the rejection
+          // of another candidate of the same check are then decided one after the other, each
+          // on what the other committed, whatever status this accept names.
+          const [check] = await tx<{ status: z.output<typeof checkRow>['status'] }[]>`
+            select status from redteam_checks where id = ${run.check_id} for update`;
           let nextStatus: z.output<typeof checkRow>['status'] | undefined = input.check_status;
           if (nextStatus === undefined && output.finding !== undefined) nextStatus = 'finding';
-          if (nextStatus === undefined) {
-            const [check] = await tx<{ status: z.output<typeof checkRow>['status'] }[]>`
-              select status from redteam_checks where id = ${run.check_id} for update`;
-            nextStatus = check?.status ?? 'todo';
-          }
+          if (nextStatus === undefined) nextStatus = check?.status ?? 'todo';
           // A candidate of the active-testing lanes that still waits holds the check for
           // review, as it does when a draft is rejected.
           const [lane] = await tx<{ waiting: boolean }[]>`

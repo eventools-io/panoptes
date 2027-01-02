@@ -71,6 +71,9 @@ export const PARENT_UNFINISHED = 'The stage before this one did not finish.';
 /** The handoff is the last thing a stage does, so its job is settled a moment later. */
 const PARENT_WAIT_MS = 30_000;
 
+/** Undoes the insert of the next stage's job: its place, or the workflow's one active run, is held. */
+class StageTaken extends Error {}
+
 /** Thrown by a stage that has already left its note and continued or ended the chain. */
 export class PipelineSettled extends Error {}
 
@@ -270,27 +273,45 @@ async function decide(
     return { accepted_surfaces: accepted, next_stage: null };
   }
   const { stage, ...options } = next;
-  const queued = await enqueueScanJob(
-    { db: tx, actor: { kind: 'system' }, now: step.now },
-    {
-      kind: stage === 'active' ? REDTEAM_ACTIVE : REDTEAM_TEMPLATES,
-      payload: {
-        workflow_id: step.workflowId,
-        acknowledged: true,
-        ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
-        ...options,
-        pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest, ...parent },
-        requested_by: step.requester,
-      },
-      dedupe_key: `redteam:${stage}:${step.workflowId}`,
-      priority: 10,
-      max_attempts: 1,
-      lease_seconds: 1800,
-    }
-  );
-  // The job that holds the place was queued on its own and carries no pipeline. Saying that
-  // the chain continues would be false.
-  if (queued.deduplicated) {
+  // One active run per workflow includes the rounds of another assessment, which hold a key of
+  // their own. The round is looked for after the insert, as the queue operation does, so that
+  // a round queued at the same moment is seen by one of the two. Only the insert is undone.
+  let taken = false;
+  try {
+    await tx.savepoint(async (inner) => {
+      const queued = await enqueueScanJob(
+        { db: inner, actor: { kind: 'system' }, now: step.now },
+        {
+          kind: stage === 'active' ? REDTEAM_ACTIVE : REDTEAM_TEMPLATES,
+          payload: {
+            workflow_id: step.workflowId,
+            acknowledged: true,
+            ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
+            ...options,
+            pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest, ...parent },
+            requested_by: step.requester,
+          },
+          dedupe_key: `redteam:${stage}:${step.workflowId}`,
+          priority: 10,
+          max_attempts: 1,
+          lease_seconds: 1800,
+        }
+      );
+      // The job that holds the place was queued on its own and carries no pipeline.
+      if (queued.deduplicated) throw new StageTaken();
+      if (stage !== 'active') return;
+      const [round] = await inner<{ id: string }[]>`
+        select id from scan_jobs
+        where kind = ${REDTEAM_ACTIVE} and state in ('queued', 'claimed')
+          and dedupe_key like ${`redteam:active:${step.workflowId}:round:%`} limit 1`;
+      if (round !== undefined) throw new StageTaken();
+    });
+  } catch (error) {
+    if (!(error instanceof StageTaken)) throw error;
+    taken = true;
+  }
+  // Saying that the chain continues would be false.
+  if (taken) {
     await endPipeline(tx, step, STAGE_TAKEN);
     return { accepted_surfaces: accepted, next_stage: null };
   }
