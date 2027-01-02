@@ -13,6 +13,7 @@ import tls from 'node:tls';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEgressAuthority } from './egress-cert.js';
 import {
+  EGRESS_NO_REPLY_REASONS,
   relayableHeaderName,
   startEgressProxy,
   type EgressAdmission,
@@ -1170,6 +1171,8 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     leaving.destroy();
     await eventually(() => expect(receipts).toHaveLength(3));
     expect(receipts[2]).toMatchObject({ outcome: 'failed', status: null, reason: 'client closed' });
+    // A lane reads this reason as an exchange that got no answer of the proxy.
+    expect(EGRESS_NO_REPLY_REASONS).toEqual(['client closed', 'proxy closed', 'proxy error']);
     await eventually(() => expect(upstream.openSockets()).toBe(0));
   });
 

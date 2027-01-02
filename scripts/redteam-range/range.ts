@@ -101,6 +101,20 @@ export interface Range {
   close(): Promise<void>;
 }
 
+/**
+ * Whether a template candidate's title names exactly this place. A title is
+ * "<template> at <origin><path>", with " (parameter <name>)" after it when the match names one.
+ * The whole location is compared: "/search" is not "/search-safe", and "/.env" is not
+ * "/.env.backup".
+ */
+export function candidateIsAt(title: string, origin: string, path: string): boolean {
+  const marker = ` at ${origin}${path}`;
+  const index = title.indexOf(marker);
+  if (index === -1) return false;
+  const rest = title.slice(index + marker.length);
+  return rest === '' || rest.startsWith(' (parameter ');
+}
+
 type RangeParam = RangeCase['params'][number];
 type Principal = Range['principals'][number];
 

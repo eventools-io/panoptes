@@ -24,7 +24,7 @@ import {
   type ToolExit,
   type ToolRun,
 } from '../../apps/scanner/src/redteam/tools.js';
-import { startRange, type RangeCase, type RangeMode } from './range.js';
+import { candidateIsAt, startRange, type RangeCase, type RangeMode } from './range.js';
 
 export interface AssessmentTools {
   readonly katanaBin?: string | undefined;
@@ -64,6 +64,19 @@ export interface AssessmentScore {
   readonly unexpected_template_candidates: readonly string[];
   /** Candidates for something the ground truth does not list at all. */
   readonly unexpected_candidates: readonly string[];
+  /**
+   * What the template stage counted. It shows that silence from that stage is earned: which
+   * profiles ran, how many matches the tool reported, and how many were left out because a
+   * native proof covers them or because the page shows the signal without any payload.
+   */
+  readonly templates: {
+    readonly profiles: readonly string[];
+    readonly matches: number;
+    readonly corroborated_matches: number;
+    readonly baseline_signal_matches: number;
+    readonly candidates_created: number;
+    readonly stopped: string | null;
+  } | null;
   readonly notes: readonly string[];
   readonly requests: number;
   readonly canary_hits: number;
@@ -241,10 +254,14 @@ export async function runRangeAssessment(
           acknowledged: true,
           accept_discovered: true,
           include_mutating: true,
-          profiles: ['exposures'],
+          // With the real binaries the template stage runs the profiles that the operation
+          // and the console choose by default, fuzzing included. The stand-in snapshot holds
+          // one profile directory.
+          ...(templatesReal
+            ? { templates_max_requests: 20_000 }
+            : { profiles: ['exposures'], templates_max_requests: 5000 }),
           crawl_max_requests: 1000,
           active_max_requests: 2000,
-          templates_max_requests: 5000,
         }
       )) as { stages: string[] };
       const context = {
@@ -270,6 +287,7 @@ export async function runRangeAssessment(
       };
       const ran: string[] = [];
       const results: { surface_id: string; check_class: string; verdict: string }[] = [];
+      let templates: AssessmentScore['templates'] = null;
       let requests = 0;
       // Drain the queue in order, as the scanner's loop would. Each stage queues the next.
       for (let turn = 0; turn < 6; turn += 1) {
@@ -286,8 +304,23 @@ export async function runRangeAssessment(
         )) as {
           requests?: number;
           results?: { surface_id: string; check_class: string; verdict: string }[];
+          profiles?: string[];
+          matches?: number;
+          corroborated_matches?: number;
+          baseline_signal_matches?: number;
+          candidates_created?: number;
+          stopped?: string | null;
         };
         await owner`update scan_jobs set state = 'done', finished_at = now() where id = ${next.id}`;
+        if (next.kind === 'redteam.templates')
+          templates = {
+            profiles: summary.profiles ?? [],
+            matches: summary.matches ?? 0,
+            corroborated_matches: summary.corroborated_matches ?? 0,
+            baseline_signal_matches: summary.baseline_signal_matches ?? 0,
+            candidates_created: summary.candidates_created ?? 0,
+            stopped: summary.stopped ?? null,
+          };
         ran.push(next.kind);
         requests += summary.requests ?? 0;
         results.push(...(summary.results ?? []));
@@ -377,6 +410,7 @@ export async function runRangeAssessment(
         surfaces_accepted: surfaces.filter((surface) => surface.review_status === 'accepted')
           .length,
         candidates: candidates?.count ?? 0,
+        templates,
         template_candidates: templated.map((row) => row.title),
         // A template candidate is expected only at the path of a planted weakness that is
         // vulnerable in this mode. Anything else is a false positive of the template lane.
@@ -388,7 +422,7 @@ export async function runRangeAssessment(
                 (entry) =>
                   range.expected(entry.id) === 'vulnerable' &&
                   !entry.path.includes('{') &&
-                  title.includes(`${range.origin}${entry.path}`)
+                  candidateIsAt(title, range.origin, entry.path)
               )
           ),
         unexpected_candidates: unexpected,

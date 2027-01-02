@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import type { Job } from '@panoptes/core';
 import { withScannerTestDb, type Sql } from '@panoptes/db';
 import { redteamCrawl, redteamTemplates } from '../../apps/scanner/src/redteam/tools.js';
-import { startRange, type Range, type RangeMode } from './range.js';
+import { candidateIsAt, startRange, type Range, type RangeMode } from './range.js';
 
 const enabled = process.env.PANOPTES_TEST_REDTEAM_TOOLS === '1';
 const katanaBin = process.env.PANOPTES_SCANNER_KATANA_BIN;
@@ -164,15 +164,20 @@ describe.skipIf(!enabled || nucleiBin === undefined || templatesRoot === undefin
             expect(range.canaryHits()).toBe(0);
             expect(range.requests().every((entry) => entry.method === 'GET')).toBe(true);
             expect(found.every((entry) => entry.review_status === 'pending')).toBe(true);
-            const git = found.filter((entry) => entry.title.includes('/.git/config'));
+            const git = found.filter((entry) =>
+              candidateIsAt(entry.title, range.origin, '/.git/config')
+            );
             // The fixed range exposes nothing, so any candidate there is a false positive. On
             // the vulnerable range every candidate must name one of the two exposed files.
             if (mode === 'fixed') expect(found).toEqual([]);
             else {
               expect(git.length).toBeGreaterThan(0);
+              // The whole location counts: a candidate at "/.env.backup" would be a false one.
               expect(
                 found.filter(
-                  (entry) => !entry.title.includes('/.git/config') && !entry.title.includes('/.env')
+                  (entry) =>
+                    !candidateIsAt(entry.title, range.origin, '/.git/config') &&
+                    !candidateIsAt(entry.title, range.origin, '/.env')
                 )
               ).toEqual([]);
             }
@@ -211,15 +216,8 @@ describe.skipIf(!enabled || nucleiBin === undefined || templatesRoot === undefin
             (entry) => range.expected(entry.id) === 'vulnerable' && !entry.path.includes('{')
           );
           const decoy = range.cases.find((entry) => entry.id === 'decoy-sql-docs')!;
-          // A title is "<template> at <origin><path>", with " (parameter <name>)" after it
-          // when the match names one.
-          const at = (entry: { path: string }, title: string): boolean => {
-            const marker = ` at ${range.origin}${entry.path}`;
-            const index = title.indexOf(marker);
-            if (index === -1) return false;
-            const rest = title.slice(index + marker.length);
-            return rest === '' || rest.startsWith(' (parameter ');
-          };
+          const at = (entry: { path: string }, title: string): boolean =>
+            candidateIsAt(title, range.origin, entry.path);
           const unexpected = found.filter(
             (candidate) => !planted.some((entry) => at(entry, candidate.title))
           );

@@ -110,12 +110,20 @@ describe('the live compatibility check', () => {
       JSON.stringify({
         'template-id': 'panoptes-compat-marker',
         'matched-at': 'http://127.0.0.1:18081/about',
+        'curl-command': "curl -X 'GET' -H 'Accept: */*' 'http://127.0.0.1:18081/about'",
         info: { name: 'Panoptes compatibility marker', severity: 'info', tags: ['panoptes'] },
       })
     );
     expect(parsed.malformed).toBe(0);
+    // The same five fields that the live check compares, the method among them.
     expect(
-      parsed.items.map((item) => [item.template_id, item.origin, item.path, item.severity])
-    ).toEqual([['panoptes-compat-marker', 'http://127.0.0.1:18081', '/about', 'info']]);
+      parsed.items.map((item) => [
+        item.template_id,
+        item.origin,
+        item.path,
+        item.severity,
+        item.method,
+      ])
+    ).toEqual([['panoptes-compat-marker', 'http://127.0.0.1:18081', '/about', 'info', 'GET']]);
   });
 });

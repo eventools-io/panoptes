@@ -116,6 +116,58 @@ describe('red-team assessment chain', () => {
       });
     }));
 
+  it('rolls the whole handoff back when the job is interrupted while it is made', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      // A signal that is raised after it was read a number of times: the first check of the
+      // handoff reads it twice, so a later reading falls inside the transaction.
+      const raisedAfter = (reads: number): AbortSignal => {
+        let seen = 0;
+        return {
+          get aborted() {
+            seen += 1;
+            return seen > reads;
+          },
+        } as AbortSignal;
+      };
+      const cancelled = (stage: string, left: string): string =>
+        `The assessment ended at the ${stage} stage: The job was cancelled.${left}`;
+      for (const [steps, again, left] of [
+        // The last stage of an assessment: nothing is queued, only accepted.
+        [[], undefined, ''],
+        // A stage with a successor.
+        [STEPS, undefined, ' The templates stage did not run.'],
+        // The active stage that would run again for what it accepted.
+        [
+          STEPS,
+          { coverage: 'full', include_mutating: false, max_requests: 300 },
+          ' The templates stage did not run.',
+        ],
+      ] as const)
+        for (const reads of [2, 3]) {
+          const { workflowId, accountId } = await seed(owner);
+          const discovered = [await pending(owner, workflowId)];
+          const result = await continuePipeline(scanner, {
+            workflowId,
+            stage: 'active',
+            principalId: undefined,
+            requester: { account_id: accountId },
+            pipeline: { accept_discovered: true, steps: [...steps] },
+            discovered,
+            now: new Date(),
+            signal: raisedAfter(reads),
+            jobId: await stageJob(owner, workflowId, 'claimed'),
+            ...(again === undefined ? {} : { again }),
+          });
+          expect(result, `${left} ${reads}`).toEqual({ accepted_surfaces: 0, next_stage: null });
+          // The acceptance, the notes of the handoff and the queued job are all undone.
+          expect(await outcome(owner, workflowId), `${left} ${reads}`).toEqual({
+            surface: 'pending',
+            queued: [],
+            notes: [cancelled('active', left)],
+          });
+        }
+    }));
+
   it('ends the chain when the place of the round it needs is taken by another assessment', () =>
     withScannerTestDb(async (scanner, owner) => {
       const { workflowId, accountId } = await seed(owner);

@@ -563,6 +563,37 @@ describe('active red-team capabilities', () => {
       expect(await state()).toEqual({ status: 'finding', review_status: 'pending' });
       await call(app, reviewer, 'redteam.finding_review', { id: second, decision: 'accepted' });
       expect(await state()).toEqual({ status: 'finding', review_status: 'accepted' });
+      // The outcome does not depend on the order of the decisions. One candidate accepted and
+      // one rejected leaves the check accepted, whichever was decided last.
+      for (const order of [
+        ['accepted', 'rejected'],
+        ['rejected', 'accepted'],
+      ] as const) {
+        const other = await seed(owner);
+        const pair = [
+          await candidate(owner, other, 'SQL injection in GET /api/accounts (query parameter a)'),
+          await candidate(owner, other, 'SQL injection in GET /api/accounts (query parameter b)'),
+        ];
+        await call(app, reviewer, 'redteam.finding_review', { id: pair[0], decision: order[0] });
+        await call(app, reviewer, 'redteam.finding_review', { id: pair[1], decision: order[1] });
+        const [settled] = await owner<{ status: string; review_status: string }[]>`
+          select status, review_status from redteam_checks where id = ${other.checkId}`;
+        expect(settled, order.join(' then ')).toEqual({
+          status: 'finding',
+          review_status: 'accepted',
+        });
+      }
+      // Two rejections leave nothing to review and no finding.
+      const none = await seed(owner);
+      for (const title of ['Synthetic candidate one', 'Synthetic candidate two'])
+        await call(app, reviewer, 'redteam.finding_review', {
+          id: await candidate(owner, none, title),
+          decision: 'rejected',
+        });
+      const [cleared] = await owner<{ status: string; review_status: string }[]>`
+        select status, review_status from redteam_checks where id = ${none.checkId}`;
+      expect(cleared?.review_status).toBe('not_required');
+      expect(cleared?.status).not.toBe('finding');
     }));
 
   it('lists the candidates that wait for review in pages, and nothing else', () =>

@@ -69,15 +69,21 @@ class PipelineInterrupted extends Error {}
 /**
  * Whether this stage may still hand on. The job loop records an interrupted or expired job as
  * failed; a successor queued by such a job would continue an assessment that its parent did
- * not finish. Checked inside the handoff transaction, right before anything is committed.
+ * not finish. Checked inside the handoff transaction, first and again as the last thing
+ * before the commit. The row lock keeps the job's state as it is until the transaction ends,
+ * and the signal is read once more after the query, so an interruption during it counts.
  */
 async function stillOwned(tx: TransactionSql, step: PipelineStage): Promise<boolean> {
-  if (step.signal?.aborted === true) return false;
-  if (step.jobId === undefined) return true;
-  const [job] = await tx<{ state: string }[]>`
-    select state from scan_jobs where id = ${step.jobId} for share`;
-  // A job row that is gone or no longer claimed is not this stage's to continue.
-  return job?.state === 'claimed';
+  // Read anew each time: the signal can be raised between two readings.
+  const interrupted = (): boolean => step.signal?.aborted === true;
+  if (interrupted()) return false;
+  if (step.jobId !== undefined) {
+    const [job] = await tx<{ state: string }[]>`
+      select state from scan_jobs where id = ${step.jobId} for share`;
+    // A job row that is gone or no longer claimed is not this stage's to continue.
+    if (job?.state !== 'claimed') return false;
+  }
+  return !interrupted();
 }
 
 // The time is the wall clock, not the transaction's start: two notes of one transaction must
@@ -149,121 +155,131 @@ async function handOn(
 ): Promise<PipelineResult> {
   return db.begin('isolation level read committed', async (tx) => {
     if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
-    const [workflow] = await tx<{ write_acknowledged: boolean; execution_mode: string }[]>`
+    const result = await decide(tx, step, pipeline);
+    // The last thing before the commit, whatever the stage decided: an interruption during
+    // the writes above undoes all of them, the acceptance, the notes and the queued job.
+    if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
+    return result;
+  });
+}
+
+/** What the handoff does inside its transaction. The caller guards it at both ends. */
+async function decide(
+  tx: TransactionSql,
+  step: PipelineStep,
+  pipeline: RedteamPipeline
+): Promise<PipelineResult> {
+  const [workflow] = await tx<{ write_acknowledged: boolean; execution_mode: string }[]>`
       select write_acknowledged, execution_mode from redteam_workflows where id = ${step.workflowId}`;
-    // Consent was withdrawn while this stage ran: neither accept nor continue.
-    if (
-      workflow === undefined ||
-      !workflow.write_acknowledged ||
-      workflow.execution_mode !== 'offensive'
-    )
-      return endPipeline(tx, step, ADMISSION_REFUSALS.consent);
-    if (!(await requesterActive(tx, step.requester)))
-      return endPipeline(tx, step, ADMISSION_REFUSALS.requester);
-    let accepted = 0;
-    if (pipeline.accept_discovered && step.discovered.length > 0) {
-      const rows = await tx`
+  // Consent was withdrawn while this stage ran: neither accept nor continue.
+  if (
+    workflow === undefined ||
+    !workflow.write_acknowledged ||
+    workflow.execution_mode !== 'offensive'
+  )
+    return endPipeline(tx, step, ADMISSION_REFUSALS.consent);
+  if (!(await requesterActive(tx, step.requester)))
+    return endPipeline(tx, step, ADMISSION_REFUSALS.requester);
+  let accepted = 0;
+  if (pipeline.accept_discovered && step.discovered.length > 0) {
+    const rows = await tx`
         update redteam_surfaces set review_status = 'accepted', updated_at = ${step.now}
         where workflow_id = ${step.workflowId} and id = any(${[...step.discovered]}::uuid[])
           and review_status = 'pending' and source in ('katana', 'active-discovery')
         returning id`;
-      accepted = rows.length;
-      if (accepted > 0) {
-        // Planning the new surfaces rewrites the note of every open check. The notes that
-        // this and earlier stages wrote (what is incomplete, what waits for review) must
-        // survive it.
-        const notes = await tx<{ id: string; note: string }[]>`
+    accepted = rows.length;
+    if (accepted > 0) {
+      // Planning the new surfaces rewrites the note of every open check. The notes that
+      // this and earlier stages wrote (what is incomplete, what waits for review) must
+      // survive it.
+      const notes = await tx<{ id: string; note: string }[]>`
           select id, note from redteam_checks
           where workflow_id = ${step.workflowId} and note is not null`;
-        await planRedteamWorkflow(tx, step.workflowId);
-        for (const held of notes)
-          await tx`
+      await planRedteamWorkflow(tx, step.workflowId);
+      for (const held of notes)
+        await tx`
             update redteam_checks set note = ${held.note}
             where id = ${held.id} and workflow_id = ${step.workflowId} and note is null`;
-        await note(
-          tx,
-          step,
-          `The ${step.stage} stage accepted ${accepted} discovered surfaces, as the assessment asked.`,
-          {
-            accepted_surfaces: accepted,
-            requested_by_kind: step.requester.token_id === undefined ? 'account' : 'token',
-          }
-        );
-      }
-    }
-    const rounds = pipeline.active_rounds ?? 0;
-    if (step.again !== undefined && accepted > 0 && rounds < REDTEAM_ASSESSMENT_ACTIVE_ROUNDS) {
-      // The stage is still the claimed job of its kind, so the round has a key of its own.
-      const round = await enqueueScanJob(
-        { db: tx, actor: { kind: 'system' }, now: step.now },
-        {
-          kind: REDTEAM_ACTIVE,
-          payload: {
-            workflow_id: step.workflowId,
-            acknowledged: true,
-            ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
-            ...step.again,
-            pipeline: { ...pipeline, active_rounds: rounds + 1 },
-            requested_by: step.requester,
-          },
-          dedupe_key: `redteam:active:${step.workflowId}:round:${rounds + 1}`,
-          priority: 10,
-          max_attempts: 1,
-          lease_seconds: 1800,
-        }
-      );
-      // The round's place is held by another assessment of this workflow. That job does not
-      // carry this chain, so going on to the next stage would skip the round this one needs.
-      if (round.deduplicated) {
-        await endPipeline(tx, step, STAGE_TAKEN);
-        return { accepted_surfaces: accepted, next_stage: null };
-      }
-      if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
       await note(
         tx,
         step,
-        `The active stage runs again for the ${accepted} surfaces it accepted (round ${rounds + 1} of ${REDTEAM_ASSESSMENT_ACTIVE_ROUNDS}).`,
-        { next_stage: 'active', active_round: rounds + 1 }
+        `The ${step.stage} stage accepted ${accepted} discovered surfaces, as the assessment asked.`,
+        {
+          accepted_surfaces: accepted,
+          requested_by_kind: step.requester.token_id === undefined ? 'account' : 'token',
+        }
       );
-      return { accepted_surfaces: accepted, next_stage: 'active' };
     }
-    const [next, ...rest] = pipeline.steps;
-    if (next === undefined) {
-      await note(tx, step, `The assessment finished with the ${step.stage} stage.`, {
-        next_stage: null,
-        stages_not_run: 0,
-      });
-      return { accepted_surfaces: accepted, next_stage: null };
-    }
-    const { stage, ...options } = next;
-    const queued = await enqueueScanJob(
+  }
+  const rounds = pipeline.active_rounds ?? 0;
+  if (step.again !== undefined && accepted > 0 && rounds < REDTEAM_ASSESSMENT_ACTIVE_ROUNDS) {
+    // The stage is still the claimed job of its kind, so the round has a key of its own.
+    const round = await enqueueScanJob(
       { db: tx, actor: { kind: 'system' }, now: step.now },
       {
-        kind: stage === 'active' ? REDTEAM_ACTIVE : REDTEAM_TEMPLATES,
+        kind: REDTEAM_ACTIVE,
         payload: {
           workflow_id: step.workflowId,
           acknowledged: true,
           ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
-          ...options,
-          pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest },
+          ...step.again,
+          pipeline: { ...pipeline, active_rounds: rounds + 1 },
           requested_by: step.requester,
         },
-        dedupe_key: `redteam:${stage}:${step.workflowId}`,
+        dedupe_key: `redteam:active:${step.workflowId}:round:${rounds + 1}`,
         priority: 10,
         max_attempts: 1,
         lease_seconds: 1800,
       }
     );
-    // The job that holds the place was queued on its own and carries no pipeline. Saying that
-    // the chain continues would be false.
-    if (queued.deduplicated) {
+    // The round's place is held by another assessment of this workflow. That job does not
+    // carry this chain, so going on to the next stage would skip the round this one needs.
+    if (round.deduplicated) {
       await endPipeline(tx, step, STAGE_TAKEN);
       return { accepted_surfaces: accepted, next_stage: null };
     }
-    // Once more at the end: an interruption during the writes above undoes all of them.
-    if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
-    return { accepted_surfaces: accepted, next_stage: stage };
-  });
+    await note(
+      tx,
+      step,
+      `The active stage runs again for the ${accepted} surfaces it accepted (round ${rounds + 1} of ${REDTEAM_ASSESSMENT_ACTIVE_ROUNDS}).`,
+      { next_stage: 'active', active_round: rounds + 1 }
+    );
+    return { accepted_surfaces: accepted, next_stage: 'active' };
+  }
+  const [next, ...rest] = pipeline.steps;
+  if (next === undefined) {
+    await note(tx, step, `The assessment finished with the ${step.stage} stage.`, {
+      next_stage: null,
+      stages_not_run: 0,
+    });
+    return { accepted_surfaces: accepted, next_stage: null };
+  }
+  const { stage, ...options } = next;
+  const queued = await enqueueScanJob(
+    { db: tx, actor: { kind: 'system' }, now: step.now },
+    {
+      kind: stage === 'active' ? REDTEAM_ACTIVE : REDTEAM_TEMPLATES,
+      payload: {
+        workflow_id: step.workflowId,
+        acknowledged: true,
+        ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
+        ...options,
+        pipeline: { accept_discovered: pipeline.accept_discovered, steps: rest },
+        requested_by: step.requester,
+      },
+      dedupe_key: `redteam:${stage}:${step.workflowId}`,
+      priority: 10,
+      max_attempts: 1,
+      lease_seconds: 1800,
+    }
+  );
+  // The job that holds the place was queued on its own and carries no pipeline. Saying that
+  // the chain continues would be false.
+  if (queued.deduplicated) {
+    await endPipeline(tx, step, STAGE_TAKEN);
+    return { accepted_surfaces: accepted, next_stage: null };
+  }
+  return { accepted_surfaces: accepted, next_stage: stage };
 }
 
 /**

@@ -395,6 +395,9 @@ describe('nuclei output', () => {
         description: 'Git configuration was detected.',
         remediation: 'Block access to the .git directory.',
         parameter: null,
+        position: null,
+        // The curl command of this line names no method, and nothing else of it is read.
+        method: null,
       },
       {
         template_id: 'lab-reflected-marker',
@@ -409,6 +412,8 @@ describe('nuclei output', () => {
         description: null,
         remediation: null,
         parameter: 'q',
+        position: null,
+        method: null,
       },
       {
         template_id: 'tech_detect_odd_id',
@@ -423,6 +428,8 @@ describe('nuclei output', () => {
         description: null,
         remediation: null,
         parameter: null,
+        position: null,
+        method: null,
       },
     ]);
     const stored = JSON.stringify(parsed.items);
@@ -443,6 +450,69 @@ describe('nuclei output', () => {
     expect(parsed.truncated).toBe(true);
     expect(parsed.items[0]?.name.length).toBe(300);
     expect(parsed.items[0]?.description?.length).toBe(4000);
+  });
+
+  it('reads where the fuzzed input is and the method of the request, and nothing else of the command', () => {
+    const match = (extra: Record<string, unknown>): string =>
+      line({
+        'template-id': 'reflection',
+        info: { name: 'Reflected value', severity: 'medium' },
+        'matched-at': 'http://127.0.0.1:60663/search?q=1',
+        ...extra,
+      });
+    // The fields as nuclei 3.11.1 writes them for a fuzzing match and for any other match.
+    const fuzzing = {
+      is_fuzzing_result: true,
+      fuzzing_parameter: 'q',
+      fuzzing_position: 'query',
+      fuzzing_method: 'GET',
+      'curl-command':
+        "curl -X 'GET' -d '' -H 'Cookie: session=synthetic-secret' 'http://127.0.0.1:60663/search?q=1'",
+    };
+    const parsed = parseNucleiActiveOutput(
+      [
+        match(fuzzing),
+        // The same name in another place is another input; so is the same input by another method.
+        match({ ...fuzzing, fuzzing_position: 'body' }),
+        match({ ...fuzzing, fuzzing_method: 'post' }),
+        // A match of all parameters at once names none of them.
+        match({ ...fuzzing, fuzzing_parameter: undefined }),
+        // Not a fuzzing match: the method is the first argument of the curl command.
+        match({
+          'curl-command':
+            "curl -X 'POST' -d 'a=1' -H 'Authorization: Bearer abc' 'http://x.example.test/'",
+        }),
+        // Values that are not a known place or a method token are not read as one.
+        match({
+          fuzzing_parameter: 'x',
+          fuzzing_position: 'fragment',
+          fuzzing_method: 'GET /admin',
+        }),
+        match({ fuzzing_parameter: 'y', fuzzing_position: 7, fuzzing_method: 'G'.repeat(11) }),
+        match({
+          fuzzing_parameter: 'z',
+          'curl-command': "curl -X 'GET /admin HTTP/1.1' 'http://x.example.test/'",
+        }),
+        match({
+          fuzzing_parameter: 'w',
+          'curl-command': "curl -H 'X: 1' -X 'DELETE' 'http://x.example.test/'",
+        }),
+      ].join('\n')
+    );
+    expect(parsed.items.map((item) => [item.parameter, item.position, item.method])).toEqual([
+      ['q', 'query', 'GET'],
+      ['q', 'body', 'GET'],
+      ['q', 'query', 'POST'],
+      [null, 'query', 'GET'],
+      [null, null, 'POST'],
+      ['x', null, null],
+      ['y', null, null],
+      ['z', null, null],
+      ['w', null, null],
+    ]);
+    const stored = JSON.stringify(parsed.items);
+    for (const secret of ['synthetic-secret', 'Bearer', 'Cookie', 'a=1', 'curl'])
+      expect(stored).not.toContain(secret);
   });
 
   it('identifies the request of a match by digests of the whole URL, a bounded number of them', () => {

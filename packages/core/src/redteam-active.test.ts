@@ -514,6 +514,28 @@ describe('sql injection proof', () => {
         balanced: observed(sqlite, 500),
       }).outcome
     ).toBe('inconclusive');
+    // The silence of the balanced pair is half of the proof. It counts only for an answer
+    // that was read whole and that the application gave itself: the error text may sit
+    // behind the cut of a long body, and a throttle or a filter says nothing about the query.
+    const cut: ActiveObservation = { ...observed('[]'), truncated: true };
+    const unread: ActiveObservation = { ...observed('[]'), undecoded: true };
+    for (const balanced of [cut, unread, observed('blocked', 403), observed('slow down', 429)])
+      expect(
+        screenActiveCase(testCase, baseline, { break: observed(sqlite, 500), balanced }),
+        `${balanced.status} ${String(balanced.truncated)}`
+      ).toMatchObject({ outcome: 'inconclusive', facts: { engine: 'SQLite' } });
+    // A refusal that the benign request gets as well is how this handler answers.
+    expect(
+      screenActiveCase(testCase, [observed('denied', 403), observed('denied', 403)], {
+        break: observed(sqlite, 500),
+        balanced: observed('denied', 403),
+      }).outcome
+    ).toBe('candidate');
+    // A benign answer that was cut does not show that the page is free of error text.
+    expect(
+      screenActiveCase(testCase, [baseline[0]!, { ...baseline[1]!, truncated: true }], primary)
+        .outcome
+    ).toBe('inconclusive');
     expect(confirmActiveCase(testCase, baseline, primary).verdict).toBe('inconclusive');
     expect(
       confirmActiveCase(testCase, baseline, { ...primary, 'break-again': observed('[]') }).verdict
@@ -981,6 +1003,23 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
     expect(
       confirmActiveCase(testCase, baseline, { first: passwd, second: passwd, control: passwd })
     ).toMatchObject({ verdict: 'inconclusive', facts: { control_shows_signature: true } });
+    // A control that was cut, not decoded, throttled or refused does not show that such a
+    // file name stays silent. Only a complete answer of the application does.
+    for (const control of [
+      { ...missing, truncated: true },
+      { ...missing, undecoded: true },
+      observed('blocked', 403, { 'content-type': 'text/plain' }),
+      observed('slow down', 429, { 'content-type': 'text/plain' }),
+      observed('unavailable', 503, { 'content-type': 'text/plain' }),
+    ] satisfies ActiveObservation[])
+      expect(
+        confirmActiveCase(testCase, baseline, { first: passwd, second: passwd, control }).verdict,
+        `${control.status} ${String(control.truncated)}`
+      ).toBe('inconclusive');
+    // A benign answer that was cut does not show that the page is free of the signature.
+    expect(
+      screenActiveCase(testCase, [{ ...baseline[0]!, truncated: true }], { first: passwd }).outcome
+    ).toBe('inconclusive');
     expect(confirmActiveCase(testCase, baseline, { first: passwd, second: passwd }).verdict).toBe(
       'inconclusive'
     );

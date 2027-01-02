@@ -15,15 +15,15 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  ACTIVE_BASELINE_SIGNAL_REASONS,
   activeBaseValue,
   activeDiscoveredSurfaces,
   buildActiveRequest,
   matchActiveLocation,
   REDTEAM_ACTIVE_CLASSES,
-  REDTEAM_INPUT_LOCATIONS,
   REDTEAM_TEMPLATE_CLASS_TAGS,
   REDTEAM_TEMPLATE_PROFILE_CLASSES,
   redteamCrawlJobSchema,
@@ -46,6 +46,7 @@ import type { JobContext, JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { ADMISSION_REFUSALS, createAdmissionGate, type AdmissionGate } from './admission.js';
 import {
+  EGRESS_NO_REPLY_REASONS,
   EGRESS_TURNED_AWAY,
   startEgressProxy,
   type EgressProxy,
@@ -98,6 +99,12 @@ const MAX_STORED_SURFACES = 500;
 const MAX_ENDPOINT_PATH = 8_000;
 const MAX_CANDIDATES = 200;
 /**
+ * The most that the digest of a snapshot reads. The installer allows less than half of either,
+ * so only a snapshot that is not the bundled one can pass these.
+ */
+const MAX_SNAPSHOT_FILES = 50_000;
+const MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024;
+/**
  * How many distinct targets one tool run keeps on record, per outcome. The number is above the
  * largest request budget, so only refused requests can fill a record.
  */
@@ -121,10 +128,20 @@ const UNRECORDED_REFUSAL_CAUTION =
   'The proxy refused requests of the run whose target is not on record. Verify before accepting.';
 const OTHER_INPUT_CAUTION =
   'The native check proved this class on this surface for another input. Verify whether this is the same weakness.';
+const UNPLACED_INPUT_CAUTION =
+  'The native check proved this class on this surface, and the tool did not report the input of this match as a query parameter. Verify whether this is the same weakness.';
+const UNNAMED_INPUT_CAUTION =
+  'The native check proved this class on this surface, and the template names no input. Verify whether this is the same weakness.';
 const UNDECIDED_CAUTION =
   'Caution: the native active check for this class on this surface could not decide and waits for a person. Verify before accepting.';
 /** What nuclei writes, and ends with an error, when its filters leave no template to run. */
 const NO_TEMPLATES = /no templates provided for scan/i;
+/** Reasons of an exchange that the proxy ended without an answer of its own. */
+const NO_REPLY: ReadonlySet<string> = new Set(EGRESS_NO_REPLY_REASONS);
+
+/** Rolls back the row in hand: the job was interrupted while the row was written. */
+class Interrupted extends Error {}
+
 /** Spawn errors that mean the binary cannot be executed at all. */
 const CANNOT_EXECUTE: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOEXEC']);
 /** The interception authority of one run, written into the tool's scratch home. */
@@ -276,35 +293,67 @@ function parseSurface(row: unknown): Surface {
 /**
  * What the proxy did with the requests of one tool run, by the digests a receipt carries. The
  * tool cannot tell the proxy's own answer from the target's, so a match counts only when its
- * request is on record as forwarded. Each set is capped. Once one is full the record stops, and
- * from then on only a forwarded exact URL vouches for a match. The record keeps no method: a
- * URL that was forwarded and also refused is kept, with a caution.
+ * request is on record as forwarded, and not when the same request was also refused: the tool
+ * may have read either answer. A request is a URL, and a method with it when the match names
+ * one. Each set is capped. Once one is full the record stops, and from then on a forwarded
+ * request still vouches for a match, with a caution.
  */
 class RequestLog {
+  /** Forwarded requests: by URL, by method and URL, and by path. */
   private readonly forwardedUrls = new Set<string>();
+  private readonly forwardedCalls = new Set<string>();
   private readonly forwardedPaths = new Set<string>();
+  /** Requests that the proxy answered itself, the same three ways. */
   private readonly refusedUrls = new Set<string>();
+  private readonly refusedCalls = new Set<string>();
   private readonly refusedPaths = new Set<string>();
+  /**
+   * URLs of requests that were not forwarded and whose answer the tool did not read: the tool
+   * left before the proxy answered, or the lane had stopped the tool before. No match can be
+   * on such an answer, so it puts no forwarded request in doubt.
+   */
+  private readonly unansweredUrls = new Set<string>();
   private complete = true;
+  private halted = false;
   /** True once the proxy refused a request whose target it never read. */
   private unread = false;
 
   constructor(private readonly cap: number) {}
 
+  private keep(set: Set<string>, key: string): void {
+    set.add(key);
+    if (set.size >= this.cap) this.complete = false;
+  }
+
   record(receipt: EgressReceipt): void {
+    const forwarded = receipt.outcome === 'forwarded';
     if (receipt.url_sha256 === '') {
       // Refused before the target was read, for example when every proxy socket was taken.
       // Which path that request named is not known.
-      if (receipt.outcome !== 'forwarded') this.unread = true;
+      if (!forwarded && !this.halted) this.unread = true;
       return;
     }
     if (!this.complete) return;
-    const forwarded = receipt.outcome === 'forwarded';
-    const urls = forwarded ? this.forwardedUrls : this.refusedUrls;
-    const paths = forwarded ? this.forwardedPaths : this.refusedPaths;
-    urls.add(receipt.url_sha256);
-    paths.add(receipt.path_sha256);
-    if (urls.size >= this.cap || paths.size >= this.cap) this.complete = false;
+    const call = `${receipt.method.toUpperCase()} ${receipt.url_sha256}`;
+    if (forwarded) {
+      this.keep(this.forwardedUrls, receipt.url_sha256);
+      this.keep(this.forwardedCalls, call);
+      this.keep(this.forwardedPaths, receipt.path_sha256);
+    } else if (this.halted || (receipt.reason !== undefined && NO_REPLY.has(receipt.reason)))
+      this.keep(this.unansweredUrls, receipt.url_sha256);
+    else {
+      this.keep(this.refusedUrls, receipt.url_sha256);
+      this.keep(this.refusedCalls, call);
+      this.keep(this.refusedPaths, receipt.path_sha256);
+    }
+  }
+
+  /**
+   * The lane stopped the tool, and what the tool printed after that is dropped. No match can
+   * come from an answer that the proxy gives from now on.
+   */
+  halt(): void {
+    this.halted = true;
   }
 
   /** True once a set reached its cap. Later requests are not on record. */
@@ -313,22 +362,41 @@ class RequestLog {
   }
 
   /**
-   * Whether the request of a match reached the target. `refused` and `unknown` matches say
-   * nothing about the target: the first read the proxy's answer, the second is not on record.
-   * `reached` is a URL that was forwarded and never refused, or a path of which the same holds.
-   * The two `beside` verdicts keep a match that a refusal makes ambiguous: a request to the
-   * same URL or path was refused (a refused POST beside a forwarded GET, for example), or the
-   * proxy refused requests whose target is not on record.
+   * Whether the request of a match reached the target.
+   * - `reached`: it was forwarded and never refused, or the tool spelled its URL differently
+   *   and the same holds of its path.
+   * - `ambiguous`: the same request was forwarded and refused. The match may be on either
+   *   answer, so it says nothing certain about the target.
+   * - `refused` and `unknown`: the tool read the proxy's answer, or the request is not on
+   *   record as the match names it (another method, or no such path).
+   * - The two `beside` verdicts keep a match with a caution: another request to its path was
+   *   refused, or the proxy refused requests whose target is not on record.
    */
   verdict(
     match: NucleiMatch
-  ): 'reached' | 'beside_path_refusal' | 'beside_unrecorded_refusal' | 'refused' | 'unknown' {
-    const forwarded = match.url_sha256.filter((url) => this.forwardedUrls.has(url));
+  ):
+    | 'reached'
+    | 'beside_path_refusal'
+    | 'beside_unrecorded_refusal'
+    | 'ambiguous'
+    | 'refused'
+    | 'unknown' {
+    // With a method, only that method's request counts. Without one, any request to the URL.
+    const method = match.method;
+    const forwardedAs = (url: string): boolean =>
+      method === null ? this.forwardedUrls.has(url) : this.forwardedCalls.has(`${method} ${url}`);
+    const refusedAs = (url: string): boolean =>
+      method === null ? this.refusedUrls.has(url) : this.refusedCalls.has(`${method} ${url}`);
+    const forwarded = match.url_sha256.filter(forwardedAs);
     if (forwarded.length > 0) {
-      if (forwarded.every((url) => this.refusedUrls.has(url))) return 'beside_path_refusal';
+      if (forwarded.every(refusedAs)) return 'ambiguous';
       return this.complete && !this.unread ? 'reached' : 'beside_unrecorded_refusal';
     }
-    if (match.url_sha256.every((url) => this.refusedUrls.has(url))) return 'refused';
+    const onRecord = (url: string): boolean =>
+      this.forwardedUrls.has(url) || this.refusedUrls.has(url) || this.unansweredUrls.has(url);
+    if (match.url_sha256.every(onRecord))
+      // Each URL is on record, and none as forwarded by the method of the match.
+      return match.url_sha256.some((url) => this.forwardedUrls.has(url)) ? 'unknown' : 'refused';
     // The tool may spell a URL differently from the request it sent. The path then decides,
     // but only while the record is complete: an unrecorded refusal could be this request.
     if (!this.complete || !this.forwardedPaths.has(match.path_sha256)) return 'unknown';
@@ -504,8 +572,10 @@ async function openLane(
         if (ENDING_REFUSALS.has(admission.reason)) end(admission.reason);
         else if (admission.reason === ADMISSION_REFUSALS.budget) {
           // Every further request would get the same answer. The tool stops, the lane stays
-          // open, and what the tool found inside the budget is kept.
+          // open, and what the tool found inside the budget is kept. The tool is gone before
+          // this refusal is answered, so no match of it can be on a refusal from here on.
           exhausted = true;
+          tool?.log?.halt();
           tool?.stop.abort();
         }
         return { allow: false, reason: admission.reason };
@@ -709,40 +779,49 @@ async function storeEndpoints(
     const key = `redteam-active:${lane.workflow.id}:${sha256(JSON.stringify([entry.method, entry.origin, route]))}`;
     const now = lane.now();
     try {
-      const inserted = await lane.db<{ id: string }[]>`
-        insert into redteam_surfaces
-          (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
-           source_path, source_line, origin, review_status, created_at, updated_at)
-        values
-          (${lane.workflow.id}, ${key}, 'route', ${draft.location}, ${entry.method}, 'unknown',
-           ${lane.db.json(draft.params)}, ${['discovered', 'katana']}::text[],
-           'Found by the katana crawler. Review before testing.', 'katana', null, null,
-           'deterministic', 'pending', ${now}, ${now})
-        on conflict (dedupe_key) do nothing
-        returning id`;
-      if (inserted[0] !== undefined) {
-        ids.push(inserted[0].id);
-        continue;
-      }
-      const [held] = await lane.db<{ id: string; params: unknown; review_status: string }[]>`
-        select id, params, review_status from redteam_surfaces
-        where dedupe_key = ${key} and workflow_id = ${lane.workflow.id}`;
-      if (held === undefined || held.review_status !== 'pending') continue;
-      waiting.push(held.id);
-      const params = z.array(redteamSurfaceParamSchema).safeParse(held.params);
-      if (!params.success) continue;
-      const merged = [...params.data];
-      for (const param of draft.params)
-        if (
-          merged.length < 100 &&
-          !merged.some((have) => have.in === param.in && have.name === param.name)
-        )
-          merged.push(param);
-      if (merged.length > params.data.length)
-        await lane.db`
-          update redteam_surfaces set params = ${lane.db.json(merged)}, updated_at = ${now}
-          where id = ${held.id} and review_status = 'pending'`;
-    } catch {
+      // One transaction per row. A job that is interrupted while the row is written stores
+      // nothing of it: the signal is read after the last statement, and the row is rolled back.
+      const row = await lane.db.begin('isolation level read committed', async (tx) => {
+        const kept = await (async (): Promise<{ id: string; fresh: boolean } | null> => {
+          const inserted = await tx<{ id: string }[]>`
+            insert into redteam_surfaces
+              (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
+               source_path, source_line, origin, review_status, created_at, updated_at)
+            values
+              (${lane.workflow.id}, ${key}, 'route', ${draft.location}, ${entry.method}, 'unknown',
+               ${tx.json(draft.params)}, ${['discovered', 'katana']}::text[],
+               'Found by the katana crawler. Review before testing.', 'katana', null, null,
+               'deterministic', 'pending', ${now}, ${now})
+            on conflict (dedupe_key) do nothing
+            returning id`;
+          if (inserted[0] !== undefined) return { id: inserted[0].id, fresh: true };
+          const [held] = await tx<{ id: string; params: unknown; review_status: string }[]>`
+            select id, params, review_status from redteam_surfaces
+            where dedupe_key = ${key} and workflow_id = ${lane.workflow.id}`;
+          if (held === undefined || held.review_status !== 'pending') return null;
+          const params = z.array(redteamSurfaceParamSchema).safeParse(held.params);
+          if (!params.success) return { id: held.id, fresh: false };
+          const merged = [...params.data];
+          for (const param of draft.params)
+            if (
+              merged.length < 100 &&
+              !merged.some((have) => have.in === param.in && have.name === param.name)
+            )
+              merged.push(param);
+          if (merged.length > params.data.length)
+            await tx`
+              update redteam_surfaces set params = ${tx.json(merged)}, updated_at = ${now}
+              where id = ${held.id} and review_status = 'pending'`;
+          return { id: held.id, fresh: false };
+        })();
+        if (lane.signal.aborted) throw new Interrupted();
+        return kept;
+      });
+      // Only a row that was committed is part of what the crawl discovered.
+      if (row !== null) (row.fresh ? ids : waiting).push(row.id);
+    } catch (error) {
+      if (error instanceof Interrupted) break;
+      // A row that the database refuses costs that row only.
       refused += 1;
     }
   }
@@ -971,13 +1050,12 @@ function namesExposure(match: NucleiMatch): boolean {
 }
 
 /**
- * Whether the title of a native candidate names the given parameter. Such a title ends with
- * the place and the name of the input it proved, as `activeFinding` writes it.
+ * Whether the title of a native candidate names the given query parameter. Such a title ends
+ * with the place and the name of the input it proved, as `activeFinding` writes it. A proof
+ * for an input of that name in another place, a path parameter for example, is another input.
  */
-function namesParameter(title: string, parameter: string): boolean {
-  return REDTEAM_INPUT_LOCATIONS.some((place) =>
-    title.endsWith(`(${place} parameter ${parameter})`)
-  );
+function namesQueryParameter(title: string, name: string): boolean {
+  return title.endsWith(`(query parameter ${name})`);
 }
 
 /** A tool-reported name as printable ASCII of a bounded length. */
@@ -1011,6 +1089,7 @@ function candidateFor(
     `Nuclei template ${match.template_id} (${match.severity}) matched at ${where}.`,
     match.matcher === null ? null : `Matcher: ${match.matcher}.`,
     parameter === null ? null : `Fuzzed parameter: ${parameter}.`,
+    match.position === null ? null : `Fuzzed part of the request: ${match.position}.`,
     match.tags.length === 0 ? null : `Template tags: ${match.tags.join(', ')}.`,
     `Template group: ${label}. Run the same template against this URL to reproduce.`,
     ...cautions,
@@ -1041,8 +1120,12 @@ interface Stored {
   informational: number;
   foreign: number;
   unanswered: number;
+  /** Matches on a request that was forwarded once and refused once. */
+  ambiguous: number;
   corroborated: number;
   excluded: number;
+  /** Matches on a page of which the native check found that it shows the signal anyway. */
+  baseline: number;
 }
 
 async function storeMatches(
@@ -1051,7 +1134,9 @@ async function storeMatches(
   matches: readonly NucleiMatch[],
   label: string,
   totals: Stored,
-  forbiddenTags: readonly string[]
+  forbiddenTags: readonly string[],
+  /** Whether the matches come from the fuzzing profile, which changes query parameters. */
+  fuzzing: boolean
 ): Promise<void> {
   for (const match of matches) {
     // An interrupted job stores nothing more.
@@ -1078,6 +1163,12 @@ async function storeMatches(
       totals.unanswered += 1;
       continue;
     }
+    // The same request was forwarded once and refused once, and the tool may have read either
+    // answer. Such a match says nothing certain about the target.
+    if (verdict === 'ambiguous') {
+      totals.ambiguous += 1;
+      continue;
+    }
     // A template that a forbidden class names is not reported, even if its own tags got it run.
     if (forbiddenTags.some((tag) => match.tags.includes(tag))) {
       totals.excluded += 1;
@@ -1092,24 +1183,66 @@ async function storeMatches(
     const cautions: string[] = [];
     if (surface !== undefined && classes.length > 0) {
       const native = await lane.db<
-        { check_class: string; status: string; note: string | null; proven: string[] }[]
+        {
+          check_class: string;
+          status: string;
+          note: string | null;
+          proven: string[];
+          baseline_signal: boolean;
+        }[]
       >`
         select c.check_class, c.status, c.note, array(
           select f.title from redteam_findings f
           where f.check_id = c.id and f.review_status in ('pending', 'accepted')
-        ) as proven
+        ) as proven, exists (
+          -- From the run that last settled the check: a job runs for half an hour at most.
+          select 1 from redteam_evidence e
+          where e.check_id = c.id and e.kind = 'probe'
+            and e.response_meta ->> 'verdict' = 'inconclusive'
+            and e.response_meta ->> 'reason' = any(${[...ACTIVE_BASELINE_SIGNAL_REASONS]}::text[])
+            and e.created_at >= c.updated_at - interval '45 minutes'
+        ) as baseline_signal
         from redteam_checks c
         where c.surface_id = ${surface.id} and c.check_class = any(${classes}::text[])`;
       const proven = native.flatMap((check) => check.proven);
-      // The native catalog already proved this class for this very parameter, with its own
+      // The native catalog already proved this class for this very input, with its own
       // reproduction. A second, weaker candidate for the same weakness would only add review
-      // work. A proof for another input of the surface is not a proof of this match.
-      const parameter = match.parameter;
-      if (parameter !== null && proven.some((title) => namesParameter(title, parameter))) {
+      // work. A proof for another input of the surface is not a proof of this match, and the
+      // same name in another place is another input. So the match counts as proven only when
+      // the tool says that its input is in the query and the native proof names that query
+      // parameter. nuclei names the place of every fuzzing match. It leaves the name out when
+      // a template changed all parameters of that place at once; on a surface with one query
+      // parameter that is this parameter.
+      const queried = surface.params.filter((param) => param.in === 'query');
+      const input =
+        match.position !== 'query'
+          ? null
+          : (match.parameter ?? (fuzzing && queried.length === 1 ? queried[0]!.name : null));
+      if (input !== null && proven.some((title) => namesQueryParameter(title, input))) {
         totals.corroborated += 1;
         continue;
       }
-      if (proven.length > 0) cautions.push(OTHER_INPUT_CAUTION);
+      const undecided = native.filter(
+        (check) =>
+          check.check_class === checkClass &&
+          check.status === 'todo' &&
+          (check.note ?? '').startsWith('Active check needs review.')
+      );
+      // The native check found that this page shows the signal of the class without any
+      // payload, and left the class open for a person for that reason. A template reads no
+      // baseline, so its match on this page is that signal and no evidence of its own.
+      if (undecided.some((check) => check.baseline_signal)) {
+        totals.baseline += 1;
+        continue;
+      }
+      if (proven.length > 0)
+        cautions.push(
+          match.parameter === null
+            ? UNNAMED_INPUT_CAUTION
+            : match.position === 'query'
+              ? OTHER_INPUT_CAUTION
+              : UNPLACED_INPUT_CAUTION
+        );
       if (
         native.some(
           (check) =>
@@ -1124,15 +1257,7 @@ async function storeMatches(
       // The native check ran and left the class open, for example because the page shows the
       // same signal without any payload. A template reads no baseline, so its match may be
       // that signal.
-      else if (
-        native.some(
-          (check) =>
-            check.check_class === checkClass &&
-            check.status === 'todo' &&
-            (check.note ?? '').startsWith('Active check needs review.')
-        )
-      )
-        cautions.push(UNDECIDED_CAUTION);
+      else if (undecided.length > 0) cautions.push(UNDECIDED_CAUTION);
     }
     if (verdict === 'beside_path_refusal') cautions.push(PATH_REFUSAL_CAUTION);
     if (verdict === 'beside_unrecorded_refusal') cautions.push(UNRECORDED_REFUSAL_CAUTION);
@@ -1157,27 +1282,35 @@ async function storeMatches(
       continue;
     }
     const candidate = candidateFor(match, label, cautions);
-    const saved = await lane.db.begin('isolation level read committed', async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`redteam-active:${lane.workflow.id}`}, 0))`;
-      const [prior] = await tx<{ id: string }[]>`
-        select id from redteam_findings
-        where workflow_id = ${lane.workflow.id} and check_id is null and title = ${candidate.title}
-          and review_status <> 'superseded' limit 1`;
-      if (prior !== undefined) return 'existing' as const;
-      // One run stores a bounded number of candidates. What is left out is counted, not lost
-      // silently: the next run reports it again.
-      if (totals.created >= MAX_CANDIDATES) return 'over_limit' as const;
-      const now = lane.now();
-      await tx`
-        insert into redteam_findings
-          (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
-           remediation, finding_id, agent_run_id, rechecked, review_status, created_at, updated_at)
-        values
-          (${lane.workflow.id}, null, ${surface?.id ?? null}, ${candidate.title},
-           ${candidate.severity}, 'likely', ${candidate.reproduction}, ${candidate.impact},
-           ${candidate.remediation}, null, null, false, 'pending', ${now}, ${now})`;
-      return 'created' as const;
-    });
+    let saved: 'created' | 'existing' | 'over_limit';
+    try {
+      saved = await lane.db.begin('isolation level read committed', async (tx) => {
+        await tx`select pg_advisory_xact_lock(hashtextextended(${`redteam-active:${lane.workflow.id}`}, 0))`;
+        const [prior] = await tx<{ id: string }[]>`
+          select id from redteam_findings
+          where workflow_id = ${lane.workflow.id} and check_id is null and title = ${candidate.title}
+            and review_status <> 'superseded' limit 1`;
+        if (prior !== undefined) return 'existing' as const;
+        // One run stores a bounded number of candidates. What is left out is counted, not lost
+        // silently: the next run reports it again.
+        if (totals.created >= MAX_CANDIDATES) return 'over_limit' as const;
+        const now = lane.now();
+        await tx`
+          insert into redteam_findings
+            (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+             remediation, finding_id, agent_run_id, rechecked, review_status, created_at, updated_at)
+          values
+            (${lane.workflow.id}, null, ${surface?.id ?? null}, ${candidate.title},
+             ${candidate.severity}, 'likely', ${candidate.reproduction}, ${candidate.impact},
+             ${candidate.remediation}, null, null, false, 'pending', ${now}, ${now})`;
+        // A job that was interrupted while the candidate was written stores nothing of it.
+        if (lane.signal.aborted) throw new Interrupted();
+        return 'created' as const;
+      });
+    } catch (error) {
+      if (error instanceof Interrupted) return;
+      throw error;
+    }
     if (saved === 'created') totals.created += 1;
     else if (saved === 'existing') totals.existing += 1;
     else totals.overLimit += 1;
@@ -1210,45 +1343,84 @@ async function templateGroups(root: string, profile: RedteamTemplateProfile): Pr
 }
 
 /**
- * A cheap identity of the installed snapshot: when the ignore file and each named directory
- * were last changed. A snapshot that is installed anew at the same path has other times. The
- * root itself is left out, because nuclei may write an index of its own there.
+ * The identity of the installed snapshot that a run uses, by content: a digest of every file
+ * in the selected profile directories, of the helper files that templates read and of the
+ * ignore file, each with its path and its bytes. An edit of one template in place changes it.
+ * The root's own entries are left out, because nuclei may write an index of its own there.
+ * Null when the content cannot be read as plain files within the bounds. Such a run neither
+ * continues an earlier one nor is continued.
  */
 async function snapshotIdentity(
   root: string,
-  directories: readonly string[]
-): Promise<(string | number | null)[][]> {
-  const stamps: (string | number | null)[][] = [];
-  for (const relative of ['.nuclei-ignore', ...[...new Set(directories)].sort()]) {
-    try {
-      const found = await stat(path.join(root, relative));
-      stamps.push([relative, found.mtimeMs, found.isDirectory() ? null : found.size]);
-    } catch {
-      stamps.push([relative, null, null]);
+  profileDirectories: readonly string[]
+): Promise<string | null> {
+  const hash = createHash('sha256');
+  let files = 0;
+  let bytes = 0;
+  const file = async (relative: string): Promise<void> => {
+    const data = await readFile(path.join(root, relative));
+    files += 1;
+    bytes += data.length;
+    if (files > MAX_SNAPSHOT_FILES || bytes > MAX_SNAPSHOT_BYTES)
+      throw new Error('the snapshot is larger than a digest reads');
+    hash.update(`${relative}\0${data.length}\0`);
+    hash.update(data);
+  };
+  const directory = async (relative: string, depth: number): Promise<void> => {
+    if (depth > 32) throw new Error('the snapshot is deeper than a digest reads');
+    const entries = await readdir(path.join(root, relative), { withFileTypes: true });
+    // By code unit, so that the order does not depend on a locale.
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+    for (const entry of entries) {
+      const child = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) await directory(child, depth + 1);
+      else if (entry.isFile()) await file(child);
+      // A link or another kind of entry is not content that this digest can vouch for.
+      else throw new Error('the snapshot holds an entry that is not a plain file');
     }
+  };
+  /** Reads a part that a snapshot may lack. A part of another kind than expected is an error. */
+  const optional = async (relative: string, kind: 'file' | 'directory'): Promise<void> => {
+    const found = await lstat(path.join(root, relative)).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (found === null) return;
+    if (kind === 'file' && found.isFile()) await file(relative);
+    else if (kind === 'directory' && found.isDirectory()) await directory(relative, 0);
+    else throw new Error('the snapshot holds an entry that is not a plain file');
+  };
+  try {
+    for (const relative of [...new Set(profileDirectories)].sort()) await directory(relative, 0);
+    await optional('helpers', 'directory');
+    await optional('.nuclei-ignore', 'file');
+  } catch {
+    return null;
   }
-  return stamps;
+  return hash.digest('hex');
 }
 
 /**
  * What a run was allowed to do and what it ran against, as one value. A later run continues an
- * unfinished one only when this is the same. Other profiles, write methods, another principal
- * or another authorization of the same one, other scope rules, other forbidden tags, another
- * snapshot, and other origins or fuzzing targets each make the earlier coverage a different
- * one.
+ * unfinished one only when this is the same. Other profiles, write methods, other forbidden
+ * methods, another principal or another authorization of the same one, other scope rules,
+ * other forbidden tags, another snapshot, and other origins or fuzzing targets each make the
+ * earlier coverage a different one. A group counts as covered although a forbidden method of
+ * its templates was refused, so a method that is permitted later must start it again.
  */
 function resumeKey(
   lane: Lane,
   input: { readonly profiles: readonly string[]; readonly include_mutating: boolean },
   templatesRoot: string,
   forbiddenTags: readonly string[],
-  snapshot: readonly (string | number | null)[][],
+  snapshot: string,
   fuzzTargets: readonly string[]
 ): string {
   return sha256(
     JSON.stringify([
       [...input.profiles].sort(),
       input.include_mutating,
+      [...new Set(lane.workflow.forbidden_methods)].sort(),
       lane.principal?.id ?? null,
       lane.principal?.authorization_fingerprint ?? null,
       [...forbiddenTags].sort(),
@@ -1358,20 +1530,19 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         const fuzzTargets = input.profiles.includes('dast') ? surfaceUrls(lane, true) : [];
         // A profile too large for one time-boxed job continues where the last run stopped, but
         // only a run that was allowed the same things and ran against the same targets with
-        // the same snapshot.
+        // the same snapshot. Without an identity of the snapshot there is no such run: this
+        // one starts from the beginning and leaves no key that a later run could match.
         const startTags = redteamForbiddenTemplateTags(lane.workflow.forbidden_classes);
-        const key = resumeKey(
-          lane,
-          input,
+        const snapshot = await snapshotIdentity(
           root,
-          startTags,
-          await snapshotIdentity(root, [
-            ...input.profiles.map((profile) => TEMPLATE_PROFILE_DIRECTORIES[profile]),
-            ...groups.map((entry) => entry.directory),
-          ]),
-          fuzzTargets
+          input.profiles.map((profile) => TEMPLATE_PROFILE_DIRECTORIES[profile])
         );
-        const prior = await priorProgress(lane, key);
+        const key =
+          snapshot === null ? null : resumeKey(lane, input, root, startTags, snapshot, fuzzTargets);
+        const prior: Progress =
+          key === null
+            ? { completed: new Set(), unfit: new Set() }
+            : await priorProgress(lane, key);
         const named = new Set(groups.map((entry) => entry.directory));
         const done = new Set([...prior.completed].filter((group) => named.has(group)));
         const completed = [...done];
@@ -1393,7 +1564,9 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           informational: 0,
           foreign: 0,
           unanswered: 0,
+          ambiguous: 0,
           corroborated: 0,
+          baseline: 0,
           excluded: 0,
         };
         const exits: string[] = [];
@@ -1515,7 +1688,15 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           malformed += parsed.malformed;
           matches += parsed.items.length;
           truncated ||= parsed.truncated;
-          await storeMatches(lane, log, parsed.items, group.directory, totals, startTags);
+          await storeMatches(
+            lane,
+            log,
+            parsed.items,
+            group.directory,
+            totals,
+            startTags,
+            group.profile === 'dast'
+          );
           if (lane.signal.aborted) break;
           // A group counts as covered only when the tool ran it to the end, without an error,
           // inside the limits of the run, and its requests reached the target.
@@ -1601,10 +1782,12 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           candidates_existing: totals.existing,
           candidates_over_limit: totals.overLimit,
           corroborated_matches: totals.corroborated,
+          baseline_signal_matches: totals.baseline,
           excluded_matches: totals.excluded,
           informational_matches: totals.informational,
           out_of_scope_matches: totals.foreign,
           unanswered_matches: totals.unanswered,
+          ambiguous_matches: totals.ambiguous,
           output_malformed: malformed,
           output_truncated: truncated,
           ...traffic(lane),
@@ -1626,6 +1809,9 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
                 ? null
                 : `${totals.overLimit} more matches were left out at the limit of ${MAX_CANDIDATES} new candidates for one run.`,
               truncated ? 'The tool reported more matches than one template group may.' : null,
+              totals.baseline === 0
+                ? null
+                : `${totals.baseline} matches were not stored: the native check found that the page shows the same signal without any payload, and keeps that check open for review.`,
             ]
           ),
           {

@@ -4,6 +4,7 @@ import { connect } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  candidateIsAt,
   RANGE_WEAKNESSES,
   rangeOpenApi,
   startRange,
@@ -842,6 +843,24 @@ describe('endpoints', () => {
 describe('harness', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it('compares the whole location of a template candidate', () => {
+    const origin = 'http://127.0.0.1:43121';
+    expect(candidateIsAt(`Template x at ${origin}/search`, origin, '/search')).toBe(true);
+    expect(candidateIsAt(`Template x at ${origin}/search (parameter q)`, origin, '/search')).toBe(
+      true
+    );
+    // A planted path is the start of a decoy path, and of a file that is not planted.
+    for (const [title, path] of [
+      [`Template x at ${origin}/search-safe`, '/search'],
+      [`Template x at ${origin}/files-safe (parameter name)`, '/files'],
+      [`Template x at ${origin}/go-safe`, '/go'],
+      [`Template x at ${origin}/.env.backup`, '/.env'],
+      [`Template x at ${origin}/.git/config.bak`, '/.git/config'],
+      [`Template x at http://127.0.0.1:43122/search`, '/search'],
+    ] as const)
+      expect(candidateIsAt(title, origin, path), title).toBe(false);
   });
 
   it('counts canary requests and logs every request in order', async () => {

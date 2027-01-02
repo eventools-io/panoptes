@@ -1,7 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import http, {
   createServer,
   type IncomingMessage,
@@ -1263,8 +1273,8 @@ describe('red-team crawl lane', () => {
         expect(await assessmentNotes(owner, interrupted)).toEqual([
           'The assessment ended at the crawl stage: The job was cancelled. The active stage did not run.',
         ]);
-        // The job is interrupted while the endpoints are stored: the row in hand is stored,
-        // the rest is not, and nothing is accepted or queued.
+        // The job is interrupted while the first endpoint is written: that row is rolled
+        // back, the rest is not written, and nothing is accepted or queued.
         const midway = await seed(owner, target.origin);
         const late = new AbortController();
         let finished = false;
@@ -1292,12 +1302,13 @@ describe('red-team crawl lane', () => {
         })) as Summary;
         expect(partly).toMatchObject({
           endpoints: 3,
-          surfaces_for_review: 1,
+          surfaces_for_review: 0,
+          surfaces_seen_again: 0,
           accepted_surfaces: 0,
-          surfaces_still_pending: 1,
+          surfaces_still_pending: 0,
           next_stage: null,
         });
-        expect(await crawled(midway)).toEqual(['pending']);
+        expect(await crawled(midway)).toEqual([]);
         expect(await queuedFor(midway)).toBe(0);
         // The job is the claimed scan job of this stage, and it stays that: the chain goes on.
         const claim = async (workflowId: string): Promise<Job> => {
@@ -1371,6 +1382,8 @@ describe('red-team crawl lane', () => {
           await owner`delete from redteam_surfaces where workflow_id = ${workflowId}`;
           return workflowId;
         };
+        // The base URL is the first seed, then the origin root.
+        const expected = [base, `${target.origin}/`];
         const seeds: string[] = [];
         const statuses: number[] = [];
         const follow = fakeTool([], async (proxyUrl, toolRun) => {
@@ -1378,19 +1391,21 @@ describe('red-team crawl lane', () => {
             toolRun.args[toolRun.args.indexOf('-list') + 1] ?? '',
             'utf8'
           );
-          for (const url of list.split('\n').filter((entry) => entry !== '')) {
-            seeds.push(url);
-            statuses.push(await throughProxy(proxyUrl, url));
-          }
-          return seeds.map((url) => line({ request: { method: 'GET', endpoint: url } })).join('\n');
+          seeds.push(...list.split('\n').filter((entry) => entry !== ''));
+          // The crawler asks for its seeds in order. The test names them itself and compares
+          // the file with them below, so that no request here depends on what a file says.
+          for (const url of expected) statuses.push(await throughProxy(proxyUrl, url));
+          return expected
+            .map((url) => line({ request: { method: 'GET', endpoint: url } }))
+            .join('\n');
         });
         const workflowId = await pathScoped();
         const summary = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: follow })(
           job(workflowId, { pipeline }),
           context(scanner)
         )) as Summary;
-        // The base URL is the first seed. The origin root is outside the scope and refused.
-        expect(seeds).toEqual([base, `${target.origin}/`]);
+        // The seed file names exactly those two. The origin root is outside the scope and refused.
+        expect(seeds).toEqual(expected);
         expect(statuses).toEqual([200, 403]);
         expect(target.seen.map((entry) => entry.path)).toEqual(['/shop/']);
         expect(summary).toMatchObject({
@@ -1810,13 +1825,27 @@ describe('red-team template lane', () => {
         const config = await snapshot(root, ['dast']);
         const [surface] = await owner<{ id: string }[]>`
           select id from redteam_surfaces where workflow_id = ${workflowId} and location = '/search'`;
-        const check = async (checkClass: string, status: string, note: string): Promise<string> =>
+        // A second surface with two query parameters.
+        const [reports] = await owner<{ id: string }[]>`
+          insert into redteam_surfaces
+            (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', '/reports', 'GET', 'anyone',
+            ${owner.json([
+              { name: 'from', in: 'query' },
+              { name: 'to', in: 'query' },
+            ])}, 'test') returning id`;
+        const check = async (
+          checkClass: string,
+          status: string,
+          note: string,
+          surfaceId = surface!.id
+        ): Promise<string> =>
           (
             await owner<{ id: string }[]>`
               insert into redteam_checks
                 (workflow_id, surface_id, check_class, risk_score, priority, rationale, status, note,
                  required_principals, auto_probe)
-              values (${workflowId}, ${surface!.id}, ${checkClass}, 50, 'medium', 'test', ${status},
+              values (${workflowId}, ${surfaceId}, ${checkClass}, 50, 'medium', 'test', ${status},
                 ${note}, 'none', 'none') returning id`
           )[0]!.id;
         const proven = await check('xss', 'todo', 'Active check candidate pending human review');
@@ -1835,6 +1864,35 @@ describe('red-team template lane', () => {
           values (${workflowId}, ${proven}, ${surface!.id},
             'Reflected HTML injection in GET /search (query parameter q)', 'medium',
             'likely', 'native', 'native', 'native', 'pending')`;
+        const provenReports = await check(
+          'xss',
+          'todo',
+          'Active check candidate pending human review',
+          reports!.id
+        );
+        await owner`
+          insert into redteam_findings
+            (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+             remediation, review_status)
+          values (${workflowId}, ${provenReports}, ${reports!.id},
+            'Reflected HTML injection in GET /reports (query parameter from)', 'medium',
+            'likely', 'native', 'native', 'native', 'pending')`;
+        // A class that the native check left open because the page shows the signal of the
+        // class without any payload. Its evidence says so.
+        const shown = await check(
+          'path-traversal',
+          'todo',
+          'Active check needs review. 0 of 2 cases decided. First open case: The baseline response already contains the file signature.'
+        );
+        await owner`
+          insert into redteam_evidence
+            (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256)
+          values (${workflowId}, ${shown}, 'probe', 'Active check: inconclusive.',
+            ${owner.json({ catalog: 'panoptes-active-v1' })},
+            ${owner.json({
+              verdict: 'inconclusive',
+              reason: 'The baseline response already contains the file signature.',
+            })}, ${'0'.repeat(64)})`;
         // The sweep of sensitive paths proved an exposed file; a rejected proof counts for nothing.
         for (const [path, status] of [
           ['/.env', 'pending'],
@@ -1847,12 +1905,50 @@ describe('red-team template lane', () => {
             values (${workflowId}, null, null, ${`Environment file exposed at GET ${path}`}, 'high',
               'confirmed', 'Catalog panoptes-active-v1, technique exposure-file (env).', 'native',
               'native', ${status})`;
-        const match = (id: string, tags: string[], at = '/search?q=x', parameter = 'q') =>
+        // A surface with a path parameter and a query parameter of one name. The native check
+        // proved the class for the path parameter.
+        const [items] = await owner<{ id: string }[]>`
+          insert into redteam_surfaces
+            (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', '/items/{id}', 'GET', 'anyone',
+            ${owner.json([
+              { name: 'id', in: 'path' },
+              { name: 'id', in: 'query' },
+            ])}, 'test') returning id`;
+        const provenItems = await check(
+          'xss',
+          'todo',
+          'Active check candidate pending human review',
+          items!.id
+        );
+        await owner`
+          insert into redteam_findings
+            (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+             remediation, review_status)
+          values (${workflowId}, ${provenItems}, ${items!.id},
+            'Reflected HTML injection in GET /items/{id} (path parameter id)', 'medium',
+            'likely', 'native', 'native', 'native', 'pending')`;
+        // A fuzzing match as nuclei 3.11.1 writes it: the method and the changed part of the
+        // request always, the parameter unless every parameter of that part was changed.
+        const match = (
+          id: string,
+          tags: string[],
+          at = '/search?q=x',
+          parameter = 'q',
+          position: string | null = 'query'
+        ) =>
           line({
             'template-id': id,
             info: { name: `Template ${id}`, severity: 'high', tags },
             'matched-at': `${target.origin}${at}`,
-            ...(at.includes('?') ? { fuzzing_parameter: parameter } : {}),
+            ...(tags.includes('dast')
+              ? {
+                  is_fuzzing_result: true,
+                  fuzzing_method: 'GET',
+                  ...(position === null ? {} : { fuzzing_position: position }),
+                  ...(at.includes('?') ? { fuzzing_parameter: parameter } : {}),
+                }
+              : {}),
           });
         const run = fakeTool([], async (proxyUrl) => {
           for (const at of [
@@ -1860,6 +1956,8 @@ describe('red-team template lane', () => {
             '/search?lang=x',
             '/search?qq=x',
             '/search',
+            '/reports',
+            '/items/7?id=x',
             '/.env',
             '/.git/config',
           ])
@@ -1867,10 +1965,22 @@ describe('red-team template lane', () => {
           return [
             match('reflected-xss', ['dast', 'xss']),
             // The same class on the same surface, but not the input that the native check
-            // proved: another parameter, a name that only ends alike, and no parameter at all.
+            // proved: another parameter, and a name that only ends alike.
             match('reflected-xss', ['dast', 'xss'], '/search?lang=x', 'lang'),
             match('reflected-xss', ['dast', 'xss'], '/search?qq=x', 'qq'),
-            match('dom-xss', ['xss'], '/search'),
+            // The same name in another place: the proof is for the path parameter `id`, the
+            // match for the query parameter `id`.
+            match('reflected-xss', ['dast', 'xss'], '/items/7?id=x', 'id'),
+            // The proven parameter by name, but the tool does not place it in the query: no
+            // place at all, and another part of the request.
+            match('xss-unplaced', ['dast', 'xss'], '/search?q=x', 'q', null),
+            match('xss-body', ['dast', 'xss'], '/search?q=x', 'q', 'body'),
+            // A fuzzing match that names no input. On a surface with one query parameter it
+            // is about that parameter. On a surface with two it could be about either.
+            match('dom-xss', ['dast', 'xss'], '/search'),
+            match('dom-xss', ['dast', 'xss'], '/reports'),
+            // A match on a page that shows the signal of its class without any payload.
+            match('lfi-linux', ['dast', 'lfi'], '/search'),
             match('error-sqli', ['dast', 'sqli']),
             match('ssti-arith', ['dast', 'ssti']),
             match('crlf', ['dast', 'crlf']),
@@ -1883,9 +1993,10 @@ describe('red-team template lane', () => {
           context(scanner)
         )) as Summary;
         expect(summary).toMatchObject({
-          matches: 9,
-          corroborated_matches: 2,
-          candidates_created: 7,
+          matches: 14,
+          corroborated_matches: 3,
+          baseline_signal_matches: 1,
+          candidates_created: 10,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
           select title, reproduction from redteam_findings
@@ -1893,32 +2004,66 @@ describe('red-team template lane', () => {
             and reproduction like 'Nuclei template %' order by title`;
         expect(stored.map((entry) => entry.title)).toEqual([
           `Template crlf at ${target.origin}/search (parameter q)`,
-          `Template dom-xss at ${target.origin}/search`,
+          `Template dom-xss at ${target.origin}/reports`,
           `Template error-sqli at ${target.origin}/search (parameter q)`,
           `Template git-config at ${target.origin}/.git/config`,
+          `Template reflected-xss at ${target.origin}/items/7 (parameter id)`,
           `Template reflected-xss at ${target.origin}/search (parameter lang)`,
           `Template reflected-xss at ${target.origin}/search (parameter qq)`,
           `Template ssti-arith at ${target.origin}/search (parameter q)`,
+          `Template xss-body at ${target.origin}/search (parameter q)`,
+          `Template xss-unplaced at ${target.origin}/search (parameter q)`,
         ]);
         const other =
           'The native check proved this class on this surface for another input. Verify whether this is the same weakness.';
         expect(stored.map((entry) => entry.reproduction.includes(other))).toEqual([
           false,
+          false,
+          false,
+          false,
+          true,
+          true,
           true,
           false,
           false,
-          true,
-          true,
           false,
         ]);
+        // A match that the tool does not place in the query is not proven by a name alone.
+        const unplaced =
+          'The native check proved this class on this surface, and the tool did not report the input of this match as a query parameter. Verify whether this is the same weakness.';
+        expect(stored.map((entry) => entry.reproduction.includes(unplaced))).toEqual([
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+        ]);
+        expect(stored[4]?.reproduction).toContain('Fuzzed part of the request: query.');
+        expect(stored[8]?.reproduction).toContain('Fuzzed part of the request: body.');
+        expect(stored[9]?.reproduction).not.toContain('Fuzzed part of the request');
+        expect(stored[1]?.reproduction).toContain(
+          'The native check proved this class on this surface, and the template names no input.'
+        );
+        // The run says why a match was left out, and the open native check stays open.
+        const [runNote] = await owner<{ summary: string }[]>`
+          select summary from redteam_evidence
+          where workflow_id = ${workflowId} and summary like 'Template run with nuclei%'`;
+        expect(runNote?.summary).toContain(
+          '1 matches were not stored: the native check found that the page shows the same signal without any payload'
+        );
         expect(stored[0]?.reproduction).not.toContain('Caution:');
         expect(stored[2]?.reproduction).toContain(
           'Caution: the native active check for this class on this surface resisted'
         );
-        expect(stored[6]?.reproduction).toContain(
+        expect(stored[7]?.reproduction).toContain(
           'Caution: the native active check for this class on this surface could not decide'
         );
-        expect(stored[6]?.reproduction).not.toContain('resisted');
+        expect(stored[7]?.reproduction).not.toContain('resisted');
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -2093,8 +2238,15 @@ describe('red-team template lane', () => {
             ['second-payload', '/d?q=2', 'GET'],
           ] as const)
             statuses[name] = await throughProxy(proxyUrl, `${target.origin}${at}`, method);
+          const curl = (method: string): Record<string, unknown> => ({
+            'curl-command': `curl -X '${method}' -d '' -H 'Accept: */*' '${target.origin}/'`,
+          });
           return [
-            template('start-page', `${target.origin}/`),
+            // The start page was read by a GET and refused to a POST. A match that names its
+            // method is told apart; one that names none may be on either answer.
+            template('start-page', `${target.origin}/`, curl('GET')),
+            template('start-page-no-method', `${target.origin}/`),
+            template('start-page-post', `${target.origin}/`, curl('POST')),
             template('exact', `${target.origin}/a?x=1`),
             // The tool names a URL that is not on record; the path decides.
             template('beside-refusal', `${target.origin}/a?x=3`),
@@ -2127,9 +2279,12 @@ describe('red-team template lane', () => {
         expect(summary).toMatchObject({
           stopped: null,
           completed_groups: ['http/exposures'],
-          matches: 9,
+          matches: 11,
           candidates_created: 5,
-          unanswered_matches: 4,
+          // Five are not on record as forwarded, one of them by the method that it names.
+          unanswered_matches: 5,
+          // One is on a request that was forwarded once and refused once.
+          ambiguous_matches: 1,
           out_of_scope_matches: 0,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
@@ -2144,15 +2299,112 @@ describe('red-team template lane', () => {
         ]);
         const caution =
           'Another request to this path was refused by the proxy during the run. Verify before accepting.';
-        // The start page was read by one request and refused to another. The record keeps no
-        // method, so that match is as ambiguous as the one beside a refusal at its path.
+        // Only the match whose URL is not on record, at a path where another request was
+        // refused, carries the caution. The start page match is certain: its own GET was
+        // forwarded and never refused.
         expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([
           true,
           false,
           false,
           false,
-          true,
+          false,
         ]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('tells a request that the proxy refused from one that the tool cut off itself', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const seen: Target['seen'] = [];
+      let held = 0;
+      let dropped = false;
+      // The first request for the slow page gets no answer of the target.
+      const target = await listen(
+        createServer((request, response) => {
+          const path = (request.url ?? '/').split('?')[0] ?? '/';
+          seen.push({ method: request.method ?? '', path, authorization: undefined });
+          request.resume();
+          if (path === '/slow' && held === 0) {
+            held += 1;
+            response.on('close', () => {
+              dropped = true;
+            });
+            return;
+          }
+          response.writeHead(200, { 'content-type': 'text/plain' });
+          response.end('ok');
+        }),
+        'http',
+        seen
+      );
+      const root = await scratch();
+      try {
+        const origin = `http://localhost:${target.port}`;
+        const workflowId = await seed(owner, origin, {
+          scopes: [{ pattern: `localhost:${target.port}` }],
+        });
+        const config = await snapshot(root, ['http/exposures']);
+        // The name resolves to the loopback target, except for one request.
+        let failNext = false;
+        const resolve = (): Promise<LookupAddress[]> => {
+          if (failNext) {
+            failNext = false;
+            return Promise.reject(new Error('synthetic DNS failure'));
+          }
+          return Promise.resolve([{ address: '127.0.0.1', family: 4 }]);
+        };
+        const until = async (done: () => boolean): Promise<void> => {
+          while (!done()) await new Promise((wake) => setTimeout(wake, 10));
+        };
+        const statuses: number[] = [];
+        const run = fakeTool([], async (proxyUrl) => {
+          const proxy = new URL(proxyUrl);
+          const credential = Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
+          // The tool asks for the slow page and gives up before any answer, as nuclei does
+          // after its own time limit. The proxy then drops the exchange without a reply.
+          const socket = net.connect(Number(proxy.port), proxy.hostname);
+          await once(socket, 'connect');
+          socket.write(
+            `GET ${origin}/slow HTTP/1.1\r\nhost: localhost:${target.port}\r\n` +
+              `proxy-authorization: Basic ${credential}\r\n\r\n`
+          );
+          await until(() => held > 0);
+          socket.destroy();
+          await until(() => dropped);
+          // The retry is answered.
+          statuses.push(await throughProxy(proxyUrl, `${origin}/slow`));
+          // Another page is refused once, with the proxy's own answer, and then forwarded.
+          failNext = true;
+          statuses.push(await throughProxy(proxyUrl, `${origin}/page`));
+          statuses.push(await throughProxy(proxyUrl, `${origin}/page`));
+          const get = { 'curl-command': `curl -X 'GET' -d '' -H 'Accept: */*' '${origin}/'` };
+          return [
+            template('cut-off', `${origin}/slow`, get),
+            template('refused-once', `${origin}/page`, get),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run, resolve })(
+          job(workflowId, { profiles: ['exposures'] }),
+          context(scanner)
+        )) as Summary;
+        expect(statuses).toEqual([200, 403, 200]);
+        expect(summary).toMatchObject({
+          forwarded: 2,
+          refused: 1,
+          failed: 1,
+          matches: 2,
+          // The tool read no answer of the proxy for the slow page, so its match is on the
+          // target's answer. For the other page it read one of each, by the same method.
+          candidates_created: 1,
+          ambiguous_matches: 1,
+          unanswered_matches: 0,
+        });
+        const stored = await owner<{ title: string; reproduction: string }[]>`
+          select title, reproduction from redteam_findings where workflow_id = ${workflowId}`;
+        expect(stored.map((entry) => entry.title)).toEqual([`Template cut-off at ${origin}/slow`]);
+        expect(stored[0]?.reproduction).not.toContain('refused');
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -2199,16 +2451,24 @@ describe('red-team template lane', () => {
           completed_groups: [],
           remaining_groups: 2,
           requests: 10,
-          // The refused repeats do not take away what the same paths answered before.
+          // The refused repeats do not take away what the same paths answered before: the tool
+          // was stopped before it could read a refusal at the budget.
           matches: 2,
           candidates_created: 2,
           unanswered_matches: 0,
+          ambiguous_matches: 0,
           // The group had the whole budget to itself and still did not finish.
           unfit_groups: ['http/exposures'],
           limit_note:
             'The template group http/exposures did not fit the limits of one run. Raise max_requests or the workflow request rate.',
         });
         expect(summary.refusal_reasons).toEqual({ [BUDGET_USED]: 2 });
+        const kept = await owner<{ reproduction: string }[]>`
+          select reproduction from redteam_findings where workflow_id = ${workflowId}`;
+        expect(kept.map((entry) => entry.reproduction.includes('refused by the proxy'))).toEqual([
+          false,
+          false,
+        ]);
         // A used-up budget is not an ended run: the chain goes on.
         expect(await assessmentNotes(owner, workflowId)).toEqual([
           'The assessment finished with the templates stage.',
@@ -2514,8 +2774,8 @@ describe('red-team template lane', () => {
         expect(await assessmentNotes(owner, workflowId)).toEqual([
           'The assessment ended at the templates stage: The job was cancelled.',
         ]);
-        // An interruption while the matches of a group are stored: the match in hand is
-        // stored, the ones after it are not, and the group is not covered.
+        // An interruption while the first match of a group is written: that candidate is
+        // rolled back, the ones after it are not written, and the group is not covered.
         const midway = await seed(owner, target.origin);
         const late = new AbortController();
         let finished = false;
@@ -2541,10 +2801,10 @@ describe('red-team template lane', () => {
         })) as Summary;
         expect(partly).toMatchObject({
           matches: 3,
-          candidates_created: 1,
+          candidates_created: 0,
           completed_groups: [],
         });
-        expect(await titles(owner, midway)).toEqual([`Template match-one at ${target.origin}/one`]);
+        expect(await titles(owner, midway)).toEqual([]);
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -2625,10 +2885,9 @@ describe('red-team template lane', () => {
         const groups = ['http/cves/2025', 'http/cves/2026', 'http/technologies'];
         const config = await snapshot(root, groups);
         const moved = await snapshot(other, groups);
-        // When the snapshot was installed, as its directories say.
-        const profile = join(root, 'http', 'cves');
-        const installed = new Date('2026-01-01T00:00:00Z');
-        await utimes(profile, installed, installed);
+        // One template of the snapshot, so that its content can change.
+        const templateFile = join(root, 'http', 'cves', '2026', 'synthetic.yaml');
+        await writeFile(templateFile, 'id: synthetic-one\n');
         const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
           for (let index = 0; index < 6; index += 1)
             await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/${index}`);
@@ -2709,13 +2968,34 @@ describe('red-team template lane', () => {
         expect(narrower.key).not.toBe(first.key);
         await owner`delete from redteam_scope_rules
           where workflow_id = ${workflowId} and pattern = ${`${target.origin}/http/cves/2025/5`}`;
-        // The snapshot was installed anew at the same path: its directories have another time.
+        // A method that was forbidden is permitted, or the other way round. A group counts as
+        // covered although requests of a forbidden method were refused, so it starts again.
+        await owner`update redteam_workflows set forbidden_methods = array['POST', 'PUT']
+          where id = ${workflowId}`;
+        const forbidding = await attempt({ max_requests: 10 });
+        expect(forbidding).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(forbidding.key).not.toBe(first.key);
+        // The same methods, named twice and in another order, are the same rules.
+        await owner`update redteam_workflows set forbidden_methods = array['PUT', 'POST', 'PUT']
+          where id = ${workflowId}`;
+        expect(await attempt({ max_requests: 100 })).toMatchObject({
+          resumed: 1,
+          key: forbidding.key,
+        });
+        await owner`update redteam_workflows set forbidden_methods = '{}' where id = ${workflowId}`;
+        // One template is edited in place, and its times are put back: the directories and
+        // the file look as before, but the snapshot is another one.
+        const before = await stat(templateFile);
+        await writeFile(templateFile, 'id: synthetic-two\n');
+        await utimes(templateFile, before.atime, before.mtime);
+        expect((await stat(templateFile)).size).toBe(before.size);
+        const edited = await attempt({ max_requests: 10 });
+        expect(edited).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(edited.key).not.toBe(first.key);
+        await writeFile(templateFile, 'id: synthetic-one\n');
+        // A directory that only has another time holds the same snapshot.
         const later = new Date('2026-06-01T00:00:00Z');
-        await utimes(profile, later, later);
-        const reinstalled = await attempt({ max_requests: 10 });
-        expect(reinstalled).toMatchObject({ resumed: 0, remaining: 1 });
-        expect(reinstalled.key).not.toBe(first.key);
-        await utimes(profile, installed, installed);
+        await utimes(join(root, 'http', 'cves'), later, later);
         // With the first run's rules, origins and snapshot back, its progress counts again.
         const last = await attempt({ max_requests: 100 });
         expect(last).toMatchObject({ resumed: 1, remaining: 0, key: first.key });
@@ -2726,6 +3006,27 @@ describe('red-team template lane', () => {
         expect(pair.key).not.toBe(first.key);
         expect(swapped.key).toBe(pair.key);
         expect(swapped.ran).toEqual(['http/technologies', 'http/cves/2026', 'http/cves/2025']);
+        // The helper files that templates read are part of the snapshot. What nuclei writes
+        // into the root of a snapshot is not.
+        await mkdir(join(root, 'helpers'));
+        await writeFile(join(root, 'helpers', 'payloads.txt'), 'synthetic\n');
+        const helped = await attempt({ profiles: ['cves', 'technologies'], max_requests: 100 });
+        expect(helped.key).not.toBe(pair.key);
+        await writeFile(join(root, '.templates-index'), 'synthetic index\n');
+        const indexed = await attempt({ profiles: ['cves', 'technologies'], max_requests: 100 });
+        expect(indexed.key).toBe(helped.key);
+        // A snapshot that holds a link cannot be told apart by its content. A run on it has
+        // no key: it does not continue an earlier run, and no later run continues it.
+        await symlink(join(root, 'http', 'cves'), join(root, 'http', 'technologies', 'link'));
+        const unknown = await attempt({ profiles: ['cves', 'technologies'], max_requests: 10 });
+        expect(unknown).toMatchObject({ resumed: 0, remaining: 2, key: null });
+        expect(unknown.ran).toEqual(['http/cves/2026', 'http/cves/2025']);
+        const unknownAgain = await attempt({
+          profiles: ['cves', 'technologies'],
+          max_requests: 10,
+        });
+        expect(unknownAgain).toMatchObject({ resumed: 0, remaining: 2, key: null });
+        expect(unknownAgain.ran).toEqual(['http/cves/2026', 'http/cves/2025']);
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -3087,9 +3388,9 @@ describe('red-team template lane', () => {
           `Template cors-misconfig at ${target.origin}/search`,
           `Template header-injection at ${target.origin}/search`,
         ]);
-        const other =
-          'The native check proved this class on this surface for another input. Verify whether this is the same weakness.';
-        expect(stored.map((entry) => entry.reproduction.includes(other))).toEqual([
+        const unnamed =
+          'The native check proved this class on this surface, and the template names no input. Verify whether this is the same weakness.';
+        expect(stored.map((entry) => entry.reproduction.includes(unnamed))).toEqual([
           false,
           true,
           false,

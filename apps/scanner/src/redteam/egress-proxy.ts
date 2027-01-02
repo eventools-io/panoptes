@@ -107,6 +107,13 @@ export interface EgressProxy {
  */
 export const EGRESS_TURNED_AWAY = 'too many connections';
 
+/**
+ * The receipt reasons of an exchange that ended without an answer of the proxy: the client
+ * left, or the proxy closed. Whatever the client had read until then came from the target.
+ */
+export const EGRESS_NO_REPLY_REASONS = ['client closed', 'proxy closed', 'proxy error'] as const;
+type NoReplyReason = (typeof EGRESS_NO_REPLY_REASONS)[number];
+
 const LISTEN_HOST = '127.0.0.1';
 const PROXY_USER = 'panoptes';
 const MAX_HEADER_BYTES = 32 * 1024;
@@ -656,7 +663,7 @@ class Exchange {
   }
 
   /** Ends the exchange without a reply, for a vanished client or a closing proxy. */
-  abort(reason: string): void {
+  abort(reason: NoReplyReason): void {
     if (!this.settle('failed', null, reason)) return;
     this.upstream?.destroy();
     if (!this.res.writableFinished) this.res.destroy();

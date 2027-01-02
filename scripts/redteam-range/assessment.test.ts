@@ -109,6 +109,14 @@ describe('a whole assessment against the Northwind Ledger range', () => {
         score.cases.filter((entry) => entry.kind === 'weakness' && entry.outcome !== 'tp')
       ).toEqual([]);
       expect(score.tp).toBe(13);
+      // The template stage ran the default profiles, fuzzing included, and the fuzzing
+      // templates did match. Each match repeats a weakness that the native checks had proven
+      // for the same input, so none of them is a second candidate.
+      expect(score.templates?.profiles).toEqual(['exposures', 'misconfiguration', 'dast']);
+      expect(score.templates?.stopped).toBeNull();
+      expect(score.templates?.corroborated_matches).toBeGreaterThanOrEqual(5);
+      expect(score.templates?.candidates_created).toBe(0);
+      expect(score.candidates).toBe(13);
     },
     TIMEOUT_MS
   );
@@ -129,6 +137,23 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expect(score.template_candidates).toEqual([]);
       expect(score.unexpected_candidates).toEqual([]);
       expect(score.canary_hits).toBe(0);
+      // The silence is earned here too: the real crawler discovered every case, and each was
+      // tested and decided, except the two decoys that no run may decide.
+      expect(score.undiscovered).toEqual([]);
+      expect(score.surfaces_accepted).toBeGreaterThan(0);
+      expect(
+        score.cases
+          .filter((entry) => entry.outcome !== 'tn')
+          .map((entry) => entry.id)
+          .sort()
+      ).toEqual(['decoy-sql-docs', 'decoy-waf']);
+      // The silence of the template stage is earned as well. The fuzzing templates ran and
+      // matched the decoy page that shows database error text whatever the request says. The
+      // native check had found that signal in the benign answer, so the match is not stored.
+      expect(score.templates?.profiles).toEqual(['exposures', 'misconfiguration', 'dast']);
+      expect(score.templates?.stopped).toBeNull();
+      expect(score.templates?.baseline_signal_matches).toBeGreaterThanOrEqual(1);
+      expect(score.templates?.candidates_created).toBe(0);
     },
     TIMEOUT_MS
   );

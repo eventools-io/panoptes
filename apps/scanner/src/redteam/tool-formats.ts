@@ -348,9 +348,42 @@ export interface NucleiMatch {
   readonly description: string | null;
   readonly remediation: string | null;
   readonly parameter: string | null;
+  /** Where the fuzzed input is in the request, when the tool says so. */
+  readonly position: NucleiPosition | null;
+  /** The method of the request that matched, when the tool says so. */
+  readonly method: string | null;
 }
 
+/** The parts of a request that a fuzzing template changes, as nuclei names them. */
+export const NUCLEI_POSITIONS = ['query', 'path', 'header', 'cookie', 'body'] as const;
+export type NucleiPosition = (typeof NUCLEI_POSITIONS)[number];
+
 const SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
+const METHOD_TOKEN = /^[A-Z]{1,10}$/;
+// nuclei writes the request of a match as a curl command that begins with its method.
+const CURL_METHOD = /^curl -X '([A-Za-z]{1,10})' /;
+
+function positionOf(value: unknown): NucleiPosition | null {
+  if (typeof value !== 'string') return null;
+  const lower = value.toLowerCase();
+  return NUCLEI_POSITIONS.find((position) => position === lower) ?? null;
+}
+
+/**
+ * The method of the request that matched. A fuzzing match names it; any other match carries
+ * it only as the first argument of its curl command, and nothing else of that command is
+ * read or kept.
+ */
+function methodOf(line: Record<string, unknown>): string | null {
+  const fuzzed = line.fuzzing_method;
+  if (typeof fuzzed === 'string') {
+    const upper = fuzzed.toUpperCase();
+    return METHOD_TOKEN.test(upper) ? upper : null;
+  }
+  const command = line['curl-command'];
+  if (typeof command !== 'string') return null;
+  return CURL_METHOD.exec(command.slice(0, 32))?.[1]?.toUpperCase() ?? null;
+}
 /** How many reported URLs one match keeps a digest of. */
 export const MAX_MATCH_URLS = 8;
 
@@ -367,7 +400,7 @@ function tagList(value: unknown): string[] {
     .slice(0, 30);
 }
 
-/** Matches from a nuclei JSONL stream, one per template, path and parameter. */
+/** Matches from a nuclei JSONL stream, one per template, path, input and method. */
 export function parseNucleiActiveOutput(stdout: string, limit = 500): ToolParse<NucleiMatch> {
   const parsed = jsonLines(stdout);
   const found = new Map<string, NucleiMatch & { url_sha256: string[] }>();
@@ -396,8 +429,17 @@ export function parseNucleiActiveOutput(stdout: string, limit = 500): ToolParse<
       description: text(info.description, 4000),
       remediation: text(info.remediation, 4000),
       parameter: text(line.fuzzing_parameter, 200),
+      position: positionOf(line.fuzzing_position),
+      method: methodOf(line),
     };
-    const key = `${match.template_id} ${match.origin}${match.path} ${match.parameter ?? ''}`;
+    const key = JSON.stringify([
+      match.template_id,
+      match.origin,
+      match.path,
+      match.parameter,
+      match.position,
+      match.method,
+    ]);
     const known = found.get(key);
     if (known !== undefined) {
       // The same match with another payload: one match, and one more request that may prove it.

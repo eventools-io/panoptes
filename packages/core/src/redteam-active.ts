@@ -1826,6 +1826,16 @@ const TRUNCATED = 'A response was truncated before the signal could be ruled out
 function resisted(reason: string, facts: ActiveFacts = {}): ActiveScreening {
   return { outcome: 'resisted', reason, facts };
 }
+/**
+ * The reasons that say a page shows the signal of a class without any payload. They are about
+ * the page and not about one case, so they also speak about a template match on that page: a
+ * template reads no baseline and cannot tell such a page from a weakness.
+ */
+export const ACTIVE_BASELINE_SIGNAL_REASONS = [
+  'The baseline response already shows database error text.',
+  'The baseline response already contains the file signature.',
+] as const;
+
 function inconclusive(reason: string, facts: ActiveFacts = {}): ActiveScreening {
   return { outcome: 'inconclusive', reason, facts };
 }
@@ -1848,6 +1858,31 @@ function probeValue(testCase: ActiveCase, id: string): string {
 function turnedAway(status: number): boolean {
   return status === 401 || status === 403 || status === 407 || status === 429 || status === 503;
 }
+
+/**
+ * Why a response cannot carry negative evidence, or null when it can. "The control does not
+ * show the signal" counts only for a complete, decoded answer that the application gave
+ * itself. A cut body may hide the signal behind the cut, an undecoded body was not read, and
+ * a throttle or a refusal that the benign request does not get is the answer of a filter.
+ */
+function unusableControl(
+  control: ActiveObservation,
+  baselines: readonly ActiveObservation[]
+): string | null {
+  if (control.undecoded === true) return 'arrived in a content encoding that was not decoded';
+  if (control.truncated) return 'was cut at the size limit';
+  if (turnedAway(control.status) && !baselines.some((entry) => entry.status === control.status))
+    return `was turned away with HTTP ${control.status}`;
+  return null;
+}
+
+/** The same for the benign answers, which a proof compares with: a cut or undecoded one. */
+function unreadBaseline(baselines: readonly ActiveObservation[]): boolean {
+  return baselines.some((entry) => entry.truncated || entry.undecoded === true);
+}
+
+const UNREAD_BASELINE =
+  'A benign response was cut at the size limit or not decoded, so it does not show that the page is free of the signal.';
 
 /**
  * Why "resisted" would say nothing about the application: the benign request never reached a
@@ -1915,7 +1950,7 @@ function screenProbes(
     const balanced = observations.balanced;
     if (broken === undefined || balanced === undefined) return inconclusive(MISSING);
     if (baselines.some((entry) => sqlErrorEngine(entry.body) !== null))
-      return inconclusive('The baseline response already shows database error text.');
+      return inconclusive(ACTIVE_BASELINE_SIGNAL_REASONS[0]);
     const engine = sqlErrorEngine(broken.body);
     if (engine === null) {
       const baselineFailed = baselines.some((entry) => entry.status >= 500);
@@ -1937,6 +1972,15 @@ function screenProbes(
         broken_status: broken.status,
         balanced_status: balanced.status,
       });
+    // That the balanced pair and the benign answers are silent is half of this proof. It
+    // counts only for answers that were read whole and that the application gave itself.
+    const unusable = unusableControl(balanced, baselines);
+    if (unusable !== null)
+      return inconclusive(
+        `The answer to the balanced quotes ${unusable}, so it does not show that the error comes from the added quote.`,
+        { engine, broken_status: broken.status, balanced_status: balanced.status }
+      );
+    if (unreadBaseline(baselines)) return inconclusive(UNREAD_BASELINE);
     return candidate(
       'An unbalanced quote produced database error text; a balanced quote and the baseline do not show it.',
       { engine, broken_status: broken.status, balanced_status: balanced.status }
@@ -2025,13 +2069,14 @@ function screenProbes(
   }
   if (oracle.kind === 'file-signature') {
     if (baselines.some((entry) => hasFileSignature(entry.body, oracle.file)))
-      return inconclusive('The baseline response already contains the file signature.');
+      return inconclusive(ACTIVE_BASELINE_SIGNAL_REASONS[1]);
     if (!hasFileSignature(first.body, oracle.file)) {
       if (first.truncated) return inconclusive(TRUNCATED);
       return resisted('The response does not contain the system file signature.', {
         status: first.status,
       });
     }
+    if (unreadBaseline(baselines)) return inconclusive(UNREAD_BASELINE);
     return candidate('The response contains the signature of a system file.', {
       status: first.status,
       file: oracle.file,
@@ -2153,6 +2198,15 @@ export function confirmActiveCase(
         reason:
           'A file name that cannot exist shows the same content, so the response is text about the file and not the file.',
         facts: { ...screening.facts, control_shows_signature: true },
+      };
+    // A control that was cut, not decoded, throttled or refused does not show that a file
+    // name that cannot exist stays silent. A plain "not found" does.
+    const unusable = unusableControl(control, baselines);
+    if (unusable !== null)
+      return {
+        verdict: 'inconclusive',
+        reason: `The answer for a file name that cannot exist ${unusable}, so it does not rule out a page that always shows this content.`,
+        facts: { ...screening.facts, control_status: control.status },
       };
     return vulnerable({ control_shows_signature: false });
   }

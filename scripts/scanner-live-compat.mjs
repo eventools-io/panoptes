@@ -504,10 +504,18 @@ async function templateSnapshotCompat(parsers, lab, work, snapshot) {
   assert.equal(res.code, 0, `nuclei exited ${res.code}: ${res.tail}`);
   const parsed = parsers.parseNucleiActiveOutput(res.stdout);
   assert.equal(parsed.malformed, 0, 'nuclei had malformed output lines');
+  // The method is part of the proof that a match belongs to a request that reached the target.
+  // A release that stops reporting it must fail here, not store every match with a caution.
   assert.deepEqual(
-    parsed.items.map((item) => [item.template_id, item.origin, item.path, item.severity]),
-    [['panoptes-compat-marker', lab.origin, '/about', 'info']],
-    `expected one match from the template that is not intrusive: ${res.stdout.slice(0, 2000)}`
+    parsed.items.map((item) => [
+      item.template_id,
+      item.origin,
+      item.path,
+      item.severity,
+      item.method,
+    ]),
+    [['panoptes-compat-marker', lab.origin, '/about', 'info', 'GET']],
+    `expected one match from the template that is not intrusive, with its method: ${res.stdout.slice(0, 2000)}`
   );
   assert.ok(
     lab.seen.site.some((request) => request.path === '/about'),
