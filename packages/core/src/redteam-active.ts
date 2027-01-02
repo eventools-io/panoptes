@@ -2158,6 +2158,20 @@ function referenceMarkers(
     .slice(0, 3);
 }
 
+/**
+ * Why the two readings of the start page cannot serve as the reference, or null when they
+ * can. A caller asks this before it sends the probe: without a reference the answer could
+ * decide nothing, and an application that follows a redirect of its start page would be sent
+ * to wherever that redirect leads.
+ */
+export function activeReferenceUnusable(
+  observations: ActiveObservations,
+  baselines: readonly ActiveObservation[]
+): string | null {
+  const markers = referenceMarkers(observations, baselines);
+  return typeof markers === 'string' ? markers : null;
+}
+
 const UNREAD_BASELINE =
   'A benign response was cut at the size limit, not decoded, throttled or refused, so it does not show that the page is free of the signal.';
 
@@ -2702,7 +2716,7 @@ const FINDING_TEXT: Readonly<Record<RedteamActiveTechnique, FindingText>> = {
     severity: 'high',
     confidence: 'confirmed',
     impact:
-      'The application fetches an address supplied in this parameter and shows the answer. An attacker could make the server read internal services, cloud metadata or other hosts that only the server can reach, and read what they answer.',
+      'The application fetched an address of its own origin that was supplied in this parameter, and showed the answer. Whether it also fetches internal services, cloud metadata or other hosts that only the server can reach was not tested and needs further validation. Where it does, an attacker can read what those answer.',
     remediation:
       'Do not fetch addresses taken from request input. Where a fetch is the feature, allow only a fixed list of hosts, resolve the name once and refuse private, loopback and link-local addresses, and do not follow redirects.',
     limits:

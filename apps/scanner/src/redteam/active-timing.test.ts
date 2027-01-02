@@ -294,6 +294,19 @@ describe('active checks that prove an injection by a delay', () => {
         expect(app.log.some((entry) => /sleep/i.test(entry.query))).toBe(false);
         // Nothing in an answer shows these two, so without timing nothing is proven.
         expect(summary.vulnerable).toBe(0);
+        // A check that passed this way says what it left out, so that the pass is not read as
+        // a test of an injection that shows nothing in the answer.
+        const notes = await owner<{ check_class: string; status: string; note: string }[]>`
+          select check_class, status, coalesce(note, '') as note from redteam_checks
+          where workflow_id = ${workflowId} and check_class in ('sqli', 'cmdi')
+          order by check_class`;
+        expect(notes).toHaveLength(4);
+        for (const check of notes) {
+          expect(check.status).toBe('pass');
+          expect(check.note).toContain(
+            'Delay payloads were off, so an injection that shows nothing in the answer was not tested. Run again with recheck and delay payloads on to test it.'
+          );
+        }
       } finally {
         await app.close();
       }
@@ -310,10 +323,10 @@ describe('active checks that prove an injection by a delay', () => {
         const sent = sleeps(app, '/api/audit');
         expect(sent).toHaveLength(2);
         expect(sent.every((query) => query.includes(`SLEEP(${DELAYS[0]})`))).toBe(true);
-        expect(await sqliCheck(owner, workflowId)).toMatchObject({
-          status: 'pass',
-          review_status: 'not_required',
-        });
+        const passed = await sqliCheck(owner, workflowId);
+        expect(passed).toMatchObject({ status: 'pass', review_status: 'not_required' });
+        // With delays on the pass covers them, and the note has nothing to add.
+        expect(passed.note).not.toContain('Delay payloads were off');
       } finally {
         await app.close();
       }

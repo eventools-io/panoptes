@@ -4,6 +4,7 @@ import {
   activeCaseCost,
   activeCases,
   activeFinding,
+  activeReferenceUnusable,
   confirmActiveCase,
   screenActiveCase,
   type ActiveCase,
@@ -118,6 +119,11 @@ describe('server-side request proof', () => {
     );
     // The start page itself is not written into the finding.
     expect(JSON.stringify(finding)).not.toContain('quarter close checklist');
+    // The impact says what was shown and what was not: a fetch of the application's own
+    // page, and no reach to anything else.
+    expect(finding.impact).toMatch(/fetched an address of its own origin/);
+    expect(finding.impact).toMatch(/was not tested/);
+    expect(finding.impact).not.toMatch(/An attacker could make the server read internal/);
   });
 
   it('reads a value that is only shown back as resistance', () => {
@@ -187,14 +193,19 @@ describe('server-side request proof', () => {
   it('never takes an unread start page or an unread control for proof', () => {
     const testCase = ssrfCase();
     for (const unread of [
-      { reference: page('Not found', 404), 'reference-again': page('Not found', 404) },
+      // The text would be recognized; it is the status that makes the reading unusable.
+      { reference: page(START, 404), 'reference-again': page(START, 404) },
+      { reference: page(START, 302), 'reference-again': page(START, 302) },
       { reference: { ...page(START), truncated: true }, 'reference-again': page(START) },
       { reference: page(START) },
       { reference: page('short'), 'reference-again': page('short') },
     ]) {
       const screening = screenActiveCase(testCase, baselines, { ...unread, first: proven.first });
       expect(screening.outcome).toBe('inconclusive');
+      // A caller learns the same before it sends the probe, and with the same words.
+      expect(activeReferenceUnusable(unread, baselines)).toBe(screening.reason);
     }
+    expect(activeReferenceUnusable(reference, baselines)).toBeNull();
     for (const control of [
       page('blocked', 403),
       page('slow down', 429),

@@ -1,12 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { planRedteamWorkflow } from '@panoptes/capabilities';
 import type { Job } from '@panoptes/core';
 import { withScannerTestDb, type Sql } from '@panoptes/db';
+import { sealOpaqueSecret } from '@panoptes/models';
 import type { JobContext } from '../loop.js';
 import { redteamActive } from './active.js';
+import type { ActiveRequest } from './active-transport.js';
 
 interface App {
   readonly origin: string;
@@ -30,7 +35,10 @@ const NOT_FOUND_PAGE = '<html><body><h1>Not found</h1></body></html>';
  * given. It never opens a connection: an address of its own origin is answered from its own
  * pages in the process, and every other address is unreachable.
  */
-async function startApp(mode: 'vulnerable' | 'fixed'): Promise<App> {
+async function startApp(
+  mode: 'vulnerable' | 'fixed',
+  options: { startPage?: 'page' | 'redirect' } = {}
+): Promise<App> {
   const weak = mode === 'vulnerable';
   const log: App['log'] = [];
   const fetched: string[] = [];
@@ -48,6 +56,12 @@ async function startApp(mode: 'vulnerable' | 'fixed'): Promise<App> {
     log.push({ path: url.pathname, query: decodeURIComponent(url.search) });
     const value = url.searchParams.get('url') ?? url.searchParams.get('next') ?? '';
     if (url.pathname === '/') {
+      if (options.startPage === 'redirect') {
+        // A start page that sends every visitor somewhere else, here to another host.
+        response.writeHead(302, { location: 'https://elsewhere.example.test/welcome' });
+        response.end();
+        return;
+      }
       send(response, 200, START_PAGE);
       return;
     }
@@ -167,7 +181,8 @@ interface Summary {
 async function runActive(
   scanner: Sql,
   workflowId: string,
-  input: Record<string, unknown> = {}
+  input: Record<string, unknown> = {},
+  config: Parameters<typeof redteamActive>[0] = {}
 ): Promise<Summary> {
   const job = {
     payload: {
@@ -186,7 +201,7 @@ async function runActive(
     signal: new AbortController().signal,
     heartbeat: () => Promise.resolve(),
   };
-  return (await redteamActive()(job, context)) as Summary;
+  return (await redteamActive(config)(job, context)) as Summary;
 }
 
 /** The request forgery checks of the workflow, by surface location. */
@@ -260,6 +275,109 @@ describe('active checks for a request that the target makes itself', () => {
         expect(stored).not.toContain('quarter close checklist');
       } finally {
         await app.close();
+      }
+    }));
+
+  it('sends no payload when the start page cannot serve as the reference', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable', { startPage: 'redirect' });
+      try {
+        const workflowId = await seed(owner, app.origin, ['preview']);
+        const summary = await runActive(scanner, workflowId, { check_classes: ['ssrf'] });
+        expect(summary.results).toMatchObject([{ check_class: 'ssrf', verdict: 'inconclusive' }]);
+        // The application might follow the redirect to the other host, so it is never asked
+        // to fetch its start page: the only requests to the preview are the benign ones.
+        const previews = app.log
+          .filter((entry) => entry.path === '/tools/preview')
+          .map((entry) => new URLSearchParams(entry.query).get('url'));
+        expect(previews.length).toBeGreaterThan(0);
+        expect(previews.every((value) => value === 'https://docs.example.com/')).toBe(true);
+        expect(app.fetched).toEqual([]);
+        const check = (await ssrfChecks(owner, workflowId)).get('/tools/preview')!;
+        expect(check.status).not.toBe('pass');
+        expect(check.note).toMatch(/start page of the target could not be read whole \(HTTP 302\)/);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('reads the start page without the principal, as the application would fetch it', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const directory = await mkdtemp(join(tmpdir(), 'redteam-ssrf-key-'));
+      const key = Buffer.alloc(32, 9);
+      const file = join(directory, 'host-key');
+      await writeFile(file, key, { mode: 0o400 });
+      const env = { ...process.env, PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE: file };
+      try {
+        const origin = 'https://app.example.test';
+        const workflowId = await seed(owner, origin, ['preview']);
+        const sealed = sealOpaqueSecret(
+          `redteam-principal:${workflowId}:alice`,
+          'Bearer synthetic-active-principal',
+          key
+        );
+        const [principal] = await owner<{ id: string }[]>`
+          insert into redteam_principals
+            (workflow_id, name, role, tenant, authorization_iv, authorization_ciphertext,
+             authorization_auth_tag, authorization_masked, authorization_fingerprint)
+          values
+            (${workflowId}, 'alice', 'user', 'northwind', ${sealed.iv}, ${sealed.ciphertext},
+             ${sealed.authTag}, 'Configured', ${sealed.secretFingerprint}) returning id`;
+        // The start page of a signed-in visitor shares no line with the public one.
+        const signedIn = [
+          '<html><head><title>Ledger workspace</title></head><body>',
+          '<h1>Welcome back to your workspace, Avery</h1>',
+          '<p>Three invoices of your tenant wait for approval today.</p>',
+          '</body></html>',
+        ].join('\n');
+        const frame = (inner: string): string =>
+          `<html><body><h1>Link preview</h1><pre>\n${inner}\n</pre></body></html>`;
+        const calls: { path: string; query: string; credentialed: boolean }[] = [];
+        const request: ActiveRequest = (options) => {
+          const credentialed = options.authorization !== undefined;
+          calls.push({ path: options.url.pathname, query: options.url.search, credentialed });
+          const reply = (status: number, body: string) =>
+            Promise.resolve({
+              status,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+              body,
+              truncated: false,
+              body_bytes: Buffer.byteLength(body),
+              body_sha256: createHash('sha256').update(body).digest('hex'),
+            });
+          if (options.url.pathname === '/') return reply(200, credentialed ? signedIn : START_PAGE);
+          if (options.url.pathname !== '/tools/preview') return reply(404, NOT_FOUND_PAGE);
+          if (!credentialed) return reply(401, 'Sign in to preview a link.');
+          const value = options.url.searchParams.get('url') ?? '';
+          const target = URL.canParse(value) ? new URL(value) : null;
+          if (target === null) return reply(400, frame('Not an address.'));
+          if (target.origin !== origin) return reply(200, frame('Northwind Ledger documentation.'));
+          // The application fetches the address itself, without the caller's credentials.
+          return reply(200, frame(target.pathname === '/' ? START_PAGE : NOT_FOUND_PAGE));
+        };
+        const summary = await runActive(
+          scanner,
+          workflowId,
+          { check_classes: ['ssrf'], principal_id: principal!.id },
+          {
+            env,
+            request,
+            resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
+          }
+        );
+        expect(summary.results).toMatchObject([
+          { check_class: 'ssrf', verdict: 'vulnerable', technique: 'ssrf-response' },
+        ]);
+        // Both readings of the reference went out without the principal.
+        const anonymous = calls.filter((call) => call.path === '/' && !call.credentialed);
+        expect(anonymous).toHaveLength(2);
+        // The tested endpoint got the principal with every request.
+        const previews = calls.filter((call) => call.path === '/tools/preview');
+        expect(previews.length).toBeGreaterThan(0);
+        expect(previews.every((call) => call.credentialed)).toBe(true);
+      } finally {
+        key.fill(0);
+        await rm(directory, { recursive: true, force: true });
       }
     }));
 

@@ -18,6 +18,7 @@ import {
   REDTEAM_ACTIVE_CATALOG_VERSION,
   activeControlUnusable,
   activeDelayRefuted,
+  activeReferenceUnusable,
   activeTimingUnusable,
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
@@ -197,6 +198,9 @@ interface Run {
   halted: string | null;
 }
 
+export const ACTIVE_DELAYS_OFF_NOTE =
+  'Delay payloads were off, so an injection that shows nothing in the answer was not tested. Run again with recheck and delay payloads on to test it.';
+
 /** After this many throttled answers in a row, going on would only add load. */
 const THROTTLE_LIMIT = 3;
 export const ACTIVE_THROTTLED =
@@ -247,7 +251,12 @@ function receipt(probe: string, response: TimedResponse): ResponseReceipt {
  * Sends one admitted request. `checkClass` names the class the request serves, so that a class
  * an administrator forbids while its check runs is refused from the next request on.
  */
-async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Promise<Sent> {
+async function send(
+  run: Run,
+  spec: ActiveRequestSpec,
+  checkClass?: string,
+  options: { readonly anonymous?: boolean } = {}
+): Promise<Sent> {
   if (run.halted !== null) return { ok: false, reason: run.halted, fatal: true };
   if (performance.now() >= run.stopAt) {
     run.halted = 'The run reached its time limit.';
@@ -262,7 +271,10 @@ async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Pro
     };
   // The principal belongs to the application at the base URL. Another origin in scope may be
   // hosted by someone else, and gets the request without it.
-  const authorization = url.origin === run.baseOrigin ? run.authorization : undefined;
+  // An anonymous request is one that the run makes as the application itself would: a page
+  // that the target fetches for a payload is fetched without the visitor's credentials.
+  const authorization =
+    options.anonymous !== true && url.origin === run.baseOrigin ? run.authorization : undefined;
   const admission = await run.gate.admit({
     url,
     method: spec.method,
@@ -482,7 +494,8 @@ async function runCase(
         const sent = await send(
           run,
           { method: 'GET', location: `${origin}/` },
-          testCase.check_class
+          testCase.check_class,
+          { anonymous: true }
         );
         if (sent.ok) {
           requests += 1;
@@ -498,6 +511,11 @@ async function runCase(
       return { testCase, verdict: 'blocked', reason: reference, facts: {}, receipts, requests };
     observations.reference = observation(reference[0]);
     observations['reference-again'] = observation(reference[1]);
+    // Without a usable reference the probe could decide nothing, and an application that
+    // follows a redirect of its start page would be sent to where the redirect leads.
+    const unusable = activeReferenceUnusable(observations, baselines);
+    if (unusable !== null)
+      return { testCase, verdict: 'inconclusive', reason: unusable, facts: {}, receipts, requests };
   }
   // A page that is slow by itself cannot show a delay, so it is not asked to wait at all.
   if (testCase.oracle.kind === 'timing') {
@@ -981,7 +999,13 @@ async function runTask(
       names.length === 0
         ? 'the response as a whole'
         : `${names.slice(0, 20).join(', ')}${names.length > 20 ? ` and ${names.length - 20} more` : ''}`;
-    const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. Tested: ${tested}. The benign request was answered with HTTP ${baseline.responses[0]?.status ?? 0}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.`;
+    // A pass without the delay cases says so: a later run skips a passed check, and the pass
+    // must not be read as a test of an injection that shows nothing in the answer.
+    const untimed =
+      !run.input.include_timing && (task.check_class === 'sqli' || task.check_class === 'cmdi')
+        ? ` ${ACTIVE_DELAYS_OFF_NOTE}`
+        : '';
+    const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. Tested: ${tested}. The benign request was answered with HTTP ${baseline.responses[0]?.status ?? 0}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.${untimed}`;
     // A recheck never clears an open finding; only a person closes one.
     if (check.status !== 'finding')
       await settle(run, check, {
