@@ -98,6 +98,8 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
     expect(notice).toContain('zizmor@1.33.1 (MIT)');
     expect(notice).toContain('actionlint@1.7.12 (MIT)');
     expect(notice).toContain('nuclei@3.11.1 (MIT)');
+    expect(notice).toContain('katana@1.9.0 (MIT)');
+    expect(notice).toContain('nuclei-templates@10.5.7 (MIT, unmodified template snapshot)');
     expect(notice).toContain('cloudflare/security-audit-skill@ff8913c (MIT)');
     expect(notice).toContain('Copyright (c) 2025-2026 Cloudflare, Inc.');
     for (const file of [
@@ -114,6 +116,8 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
       'scanner/zizmor-LICENSE',
       'scanner/actionlint-LICENSE',
       'scanner/nuclei-LICENSE',
+      'scanner/katana-LICENSE',
+      'scanner/nuclei-templates-LICENSE',
     ])
       expect(notice).toContain(
         readFileSync('third-party/' + file, 'utf8')
@@ -144,9 +148,32 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
       ['zizmor', 'zizmorcore/zizmor', 'v1.34.0', 'MIT'],
       ['actionlint', 'rhysd/actionlint', 'v1.7.12', 'MIT'],
       ['nuclei', 'projectdiscovery/nuclei', 'v3.12.0', 'MIT'],
+      ['katana', 'projectdiscovery/katana', 'v1.9.0', 'MIT'],
     ] as const)
       tools[name] = { repo, tag, license, sha256: 'a'.repeat(64) };
-    const manifest = { tools };
+    const templates: Record<
+      string,
+      {
+        repo: string;
+        tag: string;
+        license: string;
+        sha256: string;
+        license_sha256: string;
+        files: number;
+      }
+    > = {
+      'nuclei-templates': {
+        repo: 'projectdiscovery/nuclei-templates',
+        tag: 'v10.5.7',
+        license: 'MIT',
+        sha256: '121066e536e2337ab68d7f2b91893b914b63cd5f1853d29fcfe8a1b5b008250e',
+        license_sha256: createHash('sha256')
+          .update(readFileSync('third-party/scanner/nuclei-templates-LICENSE'))
+          .digest('hex'),
+        files: 11450,
+      },
+    };
+    const manifest: { tools: typeof tools; templates?: typeof templates } = { tools, templates };
     writeFileSync(output, 'preserved artifact');
     const run = (entry = join(root, 'scripts/scanner-notices.mjs')) => {
       writeFileSync(manifestPath, JSON.stringify(manifest));
@@ -179,8 +206,22 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
       }
       const result = fixture.run();
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain('9 reviewed release tags');
+      expect(result.stdout).toContain('10 reviewed release tags and 1 reviewed template snapshot.');
       const notice = readFileSync(fixture.output, 'utf8');
+      const snapshot = fixture.manifest.templates!['nuclei-templates']!;
+      expect(notice).toContain(
+        [
+          'nuclei-templates@10.5.7 (MIT, unmodified template snapshot)',
+          'Reviewed release: https://github.com/projectdiscovery/nuclei-templates/releases/tag/v10.5.7\n' +
+            `Source archive SHA-256: ${snapshot.sha256}\n` +
+            'Bundled files: 11450',
+          readFileSync(join(root, 'third-party/scanner/nuclei-templates-LICENSE'), 'utf8').trim(),
+        ].join('\n\n')
+      );
+      // The crawler and the snapshot share a vendor but keep one section each.
+      expect(notice.match(/^nuclei-templates@/gm)).toHaveLength(1);
+      expect(notice.match(/^nuclei@/gm)).toHaveLength(1);
+      expect(notice.match(/^katana@/gm)).toHaveLength(1);
       for (const [name, tool] of Object.entries(fixture.manifest.tools)) {
         expect(notice).toContain(`${name}@${tool.tag.slice(1)} (${tool.license})`);
         expect(notice).toContain(
@@ -213,8 +254,36 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
     'license identity',
     'license text',
     'base section',
+    'missing snapshot map',
+    'missing snapshot',
+    'unexpected snapshot',
+    'unknown snapshot tag',
+    'snapshot archive digest',
+    'snapshot repository identity',
+    'snapshot license digest',
+    'snapshot file count',
+    'snapshot license text',
+    'snapshot base section',
   ])('refuses scanner %s and preserves the existing output', (problem) => {
     const fixture = scannerExample();
+    const snapshot = fixture.manifest.templates!['nuclei-templates']!;
+    if (problem === 'missing snapshot map') delete fixture.manifest.templates;
+    if (problem === 'missing snapshot') delete fixture.manifest.templates!['nuclei-templates'];
+    if (problem === 'unexpected snapshot')
+      fixture.manifest.templates!['other-templates'] = { ...snapshot, repo: 'example/templates' };
+    if (problem === 'unknown snapshot tag') snapshot.tag = 'v10.5.8';
+    // A well-formed digest is not enough: it must be the one reviewed for that tag.
+    if (problem === 'snapshot archive digest') snapshot.sha256 = 'a'.repeat(64);
+    if (problem === 'snapshot repository identity') snapshot.repo = 'example/nuclei-templates';
+    if (problem === 'snapshot license digest') snapshot.license_sha256 = 'a'.repeat(64);
+    if (problem === 'snapshot file count') snapshot.files = 0;
+    if (problem === 'snapshot license text')
+      fixture.file('third-party/scanner/nuclei-templates-LICENSE', 'tampered');
+    if (problem === 'snapshot base section')
+      writeFileSync(
+        fixture.input,
+        readFileSync(fixture.input, 'utf8').replace('nuclei-templates@10.5.7', 'nuclei-templates@0')
+      );
     if (problem === 'unknown tag') fixture.manifest.tools.opengrep!.tag = 'v999.0.0';
     if (problem === 'missing tag') delete (fixture.manifest.tools.opengrep as { tag?: string }).tag;
     if (problem === 'missing engine') delete fixture.manifest.tools.opengrep;
@@ -233,16 +302,29 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
     if (problem === 'base section') writeFileSync(fixture.input, 'incomplete');
     const result = fixture.run();
     expect(result.status).toBe(1);
+    const snapshotMessages: Record<string, string> = {
+      'missing snapshot map': 'must contain its template snapshots map',
+      'missing snapshot': 'Missing resolved tag for scanner template snapshot nuclei-templates',
+      'unexpected snapshot': 'Unreviewed scanner template snapshot other-templates "v10.5.7"',
+      'unknown snapshot tag': 'Unreviewed scanner template snapshot nuclei-templates "v10.5.8"',
+      'snapshot archive digest': 'digest for scanner template snapshot nuclei-templates',
+      'snapshot repository identity': 'digest for scanner template snapshot nuclei-templates',
+      'snapshot license digest': 'digest for scanner template snapshot nuclei-templates',
+      'snapshot file count': 'digest for scanner template snapshot nuclei-templates',
+      'snapshot license text': 'Review third-party/scanner/nuclei-templates-LICENSE',
+      'snapshot base section': 'exactly one verified nuclei-templates license section',
+    };
     expect(result.stderr).toContain(
-      problem === 'unknown tag' || problem === 'unexpected engine'
-        ? 'Review the exact upstream LICENSE and NOTICE'
-        : problem === 'missing tag' || problem === 'missing engine'
-          ? 'Missing resolved tag'
-          : ['digest', 'repository identity', 'license identity'].includes(problem)
-            ? 'Invalid resolved release identity or digest'
-            : problem === 'license text'
-              ? 'Review third-party/scanner/opengrep-LICENSE'
-              : 'exactly one verified opengrep license section'
+      snapshotMessages[problem] ??
+        (problem === 'unknown tag' || problem === 'unexpected engine'
+          ? 'Review the exact upstream LICENSE and NOTICE'
+          : problem === 'missing tag' || problem === 'missing engine'
+            ? 'Missing resolved tag'
+            : ['digest', 'repository identity', 'license identity'].includes(problem)
+              ? 'Invalid resolved release identity or digest'
+              : problem === 'license text'
+                ? 'Review third-party/scanner/opengrep-LICENSE'
+                : 'exactly one verified opengrep license section')
     );
     expect(readFileSync(fixture.output, 'utf8')).toBe('preserved artifact');
   });
@@ -329,6 +411,8 @@ describe.runIf(process.platform !== 'win32')('Codex notices', () => {
     'scanner/zizmor-LICENSE',
     'scanner/actionlint-LICENSE',
     'scanner/nuclei-LICENSE',
+    'scanner/katana-LICENSE',
+    'scanner/nuclei-templates-LICENSE',
   ])('rejects changes to the reviewed %s', (name) => {
     const { file, run } = example('0.175.0');
     file('third-party/' + name, 'New text');

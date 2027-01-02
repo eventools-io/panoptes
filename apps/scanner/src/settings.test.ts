@@ -68,6 +68,9 @@ describe('scanner settings', () => {
       opengrepBin: undefined,
       opengrepRulesDir: undefined,
       gitleaksBin: undefined,
+      nucleiBin: undefined,
+      katanaBin: undefined,
+      nucleiTemplatesDir: undefined,
       prReviewerLogin: undefined,
       dnsServers: undefined,
       monitor: { configured: false, label: null, source: 'monitor' },
@@ -218,6 +221,8 @@ describe('scanner settings', () => {
         PANOPTES_SCANNER_ACTIONLINT_BIN: '/usr/local/bin/actionlint',
         PANOPTES_SCANNER_NUCLEI_PASSIVE_ENABLED: 'true',
         PANOPTES_SCANNER_NUCLEI_BIN: '/usr/local/bin/nuclei',
+        PANOPTES_SCANNER_KATANA_BIN: '/usr/local/bin/katana',
+        PANOPTES_SCANNER_NUCLEI_TEMPLATES: '/opt/desk/rules/nuclei-templates',
         PANOPTES_SCANNER_NUCLEI_HOSTS: 'app.example.test',
         PANOPTES_SCANNER_PQC_ENABLED: 'true',
         PANOPTES_SCANNER_PQC_TLS_HOSTS: 'app.example.test',
@@ -287,6 +292,9 @@ describe('scanner settings', () => {
       opengrepBin: '/usr/local/bin/opengrep',
       opengrepRulesDir: '/opt/desk/rules/opengrep',
       gitleaksBin: '/usr/local/bin/gitleaks',
+      nucleiBin: '/usr/local/bin/nuclei',
+      katanaBin: '/usr/local/bin/katana',
+      nucleiTemplatesDir: '/opt/desk/rules/nuclei-templates',
       prReviewerLogin: 'qodo-code-review',
       healthFile: '/tmp/desk-scanner-ready',
     });
@@ -321,6 +329,10 @@ describe('scanner settings', () => {
       { PANOPTES_SCANNER_HOST_CIS_HOSTS: '10.0.0.1' },
       { PANOPTES_SCANNER_TRIVY_BIN: 'trivy' },
       { PANOPTES_SCANNER_NUCLEI_BIN: 'nuclei' },
+      { PANOPTES_SCANNER_KATANA_BIN: 'katana' },
+      { PANOPTES_SCANNER_KATANA_BIN: '/usr/local/bin/katana\0' },
+      { PANOPTES_SCANNER_NUCLEI_TEMPLATES: 'rules/nuclei-templates' },
+      { PANOPTES_SCANNER_NUCLEI_TEMPLATES: '../rules/nuclei-templates' },
     ])
       expect(() => readSettings({ ...BASE, ...bad }), JSON.stringify(bad)).toThrow(
         'PANOPTES_SCANNER_'

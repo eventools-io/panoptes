@@ -6,6 +6,7 @@ import { parse, parseAllDocuments } from 'yaml';
 import { it, expect } from 'vitest';
 import { z } from 'zod';
 import { SOURCE_IMAGE } from './db-upgrade.mjs';
+import { SCANNER_TOOLS } from './install-scanner-tools.mjs';
 
 const read = (path: string) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const updates = z
@@ -272,6 +273,47 @@ it('keeps all public GHAS and CI workflows least-privilege and pinned by immutab
   expect(releaseSource).toContain('release-assets/SHA256SUMS.txt');
   expect(releaseSource).toContain('oci://ghcr.io/eventools-io/charts');
   expect(releaseSource).toContain('source/.github/release-notes/$RELEASE_TAG.md');
+
+  // The images that a workflow publishes hold the binary versions that its compatibility job
+  // tested, for every bundled binary. The template snapshot is pinned in the Dockerfile and in
+  // the reviewed list, so no workflow may name another tag or digest.
+  const binaries = SCANNER_TOOLS.map((tool) => tool.bin).join(' ');
+  expect(binaries).toBe(
+    'opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei katana'
+  );
+  for (const [source, job] of [
+    [nightlySource, 'scanner-live-compat'],
+    [releaseSource, 'scanner-compat'],
+  ] as const) {
+    for (const tool of SCANNER_TOOLS) {
+      const output = tool.name.replaceAll('-', '_');
+      expect(source).toContain(`      ${output}: \${{ steps.versions.outputs.${output} }}\n`);
+      expect(source).toContain(`              ["${tool.name}", "${output}"],\n`);
+      expect(source).toContain(
+        `            ${tool.envVar}=\${{ needs.${job}.outputs.${output} }}\n`
+      );
+    }
+  }
+  for (const source of [verifySource, nightlySource, releaseSource]) {
+    expect(source).not.toContain('NUCLEI_TEMPLATES_');
+    // A job or step that counts the binaries names the current number of them.
+    expect(source).toContain(`${SCANNER_TOOLS.length}-binary`);
+    expect(source).not.toMatch(new RegExp(`\\b(?!${SCANNER_TOOLS.length}-binary)\\d+-binary`));
+  }
+  // Each binary must be absent from the desk image and executable in the scanner image. A loop
+  // stops at the first one that is not, and the desk image holds no template snapshot.
+  expect(verifySource.split(`for b in ${binaries}; do\n`)).toHaveLength(3);
+  expect(nightlySource.split(`for b in ${binaries}; do\n`)).toHaveLength(2);
+  for (const source of [verifySource, nightlySource]) {
+    expect(source).toContain(
+      'if command -v "$b" >/dev/null 2>&1; then echo "unexpected $b in the desk image" >&2; exit 1; fi'
+    );
+    expect(source).toContain('if test -e /opt/desk/rules/nuclei-templates; then');
+  }
+  expect(verifySource).toContain(
+    'test -x "/usr/local/bin/$b" || { echo "missing $b in the scanner image" >&2; exit 1; }'
+  );
+  expect(verifySource).toContain('test -r "/opt/desk/rules/nuclei-templates/$f" ||');
 
   const pagesSource = read('.github/workflows/pages.yml');
   expect(pagesSource).not.toContain('continue-on-error: true');

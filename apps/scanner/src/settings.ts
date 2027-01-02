@@ -88,6 +88,13 @@ export interface Settings {
   zizmorBin: string | undefined;
   actionlintBin: string | undefined;
   nucleiBin: string | undefined;
+  /** Absolute path of the pinned katana binary, when installed. Red-team crawl lane only. */
+  katanaBin: string | undefined;
+  /**
+   * Absolute path of the bundled nuclei-templates snapshot, when installed. Red-team template
+   * lane only; the passive nuclei engine never reads it.
+   */
+  nucleiTemplatesDir: string | undefined;
   /** Read-only posture credential/kubeconfig/SSH key file paths (server-side only). */
   awsCredsFile: string | undefined;
   gcpSaFile: string | undefined;
@@ -359,6 +366,8 @@ export function readSettings(env: Env): Settings {
     zizmorBin: absolutePath(env, 'PANOPTES_SCANNER_ZIZMOR_BIN'),
     actionlintBin: absolutePath(env, 'PANOPTES_SCANNER_ACTIONLINT_BIN'),
     nucleiBin: absolutePath(env, 'PANOPTES_SCANNER_NUCLEI_BIN'),
+    katanaBin: absolutePath(env, 'PANOPTES_SCANNER_KATANA_BIN'),
+    nucleiTemplatesDir: absolutePath(env, 'PANOPTES_SCANNER_NUCLEI_TEMPLATES'),
     awsCredsFile: absolutePath(env, 'PANOPTES_AWS_CREDS_FILE'),
     gcpSaFile: absolutePath(env, 'PANOPTES_GCP_SA_FILE'),
     azureCredsFile: absolutePath(env, 'PANOPTES_AZURE_CREDS_FILE'),

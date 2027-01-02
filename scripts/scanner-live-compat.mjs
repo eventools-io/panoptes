@@ -1,19 +1,24 @@
-// Live 9-binary scanner compatibility and parser contract proof.
+// Live 10-binary scanner compatibility and parser contract proof, with the bundled
+// nuclei-templates snapshot.
 // Designed to execute INSIDE the built Panoptes `scanner` container image against tiny
 // synthetic fixtures (zero external network access required), invoking BOTH every live
 // upstream binary AND Panoptes's real bundled parser functions from
 // `/opt/desk/scanner/bin/compat-parsers.js`.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,6 +27,8 @@ const PARSERS_PATH =
   process.env.PANOPTES_COMPAT_PARSERS || '/opt/desk/scanner/bin/compat-parsers.js';
 const RULES_DIR = process.env.PANOPTES_SCANNER_OPENGREP_RULES || '/opt/desk/rules/opengrep';
 const VERSIONS_PATH = process.env.PANOPTES_SCANNER_VERSIONS || '/opt/desk/scanner-versions.json';
+const TEMPLATES_DIR =
+  process.env.PANOPTES_SCANNER_NUCLEI_TEMPLATES || '/opt/desk/rules/nuclei-templates';
 
 function runBin(bin, args, options = {}) {
   const start = Date.now();
@@ -65,6 +72,459 @@ function syntheticGithubPat() {
   return ['ghp_', 'aB9xK2mP7qR4tV8w', 'Y1zC6nL3jH5fD0sE9uW2'].join('');
 }
 
+// The environment that runTool() in apps/scanner/src/redteam/tools.ts gives a red-team lane tool:
+// a scratch HOME and TMPDIR, and nothing else but PATH and the locale.
+function laneEnvironment(home) {
+  return {
+    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    HOME: home,
+    TMPDIR: home,
+    LANG: 'C.UTF-8',
+    LC_ALL: 'C.UTF-8',
+  };
+}
+
+// Runs a lane tool without blocking this process, which serves the loopback fixtures meanwhile.
+// Its stdin is closed, as in the lane: katana waits for input on an open stdin that is no terminal.
+function runLaneTool(bin, args, home, timeoutMs = 120_000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      cwd: home,
+      env: laneEnvironment(home),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdout = [];
+    const stderr = [];
+    const timer = globalThis.setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.stdout.on('data', (chunk) => stdout.push(chunk));
+    child.stderr.on('data', (chunk) => stderr.push(chunk));
+    child.on('error', (error) => {
+      globalThis.clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      globalThis.clearTimeout(timer);
+      const errors = Buffer.concat(stderr).toString('utf8');
+      resolve({
+        code: code ?? -1,
+        stdout: Buffer.concat(stdout).toString('utf8'),
+        stderr: errors,
+        // The end of stderr, for a failure message.
+        tail: errors.slice(-3000),
+        durationMs: Date.now() - start,
+      });
+    });
+  });
+}
+
+// The option names in an argument vector. No value that Panoptes passes starts with a dash.
+function flagsOf(args) {
+  return [...new Set(args.filter((token) => /^-[a-z]/.test(token)))];
+}
+
+// True when the help text lists `flag` as a whole option name, not as the start of a longer one.
+function documentsFlag(helpText, flag) {
+  return helpText
+    .split(/\r?\n/)
+    .some((line) => line.trim().startsWith('-') && line.split(/[\s,=]+/).includes(flag));
+}
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+}
+
+// A loopback site, a second origin on another port that is out of scope, and a forward proxy
+// that stands in for the scanner's egress proxy: it wants the credential of its URL, forwards
+// to the site only, and records every request. A red-team lane has no path without its proxy,
+// so this check has none either: the site counts any request that did not come through it.
+async function startLoopbackLab() {
+  const marker = `panoptes-compat-${randomBytes(6).toString('hex')}`;
+  const viaProxy = randomBytes(12).toString('hex');
+  const token = randomBytes(12).toString('hex');
+  const credential = `Basic ${Buffer.from(`panoptes:${token}`).toString('base64')}`;
+  const seen = { site: [], outside: 0, proxy: [] };
+  const servers = [];
+  const serve = async (handler) => {
+    const server = createServer(handler);
+    servers.push(server);
+    return { server, port: await listen(server) };
+  };
+
+  const outside = await serve((req, res) => {
+    seen.outside += 1;
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body>out of scope</body></html>');
+  });
+  const outsideOrigin = `http://127.0.0.1:${outside.port}`;
+
+  const pages = {
+    '/': [
+      '<a href="/about">About</a>',
+      '<a href="/reports?quarter=1">Reports</a>',
+      `<a href="${outsideOrigin}/outside">Another origin</a>`,
+      '<form action="/search" method="post">',
+      '<input type="text" name="q"><input type="hidden" name="page" value="1">',
+      '<button type="submit">Search</button></form>',
+    ].join('\n'),
+    '/about': `<p>Northwind Ledger ${marker}</p>`,
+    '/reports': '<p>Quarterly reports</p>',
+  };
+  const site = await serve((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    seen.site.push({
+      method: req.method,
+      path,
+      proxied: req.headers['x-panoptes-compat-proxy'] === viaProxy,
+    });
+    const page = req.method === 'GET' ? pages[path] : undefined;
+    res.writeHead(page === undefined ? 404 : 200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(
+      page === undefined
+        ? '<html><body>Not found</body></html>'
+        : `<!doctype html><html><head><title>Northwind Ledger</title></head><body>${page}</body></html>`
+    );
+  });
+  const origin = `http://127.0.0.1:${site.port}`;
+
+  const proxy = await serve((req, res) => {
+    const entry = { method: req.method, url: req.url, authorized: false, forwarded: false };
+    seen.proxy.push(entry);
+    entry.authorized = req.headers['proxy-authorization'] === credential;
+    let target = null;
+    try {
+      target = new URL(req.url);
+    } catch {
+      // Not an absolute-form request: refused below.
+    }
+    if (!entry.authorized || target === null || target.origin !== origin) {
+      res.writeHead(entry.authorized ? 403 : 407, { 'content-type': 'text/plain' });
+      res.end('refused by the compatibility proxy');
+      return;
+    }
+    entry.forwarded = true;
+    const headers = { ...req.headers, host: target.host, 'x-panoptes-compat-proxy': viaProxy };
+    delete headers['proxy-authorization'];
+    delete headers['proxy-connection'];
+    const upstream = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: site.port,
+        method: req.method,
+        path: `${target.pathname}${target.search}`,
+        headers,
+      },
+      (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(res);
+      }
+    );
+    upstream.on('error', () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstream);
+  });
+  // A tunnel would hide its requests from this proxy, and no fixture is served over TLS.
+  proxy.server.on('connect', (req, socket) => {
+    seen.proxy.push({
+      method: 'CONNECT',
+      url: req.url,
+      authorized: req.headers['proxy-authorization'] === credential,
+      forwarded: false,
+    });
+    socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  });
+
+  return {
+    marker,
+    origin,
+    outsideOrigin,
+    proxyUrl: `http://panoptes:${token}@127.0.0.1:${proxy.port}`,
+    seen,
+    // Every request reached the site through the proxy, every proxy request carried the
+    // credential, and the origin that the page links to outside the scope was never asked for.
+    // A tool may still probe a name of its own (katana looks for an intercepting proxy at
+    // http://burpsuite/). The proxy refuses those, as the egress proxy does, and the number
+    // that it refused is returned for the report.
+    assertContained(tool) {
+      const direct = seen.site.filter((request) => !request.proxied);
+      assert.deepEqual(direct, [], `${tool} reached the site without the proxy`);
+      const anonymous = seen.proxy.filter((request) => !request.authorized);
+      assert.deepEqual(anonymous, [], `${tool} sent a proxy request without the credential`);
+      const escaped = seen.proxy.filter((request) =>
+        String(request.url).includes(`127.0.0.1:${outside.port}`)
+      );
+      assert.deepEqual(escaped, [], `${tool} asked the proxy for an origin outside its scope`);
+      assert.equal(seen.outside, 0, `${tool} requested an origin outside its scope`);
+      assert.ok(
+        seen.proxy.some((request) => request.forwarded),
+        `${tool} sent nothing through the proxy`
+      );
+      return seen.proxy.filter((request) => !request.forwarded).length;
+    },
+    reset() {
+      seen.site.length = 0;
+      seen.proxy.length = 0;
+      seen.outside = 0;
+    },
+    async close() {
+      for (const server of servers) {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  };
+}
+
+// 10. Katana, the crawler of the authorized red-team crawl lane: version, every option of the
+// real argument vector, and a live crawl of the loopback site through the loopback proxy.
+async function katanaCompat(parsers, lab, work, tag) {
+  const home = join(work, 'katana-home');
+  mkdirSync(home, { recursive: true });
+  const versionText = await runLaneTool('katana', ['-version'], home, 15_000);
+  assert.equal(
+    versionText.code,
+    0,
+    `katana -version exited ${versionText.code}: ${versionText.tail}`
+  );
+  const version =
+    /Current version:\s*(\S+)/.exec(`${versionText.stdout}\n${versionText.stderr}`)?.[1] ??
+    'unknown';
+  const listFile = join(home, 'seeds.txt');
+  writeFileSync(listFile, `${lab.origin}/\n`);
+  // As in the lane, the proxy URL reaches katana in a private config file, not as an argument.
+  const configFile = join(home, 'katana.yaml');
+  writeFileSync(configFile, parsers.katanaConfig(lab.proxyUrl), { mode: 0o600 });
+  const args = parsers.katanaArgs({
+    listFile,
+    configFile,
+    origins: [lab.origin],
+    depth: 3,
+    maxPages: 50,
+    durationSeconds: 30,
+    rate: 20,
+  });
+
+  const help = await runLaneTool('katana', ['-h'], home, 15_000);
+  assert.equal(help.code, 0, `katana -h exited ${help.code}: ${help.tail}`);
+  const flags = flagsOf(args);
+  for (const flag of flags) {
+    assert.ok(
+      documentsFlag(`${help.stdout}\n${help.stderr}`, flag),
+      `katana binary no longer documents required crawl flag ${flag}`
+    );
+  }
+  assert.ok(
+    !args.some((token) => token.includes(lab.proxyUrl)),
+    'the proxy credential must stay off the katana argument list'
+  );
+
+  lab.reset();
+  const res = await runLaneTool('katana', args, home);
+  assert.equal(res.code, 0, `katana exited ${res.code}: ${res.tail}`);
+  const parsed = parsers.parseKatanaOutput(res.stdout);
+  assert.equal(parsed.malformed, 0, 'katana had malformed output lines');
+  assert.equal(parsed.truncated, false, 'katana output was truncated');
+  const found = (method, path) =>
+    parsed.items.find(
+      (item) => item.method === method && item.origin === lab.origin && item.path === path
+    );
+  const summary = parsed.items.map((item) => `${item.method} ${item.path}`).join(', ');
+  assert.ok(found('GET', '/about'), `expected the linked page, got: ${summary}`);
+  assert.deepEqual(
+    found('GET', '/reports')?.params.map((param) => [param.name, param.in]),
+    [['quarter', 'query']],
+    `expected the query parameter of a linked page, got: ${summary}`
+  );
+  assert.deepEqual(
+    found('POST', '/search')
+      ?.params.map((param) => [param.name, param.in])
+      .sort(),
+    [
+      ['page', 'form'],
+      ['q', 'form'],
+    ],
+    `expected the fields of the extracted form, got: ${summary}`
+  );
+  // The crawl reads pages. It never submits the form it found.
+  assert.deepEqual(
+    lab.seen.site.filter((request) => request.method !== 'GET' && request.method !== 'HEAD'),
+    [],
+    'katana sent a request that is not a read'
+  );
+  assert.ok(
+    lab.seen.site.some((request) => request.path === '/about'),
+    'katana did not fetch the linked page'
+  );
+  const refused = lab.assertContained('katana');
+  return {
+    tool: 'katana',
+    tag,
+    version,
+    detail: `${flags.length} crawl flags, ${parsed.items.length} endpoints through the proxy (${refused} probes refused), 0 malformed`,
+    durationMs: res.durationMs,
+  };
+}
+
+function countSnapshot(dir) {
+  const counts = { files: 0, other: 0 };
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) counts.files += 1;
+    else if (!entry.isDirectory()) counts.other += 1;
+  }
+  return counts;
+}
+
+// The bundled nuclei-templates snapshot of the authorized red-team template lane: the tree is
+// the one the build manifest recorded, the bundled nuclei loads every profile directory offline
+// from the read-only image, and a run with the real argument vector sends its requests through
+// the proxy and returns matches that the real parser reads.
+async function templateSnapshotCompat(parsers, lab, work, snapshot) {
+  assert.ok(existsSync(TEMPLATES_DIR), `Missing template snapshot at ${TEMPLATES_DIR}`);
+  const counted = countSnapshot(TEMPLATES_DIR);
+  assert.equal(counted.other, 0, 'the template snapshot holds an entry that is not a plain file');
+  assert.equal(
+    counted.files,
+    snapshot.files,
+    `the template snapshot holds ${counted.files} files, its manifest records ${snapshot.files}`
+  );
+  for (const path of snapshot.paths) {
+    assert.ok(existsSync(join(TEMPLATES_DIR, path)), `the template snapshot lacks ${path}`);
+  }
+  const profiles = Object.values(parsers.TEMPLATE_PROFILE_DIRECTORIES);
+  for (const directory of profiles) {
+    assert.ok(snapshot.paths.includes(directory), `profile directory ${directory} is not bundled`);
+    assert.ok(
+      readdirSync(join(TEMPLATES_DIR, directory), { recursive: true }).some((name) =>
+        String(name).endsWith('.yaml')
+      ),
+      `profile directory ${directory} holds no template`
+    );
+  }
+
+  const home = join(work, 'nuclei-home');
+  mkdirSync(home, { recursive: true });
+  const listFile = join(home, 'targets.txt');
+  const proxyFile = join(home, 'proxy.txt');
+  writeFileSync(listFile, `${lab.origin}\n`);
+  writeFileSync(proxyFile, `${lab.proxyUrl}\n`, { mode: 0o600 });
+  const common = { listFile, proxyFile, rate: 20, includeIntrusive: false };
+  const start = Date.now();
+
+  // Every real option, and every bundled template behind it, must load. `-validate` stops before
+  // a request is sent. Fuzzing templates are a run of their own, as in the lane.
+  const help = await runLaneTool('nuclei', ['-h'], home, 15_000);
+  assert.equal(help.code, 0, `nuclei -h exited ${help.code}: ${help.tail}`);
+  const flags = new Set();
+  for (const directories of [profiles.filter((directory) => directory !== 'dast'), ['dast']]) {
+    const args = parsers.nucleiActiveArgs({
+      ...common,
+      templatesRoot: TEMPLATES_DIR,
+      directories,
+      dast: directories[0] === 'dast',
+    });
+    assert.ok(args.includes('-duc') && args.includes('-t'), 'nuclei must run with -duc and -t');
+    for (const flag of flagsOf(args)) {
+      flags.add(flag);
+      assert.ok(
+        documentsFlag(`${help.stdout}\n${help.stderr}`, flag),
+        `nuclei binary no longer documents required template flag ${flag}`
+      );
+    }
+    lab.reset();
+    const validated = await runLaneTool('nuclei', [...args, '-validate'], home, 300_000);
+    assert.equal(
+      validated.code,
+      0,
+      `nuclei could not load ${directories.join(', ')}: ${validated.tail}`
+    );
+    assert.deepEqual(lab.seen.site, [], 'nuclei -validate sent a request');
+  }
+
+  // A synthetic snapshot root with two templates that match the same page. The run excludes the
+  // one tagged intrusive. The root is read-only, as the bundled one is in the image.
+  const root = join(work, 'synthetic-templates');
+  const directory = join(root, 'http', 'exposures');
+  mkdirSync(directory, { recursive: true });
+  const template = (id, tags) =>
+    [
+      `id: ${id}`,
+      '',
+      'info:',
+      '  name: Panoptes compatibility marker',
+      '  author: panoptes',
+      '  severity: info',
+      '  description: Synthetic template of the scanner compatibility check.',
+      `  tags: ${tags}`,
+      '',
+      'http:',
+      '  - method: GET',
+      '    path:',
+      '      - "{{BaseURL}}/about"',
+      '    matchers:',
+      '      - type: word',
+      '        part: body',
+      '        words:',
+      `          - "${lab.marker}"`,
+      '',
+    ].join('\n');
+  writeFileSync(
+    join(directory, 'panoptes-compat-marker.yaml'),
+    template('panoptes-compat-marker', 'panoptes,exposure')
+  );
+  writeFileSync(
+    join(directory, 'panoptes-compat-intrusive.yaml'),
+    template('panoptes-compat-intrusive', 'panoptes,intrusive')
+  );
+  chmodSync(directory, 0o555);
+  chmodSync(join(root, 'http'), 0o555);
+  chmodSync(root, 0o555);
+  let res;
+  try {
+    lab.reset();
+    res = await runLaneTool(
+      'nuclei',
+      parsers.nucleiActiveArgs({
+        ...common,
+        templatesRoot: root,
+        directories: ['http/exposures'],
+        dast: false,
+      }),
+      home
+    );
+  } finally {
+    chmodSync(root, 0o755);
+    chmodSync(join(root, 'http'), 0o755);
+    chmodSync(directory, 0o755);
+  }
+  assert.equal(res.code, 0, `nuclei exited ${res.code}: ${res.tail}`);
+  const parsed = parsers.parseNucleiActiveOutput(res.stdout);
+  assert.equal(parsed.malformed, 0, 'nuclei had malformed output lines');
+  assert.deepEqual(
+    parsed.items.map((item) => [item.template_id, item.origin, item.path, item.severity]),
+    [['panoptes-compat-marker', lab.origin, '/about', 'info']],
+    `expected one match from the template that is not intrusive: ${res.stdout.slice(0, 2000)}`
+  );
+  assert.ok(
+    lab.seen.site.some((request) => request.path === '/about'),
+    'nuclei did not request the page of its match'
+  );
+  const refused = lab.assertContained('nuclei');
+  // With `-duc` and an explicit root, nuclei installs no template directory of its own.
+  assert.ok(!existsSync(join(home, 'nuclei-templates')), 'nuclei downloaded its own templates');
+  return {
+    tool: snapshot.name,
+    tag: snapshot.tag,
+    version: `${counted.files} files, sha256:${snapshot.sha256.slice(0, 12)}`,
+    detail: `${profiles.length} profile directories loaded offline, ${flags.size} template flags, 1 match through the proxy (${refused} probes refused)`,
+    durationMs: Date.now() - start,
+  };
+}
+
 async function main() {
   assert.ok(existsSync(PARSERS_PATH), `Missing bundled parsers at ${PARSERS_PATH}`);
   assert.ok(existsSync(RULES_DIR), `Missing OpenGrep rules at ${RULES_DIR}`);
@@ -81,6 +541,7 @@ async function main() {
     'zizmor',
     'actionlint',
     'nuclei',
+    'katana',
   ];
   for (const name of expectedTools) {
     assert.ok(
@@ -88,6 +549,28 @@ async function main() {
       `versions.json is missing tag or sha256 for ${name}`
     );
   }
+  assert.deepEqual(
+    Object.keys(versionsManifest.tools).sort(),
+    [...expectedTools].sort(),
+    'versions.json lists a binary that this check does not cover'
+  );
+  assert.deepEqual(
+    Object.keys(versionsManifest.templates ?? {}),
+    ['nuclei-templates'],
+    'versions.json must record exactly the nuclei-templates snapshot'
+  );
+  const templateSnapshot = {
+    name: 'nuclei-templates',
+    ...versionsManifest.templates['nuclei-templates'],
+  };
+  assert.ok(
+    /^v\d+\.\d+\.\d+$/.test(templateSnapshot.tag) &&
+      /^[0-9a-f]{64}$/.test(templateSnapshot.sha256) &&
+      Number.isSafeInteger(templateSnapshot.files) &&
+      templateSnapshot.files > 0 &&
+      Array.isArray(templateSnapshot.paths),
+    'versions.json is missing the tag, sha256, file count or paths of nuclei-templates'
+  );
 
   const parsers = await import(pathToFileURL(PARSERS_PATH).href);
   const work = mkdtempSync(join(tmpdir(), 'panoptes-scanner-compat-'));
@@ -505,8 +988,18 @@ async function main() {
       });
     }
 
+    // 10 and the template snapshot. Both belong to the authorized red-team lanes, which send
+    // every request through a scope-enforcing proxy, so both run against one loopback lab.
+    const lab = await startLoopbackLab();
+    try {
+      results.push(await katanaCompat(parsers, lab, work, versionsManifest.tools.katana.tag));
+      results.push(await templateSnapshotCompat(parsers, lab, work, templateSnapshot));
+    } finally {
+      await lab.close();
+    }
+
     const markdown = [
-      '## Live 9-Binary Scanner Compatibility Proof',
+      '## Live 10-Binary Scanner Compatibility Proof',
       '',
       '| Engine | Release tag | Live `--version` | Contract check | Time |',
       '| --- | --- | --- | --- | --- |',

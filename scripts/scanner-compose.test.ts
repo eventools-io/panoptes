@@ -6,12 +6,14 @@ import { devNull } from 'node:os';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { z } from 'zod';
+import { SCANNER_TEMPLATE_SNAPSHOTS } from './install-scanner-tools.mjs';
+import { SCANNER_TEMPLATE_NOTICE_PROVENANCE } from './scanner-notices-data.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 
 it('builds the scanner image with integrity-verified upstream engines, as an unprivileged user, with its notices', () => {
   const docker = readFileSync(resolve(root, 'Dockerfile'), 'utf8');
-  // The 9 scanner engines are fetched by scripts/install-scanner-tools.mjs (verified against
+  // The 10 scanner engines are fetched by scripts/install-scanner-tools.mjs (verified against
   // live GitHub Release SHA-256 digests) inside a dedicated engines stage before runtime.
   const engineStage = docker.split(' AS engines\n')[1]?.split('\nFROM ')[0] ?? '';
   expect(engineStage).toContain(
@@ -32,9 +34,40 @@ it('builds the scanner image with integrity-verified upstream engines, as an unp
     'zizmor',
     'actionlint',
     'nuclei',
+    'katana',
   ]) {
     expect(engineStage, `engines ${bin}`).toContain(bin);
+    const version = `${bin.replace('-', '_').toUpperCase()}_VERSION`;
+    expect(engineStage, `engines ${version}`).toContain(`ARG ${version}=latest\n`);
+    expect(engineStage, `engines ${version}`).toContain(`  ${version}="\${${version}}" \\\n`);
   }
+  expect(engineStage).toContain(
+    'for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei katana; do'
+  );
+  // The template snapshot never follows latest: the stage pins one tag with the SHA-256 of its
+  // source archive, and that pair is a reviewed one. The same verified installer fetches it.
+  const snapshotTag = /^ARG NUCLEI_TEMPLATES_VERSION=(\S+)$/m.exec(engineStage)?.[1];
+  const snapshotDigest = /^ARG NUCLEI_TEMPLATES_SHA256=(\S+)$/m.exec(engineStage)?.[1];
+  expect(snapshotTag).toMatch(/^v\d+\.\d+\.\d+$/);
+  expect(snapshotDigest).toMatch(/^[0-9a-f]{64}$/);
+  expect(SCANNER_TEMPLATE_NOTICE_PROVENANCE[0]?.reviewedArchives).toHaveProperty(
+    [snapshotTag ?? ''],
+    snapshotDigest
+  );
+  expect(engineStage).toContain('  NUCLEI_TEMPLATES_VERSION="${NUCLEI_TEMPLATES_VERSION}" \\\n');
+  expect(engineStage).toContain('  NUCLEI_TEMPLATES_SHA256="${NUCLEI_TEMPLATES_SHA256}" \\\n');
+  const snapshot = SCANNER_TEMPLATE_SNAPSHOTS[0]!;
+  for (const directory of snapshot.directories) {
+    expect(engineStage, `engines ${directory}`).toMatch(
+      new RegExp(`for d in [^;]*\\b${directory}\\b[^;]*; do`)
+    );
+  }
+  expect(engineStage).toContain('test -d "/engines/nuclei-templates/$d";');
+  for (const file of snapshot.files) {
+    expect(engineStage).toContain(`test -f /engines/nuclei-templates/${file};`);
+  }
+  expect(engineStage).toContain('test -z "$(find /engines/nuclei-templates ! -type f ! -type d)";');
+  expect(engineStage).not.toMatch(/curl|wget|ADD |codeload|nuclei-passive/);
   const stage = docker.split(' AS scanner\n')[1]?.split('\nFROM ')[0] ?? '';
   // git and its certificates come from one dated Debian snapshot, so a rebuild installs the
   // same packages, and the build stops if the version is not the one reviewed.
@@ -47,10 +80,11 @@ it('builds the scanner image with integrity-verified upstream engines, as an unp
   expect(stage).toMatch(/test "\$\(git --version\)" = "git version \d+\.\d+\.\d+"; \\\n/);
   expect(stage).toContain('test "$(bwrap --version)" = "bubblewrap 0.8.0"');
   expect(stage).toContain('rm -rf /var/lib/apt/lists/*;');
-  // Only the verified engines, versions manifest, opengrep rules, bundle, vendored audit skill, licence, third-party notices and database CA are copied in.
+  // Only the verified engines, versions manifest, template snapshot, opengrep rules, bundle, vendored audit skill, licence, third-party notices and database CA are copied in.
   expect([...stage.matchAll(/^COPY (.+)$/gm)].map((m) => m[1])).toEqual([
-    '--from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/opengrep /engines/gitleaks /engines/kingfisher /engines/trivy /engines/syft /engines/osv-scanner /engines/zizmor /engines/actionlint /engines/nuclei /usr/local/bin/',
+    '--from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/opengrep /engines/gitleaks /engines/kingfisher /engines/trivy /engines/syft /engines/osv-scanner /engines/zizmor /engines/actionlint /engines/nuclei /engines/katana /usr/local/bin/',
     '--from=engines --chown=root:node --chmod=u=r,g=r,o= /engines/versions.json /opt/desk/scanner-versions.json',
+    '--from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/nuclei-templates/ rules/nuclei-templates/',
     '--from=dependencies --chown=root:node --chmod=u=rX,g=rX,o= /usr/local/lib/pnpm/ /usr/local/lib/pnpm/',
     '--chown=root:node --chmod=u=rX,g=rX,o= rules/opengrep/ rules/opengrep/',
     '--from=build --chown=root:node --chmod=u=rX,g=rX,o= /src/apps/scanner/dist/ scanner/',
@@ -67,6 +101,11 @@ it('builds the scanner image with integrity-verified upstream engines, as an unp
   expect(stage).toContain('PANOPTES_SCANNER_ZIZMOR_BIN=/usr/local/bin/zizmor');
   expect(stage).toContain('PANOPTES_SCANNER_ACTIONLINT_BIN=/usr/local/bin/actionlint');
   expect(stage).toContain('PANOPTES_SCANNER_NUCLEI_BIN=/usr/local/bin/nuclei');
+  expect(stage).toContain('PANOPTES_SCANNER_KATANA_BIN=/usr/local/bin/katana');
+  // The snapshot of the red-team template lane is not the trusted root of the passive engine.
+  expect(stage).toContain('PANOPTES_SCANNER_NUCLEI_TEMPLATES=/opt/desk/rules/nuclei-templates');
+  expect(stage).toMatch(/^WORKDIR \/opt\/desk$/m);
+  expect(stage).not.toMatch(/COPY [^\n]*nuclei-passive/);
   expect(stage).toContain('PANOPTES_SCANNER_OPENGREP_RULES=/opt/desk/rules/opengrep');
   const dockerignore = readFileSync(resolve(root, '.dockerignore'), 'utf8');
   const noticeStage = docker.split(' AS scanner-notices\n')[1]?.split('\nFROM ')[0] ?? '';
@@ -83,13 +122,15 @@ it('builds the scanner image with integrity-verified upstream engines, as an unp
   expect(dockerignore.split('\n')).toContain('!scripts/scanner-notices.mjs');
   expect(dockerignore.split('\n')).toContain('!scripts/scanner-notices-data.mjs');
   expect(dockerignore.split('\n')).toContain('!certs/supabase-ca.crt');
+  expect(dockerignore.split('\n')).toContain('!third-party/scanner/katana-LICENSE');
+  expect(dockerignore.split('\n')).toContain('!third-party/scanner/nuclei-templates-LICENSE');
   expect(stage).not.toMatch(/curl|wget|(?:^|[^\w/])(?:npm|pnpm)\s|ADD /);
   expect(stage).toContain('install -d -m 0700 -o node -g node /var/lib/panoptes/scratch');
   expect(stage).toMatch(/\nUSER node\nCMD \["node", "\/opt\/desk\/scanner\/bin\/main\.js"\]\n/);
   // The API, worker and migration image stays as it was: no git, engines or package manager step.
   const runtime = docker.split(' AS runtime\n')[1] ?? '';
   expect(runtime).not.toMatch(
-    /apt-get|scanner|engines|opengrep|gitleaks|kingfisher|trivy|syft|osv-scanner|zizmor|actionlint|nuclei/
+    /apt-get|scanner|engines|opengrep|gitleaks|kingfisher|trivy|syft|osv-scanner|zizmor|actionlint|nuclei|katana/
   );
 });
 
