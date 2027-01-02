@@ -15,6 +15,7 @@
 import { z } from 'zod';
 import {
   REDTEAM_CHECK_CLASS_WEIGHTS,
+  redteamOffensiveInputSchema,
   redteamSurfaceInputSchema,
   type RedteamCheckClass,
   type RedteamFindingInput,
@@ -459,6 +460,15 @@ const jobExtras = {
 export const redteamActiveJobSchema = redteamActiveInputSchema.safeExtend(jobExtras);
 export const redteamCrawlJobSchema = redteamCrawlInputSchema.safeExtend(jobExtras);
 export const redteamTemplatesJobSchema = redteamTemplatesInputSchema.safeExtend(jobExtras);
+
+/**
+ * The job payload of an offensive action: the public input plus the administrator who queued
+ * it. The scanner asks before every request and every build step whether that administrator
+ * is still one, so disabling or demoting the account stops a queued or running action.
+ */
+export const redteamOffensiveJobSchema = redteamOffensiveInputSchema.safeExtend({
+  requested_by: redteamRequesterSchema,
+});
 
 export interface ActiveSurface {
   readonly id: string;
