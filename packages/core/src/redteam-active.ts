@@ -33,6 +33,7 @@ export const REDTEAM_ACTIVE_CLASSES = [
   'path-traversal',
   'open-redirect',
   'cmdi',
+  'ssrf',
   'exposure',
 ] as const;
 export type RedteamActiveClass = (typeof REDTEAM_ACTIVE_CLASSES)[number];
@@ -40,11 +41,14 @@ export type RedteamActiveClass = (typeof REDTEAM_ACTIVE_CLASSES)[number];
 export const REDTEAM_ACTIVE_TECHNIQUES = [
   'sqli-error',
   'sqli-boolean',
+  'sqli-time',
   'xss-reflected',
   'ssti-arithmetic',
   'traversal-file',
   'redirect-external',
   'cmdi-arithmetic',
+  'cmdi-time',
+  'ssrf-response',
   'cors-credentialed',
   'exposure-file',
 ] as const;
@@ -97,6 +101,11 @@ export const redteamActiveInputSchema = z
      */
     coverage: z.enum(REDTEAM_ACTIVE_COVERAGE).default('full'),
     include_mutating: z.boolean().default(false),
+    /**
+     * Whether the run may ask a database or a shell to wait a few seconds, which is the only
+     * proof for an injection that shows nothing in the answer. Off, no delay payload is sent.
+     */
+    include_timing: z.boolean().default(true),
     recheck: z.boolean().default(false),
     discover: z.boolean().default(true),
     max_requests: z
@@ -309,6 +318,8 @@ export const redteamAssessmentInputSchema = z
       .default([...REDTEAM_ASSESSMENT_STAGES]),
     accept_discovered: z.boolean().default(false),
     include_mutating: z.boolean().default(false),
+    /** Whether the active stage may send delay payloads. See the active input. */
+    include_timing: z.boolean().default(true),
     coverage: z.enum(REDTEAM_ACTIVE_COVERAGE).default('full'),
     depth: z
       .int()
@@ -358,6 +369,7 @@ const pipelineStepSchema = z.discriminatedUnion('stage', [
     stage: z.literal('active'),
     coverage: z.enum(REDTEAM_ACTIVE_COVERAGE),
     include_mutating: z.boolean(),
+    include_timing: z.boolean().default(true),
     max_requests: z.int().min(1).max(REDTEAM_ACTIVE_LIMITS.maxRequests),
   }),
   z.strictObject({
@@ -403,6 +415,7 @@ export function redteamAssessmentPlan(input: RedteamAssessmentInput): {
         stage,
         coverage: input.coverage,
         include_mutating: input.include_mutating,
+        include_timing: input.include_timing,
         max_requests: input.active_max_requests,
       });
     else if (stage === 'templates')
@@ -423,6 +436,7 @@ export function redteamAssessmentPlan(input: RedteamAssessmentInput): {
             ...shared,
             coverage: input.coverage,
             include_mutating: input.include_mutating,
+            include_timing: input.include_timing,
             max_requests: input.active_max_requests,
             pipeline,
           }
@@ -657,7 +671,8 @@ export function activePoints(surface: Pick<ActiveSurface, 'params' | 'method'>):
 function relevance(checkClass: RedteamActiveClass, point: ActivePoint): number {
   if (checkClass === 'path-traversal')
     return point.in === 'path' ? 2 : FILE_NAME.test(point.name) ? 1 : 0;
-  if (checkClass === 'open-redirect') return URL_NAME.test(point.name) ? 1 : 0;
+  if (checkClass === 'open-redirect' || checkClass === 'ssrf')
+    return URL_NAME.test(point.name) ? 1 : 0;
   if (checkClass === 'cmdi') return COMMAND_NAME.test(point.name) ? 1 : 0;
   if (checkClass === 'ssti' || checkClass === 'xss') return TEXT_NAME.test(point.name) ? 1 : 0;
   return 0;
@@ -916,6 +931,8 @@ export interface ActiveObservation {
   readonly truncated: boolean;
   /** True when the body arrived in a content encoding that the transport did not decode. */
   readonly undecoded?: boolean;
+  /** Milliseconds from sending the request to the end of the answer, when it was measured. */
+  readonly elapsed_ms?: number;
 }
 
 export interface ActiveProbe {
@@ -938,7 +955,11 @@ export type ActiveOracle =
   | { readonly kind: 'file-signature'; readonly file: 'passwd' | 'win-ini' }
   | { readonly kind: 'redirect'; readonly hosts: readonly [string, string] }
   | { readonly kind: 'cors'; readonly origins: readonly [string, string] }
-  | { readonly kind: 'exposed-file'; readonly file: string };
+  | { readonly kind: 'exposed-file'; readonly file: string }
+  /** The delays that the first probe and the confirmation probe ask for. */
+  | { readonly kind: 'timing'; readonly delays_ms: readonly [number, number] }
+  /** The answer shows a page of the target that the target fetched for the payload. */
+  | { readonly kind: 'fetched-page' };
 
 export interface ActiveCase {
   readonly id: string;
@@ -972,6 +993,95 @@ function factors(random: ActiveRandom): { left: number; right: number; product: 
   const left = random.int(1103, 9973);
   const right = random.int(1103, 9973);
   return { left, right, product: String(left * right) };
+}
+
+/** The seconds that a delay payload asks for: first the probe, then its confirmation. */
+export const REDTEAM_ACTIVE_TIMING_SECONDS = [3, 5] as const;
+
+export interface ActiveCaseOptions {
+  /** Whether delay payloads are part of the cases. Without it none is built. */
+  readonly timing?: boolean;
+  /** Other delays than the default, in seconds, the first shorter than the second. */
+  readonly delays?: readonly [number, number];
+  /**
+   * The origin of the surface, for the class that asks the target to fetch one of its own
+   * pages. Without it that class has no case.
+   */
+  readonly origin?: string;
+}
+
+/**
+ * The delay cases for one point. Each asks for a wait and proves nothing by the answer's text,
+ * so it is the proof for an injection that stays silent. A case sends one request; only a slow
+ * answer is followed by the same payload with no delay and by a longer delay.
+ *
+ * The SQL forms put the sleep where a database evaluates it once for the statement: in a
+ * derived table that the outer query reads (MySQL, MariaDB) or in a scalar subquery that
+ * names no column of the row (PostgreSQL). A bare sleep call in a condition runs for every row the statement reads and
+ * can hold a database for minutes, so none is built. Every form only narrows the statement
+ * with AND and leaves its end as it was: no OR, no second statement and no comment.
+ */
+function timingCases(
+  checkClass: 'sqli' | 'cmdi',
+  point: ActivePoint,
+  base: string,
+  random: ActiveRandom,
+  delays: readonly [number, number]
+): ActiveCase[] {
+  const technique = checkClass === 'sqli' ? 'sqli-time' : 'cmdi-time';
+  type Shape = { variant: string; render: (seconds: number) => string };
+  const shapes: Shape[] = [];
+  if (checkClass === 'sqli') {
+    // The outer query reads the column of the derived table, so an engine cannot leave the
+    // sleep out as unused. The value is zero, so the condition is false: a statement that
+    // writes matches no row while it waits.
+    const mysql = (seconds: number): string =>
+      `(SELECT * FROM (SELECT(SLEEP(${seconds})))${random.token()})`;
+    const postgres = (seconds: number): string => {
+      const number = random.int(1103, 9973);
+      return `${number}=(SELECT ${number} FROM PG_SLEEP(${seconds}))`;
+    };
+    const closed = (condition: string): string => {
+      const number = random.int(1103, 9973);
+      return `${base}' AND ${condition} AND '${number}'='${number}`;
+    };
+    shapes.push(
+      { variant: 'mysql-string', render: (seconds) => closed(mysql(seconds)) },
+      { variant: 'postgres-string', render: (seconds) => closed(postgres(seconds)) }
+    );
+    if (isNumericText(base))
+      shapes.push(
+        { variant: 'mysql-numeric', render: (seconds) => `${base} AND ${mysql(seconds)}` },
+        { variant: 'postgres-numeric', render: (seconds) => `${base} AND ${postgres(seconds)}` }
+      );
+  } else {
+    const shell = (before: string, after = ''): Shape['render'] => {
+      return (seconds) => `${base}${before}sleep ${seconds}${after}`;
+    };
+    shapes.push(
+      { variant: 'semicolon', render: shell(';') },
+      { variant: 'pipe', render: shell('|') },
+      { variant: 'newline', render: shell('\n') },
+      { variant: 'substitution', render: shell('$(', ')') },
+      { variant: 'backtick', render: shell('`', '`') },
+      { variant: 'single-quote', render: shell("';", ";'") }
+    );
+  }
+  return shapes.map((shape) => ({
+    id: caseId(technique, shape.variant, point),
+    check_class: checkClass,
+    technique,
+    variant: shape.variant,
+    point,
+    base,
+    primary: [{ id: 'delay', value: shape.render(delays[0]) }],
+    confirm: [
+      { id: 'zero', value: shape.render(0) },
+      { id: 'delay-again', value: shape.render(delays[1]) },
+      { id: 'zero-again', value: shape.render(0) },
+    ],
+    oracle: { kind: 'timing', delays_ms: [delays[0] * 1000, delays[1] * 1000] },
+  }));
 }
 
 function arithmeticCases(
@@ -1267,8 +1377,10 @@ export function activeCases(
   point: ActivePoint | null,
   base: string,
   random: ActiveRandom,
-  location?: string
+  location?: string,
+  options: ActiveCaseOptions = {}
 ): ActiveCase[] {
+  const delays = options.delays ?? REDTEAM_ACTIVE_TIMING_SECONDS;
   if (checkClass === 'exposure') {
     const file = location === undefined ? undefined : exposedFileAt(location);
     // A surface that names a sensitive file asks one question: is the file served? A
@@ -1365,6 +1477,8 @@ export function activeCases(
         oracle: { kind: 'sql-boolean' },
       });
     }
+    // Last, so that a parameter which an answer already proved is never asked to wait.
+    if (options.timing === true) cases.push(...timingCases('sqli', point, base, random, delays));
     return cases;
   }
   if (checkClass === 'xss') {
@@ -1407,8 +1521,12 @@ export function activeCases(
       },
     ];
   }
-  if (checkClass === 'ssti' || checkClass === 'cmdi')
-    return arithmeticCases(checkClass, point, base, random);
+  if (checkClass === 'ssti') return arithmeticCases(checkClass, point, base, random);
+  if (checkClass === 'cmdi')
+    return [
+      ...arithmeticCases(checkClass, point, base, random),
+      ...(options.timing === true ? timingCases('cmdi', point, base, random, delays) : []),
+    ];
   if (checkClass === 'path-traversal') {
     const up = '../'.repeat(8);
     const files: readonly { variant: string; value: string; file: 'passwd' | 'win-ini' }[] = [
@@ -1441,6 +1559,32 @@ export function activeCases(
       ],
       oracle: { kind: 'file-signature', file: entry.file },
     }));
+  }
+  if (checkClass === 'ssrf') {
+    // The payload is an address of the target itself, so nothing leaves the scope: a target
+    // that fetches it shows one of its own pages. The control is a path that cannot exist,
+    // and the second probe carries a query that no cache has an answer for.
+    const origin = options.origin;
+    if (origin === undefined) return [];
+    return [
+      {
+        id: caseId('ssrf-response', 'own-origin', point),
+        check_class: 'ssrf',
+        technique: 'ssrf-response',
+        variant: 'own-origin',
+        point,
+        base,
+        primary: [{ id: 'first', value: `${origin}/` }],
+        confirm: [
+          {
+            id: 'control',
+            value: `${origin}/.panoptes-control-${random.token()}${random.token()}`,
+          },
+          { id: 'second', value: `${origin}/?${random.token()}` },
+        ],
+        oracle: { kind: 'fetched-page' },
+      },
+    ];
   }
   const shapes: readonly { variant: string; render: (host: string) => string }[] = [
     { variant: 'absolute', render: (host) => `https://${host}/` },
@@ -1896,6 +2040,138 @@ function unreadBaseline(baselines: readonly ActiveObservation[]): boolean {
   );
 }
 
+/**
+ * Why response times on this surface cannot carry a delay proof, or null when they can. The
+ * benign answers must have been timed and must be quick: next to an answer that takes half the
+ * delay by itself, a wait of that length shows nothing.
+ */
+export function activeTimingUnusable(
+  baselines: readonly ActiveObservation[],
+  delayMs: number
+): string | null {
+  if (baselines.length === 0) return 'No baseline response was recorded.';
+  if (baselines.some((entry) => entry.elapsed_ms === undefined))
+    return 'The response time of the benign request was not measured.';
+  const slowest = Math.max(...baselines.map((entry) => entry.elapsed_ms ?? 0));
+  if (slowest > delayMs / 2)
+    return `The benign request takes ${Math.round(slowest)} ms without any payload, which is too long for a delay of ${delayMs} ms to show.`;
+  return null;
+}
+
+/** The share of a requested delay that an answer must take to count as delayed. */
+const DELAY_REACHED = 0.95;
+
+/**
+ * What the controls of a delay case say so far: the same payload with a delay of zero, before
+ * and after the longer delay. A control that is slow, or that a filter answered, decides the
+ * case against a finding whatever the other probes show.
+ */
+function delayControls(
+  delayMs: number,
+  observations: ActiveObservations
+): { readonly failure: { reason: string; facts: ActiveFacts } | null; readonly slowest: number } {
+  let slowest = 0;
+  for (const control of [observations.zero, observations['zero-again']]) {
+    if (control === undefined) continue;
+    const unusable = activeControlUnusable(control);
+    if (unusable !== null)
+      return {
+        failure: {
+          reason: `The same payload without a delay ${unusable}, so it does not show that the time comes from the delay.`,
+          facts: { control_status: control.status },
+        },
+        slowest,
+      };
+    slowest = Math.max(slowest, control.elapsed_ms ?? 0);
+  }
+  if (slowest > delayMs / 2)
+    return {
+      failure: {
+        reason:
+          'The same payload without a delay is slow as well, so the time does not come from the delay.',
+        facts: { control_ms: Math.round(slowest) },
+      },
+      slowest,
+    };
+  return { failure: null, slowest };
+}
+
+/**
+ * Whether the controls that came back so far already decide a delay case against a finding.
+ * A caller asks this before it sends the longer delay, so that a target which is slow for
+ * another reason is not asked to wait again.
+ */
+export function activeDelayRefuted(
+  testCase: ActiveCase,
+  observations: ActiveObservations
+): boolean {
+  const oracle = testCase.oracle;
+  return (
+    oracle.kind === 'timing' && delayControls(oracle.delays_ms[0], observations).failure !== null
+  );
+}
+
+/** A piece of a page that is long enough to be told from other text. */
+const MARKER_MIN = 24;
+const MARKER_MAX = 160;
+
+function pagePieces(body: string): string[] {
+  const pieces: string[] = [];
+  // A line break or the start of a tag ends a piece, so a page on one line has pieces too.
+  for (const raw of body.split(/[\r\n<]+/)) {
+    const piece = raw.trim();
+    if (piece.length >= MARKER_MIN) pieces.push(piece.slice(0, MARKER_MAX));
+  }
+  return pieces;
+}
+
+/**
+ * The text by which a copy of the target's start page is recognized in an answer, or the
+ * reason why there is none. The start page is read twice by the run itself. A piece counts
+ * only when both readings show it, so that a nonce or a clock on the page is left out, and
+ * only when the benign answer of the tested page does not show it already.
+ */
+function referenceMarkers(
+  observations: ActiveObservations,
+  baselines: readonly ActiveObservation[]
+): readonly string[] | string {
+  const readings = [observations.reference, observations['reference-again']];
+  for (const reading of readings) {
+    if (reading === undefined)
+      return 'The start page of the target was not read, so a copy of it would not be recognized.';
+    if (
+      reading.status < 200 ||
+      reading.status >= 300 ||
+      reading.truncated ||
+      reading.undecoded === true
+    )
+      return `The start page of the target could not be read whole (HTTP ${reading.status}), so a copy of it would not be recognized.`;
+  }
+  const again = new Set(pagePieces(readings[1]?.body ?? ''));
+  const pieces = [...new Set(pagePieces(readings[0]?.body ?? ''))].filter(
+    (piece) => again.has(piece) && !baselines.some((entry) => entry.body.includes(piece))
+  );
+  if (pieces.length === 0)
+    return 'The start page of the target has no text that the tested page does not show for a benign value, so a copy of it would not be recognized.';
+  return pieces
+    .sort((left, right) => right.length - left.length || (left < right ? -1 : 1))
+    .slice(0, 3);
+}
+
+/**
+ * Why the two readings of the start page cannot serve as the reference, or null when they
+ * can. A caller asks this before it sends the probe: without a reference the answer could
+ * decide nothing, and an application that follows a redirect of its start page would be sent
+ * to wherever that redirect leads.
+ */
+export function activeReferenceUnusable(
+  observations: ActiveObservations,
+  baselines: readonly ActiveObservation[]
+): string | null {
+  const markers = referenceMarkers(observations, baselines);
+  return typeof markers === 'string' ? markers : null;
+}
+
 const UNREAD_BASELINE =
   'A benign response was cut at the size limit, not decoded, throttled or refused, so it does not show that the page is free of the signal.';
 
@@ -1960,6 +2236,48 @@ function screenProbes(
 ): ActiveScreening {
   const oracle = testCase.oracle;
   if (baselines.length === 0) return inconclusive('No baseline response was recorded.');
+  if (oracle.kind === 'timing') {
+    const delayMs = oracle.delays_ms[0];
+    const unusable = activeTimingUnusable(baselines, delayMs);
+    if (unusable !== null) return inconclusive(unusable);
+    const delayed = observations.delay;
+    if (delayed === undefined) return inconclusive(MISSING);
+    if (delayed.elapsed_ms === undefined)
+      return inconclusive('The response time of the probe was not measured.');
+    const elapsed = Math.round(delayed.elapsed_ms);
+    if (delayed.elapsed_ms < delayMs * DELAY_REACHED)
+      return resisted('The response did not take the delay that the payload asked for.', {
+        status: delayed.status,
+        elapsed_ms: elapsed,
+      });
+    // A filter that holds a request before it refuses it did not run the payload.
+    const unevaluated = notEvaluated(testCase, baselines, observations);
+    if (unevaluated !== null) return unevaluated;
+    return candidate('The response took as long as the delay that the payload asked for.', {
+      status: delayed.status,
+      delay_ms: delayMs,
+      elapsed_ms: elapsed,
+    });
+  }
+  if (oracle.kind === 'fetched-page') {
+    const markers = referenceMarkers(observations, baselines);
+    if (typeof markers === 'string') return inconclusive(markers);
+    const fetched = observations.first;
+    if (fetched === undefined) return inconclusive(MISSING);
+    if (!markers.every((marker) => fetched.body.includes(marker))) {
+      if (fetched.truncated) return inconclusive(TRUNCATED);
+      return resisted('The response does not show the text of the start page of the target.', {
+        status: fetched.status,
+      });
+    }
+    if (unreadBaseline(baselines)) return inconclusive(UNREAD_BASELINE);
+    const unevaluated = notEvaluated(testCase, baselines, observations);
+    if (unevaluated !== null) return unevaluated;
+    return candidate(
+      'The response shows the text of the start page of the target, which the tested page does not show for a benign value.',
+      { status: fetched.status, lines_matched: markers.length }
+    );
+  }
   if (oracle.kind === 'sql-error') {
     const broken = observations.break;
     const balanced = observations.balanced;
@@ -2153,6 +2471,56 @@ export function confirmActiveCase(
     reason: `${screening.reason} The signal reproduced with fresh values.`,
     facts: { ...screening.facts, ...facts, reproduced: true },
   });
+  if (oracle.kind === 'timing') {
+    const [delayMs, secondMs] = oracle.delays_ms;
+    const controls = delayControls(delayMs, observations);
+    if (controls.failure !== null)
+      return {
+        verdict: 'inconclusive',
+        reason: controls.failure.reason,
+        facts: { ...screening.facts, ...controls.failure.facts },
+      };
+    const first = observations.delay;
+    const again = observations['delay-again'];
+    if (
+      first?.elapsed_ms === undefined ||
+      again?.elapsed_ms === undefined ||
+      observations.zero?.elapsed_ms === undefined ||
+      observations['zero-again']?.elapsed_ms === undefined
+    )
+      return unreproduced();
+    const second = { second_delay_ms: secondMs, second_elapsed_ms: Math.round(again.elapsed_ms) };
+    if (again.elapsed_ms < secondMs * DELAY_REACHED) return unreproduced(second);
+    // The time must follow the number: a page that is slow by itself takes as long for both.
+    if (again.elapsed_ms - first.elapsed_ms < (secondMs - delayMs) / 2)
+      return unreproduced({ ...second, follows_delay: false });
+    if (turnedAway(again.status)) return unreproduced(second);
+    return vulnerable({ ...second, control_ms: Math.round(controls.slowest) });
+  }
+  if (oracle.kind === 'fetched-page') {
+    const markers = referenceMarkers(observations, baselines);
+    const control = observations.control;
+    const again = observations.second;
+    if (typeof markers === 'string' || control === undefined || again === undefined)
+      return unreproduced();
+    const shows = (entry: ActiveObservation): boolean =>
+      markers.every((marker) => entry.body.includes(marker));
+    if (shows(control))
+      return {
+        verdict: 'inconclusive',
+        reason:
+          'A path that cannot exist is answered with the same text, so the page shows the start page whatever it is asked for and did not fetch it.',
+        facts: { ...screening.facts, control_shows_page: true },
+      };
+    const unusable = activeControlUnusable(control);
+    if (unusable !== null)
+      return {
+        verdict: 'inconclusive',
+        reason: `The answer for a path that cannot exist ${unusable}, so it does not rule out a page that always shows the start page.`,
+        facts: { ...screening.facts, control_status: control.status },
+      };
+    return shows(again) ? vulnerable({ control_shows_page: false }) : unreproduced();
+  }
   if (oracle.kind === 'sql-error') {
     const again = observations['break-again'];
     if (again === undefined) return unreproduced();
@@ -2268,6 +2636,17 @@ const FINDING_TEXT: Readonly<Record<RedteamActiveTechnique, FindingText>> = {
     limits:
       'The payloads only narrowed the existing query with AND conditions. No data was read, no OR condition was used and nothing was delayed.',
   },
+  'sqli-time': {
+    name: 'SQL injection (time-based, blind)',
+    severity: 'high',
+    confidence: 'likely',
+    impact:
+      'A condition supplied in this parameter made the database wait, which indicates that the value is evaluated as SQL although the response shows no sign of it. An attacker could use the same behaviour to infer stored data one condition at a time.',
+    remediation:
+      'Bind this value as a query parameter or use a query builder that does so. Do not build SQL text from request input.',
+    limits:
+      'The payloads asked the database to wait once per statement, first for the shorter and then for the longer time, and only narrowed the existing query with AND conditions. No data was read, no OR condition, second statement or comment was used.',
+  },
   'xss-reflected': {
     name: 'Reflected HTML injection (cross-site scripting)',
     severity: 'medium',
@@ -2320,6 +2699,28 @@ const FINDING_TEXT: Readonly<Record<RedteamActiveTechnique, FindingText>> = {
       'Do not pass request input to a shell. Call the program directly with an argument array, and validate the value against a strict allowlist.',
     limits:
       'The payload asked the shell to print the product of two random integers; no other command was sent.',
+  },
+  'cmdi-time': {
+    name: 'Operating system command injection (time-based, blind)',
+    severity: 'critical',
+    confidence: 'likely',
+    impact:
+      'Input in this parameter made a command shell wait, which indicates that the shell interprets the value although the response shows no output. An attacker could run commands as the application process.',
+    remediation:
+      'Do not pass request input to a shell. Call the program directly with an argument array, and validate the value against a strict allowlist.',
+    limits:
+      'The payloads asked the shell to sleep, first for the shorter and then for the longer time; no other command was sent.',
+  },
+  'ssrf-response': {
+    name: 'Server-side request forgery',
+    severity: 'high',
+    confidence: 'confirmed',
+    impact:
+      'The application fetched an address of its own origin that was supplied in this parameter, and showed the answer. Whether it also fetches internal services, cloud metadata or other hosts that only the server can reach was not tested and needs further validation. Where it does, an attacker can read what those answer.',
+    remediation:
+      'Do not fetch addresses taken from request input. Where a fetch is the feature, allow only a fixed list of hosts, resolve the name once and refuse private, loopback and link-local addresses, and do not follow redirects.',
+    limits:
+      'The payload was the address of the start page of the tested application itself, and of a path of it that cannot exist. No other host and no internal address was requested, and the fetched text was not stored.',
   },
   'exposure-file': {
     name: 'Sensitive file exposed',

@@ -143,7 +143,13 @@ describe('red-team assessment chain', () => {
           pipeline: {
             accept_discovered: false,
             steps: [
-              { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 300 },
+              {
+                stage: 'active',
+                coverage: 'full',
+                include_mutating: false,
+                include_timing: true,
+                max_requests: 300,
+              },
               ...STEPS,
             ],
           },
@@ -201,7 +207,7 @@ describe('red-team assessment chain', () => {
         // The active stage that would run again for what it accepted.
         [
           STEPS,
-          { coverage: 'full', include_mutating: false, max_requests: 300 },
+          { coverage: 'full', include_mutating: false, include_timing: true, max_requests: 300 },
           ' The templates stage did not run.',
         ],
       ] as const)
@@ -342,7 +348,12 @@ describe('red-team assessment chain', () => {
         pipeline: { accept_discovered: true, steps: STEPS },
         discovered,
         now: new Date(),
-        again: { coverage: 'full', include_mutating: false, max_requests: 300 },
+        again: {
+          coverage: 'full',
+          include_mutating: false,
+          include_timing: true,
+          max_requests: 300,
+        },
       });
       // The round was not queued for this chain, so the chain does not move on to the
       // templates either: the surfaces it accepted would go untested by its active stage.

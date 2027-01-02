@@ -20,7 +20,7 @@ function native(score: BenchmarkScore) {
  * benign answer; the other sits behind a filter that refuses every payload. "Resisted" would be
  * a claim about an application that never evaluated a payload.
  */
-const UNDECIDABLE = ['decoy-sql-docs', 'decoy-waf'];
+const UNDECIDABLE = ['decoy-sql-docs', 'decoy-tarpit', 'decoy-waf'];
 
 function undecided(score: BenchmarkScore): string[] {
   return score.cases
@@ -36,7 +36,7 @@ describe('active checks against the Northwind Ledger range', () => {
       const score = await runRangeBenchmark('vulnerable');
       await keep(score);
       const weaknesses = native(score).filter((entry) => entry.kind === 'weakness');
-      expect(weaknesses.length).toBe(14);
+      expect(weaknesses.length).toBe(17);
       expect(weaknesses.filter((entry) => entry.outcome !== 'tp')).toEqual([]);
       expect(score.cases.filter((entry) => entry.outcome === 'fp')).toEqual([]);
       expect(score.unexpected_candidates).toEqual([]);

@@ -449,7 +449,11 @@ describe('active payload catalog', () => {
       /<script|onerror|onload|javascript:/i,
     ];
     for (const name of REDTEAM_ACTIVE_CLASSES) {
-      const cases = activeCases(name, name === 'exposure' ? null : POINT, '7', sequence());
+      // Without the timing option no case asks for a wait. The origin is what the class
+      // that names a page of the target itself needs.
+      const cases = activeCases(name, name === 'exposure' ? null : POINT, '7', sequence(), '', {
+        origin: 'https://app.example.test',
+      });
       expect(cases.length).toBeGreaterThan(0);
       for (const entry of cases) {
         expect(entry.check_class).toBe(name);
@@ -1455,7 +1459,13 @@ describe('full coverage and tool inputs', () => {
         pipeline: {
           accept_discovered: true,
           steps: [
-            { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 2000 },
+            {
+              stage: 'active',
+              coverage: 'full',
+              include_mutating: false,
+              include_timing: true,
+              max_requests: 2000,
+            },
             {
               stage: 'templates',
               profiles: ['exposures', 'misconfiguration', 'dast'],

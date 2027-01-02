@@ -98,6 +98,7 @@ export const ACTIVE_CLASS_LABELS: Readonly<Record<RedteamActiveClass, string>> =
   'path-traversal': 'Path traversal (path-traversal)',
   'open-redirect': 'Open redirect (open-redirect)',
   cmdi: 'Command injection (cmdi)',
+  ssrf: 'Server-side request forgery (ssrf)',
   exposure: 'Exposure (exposure)',
 };
 
@@ -265,6 +266,7 @@ export interface ActiveChecksForm {
   principal_id: string;
   coverage: RedteamActiveCoverage;
   include_mutating: boolean;
+  include_timing: boolean;
   recheck: boolean;
   discover: boolean;
   max_requests: string;
@@ -279,6 +281,7 @@ export function defaultActiveChecksForm(): ActiveChecksForm {
     principal_id: '',
     coverage: 'full',
     include_mutating: false,
+    include_timing: true,
     recheck: false,
     discover: true,
     max_requests: String(REDTEAM_ACTIVE_LIMITS.defaultRequests),
@@ -320,6 +323,7 @@ export function validateActiveChecks(
     ...(form.principal_id ? { principal_id: form.principal_id } : {}),
     coverage: form.coverage,
     include_mutating: form.include_mutating,
+    include_timing: form.include_timing,
     recheck: form.recheck,
     discover: form.discover,
     max_requests: requests,
@@ -426,6 +430,8 @@ export interface AssessmentForm {
   stages: RedteamAssessmentStage[];
   accept_discovered: boolean;
   include_mutating: boolean;
+  /** Whether the active stage may send delay payloads. Sent only with that stage. */
+  include_timing: boolean;
   profiles: RedteamTemplateProfile[];
   principal_id: string;
   acknowledged: boolean;
@@ -437,6 +443,7 @@ export function defaultAssessmentForm(): AssessmentForm {
     stages: [...REDTEAM_ASSESSMENT_STAGES],
     accept_discovered: false,
     include_mutating: false,
+    include_timing: true,
     profiles: ['exposures', 'misconfiguration', 'dast'],
     principal_id: '',
     acknowledged: false,
@@ -478,6 +485,7 @@ export function validateAssessment(
       : {}),
     ...(stages.includes('active')
       ? {
+          include_timing: form.include_timing,
           coverage: ASSESSMENT_LIMITS.coverage,
           active_max_requests: ASSESSMENT_LIMITS.active_max_requests,
         }

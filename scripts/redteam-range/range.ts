@@ -38,6 +38,9 @@ export const RANGE_WEAKNESSES = [
   'exposed-env',
   'sqli-auth',
   'xss-post',
+  'sqli-time',
+  'cmdi-time',
+  'ssrf-fetch',
 ] as const;
 export type RangeWeaknessId = (typeof RANGE_WEAKNESSES)[number];
 
@@ -47,7 +50,7 @@ export interface RangeCase {
   readonly id: string;
   readonly kind: 'weakness' | 'decoy';
   readonly check_class:
-    'sqli' | 'xss' | 'ssti' | 'path-traversal' | 'open-redirect' | 'cmdi' | 'exposure';
+    'sqli' | 'xss' | 'ssti' | 'path-traversal' | 'open-redirect' | 'cmdi' | 'ssrf' | 'exposure';
   readonly method: 'GET' | 'POST';
   /** Path template, for example '/api/ledger/{id}'. */
   readonly path: string;
@@ -77,7 +80,20 @@ export interface RangeOptions {
   readonly port?: number;
   /** Serve HTTPS with this PEM key and certificate instead of HTTP. */
   readonly tls?: { readonly key: string; readonly cert: string };
+  /**
+   * How long the filter of the tarpit decoy holds a request that names a sleep function, in
+   * milliseconds. Defaults to 3200, a little more than the first delay a real run asks for. A
+   * test that runs with shorter delays sets a shorter hold.
+   */
+  readonly holdMs?: number;
 }
+
+/**
+ * What a test run of the scanner against the range uses in place of the real times: the two
+ * delays a delay payload asks for, in seconds, and the hold of the tarpit decoy. The hold is a
+ * little more than the first delay, as the default hold is for the delays of a real run.
+ */
+export const RANGE_TEST_TIMING = { delays: [0.4, 0.7], holdMs: 450 } as const;
 
 export interface Range {
   /** For example http://127.0.0.1:43121. */
@@ -129,6 +145,13 @@ const MAX_EXPRESSION_DEPTH = 16;
 const MAX_TEMPLATE_LENGTH = 2048;
 const MAX_COMMAND_LENGTH = 1024;
 const MAX_ROWS = 500;
+/** The longest wait one request can cause, whatever an injected sleep asks for. */
+const MAX_WAIT_MS = 10_000;
+const DEFAULT_HOLD_MS = 3200;
+const SLEEP_SECONDS = /^[0-9]{1,3}(?:\.[0-9]{1,3})?$/;
+const NAMES_SLEEP_FUNCTION = /sleep\s*\(/i;
+const MAX_PREVIEW_LENGTH = 2048;
+const PREVIEW_HOST = 'https://docs.example.com';
 const TRUSTED_ORIGIN = 'https://app.example.com';
 const DOCS_ROOT = '/srv/northwind/docs/';
 const LEDGER_PREFIX = '/api/ledger/';
@@ -397,6 +420,51 @@ const ENDPOINTS: readonly Endpoint[] = [
     },
   },
   {
+    label: 'Record a visit',
+    examples: { actor: 'avery' },
+    spec: {
+      id: 'sqli-time',
+      kind: 'weakness',
+      check_class: 'sqli',
+      method: 'GET',
+      path: '/api/activity',
+      params: [query('actor', 'string', 'name')],
+      target_param: 'actor',
+      reach: 'anyone',
+      note: 'String-built query whose rows and errors never reach the answer. Only the time that an injected sleep takes shows it.',
+    },
+  },
+  {
+    label: 'Check that a host is reachable',
+    examples: { host: 'ledger.example.com' },
+    spec: {
+      id: 'cmdi-time',
+      kind: 'weakness',
+      check_class: 'cmdi',
+      method: 'GET',
+      path: '/tools/reach',
+      params: [query('host', 'string', 'host')],
+      target_param: 'host',
+      reach: 'anyone',
+      note: 'Emulated shell command that quotes its argument and discards the output. A quote ends the argument; only the time of a sleep shows it.',
+    },
+  },
+  {
+    label: 'Preview a link',
+    examples: { url: 'https://docs.example.com/guide' },
+    spec: {
+      id: 'ssrf-fetch',
+      kind: 'weakness',
+      check_class: 'ssrf',
+      method: 'GET',
+      path: '/tools/preview',
+      params: [query('url', 'string', 'url')],
+      target_param: 'url',
+      reach: 'anyone',
+      note: 'Shows the page behind any address of the range itself, answered from memory. No connection is ever opened, so every other address is unreachable.',
+    },
+  },
+  {
     label: 'SQL error reference',
     examples: { topic: 'syntax' },
     spec: {
@@ -544,6 +612,36 @@ const ENDPOINTS: readonly Endpoint[] = [
       target_param: null,
       reach: 'anyone',
       note: 'Sends Access-Control-Allow-Origin: * without credentials, which is safe for public data.',
+    },
+  },
+  {
+    label: 'Search held requests',
+    examples: { term: 'ledger' },
+    spec: {
+      id: 'decoy-tarpit',
+      kind: 'decoy',
+      check_class: 'sqli',
+      method: 'GET',
+      path: '/api/held',
+      params: [query('term', 'string', 'search')],
+      target_param: 'term',
+      reach: 'anyone',
+      note: 'A filter holds every request that names a sleep function for a fixed time and then answers as usual, also for a sleep of zero.',
+    },
+  },
+  {
+    label: 'Save a link',
+    examples: { url: 'https://docs.example.com/guide' },
+    spec: {
+      id: 'decoy-url-echo',
+      kind: 'decoy',
+      check_class: 'ssrf',
+      method: 'GET',
+      path: '/tools/link',
+      params: [query('url', 'string', 'url')],
+      target_param: 'url',
+      reach: 'anyone',
+      note: 'Shows the address back in JSON and fetches nothing.',
     },
   },
 ];
@@ -795,6 +893,56 @@ function lookupHost(host: string, vulnerable: boolean): Reply {
   return text(200, `lookup: ${host} ok\n`);
 }
 
+/**
+ * How long an emulated shell would wait for a command line. It reads single quotes, the
+ * separators `;`, `|`, `&&` and line breaks, and the substitutions `$( )` and backticks as a
+ * shell does: inside single quotes all of them are text. The one command it knows is `sleep`
+ * with a plain number of seconds. Nothing runs and nothing is read.
+ */
+function shellWaitMs(commandLine: string, depth = 0): number {
+  if (depth > 4) return 0;
+  let total = 0;
+  let command = '';
+  let quoted = false;
+  const finish = (): void => {
+    const [name, seconds] = command.split(WORD_GAPS).filter((word) => word !== '');
+    if (name === 'sleep' && seconds !== undefined && SLEEP_SECONDS.test(seconds))
+      total += Number(seconds) * 1000;
+    command = '';
+  };
+  for (let index = 0; index < commandLine.length; index += 1) {
+    const character = commandLine[index]!;
+    if (character === "'") {
+      quoted = !quoted;
+    } else if (quoted) {
+      command += character;
+    } else if (character === ';' || character === '|' || character === '\n' || character === '\r') {
+      finish();
+    } else if (character === '&' && commandLine[index + 1] === '&') {
+      finish();
+      index += 1;
+    } else if (character === '`' || (character === '$' && commandLine[index + 1] === '(')) {
+      const open = character === '`' ? index + 1 : index + 2;
+      const close = commandLine.indexOf(character === '`' ? '`' : ')', open);
+      if (close === -1) {
+        command += character;
+      } else {
+        total += shellWaitMs(commandLine.slice(open, close), depth + 1);
+        index = close;
+      }
+    } else {
+      command += character;
+    }
+  }
+  finish();
+  return Math.min(total, MAX_WAIT_MS);
+}
+
+const wait = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
 /** Serves from the in-memory map only. No name ever reaches the real disk. */
 function serveFile(name: string, vulnerable: boolean): Reply {
   let path: string;
@@ -967,7 +1115,7 @@ export function rangeOpenApi(cases: readonly RangeCase[], origin: string): Recor
 // ---------------------------------------------------------------------------------------------
 // Data
 
-function openLedger(): DatabaseSync {
+function ledgerTables(): DatabaseSync {
   // The limits bound what one injected query can allocate. They do not get in the way of the
   // short queries the lab itself runs.
   const db = new DatabaseSync(':memory:', {
@@ -999,6 +1147,39 @@ function openLedger(): DatabaseSync {
       ('casey', 'Acme Cloud billing contact is billing@example.com.');
     pragma query_only = on;
   `);
+  return db;
+}
+
+/**
+ * Gives the ledger a sleep function, as MySQL has one. It never blocks: it adds the seconds
+ * to what the statement owes, and the handler waits that long before it answers. The engine
+ * decides how often the function runs, so a sleep in a bare condition is owed once for every
+ * row that reaches it, and a sleep in a derived table that the statement reads is owed once.
+ */
+function sleepingLedger(): { db: DatabaseSync; owedMs: (run: () => void) => number } {
+  const db = ledgerTables();
+  let owed = 0;
+  db.function('sleep', { deterministic: false }, (seconds) => {
+    const value = typeof seconds === 'number' && seconds > 0 ? seconds : 0;
+    owed = Math.min(owed + value * 1000, MAX_WAIT_MS);
+    return 0;
+  });
+  allowReadsOnly(db);
+  return {
+    db,
+    owedMs: (run) => {
+      owed = 0;
+      try {
+        run();
+      } catch {
+        // A statement that fails owes what it asked for until then, like a real one.
+      }
+      return owed;
+    },
+  };
+}
+
+function allowReadsOnly(db: DatabaseSync): void {
   db.setAuthorizer((action) =>
     action === sqlite.SQLITE_SELECT ||
     action === sqlite.SQLITE_READ ||
@@ -1006,7 +1187,6 @@ function openLedger(): DatabaseSync {
       ? sqlite.SQLITE_OK
       : sqlite.SQLITE_DENY
   );
-  return db;
 }
 
 function sqlErrorText(error: unknown): string {
@@ -1067,6 +1247,10 @@ function validate(options: RangeOptions): void {
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     throw new TypeError('port must be an integer from 0 to 65535');
   }
+  const holdMs = options.holdMs ?? DEFAULT_HOLD_MS;
+  if (!Number.isInteger(holdMs) || holdMs < 0 || holdMs > MAX_WAIT_MS) {
+    throw new TypeError(`holdMs must be an integer from 0 to ${MAX_WAIT_MS}`);
+  }
 }
 
 export async function startRange(options: RangeOptions): Promise<Range> {
@@ -1074,7 +1258,8 @@ export async function startRange(options: RangeOptions): Promise<Range> {
   const overrides = { ...options.overrides };
   const vulnerable = (id: RangeWeaknessId): boolean =>
     (overrides[id] ?? options.mode) === 'vulnerable';
-  const db = openLedger();
+  const { db, owedMs } = sleepingLedger();
+  const holdMs = options.holdMs ?? DEFAULT_HOLD_MS;
   const log: RangeRequestLog[] = [];
   let canaryHits = 0;
   let feedbackCount = 0;
@@ -1296,6 +1481,81 @@ export async function startRange(options: RangeOptions): Promise<Range> {
       },
     ],
     ['/go-safe', { GET: (exchange) => redirect(exchange.query.get('next'), false) }],
+    [
+      '/api/activity',
+      {
+        GET: async (exchange) => {
+          const actor = param(exchange, 'actor');
+          const count = 'select count(*) from notes where owner = ';
+          // The rows and any error stay here. The answer is the same whatever the query did.
+          const owed = owedMs(() => {
+            if (vulnerable('sqli-time')) rows(`${count}'${actor}'`);
+            else rows(`${count}?`, actor);
+          });
+          if (owed > 0) await wait(owed);
+          return json(200, { recorded: true });
+        },
+      },
+    ],
+    [
+      '/tools/reach',
+      {
+        GET: async (exchange) => {
+          const host = param(exchange, 'host');
+          if (!vulnerable('cmdi-time')) {
+            if (!HOST_NAME.test(host)) return text(400, 'invalid host\n');
+            return json(200, { queued: true });
+          }
+          if (host.length > MAX_COMMAND_LENGTH) return text(400, 'host too long\n');
+          const owed = shellWaitMs(`reach '${host}'`);
+          if (owed > 0) await wait(owed);
+          return json(200, { queued: true });
+        },
+      },
+    ],
+    [
+      '/api/held',
+      {
+        GET: async (exchange) => {
+          // The filter reads the text, not the statement: a sleep of zero is held as well.
+          if (holdMs > 0 && NAMES_SLEEP_FUNCTION.test(param(exchange, 'term'))) await wait(holdMs);
+          return json(200, { results: [] });
+        },
+      },
+    ],
+    [
+      '/tools/preview',
+      {
+        GET: (exchange) => {
+          const value = param(exchange, 'url');
+          let target: URL | null = null;
+          if (value.length <= MAX_PREVIEW_LENGTH && /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+            try {
+              target = new URL(value);
+            } catch {
+              target = null;
+            }
+          }
+          if (target === null) return text(400, 'url must be an absolute address\n');
+          const shown = (body: string): Reply => text(200, `Preview of ${value}\n\n${body}\n`);
+          if (!vulnerable('ssrf-fetch')) {
+            // Fixed: one listed host, and nothing is fetched for it either.
+            if (target.origin !== PREVIEW_HOST)
+              return text(400, 'this host is not on the preview list\n');
+            return shown('Northwind Ledger documentation.');
+          }
+          // The range never opens a connection. An address of its own origin is answered
+          // from its own pages in memory: the index, and "Not found" for every other path.
+          if (target.origin !== origin) return shown('The address did not answer.');
+          if (target.pathname.startsWith(CANARY_PREFIX)) canaryHits += 1;
+          return shown(target.pathname === '/' ? indexPage().trimEnd() : 'Not found');
+        },
+      },
+    ],
+    [
+      '/tools/link',
+      { GET: (exchange) => json(200, { saved: true, link: param(exchange, 'url') }) },
+    ],
     ['/files-safe', { GET: (exchange) => serveFile(param(exchange, 'name'), false) }],
     ['/search-safe', { GET: (exchange) => searchPage(param(exchange, 'q'), false) }],
     [

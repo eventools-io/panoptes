@@ -15,7 +15,13 @@ import { withScannerTestDb, type Sql } from '@panoptes/db';
 import { sealOpaqueSecret } from '@panoptes/models';
 import { redteamActive } from '../../apps/scanner/src/redteam/active.js';
 import { createEgressAuthority } from '../../apps/scanner/src/redteam/egress-cert.js';
-import { startRange, type Range, type RangeCase, type RangeMode } from './range.js';
+import {
+  RANGE_TEST_TIMING,
+  startRange,
+  type Range,
+  type RangeCase,
+  type RangeMode,
+} from './range.js';
 
 /** Cases that only a template lane could find. The native catalog now covers every case. */
 const TEMPLATE_CASES: ReadonlySet<string> = new Set<string>();
@@ -195,8 +201,13 @@ export async function runRangeBenchmark(mode: RangeMode): Promise<BenchmarkScore
   const env = { ...process.env, PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE: keyFile };
   const authority = createEgressAuthority();
   const leaf = authority.issue('localhost');
-  const range = await startRange({ mode });
-  const secure = await startRange({ mode, tls: { key: leaf.keyPem, cert: leaf.certPem } });
+  const { delays: timingDelays, holdMs } = RANGE_TEST_TIMING;
+  const range = await startRange({ mode, holdMs });
+  const secure = await startRange({
+    mode,
+    holdMs,
+    tls: { key: leaf.keyPem, cert: leaf.certPem },
+  });
   try {
     return await withScannerTestDb(async (scanner, owner) => {
       const context = {
@@ -206,7 +217,7 @@ export async function runRangeBenchmark(mode: RangeMode): Promise<BenchmarkScore
       };
       const open = range.cases.filter((entry) => entry.reach === 'anyone');
       const { workflowId, surfaces } = await seedWorkflow(owner, range, open);
-      const handler = redteamActive({ env });
+      const handler = redteamActive({ env, timingDelays });
       const anonymous = (await handler(
         job(workflowId, { max_requests: 2000 }),
         context
@@ -239,7 +250,7 @@ export async function runRangeBenchmark(mode: RangeMode): Promise<BenchmarkScore
            ${sealed.iv}, ${sealed.ciphertext}, ${sealed.authTag}, 'Configured',
            ${sealed.secretFingerprint})
         returning id`;
-      const signedIn = (await redteamActive({ env, ca: authority.certPem })(
+      const signedIn = (await redteamActive({ env, ca: authority.certPem, timingDelays })(
         job(authenticated.workflowId, { max_requests: 2000, principal_id: principalRow!.id }),
         context
       )) as Summary;

@@ -526,7 +526,12 @@ describe('active red-team checks', () => {
         expect(app.state).toMatchObject({ posts: 0, canary: 0 });
         expect(app.log.every((entry) => entry.method === 'GET')).toBe(true);
         const sent = app.log.map((entry) => decodeURIComponent(entry.query)).join('\n');
-        expect(/ OR |UNION|SLEEP|DROP|;\s*(rm|curl|wget)/i.test(sent)).toBe(false);
+        expect(/ OR |UNION|DROP|WAITFOR|BENCHMARK|;\s*(rm|curl|wget)/i.test(sent)).toBe(false);
+        // A wait is asked for only where a database runs it once for the statement, or as a
+        // bare sleep of a shell.
+        const waits = /\(SELECT\(SLEEP\([0-9.]+\)\)\)|FROM PG_SLEEP\([0-9.]+\)|sleep [0-9.]+/g;
+        expect(sent).toMatch(waits);
+        expect(/sleep/i.test(sent.replace(waits, ''))).toBe(false);
         // Evidence holds metadata and digests, never a response body.
         const evidence = await owner<
           { summary: string; response_meta: unknown; request_meta: unknown }[]
@@ -1496,6 +1501,7 @@ describe('active red-team checks', () => {
           job(first.workflowId, {
             check_classes: ['exposure'],
             max_requests: 300,
+            include_timing: false,
             pipeline: { accept_discovered: true, steps: [templates] },
           }),
           context(scanner)
@@ -1509,6 +1515,8 @@ describe('active red-team checks', () => {
             payload: expect.objectContaining({
               coverage: 'full',
               include_mutating: false,
+              // The round sends what the stage before it was allowed to send, and no more.
+              include_timing: false,
               max_requests: 300,
               // The chain after the stage is unchanged; only the round is counted.
               pipeline: { accept_discovered: true, steps: [templates], active_rounds: 1 },

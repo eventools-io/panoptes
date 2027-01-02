@@ -17,6 +17,9 @@ import {
   ACTIVE_EXPOSED_FILES,
   REDTEAM_ACTIVE_CATALOG_VERSION,
   activeControlUnusable,
+  activeDelayRefuted,
+  activeReferenceUnusable,
+  activeTimingUnusable,
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
   activeBaseValue,
@@ -42,6 +45,7 @@ import {
   redteamSurfaceParamSchema,
   screenActiveCase,
   type ActiveCase,
+  type ActiveCaseOptions,
   type ActiveDiscoveredAt,
   type ActiveFacts,
   type ActiveObservation,
@@ -115,6 +119,8 @@ export interface RedteamActiveConfig {
   readonly maxRunMs?: number;
   /** An additional trust root for a synthetic HTTPS target in tests. */
   readonly ca?: string | Buffer;
+  /** Other delays than three and five seconds for the delay payloads, for tests. */
+  readonly timingDelays?: readonly [number, number];
 }
 
 function sha256(value: string): string {
@@ -142,10 +148,15 @@ interface ResponseReceipt {
   readonly body_bytes: number;
   readonly body_sha256: string;
   readonly truncated: boolean;
+  /** Milliseconds from sending the request to the end of the answer. */
+  readonly elapsed_ms: number;
 }
 
+/** A response with the time it took, measured after the request was admitted. */
+type TimedResponse = ActiveResponse & { readonly elapsed_ms: number };
+
 type Sent =
-  | { readonly ok: true; readonly response: ActiveResponse; readonly url: URL }
+  | { readonly ok: true; readonly response: TimedResponse; readonly url: URL }
   | { readonly ok: false; readonly reason: string; readonly fatal: boolean };
 
 interface Run {
@@ -157,6 +168,8 @@ interface Run {
   readonly gate: AdmissionGate;
   readonly request: ActiveRequest;
   readonly random: ActiveRandom;
+  /** Whether delay payloads are sent, and the delays they ask for. */
+  readonly caseOptions: ActiveCaseOptions;
   readonly now: () => Date;
   readonly timeoutMs: number;
   readonly ca: string | Buffer | undefined;
@@ -170,6 +183,11 @@ interface Run {
   readonly observed: Map<string, Map<string, string>>;
   /** Observed values that came from a hidden or password field: "<surface id> <in>:<name>". */
   readonly sensitive: Set<string>;
+  /**
+   * The start page of an origin, read twice by the run itself, or the reason why it could not
+   * be. The class that asks the target to fetch one of its own pages recognizes a copy by it.
+   */
+  readonly references: Map<string, readonly [TimedResponse, TimedResponse] | string>;
   /** Unmapped endpoints seen in responses, one entry per method, origin and route. */
   readonly discovered: Map<string, ActiveDiscoveredAt>;
   /** Discovered entries that could not be stored as surfaces. */
@@ -179,6 +197,9 @@ interface Run {
   /** Why the run stopped early, once it has. */
   halted: string | null;
 }
+
+export const ACTIVE_DELAYS_OFF_NOTE =
+  'Delay payloads were off, so an injection that shows nothing in the answer was not tested. Run again with recheck and delay payloads on to test it.';
 
 /** After this many throttled answers in a row, going on would only add load. */
 const THROTTLE_LIMIT = 3;
@@ -204,23 +225,25 @@ function surfaceOrigin(surface: Surface, baseUrl: string | null): string | null 
   return redteamProbeInternals.targetFor(surface, baseUrl)?.origin ?? null;
 }
 
-function observation(response: ActiveResponse): ActiveObservation {
+function observation(response: TimedResponse): ActiveObservation {
   return {
     status: response.status,
     headers: response.headers,
     body: response.body,
     truncated: response.truncated,
     ...(response.undecoded === true ? { undecoded: true } : {}),
+    elapsed_ms: response.elapsed_ms,
   };
 }
 
-function receipt(probe: string, response: ActiveResponse): ResponseReceipt {
+function receipt(probe: string, response: TimedResponse): ResponseReceipt {
   return {
     probe,
     status: response.status,
     body_bytes: response.body_bytes,
     body_sha256: response.body_sha256,
     truncated: response.truncated,
+    elapsed_ms: Math.round(response.elapsed_ms),
   };
 }
 
@@ -228,7 +251,12 @@ function receipt(probe: string, response: ActiveResponse): ResponseReceipt {
  * Sends one admitted request. `checkClass` names the class the request serves, so that a class
  * an administrator forbids while its check runs is refused from the next request on.
  */
-async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Promise<Sent> {
+async function send(
+  run: Run,
+  spec: ActiveRequestSpec,
+  checkClass?: string,
+  options: { readonly anonymous?: boolean } = {}
+): Promise<Sent> {
   if (run.halted !== null) return { ok: false, reason: run.halted, fatal: true };
   if (performance.now() >= run.stopAt) {
     run.halted = 'The run reached its time limit.';
@@ -243,7 +271,10 @@ async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Pro
     };
   // The principal belongs to the application at the base URL. Another origin in scope may be
   // hosted by someone else, and gets the request without it.
-  const authorization = url.origin === run.baseOrigin ? run.authorization : undefined;
+  // An anonymous request is one that the run makes as the application itself would: a page
+  // that the target fetches for a payload is fetched without the visitor's credentials.
+  const authorization =
+    options.anonymous !== true && url.origin === run.baseOrigin ? run.authorization : undefined;
   const admission = await run.gate.admit({
     url,
     method: spec.method,
@@ -257,7 +288,9 @@ async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Pro
     return { ok: false, reason: admission.reason, fatal };
   }
   try {
-    const response = await run.request({
+    // The clock starts after admission, so a wait for a rate slot is never read as a delay.
+    const started = performance.now();
+    const answered = await run.request({
       url,
       addresses: admission.addresses,
       method: admission.method,
@@ -269,6 +302,7 @@ async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Pro
       timeoutMs: run.timeoutMs,
       ...(run.ca === undefined ? {} : { ca: run.ca }),
     });
+    const response: TimedResponse = { ...answered, elapsed_ms: performance.now() - started };
     if (response.status === 429 || response.status === 503) {
       run.throttled += 1;
       if (run.throttled >= THROTTLE_LIMIT) run.halted = ACTIVE_THROTTLED;
@@ -349,7 +383,7 @@ function basesFor(run: Run, surface: Surface): Map<string, string> {
 
 interface Baseline {
   readonly bases: Map<string, string>;
-  readonly responses: readonly ActiveResponse[];
+  readonly responses: readonly TimedResponse[];
   readonly blocked: string | null;
   readonly requests: number;
 }
@@ -357,7 +391,7 @@ interface Baseline {
 async function baselineFor(run: Run, surface: Surface): Promise<Baseline> {
   const bases = basesFor(run, surface);
   const spec = buildActiveRequest(surface, bases);
-  const responses: ActiveResponse[] = [];
+  const responses: TimedResponse[] = [];
   let requests = 0;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const sent = await send(run, spec);
@@ -443,9 +477,59 @@ async function runCase(
       requests += 1;
       observations[probe.id] = observation(sent.response);
       receipts.push(receipt(probe.id, sent.response));
+      // A control that is slow as well decided the case. The longer delay is not asked for.
+      if (activeDelayRefuted(testCase, observations)) break;
     }
     return null;
   };
+  // A copy of the start page is recognized by what the run read of that page itself. The two
+  // readings are taken once for an origin and serve every surface of it.
+  if (testCase.oracle.kind === 'fetched-page') {
+    const origin = surfaceOrigin(surface, run.workflow.base_url) ?? '';
+    let reference = run.references.get(origin);
+    if (reference === undefined) {
+      const readings: TimedResponse[] = [];
+      let refused: string | null = null;
+      for (let reading = 0; reading < 2 && refused === null; reading += 1) {
+        const sent = await send(
+          run,
+          { method: 'GET', location: `${origin}/` },
+          testCase.check_class,
+          { anonymous: true }
+        );
+        if (sent.ok) {
+          requests += 1;
+          readings.push(sent.response);
+          receipts.push(receipt(reading === 0 ? 'reference' : 'reference-again', sent.response));
+        } else refused = sent.reason;
+      }
+      reference = refused ?? [readings[0]!, readings[1]!];
+      // A refusal that ends the run decided nothing about the origin.
+      if (refused === null || run.halted === null) run.references.set(origin, reference);
+    }
+    if (typeof reference === 'string')
+      return { testCase, verdict: 'blocked', reason: reference, facts: {}, receipts, requests };
+    observations.reference = observation(reference[0]);
+    observations['reference-again'] = observation(reference[1]);
+    // Without a usable reference the probe could decide nothing, and an application that
+    // follows a redirect of its start page would be sent to where the redirect leads.
+    const unusable = activeReferenceUnusable(observations, baselines);
+    if (unusable !== null)
+      return { testCase, verdict: 'inconclusive', reason: unusable, facts: {}, receipts, requests };
+  }
+  // A page that is slow by itself cannot show a delay, so it is not asked to wait at all.
+  if (testCase.oracle.kind === 'timing') {
+    const unusable = activeTimingUnusable(baselines, testCase.oracle.delays_ms[0]);
+    if (unusable !== null)
+      return {
+        testCase,
+        verdict: 'inconclusive',
+        reason: unusable,
+        facts: {},
+        receipts,
+        requests,
+      };
+  }
   const refusedPrimary = await sendProbes(testCase.primary);
   if (refusedPrimary !== null)
     return {
@@ -771,9 +855,18 @@ async function runTask(
   let planned = 0;
   let unfinished: string | null = null;
   const targets = task.points.length === 0 ? [null] : task.points;
+  const origin = surfaceOrigin(surface, run.workflow.base_url);
+  const caseOptions = origin === null ? run.caseOptions : { ...run.caseOptions, origin };
   for (const point of targets) {
     const base = point === null ? '' : (baseline.bases.get(`${point.in}:${point.name}`) ?? '');
-    const cases = activeCases(task.check_class, point, base, run.random, surface.location);
+    const cases = activeCases(
+      task.check_class,
+      point,
+      base,
+      run.random,
+      surface.location,
+      caseOptions
+    );
     planned += cases.length;
     for (const testCase of cases) {
       if (run.halted !== null) {
@@ -906,7 +999,13 @@ async function runTask(
       names.length === 0
         ? 'the response as a whole'
         : `${names.slice(0, 20).join(', ')}${names.length > 20 ? ` and ${names.length - 20} more` : ''}`;
-    const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. Tested: ${tested}. The benign request was answered with HTTP ${baseline.responses[0]?.status ?? 0}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.`;
+    // A pass without the delay cases says so: a later run skips a passed check, and the pass
+    // must not be read as a test of an injection that shows nothing in the answer.
+    const untimed =
+      !run.input.include_timing && (task.check_class === 'sqli' || task.check_class === 'cmdi')
+        ? ` ${ACTIVE_DELAYS_OFF_NOTE}`
+        : '';
+    const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. Tested: ${tested}. The benign request was answered with HTTP ${baseline.responses[0]?.status ?? 0}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.${untimed}`;
     // A recheck never clears an open finding; only a person closes one.
     if (check.status !== 'finding')
       await settle(run, check, {
@@ -979,7 +1078,7 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
   for (const origin of origins) {
     // What this origin answers for a path that cannot exist. Asked once, and only when a file
     // looks exposed: a target that answers every path with the same content exposes none.
-    let control: ActiveResponse | null | undefined;
+    let control: TimedResponse | null | undefined;
     for (const file of ACTIVE_EXPOSED_FILES) {
       if (run.halted !== null) return sweep;
       // The sweep is an exposure test like any other: the rules are read again for each path.
@@ -1314,6 +1413,10 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         }),
         request,
         random: config.random ?? cryptoActiveRandom,
+        caseOptions: {
+          timing: input.include_timing,
+          ...(config.timingDelays === undefined ? {} : { delays: config.timingDelays }),
+        },
         now,
         timeoutMs: config.timeoutMs ?? REQUEST_TIMEOUT_MS,
         ca: config.ca,
@@ -1322,6 +1425,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         baseOrigin,
         stopAt: performance.now() + (config.maxRunMs ?? ACTIVE_MAX_RUN_MS),
         surfaces,
+        references: new Map(),
         observed: new Map<string, Map<string, string>>(),
         sensitive: new Set<string>(),
         discovered: new Map<string, ActiveDiscoveredAt>(),
@@ -1423,6 +1527,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
           catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
           principal: principal?.name ?? 'anonymous',
           include_mutating: input.include_mutating,
+          include_timing: input.include_timing,
           recheck: input.recheck,
           max_requests: input.max_requests,
         },
@@ -1441,6 +1546,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
               again: {
                 coverage: input.coverage,
                 include_mutating: input.include_mutating,
+                include_timing: input.include_timing,
                 max_requests: input.max_requests,
               },
             });
