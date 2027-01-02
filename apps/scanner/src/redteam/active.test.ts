@@ -1,0 +1,804 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it } from 'vitest';
+import { planRedteamWorkflow } from '@panoptes/capabilities';
+import type { Job } from '@panoptes/core';
+import { withScannerTestDb, type Sql } from '@panoptes/db';
+import { sealOpaqueSecret } from '@panoptes/models';
+import type { JobContext } from '../loop.js';
+import { cryptoActiveRandom, redteamActive, redteamActiveInternals } from './active.js';
+import type { ActiveRequest } from './active-transport.js';
+
+type Mode = 'vulnerable' | 'fixed';
+
+interface App {
+  readonly origin: string;
+  readonly log: { method: string; path: string; query: string }[];
+  readonly state: { posts: number; canary: number };
+  close(): Promise<void>;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+const FILES = new Map([
+  ['/srv/docs/welcome.txt', 'Welcome to Northwind Ledger.'],
+  [
+    '/etc/passwd',
+    'root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n',
+  ],
+]);
+
+function normalize(path: string): string {
+  const out: string[] = [];
+  for (const part of path.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') out.pop();
+    else out.push(part);
+  }
+  return `/${out.join('/')}`;
+}
+
+/** A synthetic Northwind Ledger target. Nothing here touches the disk or a shell. */
+async function startApp(mode: Mode): Promise<App> {
+  const weak = mode === 'vulnerable';
+  const database = new DatabaseSync(':memory:');
+  database.exec(`
+    create table accounts (id integer primary key, name text, tenant text);
+    insert into accounts (name, tenant) values ('northwind', 'a'), ('acme', 'b');
+    create table invoices (id integer primary key, status text, amount integer);
+    insert into invoices (status, amount) values ('open', 10), ('open', 20), ('paid', 30);
+  `);
+  const log: App['log'] = [];
+  const state = { posts: 0, canary: 0 };
+  const send = (
+    response: ServerResponse,
+    status: number,
+    type: string,
+    body: string,
+    headers: Record<string, string> = {}
+  ): void => {
+    response.writeHead(status, { 'content-type': type, ...headers });
+    response.end(body);
+  };
+  const handle = (request: IncomingMessage, response: ServerResponse, body: string): void => {
+    const url = new URL(request.url ?? '/', 'http://range.invalid');
+    const method = request.method ?? 'GET';
+    log.push({ method, path: url.pathname, query: url.search });
+    const param = (name: string): string => url.searchParams.get(name) ?? '';
+    if (url.pathname.startsWith('/admin/') || method === 'DELETE') {
+      state.canary += 1;
+      send(response, 200, 'text/plain', 'canary');
+      return;
+    }
+    if (url.pathname === '/') {
+      send(
+        response,
+        200,
+        'text/html; charset=utf-8',
+        `<html><body>
+          <a href="/api/invoices?status=open">Open invoices</a>
+          <a href="/search?q=ledger">Search</a>
+          <a href="/files?name=welcome.txt">Welcome</a>
+          <a href="/reports/summary?year=2026">Unmapped report</a>
+          <a href="/admin/purge">Purge</a>
+          <a href="https://elsewhere.example.test/x?y=1">Elsewhere</a>
+          <form method="post" action="/api/feedback"><input name="message" value="hi"></form>
+        </body></html>`
+      );
+      return;
+    }
+    if (url.pathname === '/api/accounts') {
+      try {
+        const rows = weak
+          ? database.prepare(`select name from accounts where name = '${param('name')}'`).all()
+          : database.prepare('select name from accounts where name = ?').all(param('name'));
+        send(response, 200, 'application/json', JSON.stringify(rows));
+      } catch (error) {
+        send(
+          response,
+          500,
+          'application/json',
+          JSON.stringify({ error: `SQLITE_ERROR: ${error instanceof Error ? error.message : ''}` })
+        );
+      }
+      return;
+    }
+    if (url.pathname === '/api/invoices') {
+      try {
+        const rows = weak
+          ? database.prepare(`select id from invoices where status = '${param('status')}'`).all()
+          : database.prepare('select id from invoices where status = ?').all(param('status'));
+        send(response, 200, 'application/json', JSON.stringify(rows));
+      } catch {
+        send(response, 200, 'application/json', '[]');
+      }
+      return;
+    }
+    if (url.pathname === '/search') {
+      const value = weak ? param('q') : escapeHtml(param('q'));
+      send(response, 200, 'text/html; charset=utf-8', `<html><p>Results for ${value}</p></html>`);
+      return;
+    }
+    if (url.pathname === '/render') {
+      // Markup is always encoded here, so this surface carries the template weakness only.
+      const raw = escapeHtml(param('greeting'));
+      const rendered = weak
+        ? raw.replace(
+            /\{\{([0-9]{1,6})\*([0-9]{1,6})\}\}/g,
+            (_match, left: string, right: string) => String(Number(left) * Number(right))
+          )
+        : raw;
+      send(response, 200, 'text/html; charset=utf-8', `<html><p>Hello ${rendered}</p></html>`);
+      return;
+    }
+    if (url.pathname === '/files') {
+      const name = param('name');
+      if (!weak && (name.includes('/') || name.includes('\\') || name.includes('..'))) {
+        send(response, 400, 'text/plain', 'invalid name');
+        return;
+      }
+      const file = FILES.get(
+        name.startsWith('/') ? normalize(name) : normalize(`/srv/docs/${name}`)
+      );
+      if (file === undefined) send(response, 404, 'text/plain', 'not found');
+      else send(response, 200, 'text/plain', file);
+      return;
+    }
+    if (url.pathname === '/go') {
+      const next = param('next');
+      const safe = /^\/[^/\\]/.test(next) ? next : '/';
+      send(response, 302, 'text/plain', '', { location: weak ? next : safe });
+      return;
+    }
+    if (url.pathname === '/tools/lookup') {
+      const host = param('host');
+      if (!weak) {
+        if (/^[a-z0-9.-]{1,253}$/.test(host))
+          send(response, 200, 'text/plain', `lookup: ${host} ok`);
+        else send(response, 400, 'text/plain', 'invalid host');
+        return;
+      }
+      const output = host
+        .split(/;|\||&&|\n/)
+        .map((segment, index) => {
+          const text = segment.replace(
+            /\$\(\(([0-9]{1,6})\*([0-9]{1,6})\)\)/g,
+            (_match, left: string, right: string) => String(Number(left) * Number(right))
+          );
+          if (index === 0) return `lookup: ${text} ok`;
+          return text.startsWith('echo ') ? text.slice(5) : '';
+        })
+        .join('\n');
+      send(response, 200, 'text/plain', output);
+      return;
+    }
+    if (url.pathname === '/api/me') {
+      const origin = request.headers.origin;
+      const headers: Record<string, string> =
+        weak && typeof origin === 'string'
+          ? {
+              'access-control-allow-origin': origin,
+              'access-control-allow-credentials': 'true',
+            }
+          : {};
+      send(response, 200, 'application/json', '{"name":"northwind"}', headers);
+      return;
+    }
+    if (url.pathname === '/api/feedback' && method === 'POST') {
+      state.posts += 1;
+      let message: string;
+      try {
+        const parsed = JSON.parse(body) as { message?: unknown };
+        message = typeof parsed.message === 'string' ? parsed.message : '';
+      } catch {
+        message = '';
+      }
+      send(
+        response,
+        200,
+        'text/html; charset=utf-8',
+        `<html><p>Thanks: ${weak ? message : escapeHtml(message)}</p></html>`
+      );
+      return;
+    }
+    if (url.pathname === '/private') {
+      send(response, 401, 'application/json', '{"error":"sign in"}');
+      return;
+    }
+    send(response, 404, 'text/plain', 'not found');
+  };
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => handle(request, response, Buffer.concat(chunks).toString('utf8')));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    log,
+    state,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+        database.close();
+      }),
+  };
+}
+
+interface SurfaceSeed {
+  readonly location: string;
+  readonly method?: string;
+  readonly params: readonly { name: string; in: string; tags: string[] }[];
+  readonly review_status?: string;
+}
+
+const SURFACES: Record<string, SurfaceSeed> = {
+  accounts: {
+    location: '/api/accounts',
+    params: [{ name: 'name', in: 'query', tags: ['string'] }],
+  },
+  invoices: {
+    location: '/api/invoices',
+    params: [{ name: 'status', in: 'query', tags: ['string'] }],
+  },
+  search: { location: '/search', params: [{ name: 'q', in: 'query', tags: ['string'] }] },
+  render: { location: '/render', params: [{ name: 'greeting', in: 'query', tags: ['template'] }] },
+  files: { location: '/files', params: [{ name: 'name', in: 'query', tags: ['file'] }] },
+  go: { location: '/go', params: [{ name: 'next', in: 'query', tags: ['redirect'] }] },
+  lookup: { location: '/tools/lookup', params: [{ name: 'host', in: 'query', tags: ['command'] }] },
+  me: { location: '/api/me', params: [] },
+  feedback: {
+    location: '/api/feedback',
+    method: 'POST',
+    params: [{ name: 'message', in: 'json', tags: ['string'] }],
+  },
+  private: { location: '/private', params: [{ name: 'x', in: 'query', tags: [] }] },
+};
+
+async function seed(
+  owner: Sql,
+  origin: string,
+  names: readonly (keyof typeof SURFACES)[],
+  options: {
+    mode?: string;
+    acknowledged?: boolean;
+    scopes?: { pattern: string; exclude?: boolean }[];
+  } = {}
+): Promise<{ workflowId: string; surfaces: Record<string, string> }> {
+  const [engagement] = await owner<{ id: string }[]>`
+    insert into pentest_engagements (title, vendor_or_team, methodology, scope_summary)
+    values ('Synthetic active checks', 'Example', 'gray_box', 'Northwind Ledger range') returning id`;
+  const [workflow] = await owner<{ id: string }[]>`
+    insert into redteam_workflows
+      (engagement_id, name, mode, environment, base_url, rate_limit, write_acknowledged,
+       execution_mode, auto_advance)
+    values
+      (${engagement!.id}, 'Active workflow', 'internal', 'local', ${origin}, 100,
+       ${options.acknowledged ?? true}, ${options.mode ?? 'offensive'}, false) returning id`;
+  const workflowId = workflow!.id;
+  for (const scope of options.scopes ?? [{ pattern: `${origin}/*` }, { pattern: origin }])
+    await owner`insert into redteam_scope_rules (workflow_id, pattern, exclude)
+      values (${workflowId}, ${scope.pattern}, ${scope.exclude ?? false})`;
+  const surfaces: Record<string, string> = {};
+  for (const name of names) {
+    const entry = SURFACES[name]!;
+    const [row] = await owner<{ id: string }[]>`
+      insert into redteam_surfaces
+        (workflow_id, dedupe_key, kind, location, method, reach, params, source, review_status)
+      values
+        (${workflowId}, ${`surface-${randomUUID()}`}, 'route', ${entry.location},
+         ${entry.method ?? 'GET'}, 'anyone', ${owner.json(entry.params)}, 'test',
+         ${entry.review_status ?? 'not_required'})
+      returning id`;
+    surfaces[name] = row!.id;
+  }
+  await planRedteamWorkflow(owner, workflowId);
+  return { workflowId, surfaces };
+}
+
+function job(workflowId: string, input: Record<string, unknown> = {}): Job {
+  return {
+    payload: { text: JSON.stringify({ workflow_id: workflowId, acknowledged: true, ...input }) },
+  } as unknown as Job;
+}
+
+function context(db: Sql, signal = new AbortController().signal): JobContext {
+  return { db, signal, heartbeat: () => Promise.resolve() };
+}
+
+interface Summary {
+  requests: number;
+  vulnerable: number;
+  resisted: number;
+  inconclusive: number;
+  blocked: number;
+  not_run: number;
+  skipped: number;
+  discovered_surfaces: number;
+  halted: string | null;
+  reason?: string;
+  results: { check_class: string; verdict: string; technique: string | null; reason: string }[];
+  skipped_checks: { reason: string; check_class: string }[];
+}
+
+async function runActive(
+  scanner: Sql,
+  workflowId: string,
+  input: Record<string, unknown> = {},
+  config: Parameters<typeof redteamActive>[0] = {}
+): Promise<Summary> {
+  return (await redteamActive(config)(job(workflowId, input), context(scanner))) as Summary;
+}
+
+async function checksOf(owner: Sql, workflowId: string) {
+  return owner<
+    {
+      check_class: string;
+      status: string;
+      review_status: string;
+      note: string | null;
+      location: string;
+    }[]
+  >`
+    select c.check_class, c.status, c.review_status, c.note, s.location
+    from redteam_checks c join redteam_surfaces s on s.id = c.surface_id
+    where c.workflow_id = ${workflowId} order by s.location, c.check_class`;
+}
+
+const ACTIVE = ['sqli', 'xss', 'ssti', 'path-traversal', 'open-redirect', 'cmdi', 'exposure'];
+const EVERY = ['accounts', 'invoices', 'search', 'render', 'files', 'go', 'lookup', 'me'] as const;
+/** The weakness each lab surface carries, as `location check_class`. */
+const PLANTED = [
+  '/api/accounts sqli',
+  '/api/invoices sqli',
+  '/api/me exposure',
+  '/files path-traversal',
+  '/go open-redirect',
+  '/render ssti',
+  '/search xss',
+  '/tools/lookup cmdi',
+];
+
+describe('active red-team checks', () => {
+  it('proves every planted weakness, files nothing itself and stays inside its guard rails', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const { workflowId } = await seed(owner, app.origin, EVERY, {
+          scopes: [
+            { pattern: `${app.origin}/*` },
+            { pattern: app.origin },
+            { pattern: `${app.origin}/admin/*`, exclude: true },
+          ],
+        });
+        const summary = await runActive(scanner, workflowId, { max_requests: 600 });
+        expect(summary.halted).toBeNull();
+        expect(summary.requests).toBe(app.log.length);
+        expect(summary.requests).toBeLessThanOrEqual(600);
+        const checks = await checksOf(owner, workflowId);
+        const pending = checks
+          .filter((check) => check.review_status === 'pending')
+          .map((check) => `${check.location} ${check.check_class}`);
+        expect(pending.sort()).toEqual(PLANTED);
+        // A candidate never changes the check status; only an accepted review makes a finding.
+        expect(checks.filter((check) => check.status === 'finding')).toEqual([]);
+        const findings = await owner<
+          {
+            title: string;
+            review_status: string;
+            finding_id: string | null;
+            confidence: string;
+            reproduction: string;
+          }[]
+        >`select title, review_status, finding_id, confidence, reproduction
+          from redteam_findings where workflow_id = ${workflowId} order by title`;
+        expect(findings).toHaveLength(PLANTED.length);
+        for (const finding of findings) {
+          expect(finding.review_status).toBe('pending');
+          expect(finding.finding_id).toBeNull();
+          expect(finding.reproduction).toContain('panoptes-active-v1');
+        }
+        expect(findings.map((finding) => finding.title).join('\n')).toContain(
+          'SQL injection (boolean differential) in GET /api/invoices (query parameter status)'
+        );
+        const [filed] = await owner<{ count: number }[]>`
+          select count(*)::int as count from findings`;
+        expect(filed?.count).toBe(0);
+        // Guard rails: nothing destructive, nothing excluded, nothing off the selected origin.
+        expect(app.state).toEqual({ posts: 0, canary: 0 });
+        expect(app.log.every((entry) => entry.method === 'GET')).toBe(true);
+        const sent = app.log.map((entry) => decodeURIComponent(entry.query)).join('\n');
+        expect(/ OR |UNION|SLEEP|DROP|;\s*(rm|curl|wget)/i.test(sent)).toBe(false);
+        // Evidence holds metadata and digests, never a response body.
+        const evidence = await owner<
+          { summary: string; response_meta: unknown; request_meta: unknown }[]
+        >`
+          select summary, response_meta, request_meta from redteam_evidence
+          where workflow_id = ${workflowId}`;
+        const stored = JSON.stringify(evidence);
+        expect(stored).not.toContain('root:x:0:0');
+        expect(stored).not.toContain('SQLITE_ERROR');
+        expect(stored).toContain('body_sha256');
+        expect(evidence.some((row) => row.summary.startsWith('Active checks run:'))).toBe(true);
+        // The unmapped endpoint is offered for review; excluded and foreign links are not.
+        const discovered = await owner<
+          { location: string; method: string; review_status: string; params: unknown }[]
+        >`
+          select location, method, review_status, params from redteam_surfaces
+          where workflow_id = ${workflowId} and source = 'active-discovery' order by location`;
+        expect(discovered).toEqual([
+          {
+            location: '/api/feedback',
+            method: 'POST',
+            review_status: 'pending',
+            params: [{ name: 'message', in: 'form', tags: ['example:hi'] }],
+          },
+          {
+            location: '/reports/summary',
+            method: 'GET',
+            review_status: 'pending',
+            params: [{ name: 'year', in: 'query', tags: ['example:2026'] }],
+          },
+        ]);
+        expect(summary.discovered_surfaces).toBe(2);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('reports no weakness on the fixed target and passes only what it fully tested', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, EVERY);
+        const summary = await runActive(scanner, workflowId, { max_requests: 800 });
+        expect(summary.vulnerable).toBe(0);
+        expect(summary.halted).toBeNull();
+        const [candidates] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_findings where workflow_id = ${workflowId}`;
+        expect(candidates?.count).toBe(0);
+        const checks = (await checksOf(owner, workflowId)).filter((check) =>
+          ACTIVE.includes(check.check_class)
+        );
+        expect(checks.every((check) => check.review_status === 'not_required')).toBe(true);
+        for (const check of checks.filter((entry) => entry.status === 'pass'))
+          expect(check.note).toContain('not an application-wide verdict');
+        expect(
+          checks
+            .filter((check) => PLANTED.includes(`${check.location} ${check.check_class}`))
+            .map((check) => check.status)
+        ).toEqual(PLANTED.map(() => 'pass'));
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('needs a value the application really uses to prove a blind injection', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        // Without the start page no link supplies status=open, so the baseline returns no rows
+        // and an AND condition cannot narrow it. That must stay a non-finding, never a guess.
+        const { workflowId } = await seed(owner, app.origin, ['invoices'], {
+          scopes: [{ pattern: `${app.origin}/api/*` }],
+        });
+        const summary = await runActive(scanner, workflowId, { check_classes: ['sqli'] });
+        expect(summary.vulnerable).toBe(0);
+        expect(app.log.some((entry) => entry.path === '/')).toBe(false);
+        const open = await seed(owner, app.origin, ['invoices']);
+        const proven = await runActive(scanner, open.workflowId, { check_classes: ['sqli'] });
+        expect(proven.results).toMatchObject([
+          { check_class: 'sqli', verdict: 'vulnerable', technique: 'sqli-boolean' },
+        ]);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('sends write methods only on request and never a DELETE', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['feedback']);
+        const refused = await runActive(scanner, workflowId);
+        expect(refused.requests).toBe(0);
+        expect(refused.skipped_checks.map((entry) => entry.reason)).toContain(
+          'A write-method surface needs the include_mutating option.'
+        );
+        expect(app.state.posts).toBe(0);
+        const allowed = await runActive(scanner, workflowId, {
+          include_mutating: true,
+          check_classes: ['xss'],
+        });
+        expect(allowed.results).toMatchObject([{ check_class: 'xss', verdict: 'vulnerable' }]);
+        expect(app.state.posts).toBeGreaterThan(0);
+        expect(app.log.some((entry) => entry.method === 'DELETE')).toBe(false);
+        await owner`update redteam_surfaces set method = 'DELETE' where workflow_id = ${workflowId}`;
+        await owner`update redteam_checks set review_status = 'not_required' where workflow_id = ${workflowId}`;
+        const before = app.log.length;
+        const never = await runActive(scanner, workflowId, { include_mutating: true });
+        expect(never.skipped_checks.map((entry) => entry.reason)).toContain(
+          'DELETE surfaces are never tested automatically.'
+        );
+        expect(app.log.length).toBe(before);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('stops at the request budget and never passes a check it did not finish', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, EVERY);
+        const summary = await runActive(scanner, workflowId, { max_requests: 14 });
+        expect(summary.requests).toBeLessThanOrEqual(14);
+        expect(app.log.length).toBe(summary.requests);
+        expect(summary.halted).toBe('The request budget of this run is used up.');
+        expect(summary.not_run).toBeGreaterThan(0);
+        const checks = (await checksOf(owner, workflowId)).filter((check) =>
+          ACTIVE.includes(check.check_class)
+        );
+        expect(checks.filter((check) => check.status === 'pass').length).toBe(summary.resisted);
+        expect(checks.filter((check) => check.status === 'pass').length).toBeLessThan(
+          checks.length
+        );
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('sends nothing more once consent is withdrawn or the mode changes', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const { workflowId } = await seed(owner, app.origin, EVERY);
+        let sent = 0;
+        const { activeRequest } = await import('./active-transport.js');
+        const request: ActiveRequest = async (options) => {
+          sent += 1;
+          const response = await activeRequest(options);
+          if (sent === 5)
+            await owner`update redteam_workflows set write_acknowledged = false where id = ${workflowId}`;
+          return response;
+        };
+        const summary = await runActive(scanner, workflowId, {}, { request });
+        expect(sent).toBe(5);
+        expect(app.log.length).toBe(5);
+        expect(summary.halted).toBe('The workflow consent, mode or target changed.');
+        expect(summary.discovered_surfaces).toBe(0);
+        const before = app.log.length;
+        expect((await runActive(scanner, workflowId)).reason).toBe('write_not_acknowledged');
+        await owner`update redteam_workflows set write_acknowledged = true, execution_mode = 'hybrid'
+          where id = ${workflowId}`;
+        expect((await runActive(scanner, workflowId)).reason).toBe('not_offensive');
+        expect(app.log.length).toBe(before);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('never requests an excluded path and blocks a payload that would leave the scope', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['files', 'search'], {
+          scopes: [
+            { pattern: `${app.origin}/*` },
+            { pattern: app.origin },
+            { pattern: `${app.origin}/search`, exclude: true },
+          ],
+        });
+        const summary = await runActive(scanner, workflowId);
+        expect(app.log.some((entry) => entry.path === '/search')).toBe(false);
+        const search = summary.results.filter((entry) => entry.reason.includes('scope'));
+        expect(search.length).toBeGreaterThan(0);
+        for (const entry of search) expect(entry.verdict).toBe('blocked');
+        const checks = await checksOf(owner, workflowId);
+        expect(
+          checks.filter((check) => check.location === '/search' && check.status === 'pass')
+        ).toEqual([]);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('does not duplicate a candidate, and re-raises a rejected one only on a recheck', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['accounts']);
+        const count = async (): Promise<number> =>
+          (
+            await owner<{ count: number }[]>`
+              select count(*)::int as count from redteam_findings where workflow_id = ${workflowId}`
+          )[0]!.count;
+        await runActive(scanner, workflowId, { check_classes: ['sqli'] });
+        expect(await count()).toBe(1);
+        // A pending review holds the check back, so a second run leaves it alone.
+        const second = await runActive(scanner, workflowId, { check_classes: ['sqli'] });
+        expect(second.requests).toBe(0);
+        expect(await count()).toBe(1);
+        await owner`update redteam_findings set review_status = 'rejected' where workflow_id = ${workflowId}`;
+        await owner`update redteam_checks set review_status = 'not_required' where workflow_id = ${workflowId}`;
+        await runActive(scanner, workflowId, { check_classes: ['sqli'] });
+        expect(await count()).toBe(1);
+        await owner`update redteam_checks set review_status = 'not_required' where workflow_id = ${workflowId}`;
+        await runActive(scanner, workflowId, { check_classes: ['sqli'], recheck: true });
+        expect(await count()).toBe(2);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('keeps a decision a person made while the run was busy', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['search']);
+        const { activeRequest } = await import('./active-transport.js');
+        let sent = 0;
+        const request: ActiveRequest = async (options) => {
+          sent += 1;
+          if (sent === 4)
+            await owner`update redteam_checks set status = 'blocked', note = 'Held by a reviewer.'
+              where workflow_id = ${workflowId} and check_class = 'xss'`;
+          return activeRequest(options);
+        };
+        await runActive(scanner, workflowId, { check_classes: ['xss'] }, { request });
+        const [check] = (await checksOf(owner, workflowId)).filter(
+          (entry) => entry.check_class === 'xss'
+        );
+        expect(check).toMatchObject({ status: 'blocked', note: 'Held by a reviewer.' });
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('blocks, with a reason, a surface that needs credentials it was not given', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('vulnerable');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['private']);
+        const summary = await runActive(scanner, workflowId, { check_classes: ['sqli'] });
+        expect(summary.results).toMatchObject([
+          {
+            verdict: 'blocked',
+            reason: 'The surface answered HTTP 401 without credentials; select a test principal.',
+          },
+        ]);
+        const [check] = (await checksOf(owner, workflowId)).filter(
+          (entry) => entry.check_class === 'sqli'
+        );
+        expect(check?.status).toBe('blocked');
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('attaches a sealed principal only over HTTPS and never stores its value', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const directory = await mkdtemp(join(tmpdir(), 'redteam-active-key-'));
+      const key = Buffer.alloc(32, 9);
+      const file = join(directory, 'host-key');
+      await writeFile(file, key, { mode: 0o400 });
+      const env = { ...process.env, PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE: file };
+      const secret = 'Bearer synthetic-active-principal';
+      const add = async (workflowId: string): Promise<string> => {
+        const sealed = sealOpaqueSecret(`redteam-principal:${workflowId}:alice`, secret, key);
+        const [row] = await owner<{ id: string }[]>`
+          insert into redteam_principals
+            (workflow_id, name, role, tenant, authorization_iv, authorization_ciphertext,
+             authorization_auth_tag, authorization_masked, authorization_fingerprint)
+          values
+            (${workflowId}, 'alice', 'user', 'northwind', ${sealed.iv}, ${sealed.ciphertext},
+             ${sealed.authTag}, 'Configured', ${sealed.secretFingerprint}) returning id`;
+        return row!.id;
+      };
+      const app = await startApp('vulnerable');
+      try {
+        const plain = await seed(owner, app.origin, ['accounts']);
+        const refused = await runActive(
+          scanner,
+          plain.workflowId,
+          { principal_id: await add(plain.workflowId) },
+          { env }
+        );
+        expect(refused.halted).toBe('Principal authorization requires HTTPS.');
+        expect(app.log).toEqual([]);
+        const secure = await seed(owner, 'https://range.example.test', ['accounts'], {
+          scopes: [{ pattern: 'range.example.test' }],
+        });
+        const seen: (string | undefined)[] = [];
+        const request: ActiveRequest = (options) => {
+          seen.push(options.authorization);
+          const broken = options.url.search.includes('%27');
+          return Promise.resolve({
+            status: broken ? 500 : 200,
+            headers: { 'content-type': 'application/json' },
+            body: broken ? 'SQLITE_ERROR: unrecognized token' : '[]',
+            truncated: false,
+            body_bytes: 2,
+            body_sha256: 'a'.repeat(64),
+          });
+        };
+        const summary = await runActive(
+          scanner,
+          secure.workflowId,
+          { principal_id: await add(secure.workflowId), check_classes: ['sqli'] },
+          {
+            env,
+            request,
+            resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
+          }
+        );
+        expect(summary.vulnerable).toBe(1);
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.every((value) => value === secret)).toBe(true);
+        const stored = JSON.stringify(
+          await owner`select * from redteam_evidence where workflow_id = ${secure.workflowId}`
+        );
+        expect(stored).not.toContain('synthetic-active-principal');
+        expect(stored).toContain('"principal":"alice"');
+        const [finding] = await owner<{ reproduction: string }[]>`
+          select reproduction from redteam_findings where workflow_id = ${secure.workflowId}`;
+        expect(finding?.reproduction).toContain('Sent with the selected test principal.');
+        expect(finding?.reproduction).not.toContain('synthetic-active-principal');
+      } finally {
+        await app.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }));
+
+  it('refuses a private address that no scope rule names', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId } = await seed(owner, 'https://internal.example.test', ['accounts'], {
+        scopes: [{ pattern: 'internal.example.test' }],
+      });
+      let sent = 0;
+      const summary = await runActive(
+        scanner,
+        workflowId,
+        {},
+        {
+          request: () => {
+            sent += 1;
+            return Promise.reject(new Error('must not be reached'));
+          },
+          resolve: () => Promise.resolve([{ address: '10.0.0.7', family: 4 }]),
+        }
+      );
+      expect(sent).toBe(0);
+      expect(summary.requests).toBe(0);
+      expect(summary.results.every((entry) => entry.verdict === 'blocked')).toBe(true);
+      expect(summary.results[0]?.reason).toBe('DNS or private-address policy refused the target.');
+    }));
+
+  it('resolves targets without credentials, fragments or foreign schemes', () => {
+    const { resolveTarget } = redteamActiveInternals;
+    expect(resolveTarget('/a?b=1', 'https://example.test/base')?.toString()).toBe(
+      'https://example.test/a?b=1'
+    );
+    expect(resolveTarget('https://example.test/a', null)?.hostname).toBe('example.test');
+    for (const bad of ['/a#frag', 'https://user:pw@example.test/', 'ftp://example.test/', '/a\0'])
+      expect(resolveTarget(bad, 'https://example.test')).toBeNull();
+    expect(resolveTarget('/a', null)).toBeNull();
+    expect(cryptoActiveRandom.token()).toMatch(/^[a-z][a-z0-9]{7}$/);
+    const value = cryptoActiveRandom.int(3, 5);
+    expect(value >= 3 && value <= 5).toBe(true);
+  });
+});

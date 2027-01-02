@@ -42,7 +42,8 @@
     "./siem": "./src/siem.ts",
     "./log-sources": "./src/log-sources.ts",
     "./detection-replay": "./src/detection-replay.ts",
-    "./redteam": "./src/redteam.ts"
+    "./redteam": "./src/redteam.ts",
+    "./redteam-active": "./src/redteam-active.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

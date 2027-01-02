@@ -1,0 +1,281 @@
+import { randomUUID } from 'node:crypto';
+import { withRuntimeTestDb, type Sql } from '@panoptes/db';
+import { describe, expect, it } from 'vitest';
+import type { Actor } from './define.js';
+import { exposedOverMcp } from './define.js';
+import { invokeWith } from './invoke.js';
+import { redteamCapabilities } from './redteam.js';
+import { redteamActiveCapabilities } from './redteam-active.js';
+import { auditRows, ctxFor, expectCode, insertAccount, tokenActor } from './test-support.js';
+
+const capabilities = [...redteamCapabilities, ...redteamActiveCapabilities];
+
+function call(db: Sql, actor: Actor, name: string, input: unknown) {
+  return invokeWith(capabilities, { ...ctxFor(db, actor) }, name, input);
+}
+
+async function seed(owner: Sql, options: { mode?: string; acknowledged?: boolean } = {}) {
+  const [engagement] = await owner<{ id: string }[]>`
+    insert into pentest_engagements (title, vendor_or_team, methodology, scope_summary)
+    values ('Synthetic active capability', 'Example', 'gray_box', 'example.test') returning id`;
+  const [workflow] = await owner<{ id: string }[]>`
+    insert into redteam_workflows
+      (engagement_id, name, mode, environment, base_url, write_acknowledged, execution_mode, stage)
+    values
+      (${engagement!.id}, 'Active capability', 'internal', 'staging', 'https://example.test',
+       ${options.acknowledged ?? true}, ${options.mode ?? 'offensive'}, 'planned') returning id`;
+  const workflowId = workflow!.id;
+  await owner`insert into redteam_scope_rules (workflow_id, pattern) values (${workflowId}, 'example.test')`;
+  const [surface] = await owner<{ id: string }[]>`
+    insert into redteam_surfaces
+      (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+    values
+      (${workflowId}, ${`active-${randomUUID()}`}, 'route', '/api/accounts', 'GET', 'anyone',
+       ${owner.json([{ name: 'name', in: 'query', tags: [] }])}, 'test')
+    returning id`;
+  const [check] = await owner<{ id: string }[]>`
+    insert into redteam_checks
+      (workflow_id, surface_id, check_class, risk_score, priority, rationale, required_principals,
+       auto_probe)
+    values (${workflowId}, ${surface!.id}, 'sqli', 62, 'high', 'sqli: route anyone GET', 'none', 'none')
+    returning id`;
+  return { workflowId, surfaceId: surface!.id, checkId: check!.id };
+}
+
+async function candidate(
+  owner: Sql,
+  ids: { workflowId: string; surfaceId: string; checkId: string },
+  title = 'SQL injection in GET /api/accounts (query parameter name)'
+): Promise<string> {
+  const [row] = await owner<{ id: string }[]>`
+    insert into redteam_findings
+      (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+       remediation, review_status)
+    values
+      (${ids.workflowId}, ${ids.checkId}, ${ids.surfaceId}, ${title}, 'high', 'confirmed',
+       'Catalog panoptes-active-v1, technique sqli-error.', 'Synthetic impact.',
+       'Synthetic remediation.', 'pending')
+    returning id`;
+  await owner`update redteam_checks set review_status = 'pending' where id = ${ids.checkId}`;
+  return row!.id;
+}
+
+describe('active red-team capabilities', () => {
+  it('offers both operations to automation agents as well as people', () => {
+    for (const capability of redteamActiveCapabilities) {
+      expect(capability.accountOnly).toBeUndefined();
+      expect(exposedOverMcp(capability)).toBe(true);
+    }
+    expect(redteamActiveCapabilities.map((entry) => [entry.name, entry.scope])).toEqual([
+      ['redteam.active_queue', 'admin'],
+      ['redteam.finding_review', 'triage'],
+    ]);
+  });
+
+  it('queues one run per workflow for an active administrator or an admin token one owns', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const { workflowId, surfaceId } = await seed(owner);
+      const adminId = await insertAccount(owner);
+      const admin: Actor = { kind: 'account', id: adminId, scopes: ['admin'] };
+      const input = { workflow_id: workflowId, acknowledged: true, surface_ids: [surfaceId] };
+      const first = (await call(app, admin, 'redteam.active_queue', input)) as {
+        workflow: { stage: string };
+        scan_job: { id: string; kind: string; deduplicated: boolean };
+      };
+      expect(first.scan_job).toMatchObject({ kind: 'redteam.active', deduplicated: false });
+      expect(first.workflow.stage).toBe('testing');
+      const [queued] = await owner<
+        { max_attempts: number; lease_seconds: number; payload: Record<string, unknown> }[]
+      >`select max_attempts, lease_seconds, payload from scan_jobs where id = ${first.scan_job.id}`;
+      expect(queued).toMatchObject({ max_attempts: 1, lease_seconds: 1800 });
+      expect(queued?.payload).toMatchObject({
+        workflow_id: workflowId,
+        acknowledged: true,
+        include_mutating: false,
+        recheck: false,
+        max_requests: 400,
+      });
+      const agent = tokenActor(randomUUID(), ['admin'], { ownerAccountId: adminId });
+      const second = (await call(app, agent, 'redteam.active_queue', input)) as {
+        scan_job: { id: string; deduplicated: boolean };
+      };
+      expect(second.scan_job).toEqual({ ...first.scan_job, deduplicated: true });
+      const [jobs] = await owner<{ count: number }[]>`
+        select count(*)::int as count from scan_jobs where kind = 'redteam.active'`;
+      expect(jobs?.count).toBe(1);
+    }));
+
+  it('refuses every caller that is not an active administrator or acting for one', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const { workflowId } = await seed(owner);
+      const input = { workflow_id: workflowId, acknowledged: true };
+      const triageId = await insertAccount(owner, { role: 'member' });
+      const disabledId = await insertAccount(owner, { disabled: true });
+      const demotedId = await insertAccount(owner, { role: 'member' });
+      const refused: Actor[] = [
+        { kind: 'account', id: triageId, scopes: ['read', 'triage', 'run'] },
+        { kind: 'account', id: disabledId, scopes: ['admin'] },
+        tokenActor(randomUUID(), ['read', 'triage', 'run']),
+        // An admin token whose owner does not exist, is disabled, or is no longer an admin.
+        tokenActor(randomUUID(), ['admin']),
+        tokenActor(randomUUID(), ['admin'], { ownerAccountId: disabledId }),
+        tokenActor(randomUUID(), ['admin'], { ownerAccountId: demotedId }),
+      ];
+      for (const actor of refused)
+        await expectCode(call(app, actor, 'redteam.active_queue', input), 'forbidden');
+      const [jobs] = await owner<{ count: number }[]>`
+        select count(*)::int as count from scan_jobs where kind = 'redteam.active'`;
+      expect(jobs?.count).toBe(0);
+      const denied = (await auditRows(owner)).filter(
+        (row) => row.capability === 'redteam.active_queue'
+      );
+      expect(denied.length).toBe(refused.length);
+      expect(denied.every((row) => row.outcome === 'denied')).toBe(true);
+    }));
+
+  it('refuses a run without acknowledgement, offensive mode, scope or valid selections', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const admin: Actor = { kind: 'account', id: await insertAccount(owner), scopes: ['admin'] };
+      const ready = await seed(owner);
+      await expectCode(
+        call(app, admin, 'redteam.active_queue', { workflow_id: ready.workflowId }),
+        'invalid_input'
+      );
+      await expectCode(
+        call(app, admin, 'redteam.active_queue', {
+          workflow_id: ready.workflowId,
+          acknowledged: true,
+          surface_ids: [randomUUID()],
+        }),
+        'not_found'
+      );
+      await expectCode(
+        call(app, admin, 'redteam.active_queue', {
+          workflow_id: ready.workflowId,
+          acknowledged: true,
+          principal_id: randomUUID(),
+        }),
+        'invalid_input'
+      );
+      await owner`update redteam_surfaces set review_status = 'pending' where id = ${ready.surfaceId}`;
+      await expectCode(
+        call(app, admin, 'redteam.active_queue', {
+          workflow_id: ready.workflowId,
+          acknowledged: true,
+          surface_ids: [ready.surfaceId],
+        }),
+        'not_found'
+      );
+      for (const options of [{ mode: 'hybrid' }, { acknowledged: false }]) {
+        const { workflowId } = await seed(owner, options);
+        await expectCode(
+          call(app, admin, 'redteam.active_queue', { workflow_id: workflowId, acknowledged: true }),
+          'invalid_input'
+        );
+      }
+      const unscoped = await seed(owner);
+      await owner`delete from redteam_scope_rules where workflow_id = ${unscoped.workflowId}`;
+      await expectCode(
+        call(app, admin, 'redteam.active_queue', {
+          workflow_id: unscoped.workflowId,
+          acknowledged: true,
+        }),
+        'invalid_input'
+      );
+      await expectCode(
+        call(app, admin, 'redteam.active_queue', { workflow_id: randomUUID(), acknowledged: true }),
+        'not_found'
+      );
+      const [jobs] = await owner<{ count: number }[]>`
+        select count(*)::int as count from scan_jobs where kind = 'redteam.active'`;
+      expect(jobs?.count).toBe(0);
+    }));
+
+  it('files an accepted candidate once and links the check to it', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const findingId = await candidate(owner, ids);
+      const reviewer = tokenActor(randomUUID(), ['read', 'triage']);
+      await expectCode(
+        call(app, tokenActor(randomUUID(), ['read']), 'redteam.finding_review', {
+          id: findingId,
+          decision: 'accepted',
+        }),
+        'forbidden'
+      );
+      const accepted = (await call(app, reviewer, 'redteam.finding_review', {
+        id: findingId,
+        decision: 'accepted',
+        note: 'Reproduced by hand.',
+      })) as { finding: { review_status: string; finding_id: string | null } };
+      expect(accepted.finding.review_status).toBe('accepted');
+      expect(accepted.finding.finding_id).not.toBeNull();
+      const again = (await call(app, reviewer, 'redteam.finding_review', {
+        id: findingId,
+        decision: 'accepted',
+      })) as { finding: { finding_id: string | null } };
+      expect(again.finding.finding_id).toBe(accepted.finding.finding_id);
+      await expectCode(
+        call(app, reviewer, 'redteam.finding_review', { id: findingId, decision: 'rejected' }),
+        'conflict'
+      );
+      const global = await owner<
+        { id: string; source: string; rule_id: string; severity: string; status: string }[]
+      >`select id, source, rule_id, severity, status from findings`;
+      expect(global).toEqual([
+        {
+          id: accepted.finding.finding_id,
+          source: 'pentest',
+          rule_id: 'redteam:sqli',
+          severity: 'high',
+          status: 'open',
+        },
+      ]);
+      const [check] = await owner<
+        { status: string; review_status: string; finding_id: string | null; note: string | null }[]
+      >`select status, review_status, finding_id, note from redteam_checks where id = ${ids.checkId}`;
+      expect(check).toEqual({
+        status: 'finding',
+        review_status: 'accepted',
+        finding_id: accepted.finding.finding_id,
+        note: 'Reproduced by hand.',
+      });
+      await expectCode(
+        call(app, reviewer, 'redteam.finding_review', { id: randomUUID(), decision: 'accepted' }),
+        'not_found'
+      );
+    }));
+
+  it('rejects a candidate without filing it and releases the check only when nothing waits', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const first = await candidate(owner, ids);
+      const second = await candidate(owner, ids, 'SQL injection (boolean differential)');
+      const reviewer: Actor = {
+        kind: 'account',
+        id: await insertAccount(owner, { role: 'member' }),
+        scopes: ['read', 'triage', 'run'],
+      };
+      const status = async (): Promise<{ status: string; review_status: string }> =>
+        (
+          await owner<{ status: string; review_status: string }[]>`
+            select status, review_status from redteam_checks where id = ${ids.checkId}`
+        )[0]!;
+      await call(app, reviewer, 'redteam.finding_review', { id: first, decision: 'rejected' });
+      expect(await status()).toEqual({ status: 'todo', review_status: 'pending' });
+      await call(app, reviewer, 'redteam.finding_review', {
+        id: second,
+        decision: 'rejected',
+        note: 'Baseline was unstable.',
+      });
+      expect(await status()).toEqual({ status: 'todo', review_status: 'not_required' });
+      const [filed] = await owner<{ count: number }[]>`select count(*)::int as count from findings`;
+      expect(filed?.count).toBe(0);
+      const rows = await owner<{ review_status: string; finding_id: string | null }[]>`
+        select review_status, finding_id from redteam_findings where workflow_id = ${ids.workflowId}`;
+      expect(rows).toEqual([
+        { review_status: 'rejected', finding_id: null },
+        { review_status: 'rejected', finding_id: null },
+      ]);
+    }));
+});

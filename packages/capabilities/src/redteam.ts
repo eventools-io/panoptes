@@ -1498,8 +1498,13 @@ export const redteamAgentReview = defineCapability({
           select id from redteam_agent_runs
           where workflow_id = ${run.workflow_id} and check_id = ${run.check_id}
             and id <> ${run.id} and review_status = 'pending' limit 1`;
+        // A candidate from active checks holds the check for review in the same way.
+        const [candidate] = await tx<{ id: string }[]>`
+          select id from redteam_findings
+          where check_id = ${run.check_id} and review_status = 'pending' limit 1`;
+        const held = other !== undefined || candidate !== undefined;
         await tx`
-          update redteam_checks set review_status = ${other === undefined ? 'not_required' : 'pending'},
+          update redteam_checks set review_status = ${held ? 'pending' : 'not_required'},
             updated_at = ${now}
           where id = ${run.check_id} and review_status = 'pending'`;
       }

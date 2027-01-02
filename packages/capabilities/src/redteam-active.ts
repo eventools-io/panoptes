@@ -1,0 +1,258 @@
+// Active red-team checks: queueing a run and reviewing the candidate findings it records.
+//
+// The scanner proves a weakness and stores a candidate. A candidate is not a finding: it enters
+// the PTaaS finding lifecycle only through `redteam.finding_review` with an explicit decision.
+// Both operations are open to API tokens as well as signed-in people, so an automation agent can
+// run the same workflow. A token acts for its owner and is accepted for execution only while
+// that owner is an active administrator.
+
+import {
+  PanoptesError,
+  redteamActiveInputSchema,
+  redteamRecords,
+  type RedteamActiveInput,
+} from '@panoptes/core';
+import type { TransactionSql } from '@panoptes/db';
+import { z } from 'zod';
+import { defineCapability, storedTextSchema, type HandlerCtx } from './define.js';
+import { fileFinding } from './findings.js';
+import {
+  redteamFindingFromRow,
+  redteamFindingSchema,
+  redteamWorkflowFromRow,
+  redteamWorkflowSchema,
+} from './redteam.js';
+import { REDTEAM_ACTIVE, enqueueScanJob } from './scan-queue.js';
+
+const uuid = z.guid();
+const workflowRow = redteamRecords.redteam_workflows.row;
+const findingRow = redteamRecords.redteam_findings.row;
+const checkRow = redteamRecords.redteam_checks.row;
+const surfaceRow = redteamRecords.redteam_surfaces.row;
+
+/**
+ * Admits the caller to red-team execution: an active administrator, or an API token with the
+ * admin scope whose owner is one. Revoking the token, or disabling or demoting its owner, ends
+ * the authority with the next call.
+ */
+export async function requireRedteamOperator(ctx: HandlerCtx): Promise<string | null> {
+  const actor = ctx.actor;
+  if (actor.kind === 'system') return null;
+  const refuse = (): never => {
+    throw new PanoptesError(
+      'forbidden',
+      'Active red-team execution requires an active administrator, or an API token with the admin scope that one owns.'
+    );
+  };
+  if (!actor.scopes.includes('admin')) refuse();
+  if (actor.kind === 'token' && (actor.ci !== undefined || actor.collector !== undefined)) refuse();
+  const accountId = actor.kind === 'account' ? actor.id : actor.ownerAccountId;
+  const [account] = await ctx.db<{ active: boolean }[]>`
+    select role = 'admin' and disabled_at is null as active
+    from accounts where id = ${accountId} for share`;
+  if (account?.active !== true) refuse();
+  return accountId;
+}
+
+async function lockWorkflow(db: TransactionSql, id: string) {
+  const [row] = await db`select * from redteam_workflows where id = ${id} for update`;
+  if (!row) throw new PanoptesError('not_found', 'No red-team workflow has this ID.');
+  return workflowRow.parse(row);
+}
+
+/** Checks everything about a run that can be known before the scanner starts it. */
+async function admitActiveRun(db: TransactionSql, input: RedteamActiveInput) {
+  const workflow = await lockWorkflow(db, input.workflow_id);
+  if (!workflow.write_acknowledged)
+    throw new PanoptesError('invalid_input', 'Active tests are not acknowledged on this workflow.');
+  if (workflow.execution_mode !== 'offensive')
+    throw new PanoptesError(
+      'invalid_input',
+      'Active checks need the offensive execution mode on this workflow.'
+    );
+  const [scope] = await db<{ count: number }[]>`
+    select count(*)::int as count from redteam_scope_rules
+    where workflow_id = ${workflow.id} and exclude = false`;
+  if ((scope?.count ?? 0) === 0)
+    throw new PanoptesError('invalid_input', 'Add an include scope rule before active checks.');
+  if (input.surface_ids !== undefined) {
+    const [found] = await db<{ count: number }[]>`
+      select count(*)::int as count from redteam_surfaces
+      where workflow_id = ${workflow.id} and id = any(${input.surface_ids}::uuid[])
+        and review_status not in ('pending', 'rejected')`;
+    if (found?.count !== input.surface_ids.length)
+      throw new PanoptesError(
+        'not_found',
+        'Every selected surface must belong to the workflow and be past review.'
+      );
+  }
+  if (input.principal_id !== undefined) {
+    const [principal] = await db<{ id: string }[]>`
+      select id from redteam_principals
+      where id = ${input.principal_id} and workflow_id = ${workflow.id}
+        and authorization_ciphertext is not null`;
+    if (!principal)
+      throw new PanoptesError(
+        'invalid_input',
+        'The selected principal must belong to the workflow and hold a sealed authorization.'
+      );
+  }
+  return workflow;
+}
+
+const scanJobSchema = z.object({
+  id: uuid,
+  kind: z.string(),
+  state: z.string(),
+  deduplicated: z.boolean(),
+});
+
+export const redteamActiveQueue = defineCapability({
+  name: 'redteam.active_queue',
+  title: 'Queue active red-team checks',
+  description:
+    'Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an admin token one owns, and acknowledgement.',
+  scope: 'admin',
+  write: true,
+  input: redteamActiveInputSchema,
+  output: z.object({ workflow: redteamWorkflowSchema, scan_job: scanJobSchema }),
+  async handler(ctx, input) {
+    await requireRedteamOperator(ctx);
+    const workflow = await admitActiveRun(ctx.db, input);
+    // One run per workflow at a time: two runs would share, and so halve, one rate allowance
+    // while doubling the load a person agreed to.
+    const job = await enqueueScanJob(
+      { db: ctx.db, actor: ctx.actor, now: ctx.now() },
+      {
+        kind: REDTEAM_ACTIVE,
+        payload: input,
+        dedupe_key: `redteam:active:${workflow.id}`,
+        priority: 10,
+        max_attempts: 1,
+        lease_seconds: 1800,
+      }
+    );
+    const [saved] = await ctx.db`
+      update redteam_workflows set stage = case when stage = 'planned' then 'testing' else stage end,
+        updated_at = ${ctx.now()} where id = ${workflow.id} returning *`;
+    return { workflow: redteamWorkflowFromRow(saved), scan_job: job };
+  },
+});
+
+export const redteamFindingReview = defineCapability({
+  name: 'redteam.finding_review',
+  title: 'Review a candidate red-team finding',
+  description:
+    'Accepts or rejects a candidate that active checks recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again.',
+  scope: 'triage',
+  write: true,
+  input: z.strictObject({
+    id: uuid,
+    decision: z.enum(['accepted', 'rejected']),
+    note: storedTextSchema(0, 10000).optional(),
+  }),
+  output: z.object({ finding: redteamFindingSchema }),
+  async handler(ctx, input) {
+    const [existing] =
+      await ctx.db`select * from redteam_findings where id = ${input.id} for update`;
+    if (!existing) throw new PanoptesError('not_found', 'No red-team finding has this ID.');
+    const candidate = findingRow.parse(existing);
+    if (candidate.review_status !== 'pending') {
+      if (candidate.review_status !== input.decision)
+        throw new PanoptesError('conflict', 'Only a pending candidate can be reviewed.');
+      return { finding: redteamFindingFromRow(existing) };
+    }
+    const now = ctx.now();
+    const workflow = await lockWorkflow(ctx.db, candidate.workflow_id);
+    let check: z.output<typeof checkRow> | null = null;
+    if (candidate.check_id !== null) {
+      const [row] = await ctx.db`
+        select * from redteam_checks
+        where id = ${candidate.check_id} and workflow_id = ${workflow.id} for update`;
+      check = row === undefined ? null : checkRow.parse(row);
+    }
+    const note = input.note === undefined || input.note.length === 0 ? null : input.note;
+    if (input.decision === 'rejected') {
+      const [saved] = await ctx.db`
+        update redteam_findings set review_status = 'rejected', updated_at = ${now}
+        where id = ${candidate.id} and review_status = 'pending' returning *`;
+      if (!saved) throw new PanoptesError('conflict', 'The candidate review state changed.');
+      if (check !== null) {
+        // The check stays held while another candidate or an agent draft still waits on it.
+        const [waiting] = await ctx.db<{ held: boolean }[]>`
+          select (
+            exists (select 1 from redteam_findings
+              where check_id = ${check.id} and id <> ${candidate.id} and review_status = 'pending')
+            or exists (select 1 from redteam_agent_runs
+              where check_id = ${check.id} and review_status = 'pending')
+          ) as held`;
+        await ctx.db`
+          update redteam_checks set
+            review_status = ${waiting?.held === true ? 'pending' : 'not_required'},
+            note = ${note ?? 'A reviewer rejected the active check candidate.'}, updated_at = ${now}
+          where id = ${check.id} and review_status = 'pending'`;
+      }
+      return { finding: redteamFindingFromRow(saved) };
+    }
+    let surface: z.output<typeof surfaceRow> | null = null;
+    if (candidate.surface_id !== null) {
+      const [row] = await ctx.db`
+        select * from redteam_surfaces
+        where id = ${candidate.surface_id} and workflow_id = ${workflow.id}`;
+      surface = row === undefined ? null : surfaceRow.parse(row);
+    }
+    // The asset key is derived from the candidate, so a retried accept reuses the same asset.
+    const assetKey = `redteam:${workflow.id}:${candidate.id}`;
+    const [asset] = await ctx.db`
+      insert into assets (kind, key, name, first_seen_at, last_seen_at)
+      values ('runtime', ${assetKey}, ${candidate.title}, ${now}, ${now})
+      on conflict (key) do update set name = excluded.name, last_seen_at = excluded.last_seen_at
+      returning id`;
+    if (!asset) throw new PanoptesError('internal', 'Failed to create the finding asset.');
+    const reviewer = ctx.actor.kind === 'system' ? null : ctx.actor.id;
+    const filed = await fileFinding(
+      ctx.db,
+      now,
+      {
+        source: 'pentest',
+        rule_id: `redteam:${check?.check_class ?? 'manual'}`,
+        asset_key: assetKey,
+        severity: candidate.severity,
+        title: candidate.title,
+        anchor: surface?.location,
+        ref: workflow.source_branch ?? undefined,
+        location: {
+          redteam_workflow_id: workflow.id,
+          ...(check === null ? {} : { redteam_check_id: check.id }),
+          ...(surface === null ? {} : { redteam_surface_id: surface.id }),
+        },
+        evidence: {
+          redteam_workflow_id: workflow.id,
+          engagement_id: workflow.engagement_id,
+          redteam_finding_id: candidate.id,
+          ...(check === null ? {} : { redteam_check_id: check.id }),
+          ...(surface === null ? {} : { redteam_surface_id: surface.id }),
+          review_status: 'accepted',
+          reviewed_by: reviewer,
+          reviewed_by_kind: ctx.actor.kind,
+        },
+        description: candidate.reproduction,
+        remediation: candidate.remediation,
+      },
+      true
+    );
+    const [saved] = await ctx.db`
+      update redteam_findings set review_status = 'accepted', finding_id = ${filed.filed.id},
+        updated_at = ${now}
+      where id = ${candidate.id} and review_status = 'pending' returning *`;
+    if (!saved) throw new PanoptesError('conflict', 'The candidate review state changed.');
+    if (check !== null)
+      await ctx.db`
+        update redteam_checks set status = 'finding', finding_id = ${filed.filed.id},
+          review_status = 'accepted', note = ${note ?? check.note}, updated_at = ${now}
+        where id = ${check.id}`;
+    return { finding: redteamFindingFromRow(saved) };
+  },
+});
+
+export const redteamActiveCapabilities = [redteamActiveQueue, redteamFindingReview] as const;

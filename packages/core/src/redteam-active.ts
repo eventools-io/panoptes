@@ -1,0 +1,1604 @@
+// Discovery-driven active checks for authorized red-team workflows.
+//
+// This module is deterministic and side-effect free. It defines the catalog of non-destructive
+// payloads, the proof predicates that turn observed responses into verdicts, the planner that
+// picks ledger checks to run, and the text of candidate findings. The scanner owns every network
+// request; no function here opens a socket, reads a file or uses a Node built-in.
+//
+// Safety properties of the catalog:
+// - SQL payloads only narrow a predicate (`AND`); none widens one, stacks a statement, reads
+//   another table or delays the database.
+// - Command and template payloads evaluate integer arithmetic and nothing else.
+// - File payloads name one world-readable system file and only its signature is compared.
+// - Redirect and cross-origin payloads use names under the reserved `.invalid` domain.
+
+import { z } from 'zod';
+import {
+  REDTEAM_CHECK_CLASS_WEIGHTS,
+  type RedteamFindingInput,
+  type RedteamHttpMethod,
+  type RedteamSurfaceInput,
+  type RedteamSurfaceParam,
+} from './redteam.js';
+
+export const REDTEAM_ACTIVE_CATALOG_VERSION = 'panoptes-active-v1' as const;
+
+/** Ledger check classes this catalog can settle with deterministic proof. */
+export const REDTEAM_ACTIVE_CLASSES = [
+  'sqli',
+  'xss',
+  'ssti',
+  'path-traversal',
+  'open-redirect',
+  'cmdi',
+  'exposure',
+] as const;
+export type RedteamActiveClass = (typeof REDTEAM_ACTIVE_CLASSES)[number];
+
+export const REDTEAM_ACTIVE_TECHNIQUES = [
+  'sqli-error',
+  'sqli-boolean',
+  'xss-reflected',
+  'ssti-arithmetic',
+  'traversal-file',
+  'redirect-external',
+  'cmdi-arithmetic',
+  'cors-credentialed',
+] as const;
+export type RedteamActiveTechnique = (typeof REDTEAM_ACTIVE_TECHNIQUES)[number];
+
+export const REDTEAM_ACTIVE_VERDICTS = [
+  'vulnerable',
+  'resisted',
+  'inconclusive',
+  'blocked',
+  'not_run',
+] as const;
+export type RedteamActiveVerdict = (typeof REDTEAM_ACTIVE_VERDICTS)[number];
+
+export const REDTEAM_ACTIVE_COVERAGE = ['full', 'ledger'] as const;
+export type RedteamActiveCoverage = (typeof REDTEAM_ACTIVE_COVERAGE)[number];
+
+export const REDTEAM_ACTIVE_LOCATIONS = ['path', 'query', 'json', 'form'] as const;
+export type RedteamActiveLocation = (typeof REDTEAM_ACTIVE_LOCATIONS)[number];
+
+export const REDTEAM_ACTIVE_LIMITS = {
+  defaultRequests: 400,
+  maxRequests: 2000,
+  minRequests: 10,
+  maxSurfaces: 50,
+  /** Injection points tried for one ledger check. */
+  maxPointsPerCheck: 6,
+  /** Response characters an oracle reads; the transport truncates beyond this. */
+  maxBodyChars: 262_144,
+  /** Links and forms kept from one discovery page. */
+  maxDiscoveredPerPage: 200,
+  /** Surfaces one run may add for review. */
+  maxDiscoveredSurfaces: 200,
+} as const;
+
+export const redteamActiveInputSchema = z
+  .strictObject({
+    workflow_id: z.guid(),
+    acknowledged: z.literal(true),
+    surface_ids: z.array(z.guid()).min(1).max(REDTEAM_ACTIVE_LIMITS.maxSurfaces).optional(),
+    check_classes: z
+      .array(z.enum(REDTEAM_ACTIVE_CLASSES))
+      .min(1)
+      .max(REDTEAM_ACTIVE_CLASSES.length)
+      .optional(),
+    principal_id: z.guid().optional(),
+    /**
+     * `full` tests every class of the catalog on every parameter. `ledger` tests only the checks
+     * that the planner derived from parameter names.
+     */
+    coverage: z.enum(REDTEAM_ACTIVE_COVERAGE).default('full'),
+    include_mutating: z.boolean().default(false),
+    recheck: z.boolean().default(false),
+    discover: z.boolean().default(true),
+    max_requests: z
+      .int()
+      .min(REDTEAM_ACTIVE_LIMITS.minRequests)
+      .max(REDTEAM_ACTIVE_LIMITS.maxRequests)
+      .default(REDTEAM_ACTIVE_LIMITS.defaultRequests),
+  })
+  .superRefine((input, context) => {
+    if (
+      input.surface_ids !== undefined &&
+      new Set(input.surface_ids).size !== input.surface_ids.length
+    )
+      context.addIssue({ code: 'custom', message: 'A surface may be selected only once.' });
+    if (
+      input.check_classes !== undefined &&
+      new Set(input.check_classes).size !== input.check_classes.length
+    )
+      context.addIssue({ code: 'custom', message: 'A check class may be selected only once.' });
+  });
+export type RedteamActiveInput = z.output<typeof redteamActiveInputSchema>;
+
+export interface ActiveSurface {
+  readonly id: string;
+  readonly kind: string;
+  readonly location: string;
+  readonly method: RedteamHttpMethod | null;
+  readonly params: readonly RedteamSurfaceParam[];
+  readonly review_status: string;
+}
+
+export interface ActiveCheck {
+  readonly id: string;
+  readonly surface_id: string;
+  readonly check_class: string;
+  readonly status: string;
+  readonly review_status: string;
+  readonly risk_score: number;
+}
+
+export interface ActivePoint {
+  readonly name: string;
+  readonly in: RedteamActiveLocation;
+}
+
+export interface ActiveTask {
+  readonly check_id: string;
+  readonly surface_id: string;
+  readonly check_class: RedteamActiveClass;
+  readonly risk_score: number;
+  readonly points: readonly ActivePoint[];
+}
+
+export interface ActiveSkip {
+  readonly check_id: string;
+  readonly surface_id: string;
+  readonly check_class: string;
+  readonly reason: string;
+}
+
+export interface ActivePlan {
+  readonly tasks: readonly ActiveTask[];
+  readonly skipped: readonly ActiveSkip[];
+}
+
+export interface ActivePlanOptions {
+  readonly surfaces: readonly ActiveSurface[];
+  readonly checks: readonly ActiveCheck[];
+  readonly classes?: readonly RedteamActiveClass[];
+  readonly surfaceIds?: readonly string[];
+  readonly includeMutating: boolean;
+  readonly recheck: boolean;
+  readonly forbiddenClasses: readonly string[];
+  readonly forbiddenMethods: readonly string[];
+}
+
+const ACTIVE_CLASS_SET: ReadonlySet<string> = new Set(REDTEAM_ACTIVE_CLASSES);
+const ACTIVE_LOCATION_SET: ReadonlySet<string> = new Set(REDTEAM_ACTIVE_LOCATIONS);
+const FILE_NAME = /file|path|doc|page|template|include|folder|dir|download|name|attachment|report/i;
+const URL_NAME =
+  /url|uri|redirect|redir|next|return|continue|dest|goto|back|target|callback|forward|link|site|host|domain/i;
+const COMMAND_NAME = /cmd|command|exec|shell|arg|host|ip|addr|domain|ping|lookup|query|name/i;
+const TEXT_NAME =
+  /text|query|search|message|body|note|comment|title|name|greeting|template|render|subject|q$/i;
+const NUMERIC_NAME =
+  /(?:^|[_-])(?:id|count|page|limit|offset|size|num|number|year|amount|qty|quantity|index)$/i;
+const NUMERIC_TAGS: ReadonlySet<string> = new Set([
+  'integer',
+  'int',
+  'int32',
+  'int64',
+  'number',
+  'float',
+  'double',
+]);
+
+function isActiveClass(value: string): value is RedteamActiveClass {
+  return ACTIVE_CLASS_SET.has(value);
+}
+
+/** The injectable parameters of a surface, in declared order, without duplicates. */
+export function activePoints(surface: Pick<ActiveSurface, 'params' | 'method'>): ActivePoint[] {
+  const method = surface.method ?? 'GET';
+  const bodyless = method === 'GET' || method === 'HEAD';
+  const seen = new Set<string>();
+  const points: ActivePoint[] = [];
+  const hasJson = surface.params.some((param) => param.in === 'json');
+  for (const param of surface.params) {
+    if (!ACTIVE_LOCATION_SET.has(param.in)) continue;
+    const location = param.in as RedteamActiveLocation;
+    if (bodyless && (location === 'json' || location === 'form')) continue;
+    // One request carries one body encoding. JSON wins when a surface declares both.
+    if (location === 'form' && hasJson) continue;
+    const key = `${location}:${param.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    points.push({ name: param.name, in: location });
+  }
+  return points;
+}
+
+function relevance(checkClass: RedteamActiveClass, point: ActivePoint): number {
+  if (checkClass === 'path-traversal')
+    return point.in === 'path' ? 2 : FILE_NAME.test(point.name) ? 1 : 0;
+  if (checkClass === 'open-redirect') return URL_NAME.test(point.name) ? 1 : 0;
+  if (checkClass === 'cmdi') return COMMAND_NAME.test(point.name) ? 1 : 0;
+  if (checkClass === 'ssti' || checkClass === 'xss') return TEXT_NAME.test(point.name) ? 1 : 0;
+  return 0;
+}
+
+function pointsFor(checkClass: RedteamActiveClass, surface: ActiveSurface): ActivePoint[] {
+  if (checkClass === 'exposure') return [];
+  return activePoints(surface)
+    .map((point, index) => ({ point, index, score: relevance(checkClass, point) }))
+    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .slice(0, REDTEAM_ACTIVE_LIMITS.maxPointsPerCheck)
+    .map((entry) => entry.point);
+}
+
+/**
+ * The classes this catalog can test on a surface whatever its parameter names suggest. The
+ * ledger planner adds an injection class only when a name hints at it; a command or a template
+ * can just as well sit behind a parameter called `q`.
+ */
+export function activeCoverageClasses(
+  surface: Pick<ActiveSurface, 'kind' | 'method' | 'params'>
+): RedteamActiveClass[] {
+  if (surface.kind !== 'route') return [];
+  const method = surface.method ?? 'GET';
+  if (method === 'HEAD' || method === 'DELETE') return [];
+  return activePoints(surface).length === 0 ? ['exposure'] : [...REDTEAM_ACTIVE_CLASSES];
+}
+
+/** The ledger risk of a check this catalog adds, on the same scale the planner uses. */
+export function activeCheckRisk(
+  checkClass: RedteamActiveClass,
+  surface: { readonly reach: string; readonly method: RedteamHttpMethod | null }
+): { readonly risk_score: number; readonly priority: 'critical' | 'high' | 'medium' | 'low' } {
+  const reach =
+    surface.reach === 'anyone'
+      ? 16
+      : surface.reach === 'user'
+        ? 10
+        : surface.reach === 'admin'
+          ? 6
+          : 0;
+  const method = surface.method ?? 'GET';
+  const mutating = method === 'POST' || method === 'PUT' || method === 'PATCH' ? 4 : 0;
+  const score = Math.min(100, REDTEAM_CHECK_CLASS_WEIGHTS[checkClass] + reach + mutating);
+  return {
+    risk_score: score,
+    priority: score >= 80 ? 'critical' : score >= 60 ? 'high' : score >= 35 ? 'medium' : 'low',
+  };
+}
+
+/**
+ * Picks the ledger checks this run can test and explains every check it leaves out. A check that
+ * is skipped here is never reported as resisted.
+ */
+export function planActiveChecks(options: ActivePlanOptions): ActivePlan {
+  const surfaces = new Map(options.surfaces.map((surface) => [surface.id, surface] as const));
+  const classes = new Set<string>(options.classes ?? REDTEAM_ACTIVE_CLASSES);
+  const selected =
+    options.surfaceIds === undefined ? null : new Set<string>(options.surfaceIds.slice());
+  const forbiddenClasses = new Set(options.forbiddenClasses);
+  const forbiddenMethods = new Set(options.forbiddenMethods.map((method) => method.toUpperCase()));
+  const tasks: ActiveTask[] = [];
+  const skipped: ActiveSkip[] = [];
+  const ordered = [...options.checks].sort(
+    (left, right) =>
+      right.risk_score - left.risk_score ||
+      left.surface_id.localeCompare(right.surface_id) ||
+      left.check_class.localeCompare(right.check_class)
+  );
+  for (const check of ordered) {
+    if (!isActiveClass(check.check_class) || !classes.has(check.check_class)) continue;
+    if (selected !== null && !selected.has(check.surface_id)) continue;
+    const skip = (reason: string): void => {
+      skipped.push({
+        check_id: check.id,
+        surface_id: check.surface_id,
+        check_class: check.check_class,
+        reason,
+      });
+    };
+    const eligible =
+      check.status === 'todo' ||
+      check.status === 'blocked' ||
+      (options.recheck && (check.status === 'pass' || check.status === 'finding'));
+    if (!eligible) {
+      if (selected !== null) skip(`The check is ${check.status}; select recheck to test it again.`);
+      continue;
+    }
+    if (check.review_status === 'pending') {
+      skip('A review of this check is pending.');
+      continue;
+    }
+    const surface = surfaces.get(check.surface_id);
+    if (surface === undefined) {
+      skip('The surface is missing, pending review or rejected.');
+      continue;
+    }
+    if (surface.review_status === 'pending' || surface.review_status === 'rejected') {
+      skip('The surface is pending review or rejected.');
+      continue;
+    }
+    if (
+      surface.kind !== 'route' &&
+      !(surface.kind === 'service' && check.check_class === 'exposure')
+    ) {
+      skip('Active checks test HTTP route surfaces.');
+      continue;
+    }
+    const method = surface.method ?? 'GET';
+    if (forbiddenClasses.has(check.check_class) || forbiddenMethods.has(method)) {
+      skip('Excluded by the engagement rules.');
+      continue;
+    }
+    if (method === 'HEAD') {
+      skip('A HEAD surface returns no body to evaluate.');
+      continue;
+    }
+    if (method === 'DELETE') {
+      skip('DELETE surfaces are never tested automatically.');
+      continue;
+    }
+    if (method !== 'GET' && !options.includeMutating) {
+      skip('A write-method surface needs the include_mutating option.');
+      continue;
+    }
+    const points = pointsFor(check.check_class, surface);
+    if (check.check_class !== 'exposure' && points.length === 0) {
+      skip('The surface declares no path, query, JSON or form parameter to test.');
+      continue;
+    }
+    tasks.push({
+      check_id: check.id,
+      surface_id: check.surface_id,
+      check_class: check.check_class,
+      risk_score: check.risk_score,
+      points,
+    });
+  }
+  return { tasks, skipped };
+}
+
+/** A benign value for a parameter: an `example:` tag, then its declared type, then its name. */
+export function activeBaseValue(param: Pick<RedteamSurfaceParam, 'name' | 'tags'>): string {
+  for (const tag of param.tags) {
+    if (tag.startsWith('example:') || tag.startsWith('example=')) {
+      const value = tag.slice('example:'.length);
+      if (value.length > 0) return value;
+    }
+  }
+  const tags = new Set(param.tags.map((tag) => tag.toLowerCase()));
+  if (tags.has('boolean')) return 'true';
+  if (tags.has('uuid')) return '00000000-0000-4000-8000-000000000001';
+  for (const tag of tags) if (NUMERIC_TAGS.has(tag)) return '1';
+  if (NUMERIC_NAME.test(param.name)) return '1';
+  return 'panoptes';
+}
+
+export interface ActiveRequestSpec {
+  readonly method: RedteamHttpMethod;
+  /** The surface location with path parameters filled in and the query string appended. */
+  readonly location: string;
+  readonly body?: string;
+  readonly content_type?: 'application/json' | 'application/x-www-form-urlencoded';
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface ActiveOverride {
+  readonly point: ActivePoint;
+  readonly value: string;
+}
+
+const PATH_PLACEHOLDER = /\{([A-Za-z0-9_.-]{1,200})\}/g;
+
+function isNumericText(value: string): boolean {
+  return /^-?[0-9]{1,15}$/.test(value);
+}
+
+/**
+ * Builds one request for a surface. Every declared parameter gets its benign base value; the
+ * override replaces the value of exactly one injection point. Values are percent-encoded, so a
+ * payload can never change the path structure or add a parameter.
+ */
+export function buildActiveRequest(
+  surface: Pick<ActiveSurface, 'location' | 'method' | 'params'>,
+  bases: ReadonlyMap<string, string>,
+  override: ActiveOverride | null = null,
+  headers?: Readonly<Record<string, string>>
+): ActiveRequestSpec {
+  const method = surface.method ?? 'GET';
+  const valueOf = (location: RedteamActiveLocation, name: string): string => {
+    if (override !== null && override.point.in === location && override.point.name === name)
+      return override.value;
+    return bases.get(`${location}:${name}`) ?? 'redteam-probe';
+  };
+  const queryStart = surface.location.indexOf('?');
+  const hashStart = surface.location.indexOf('#');
+  const cut = [queryStart, hashStart].filter((index) => index >= 0);
+  const bare = cut.length === 0 ? surface.location : surface.location.slice(0, Math.min(...cut));
+  const path = bare.replace(PATH_PLACEHOLDER, (_match, name: string) =>
+    encodeURIComponent(valueOf('path', name))
+  );
+  const points = activePoints(surface);
+  const query = points
+    .filter((point) => point.in === 'query')
+    .map(
+      (point) =>
+        `${encodeURIComponent(point.name)}=${encodeURIComponent(valueOf('query', point.name))}`
+    );
+  const location = query.length === 0 ? path : `${path}?${query.join('&')}`;
+  const extra = headers === undefined ? {} : { headers };
+  const json = points.filter((point) => point.in === 'json');
+  if (json.length > 0) {
+    const body: Record<string, string | number> = {};
+    for (const point of json) {
+      const value = valueOf('json', point.name);
+      const injected = override !== null && override.point.in === 'json';
+      const numeric = isNumericText(value) && !(injected && override.point.name === point.name);
+      Object.defineProperty(body, point.name, {
+        value: numeric ? Number(value) : value,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return {
+      method,
+      location,
+      body: JSON.stringify(body),
+      content_type: 'application/json',
+      ...extra,
+    };
+  }
+  const form = points.filter((point) => point.in === 'form');
+  if (form.length > 0) {
+    return {
+      method,
+      location,
+      body: form
+        .map(
+          (point) =>
+            `${encodeURIComponent(point.name)}=${encodeURIComponent(valueOf('form', point.name))}`
+        )
+        .join('&'),
+      content_type: 'application/x-www-form-urlencoded',
+      ...extra,
+    };
+  }
+  return { method, location, ...extra };
+}
+
+export interface ActiveObservation {
+  readonly status: number;
+  /** Lower-case header names. */
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+  readonly truncated: boolean;
+}
+
+export interface ActiveProbe {
+  readonly id: string;
+  /** The complete value sent in the injection point. */
+  readonly value?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export type ActiveOracle =
+  | { readonly kind: 'sql-error' }
+  | { readonly kind: 'sql-boolean' }
+  | { readonly kind: 'html-tag'; readonly markers: readonly [string, string] }
+  | {
+      readonly kind: 'html-attribute';
+      readonly markers: readonly [string, string];
+      readonly quote: '"' | "'";
+    }
+  | { readonly kind: 'arithmetic'; readonly products: readonly [string, string] }
+  | { readonly kind: 'file-signature'; readonly file: 'passwd' | 'win-ini' }
+  | { readonly kind: 'redirect'; readonly hosts: readonly [string, string] }
+  | { readonly kind: 'cors'; readonly origins: readonly [string, string] };
+
+export interface ActiveCase {
+  readonly id: string;
+  readonly check_class: RedteamActiveClass;
+  readonly technique: RedteamActiveTechnique;
+  readonly variant: string;
+  readonly point: ActivePoint | null;
+  readonly base: string;
+  /** Sent first. A case that these do not make a candidate costs no further request. */
+  readonly primary: readonly ActiveProbe[];
+  /** Sent only for a candidate, to reproduce the signal with fresh values. */
+  readonly confirm: readonly ActiveProbe[];
+  readonly oracle: ActiveOracle;
+}
+
+/** Randomness comes from the caller so this module stays deterministic under test. */
+export interface ActiveRandom {
+  /** Eight lower-case letters or digits, starting with a letter. */
+  token(): string;
+  /** An integer between the bounds, inclusive. */
+  int(min: number, max: number): number;
+}
+
+function caseId(technique: string, variant: string, point: ActivePoint | null): string {
+  return point === null
+    ? `${technique}:${variant}`
+    : `${technique}:${variant}:${point.in}:${point.name}`;
+}
+
+function factors(random: ActiveRandom): { left: number; right: number; product: string } {
+  const left = random.int(1103, 9973);
+  const right = random.int(1103, 9973);
+  return { left, right, product: String(left * right) };
+}
+
+function arithmeticCases(
+  checkClass: 'ssti' | 'cmdi',
+  point: ActivePoint,
+  base: string,
+  random: ActiveRandom
+): ActiveCase[] {
+  const shapes: readonly { variant: string; render: (left: number, right: number) => string }[] =
+    checkClass === 'ssti'
+      ? [
+          { variant: 'double-brace', render: (left, right) => `{{${left}*${right}}}` },
+          { variant: 'dollar-brace', render: (left, right) => `\${${left}*${right}}` },
+          { variant: 'erb', render: (left, right) => `<%= ${left}*${right} %>` },
+          { variant: 'hash-brace', render: (left, right) => `#{${left}*${right}}` },
+        ]
+      : [
+          { variant: 'semicolon', render: (left, right) => `;echo $((${left}*${right}))` },
+          { variant: 'pipe', render: (left, right) => `|echo $((${left}*${right}))` },
+          { variant: 'and', render: (left, right) => `&&echo $((${left}*${right}))` },
+          { variant: 'newline', render: (left, right) => `\necho $((${left}*${right}))` },
+          { variant: 'windows', render: (left, right) => `&set /a ${left}*${right}` },
+        ];
+  const technique = checkClass === 'ssti' ? 'ssti-arithmetic' : 'cmdi-arithmetic';
+  return shapes.map((shape) => {
+    const first = factors(random);
+    const second = factors(random);
+    return {
+      id: caseId(technique, shape.variant, point),
+      check_class: checkClass,
+      technique,
+      variant: shape.variant,
+      point,
+      base,
+      primary: [{ id: 'first', value: `${base}${shape.render(first.left, first.right)}` }],
+      confirm: [{ id: 'second', value: `${base}${shape.render(second.left, second.right)}` }],
+      oracle: { kind: 'arithmetic', products: [first.product, second.product] },
+    };
+  });
+}
+
+/**
+ * The test cases for one injection point of one check class. `point` is null for a check that
+ * tests the surface as a whole.
+ */
+export function activeCases(
+  checkClass: RedteamActiveClass,
+  point: ActivePoint | null,
+  base: string,
+  random: ActiveRandom
+): ActiveCase[] {
+  if (checkClass === 'exposure') {
+    const origins: [string, string] = [
+      `https://${random.token()}.cors-check.invalid`,
+      `https://${random.token()}.cors-check.invalid`,
+    ];
+    return [
+      {
+        id: caseId('cors-credentialed', 'reflected-origin', null),
+        check_class: 'exposure',
+        technique: 'cors-credentialed',
+        variant: 'reflected-origin',
+        point: null,
+        base: '',
+        primary: [{ id: 'first', headers: { origin: origins[0] } }],
+        confirm: [{ id: 'second', headers: { origin: origins[1] } }],
+        oracle: { kind: 'cors', origins },
+      },
+      {
+        id: caseId('cors-credentialed', 'null-origin', null),
+        check_class: 'exposure',
+        technique: 'cors-credentialed',
+        variant: 'null-origin',
+        point: null,
+        base: '',
+        primary: [{ id: 'first', headers: { origin: 'null' } }],
+        confirm: [{ id: 'second', headers: { origin: 'null' } }],
+        oracle: { kind: 'cors', origins: ['null', 'null'] },
+      },
+    ];
+  }
+  if (point === null) return [];
+  if (checkClass === 'sqli') {
+    const cases: ActiveCase[] = [];
+    for (const quote of [
+      { variant: 'single-quote', mark: "'" },
+      { variant: 'double-quote', mark: '"' },
+    ]) {
+      cases.push({
+        id: caseId('sqli-error', quote.variant, point),
+        check_class: 'sqli',
+        technique: 'sqli-error',
+        variant: quote.variant,
+        point,
+        base,
+        primary: [
+          { id: 'break', value: `${base}${quote.mark}` },
+          { id: 'balanced', value: `${base}${quote.mark}${quote.mark}` },
+        ],
+        confirm: [{ id: 'break-again', value: `${base}${quote.mark}` }],
+        oracle: { kind: 'sql-error' },
+      });
+    }
+    const first = random.int(2, 8);
+    const second = first + random.int(11, 80);
+    cases.push({
+      id: caseId('sqli-boolean', 'string', point),
+      check_class: 'sqli',
+      technique: 'sqli-boolean',
+      variant: 'string',
+      point,
+      base,
+      primary: [
+        { id: 'true', value: `${base}' AND '${first}'='${first}` },
+        { id: 'false', value: `${base}' AND '${first}'='${first + 1}` },
+      ],
+      confirm: [
+        { id: 'true-again', value: `${base}' AND '${second}'='${second}` },
+        { id: 'false-again', value: `${base}' AND '${second}'='${second + 1}` },
+      ],
+      oracle: { kind: 'sql-boolean' },
+    });
+    if (isNumericText(base)) {
+      cases.push({
+        id: caseId('sqli-boolean', 'numeric', point),
+        check_class: 'sqli',
+        technique: 'sqli-boolean',
+        variant: 'numeric',
+        point,
+        base,
+        primary: [
+          { id: 'true', value: `${base} AND ${first}=${first}` },
+          { id: 'false', value: `${base} AND ${first}=${first + 1}` },
+        ],
+        confirm: [
+          { id: 'true-again', value: `${base} AND ${second}=${second}` },
+          { id: 'false-again', value: `${base} AND ${second}=${second + 1}` },
+        ],
+        oracle: { kind: 'sql-boolean' },
+      });
+    }
+    return cases;
+  }
+  if (checkClass === 'xss') {
+    const tag: [string, string] = [`pnx${random.token()}`, `pnx${random.token()}`];
+    const double: [string, string] = [`pnx${random.token()}`, `pnx${random.token()}`];
+    const single: [string, string] = [`pnx${random.token()}`, `pnx${random.token()}`];
+    return [
+      {
+        id: caseId('xss-reflected', 'tag', point),
+        check_class: 'xss',
+        technique: 'xss-reflected',
+        variant: 'tag',
+        point,
+        base,
+        primary: [{ id: 'first', value: `${base}<${tag[0]}>` }],
+        confirm: [{ id: 'second', value: `${base}<${tag[1]}>` }],
+        oracle: { kind: 'html-tag', markers: tag },
+      },
+      {
+        id: caseId('xss-reflected', 'double-quoted-attribute', point),
+        check_class: 'xss',
+        technique: 'xss-reflected',
+        variant: 'double-quoted-attribute',
+        point,
+        base,
+        primary: [{ id: 'first', value: `${base}" ${double[0]}="1` }],
+        confirm: [{ id: 'second', value: `${base}" ${double[1]}="1` }],
+        oracle: { kind: 'html-attribute', markers: double, quote: '"' },
+      },
+      {
+        id: caseId('xss-reflected', 'single-quoted-attribute', point),
+        check_class: 'xss',
+        technique: 'xss-reflected',
+        variant: 'single-quoted-attribute',
+        point,
+        base,
+        primary: [{ id: 'first', value: `${base}' ${single[0]}='1` }],
+        confirm: [{ id: 'second', value: `${base}' ${single[1]}='1` }],
+        oracle: { kind: 'html-attribute', markers: single, quote: "'" },
+      },
+    ];
+  }
+  if (checkClass === 'ssti' || checkClass === 'cmdi')
+    return arithmeticCases(checkClass, point, base, random);
+  if (checkClass === 'path-traversal') {
+    const up = '../'.repeat(8);
+    const files: readonly { variant: string; value: string; file: 'passwd' | 'win-ini' }[] = [
+      { variant: 'parent-directories', value: `${up}etc/passwd`, file: 'passwd' },
+      { variant: 'absolute', value: '/etc/passwd', file: 'passwd' },
+      { variant: 'nested-dots', value: `${'....//'.repeat(8)}etc/passwd`, file: 'passwd' },
+      { variant: 'encoded', value: `${'..%2f'.repeat(8)}etc%2fpasswd`, file: 'passwd' },
+      { variant: 'windows', value: `${'..\\'.repeat(8)}windows\\win.ini`, file: 'win-ini' },
+    ];
+    return files.map((entry) => ({
+      id: caseId('traversal-file', entry.variant, point),
+      check_class: 'path-traversal',
+      technique: 'traversal-file',
+      variant: entry.variant,
+      point,
+      base,
+      primary: [{ id: 'first', value: entry.value }],
+      confirm: [{ id: 'second', value: entry.value }],
+      oracle: { kind: 'file-signature', file: entry.file },
+    }));
+  }
+  const shapes: readonly { variant: string; render: (host: string) => string }[] = [
+    { variant: 'absolute', render: (host) => `https://${host}/` },
+    { variant: 'scheme-relative', render: (host) => `//${host}/` },
+    { variant: 'backslash', render: (host) => `/\\${host}/` },
+  ];
+  return shapes.map((shape) => {
+    const hosts: [string, string] = [
+      `${random.token()}.redirect-check.invalid`,
+      `${random.token()}.redirect-check.invalid`,
+    ];
+    return {
+      id: caseId('redirect-external', shape.variant, point),
+      check_class: 'open-redirect',
+      technique: 'redirect-external',
+      variant: shape.variant,
+      point,
+      base,
+      primary: [{ id: 'first', value: shape.render(hosts[0]) }],
+      confirm: [{ id: 'second', value: shape.render(hosts[1]) }],
+      oracle: { kind: 'redirect', hosts },
+    };
+  });
+}
+
+/** The requests one case can cost, used to keep a run inside its request budget. */
+export function activeCaseCost(testCase: ActiveCase): number {
+  return testCase.primary.length + testCase.confirm.length;
+}
+
+const SQL_ERROR_SIGNATURES: readonly { engine: string; needles: readonly string[] }[] = [
+  {
+    engine: 'SQLite',
+    needles: [
+      'sqlite_error',
+      'sqlite3.operationalerror',
+      'sqlite3::sqlexception',
+      'unrecognized token:',
+      '": syntax error',
+    ],
+  },
+  {
+    engine: 'PostgreSQL',
+    needles: [
+      'syntax error at or near',
+      'unterminated quoted string at or near',
+      'pg::syntaxerror',
+      'org.postgresql.util.psqlexception',
+    ],
+  },
+  {
+    engine: 'MySQL',
+    needles: [
+      'you have an error in your sql syntax',
+      'check the manual that corresponds to your mysql',
+      'check the manual that corresponds to your mariadb',
+      'mysqlsyntaxerrorexception',
+    ],
+  },
+  {
+    engine: 'SQL Server',
+    needles: [
+      'unclosed quotation mark after the character string',
+      'incorrect syntax near',
+      'microsoft ole db provider for sql server',
+    ],
+  },
+  {
+    engine: 'Oracle',
+    needles: ['ora-00933', 'ora-01756', 'ora-00921', 'quoted string not properly terminated'],
+  },
+];
+
+/** The database engine whose error text a body shows, or null. */
+export function sqlErrorEngine(body: string): string | null {
+  const lower = body.toLowerCase();
+  for (const signature of SQL_ERROR_SIGNATURES)
+    if (signature.needles.some((needle) => lower.includes(needle))) return signature.engine;
+  return null;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+const UUID_TOKEN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const TIME_TOKEN =
+  /[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})?/g;
+const HEX_TOKEN = /\b[0-9a-f]{16,}\b/gi;
+const NUMBER_TOKEN = /\b[0-9]{6,}\b/g;
+
+/**
+ * A comparable form of a response: its status and body with the sent values (and their common
+ * encodings) removed and volatile tokens masked. Two responses that differ only by an echoed
+ * payload, an identifier or a timestamp compare equal.
+ */
+export function activeFingerprint(
+  observation: ActiveObservation,
+  sent: string | readonly string[]
+): string {
+  let body = observation.body;
+  const forms = new Set<string>();
+  for (const value of typeof sent === 'string' ? [sent] : sent) {
+    if (value.length === 0) continue;
+    forms.add(value);
+    forms.add(encodeURIComponent(value));
+    forms.add(escapeHtml(value));
+    forms.add(JSON.stringify(value).slice(1, -1));
+  }
+  for (const form of [...forms].sort((left, right) => right.length - left.length))
+    body = body.replaceAll(form, '');
+  body = body
+    .replace(UUID_TOKEN, '#u')
+    .replace(TIME_TOKEN, '#t')
+    .replace(HEX_TOKEN, '#h')
+    .replace(NUMBER_TOKEN, '#n');
+  return `${observation.status}\n${body}`;
+}
+
+function isHtml(observation: ActiveObservation): boolean {
+  const type = (observation.headers['content-type'] ?? '').toLowerCase();
+  return type.includes('text/html') || type.includes('application/xhtml');
+}
+
+/** Whether the marker broke out of a quoted attribute value in an HTML body. */
+function attributeBreakout(body: string, marker: string, quote: '"' | "'"): boolean {
+  const needle = `${quote} ${marker}=${quote}1`;
+  let from = 0;
+  for (let found = body.indexOf(needle, from); found >= 0; found = body.indexOf(needle, from)) {
+    // Walk back to the quote that opened this value. It must directly follow `=`, and no tag
+    // boundary may sit between it and the reflected value.
+    const floor = Math.max(0, found - 2048);
+    for (let index = found - 1; index >= floor; index -= 1) {
+      const character = body[index];
+      if (character === '<' || character === '>') break;
+      if (character === quote) {
+        if (index > 0 && body[index - 1] === '=') return true;
+        break;
+      }
+    }
+    from = found + needle.length;
+  }
+  return false;
+}
+
+const PASSWD_SIGNATURE = /root:[^:\n]{0,64}:0:0:/;
+
+function hasFileSignature(body: string, file: 'passwd' | 'win-ini'): boolean {
+  if (file === 'passwd') return PASSWD_SIGNATURE.test(body);
+  const lower = body.toLowerCase();
+  return lower.includes('[fonts]') && lower.includes('[extensions]');
+}
+
+function redirectHost(observation: ActiveObservation): string | null {
+  if (observation.status < 300 || observation.status > 399) return null;
+  const location = observation.headers.location;
+  if (location === undefined || location.length === 0) return null;
+  try {
+    return new URL(location, 'https://redirect-base.invalid').hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export type ActiveFacts = Readonly<Record<string, string | number | boolean>>;
+
+export interface ActiveScreening {
+  readonly outcome: 'candidate' | 'resisted' | 'inconclusive';
+  readonly reason: string;
+  readonly facts: ActiveFacts;
+}
+
+export interface ActiveEvaluation {
+  readonly verdict: 'vulnerable' | 'resisted' | 'inconclusive';
+  readonly reason: string;
+  readonly facts: ActiveFacts;
+}
+
+export type ActiveObservations = Readonly<Record<string, ActiveObservation | undefined>>;
+
+const MISSING = 'A probe request did not complete.';
+const TRUNCATED = 'A response was truncated before the signal could be ruled out.';
+
+function resisted(reason: string, facts: ActiveFacts = {}): ActiveScreening {
+  return { outcome: 'resisted', reason, facts };
+}
+function inconclusive(reason: string, facts: ActiveFacts = {}): ActiveScreening {
+  return { outcome: 'inconclusive', reason, facts };
+}
+function candidate(reason: string, facts: ActiveFacts): ActiveScreening {
+  return { outcome: 'candidate', reason, facts };
+}
+
+function stableBaseline(baselines: readonly ActiveObservation[], base: string): string | null {
+  if (baselines.length < 2) return null;
+  const first = activeFingerprint(baselines[0]!, base);
+  return baselines.every((entry) => activeFingerprint(entry, base) === first) ? first : null;
+}
+
+function probeValue(testCase: ActiveCase, id: string): string {
+  const probe = [...testCase.primary, ...testCase.confirm].find((entry) => entry.id === id);
+  return probe?.value ?? '';
+}
+
+/**
+ * Judges the primary probes of a case. Only a candidate is worth the confirmation requests; a
+ * status code, a changed length or a reflected value alone never makes one.
+ */
+export function screenActiveCase(
+  testCase: ActiveCase,
+  baselines: readonly ActiveObservation[],
+  observations: ActiveObservations
+): ActiveScreening {
+  const oracle = testCase.oracle;
+  if (baselines.length === 0) return inconclusive('No baseline response was recorded.');
+  if (oracle.kind === 'sql-error') {
+    const broken = observations.break;
+    const balanced = observations.balanced;
+    if (broken === undefined || balanced === undefined) return inconclusive(MISSING);
+    if (baselines.some((entry) => sqlErrorEngine(entry.body) !== null))
+      return inconclusive('The baseline response already shows database error text.');
+    const engine = sqlErrorEngine(broken.body);
+    if (engine === null) {
+      const baselineFailed = baselines.some((entry) => entry.status >= 500);
+      if (broken.status >= 500 && balanced.status < 500 && !baselineFailed)
+        return inconclusive(
+          'An unbalanced quote caused a server error and a balanced quote did not, without database error text.',
+          { broken_status: broken.status, balanced_status: balanced.status }
+        );
+      if (broken.truncated) return inconclusive(TRUNCATED);
+      return resisted('A quote did not produce database error text.', {
+        broken_status: broken.status,
+      });
+    }
+    return candidate('A quote produced database error text that the baseline does not show.', {
+      engine,
+      broken_status: broken.status,
+      balanced_status: balanced.status,
+      balanced_clean: sqlErrorEngine(balanced.body) === null,
+    });
+  }
+  if (oracle.kind === 'sql-boolean') {
+    const truthy = observations.true;
+    const falsy = observations.false;
+    if (truthy === undefined || falsy === undefined) return inconclusive(MISSING);
+    const baseline = stableBaseline(baselines, testCase.base);
+    if (baseline === null)
+      return inconclusive('The baseline response is not stable between two requests.');
+    if (truthy.truncated || falsy.truncated || baselines.some((entry) => entry.truncated))
+      return inconclusive(TRUNCATED);
+    const trueSame =
+      activeFingerprint(truthy, [probeValue(testCase, 'true'), testCase.base]) === baseline;
+    const falseSame =
+      activeFingerprint(falsy, [probeValue(testCase, 'false'), testCase.base]) === baseline;
+    if (!trueSame || falseSame)
+      return resisted('A true and a false condition did not change the response differently.', {
+        true_matches_baseline: trueSame,
+        false_matches_baseline: falseSame,
+      });
+    return candidate(
+      'A true condition kept the baseline response and a false condition changed it.',
+      { true_status: truthy.status, false_status: falsy.status }
+    );
+  }
+  const first = observations.first;
+  if (first === undefined) return inconclusive(MISSING);
+  if (oracle.kind === 'arithmetic') {
+    const product = oracle.products[0];
+    if (baselines.some((entry) => entry.body.includes(product)))
+      return inconclusive('The baseline response already contains the expected number.');
+    if (!first.body.includes(product)) {
+      if (first.truncated) return inconclusive(TRUNCATED);
+      return resisted('The arithmetic expression was not evaluated.', { status: first.status });
+    }
+    return candidate('The response contains the product of two random numbers.', {
+      status: first.status,
+      product,
+    });
+  }
+  if (oracle.kind === 'html-tag' || oracle.kind === 'html-attribute') {
+    const marker = oracle.markers[0];
+    const found =
+      oracle.kind === 'html-tag'
+        ? first.body.includes(`<${marker}>`)
+        : attributeBreakout(first.body, marker, oracle.quote);
+    if (!found) {
+      if (first.truncated) return inconclusive(TRUNCATED);
+      return resisted('The markup characters were encoded, removed or not reflected.', {
+        status: first.status,
+        reflected: first.body.includes(marker),
+      });
+    }
+    if (!isHtml(first))
+      return resisted('The value is reflected unencoded, but not in an HTML response.', {
+        status: first.status,
+        content_type: first.headers['content-type'] ?? '',
+      });
+    return candidate('Markup characters are reflected unencoded in an HTML response.', {
+      status: first.status,
+      content_security_policy: first.headers['content-security-policy'] !== undefined,
+    });
+  }
+  if (oracle.kind === 'file-signature') {
+    if (baselines.some((entry) => hasFileSignature(entry.body, oracle.file)))
+      return inconclusive('The baseline response already contains the file signature.');
+    if (!hasFileSignature(first.body, oracle.file)) {
+      if (first.truncated) return inconclusive(TRUNCATED);
+      return resisted('The response does not contain the system file signature.', {
+        status: first.status,
+      });
+    }
+    return candidate('The response contains the signature of a system file.', {
+      status: first.status,
+      file: oracle.file,
+    });
+  }
+  if (oracle.kind === 'redirect') {
+    const host = redirectHost(first);
+    if (host !== oracle.hosts[0])
+      return resisted('The response did not redirect to the supplied external host.', {
+        status: first.status,
+      });
+    return candidate('The response redirects to the supplied external host.', {
+      status: first.status,
+    });
+  }
+  const allowed = first.headers['access-control-allow-origin'];
+  const credentials = (first.headers['access-control-allow-credentials'] ?? '').toLowerCase();
+  if (allowed !== oracle.origins[0] || credentials !== 'true')
+    return resisted('The supplied origin was not allowed with credentials.', {
+      status: first.status,
+      allow_origin_present: allowed !== undefined,
+    });
+  return candidate('The supplied origin is allowed together with credentials.', {
+    status: first.status,
+  });
+}
+
+/**
+ * Judges a candidate after its confirmation probes. A signal that does not reproduce with fresh
+ * values is inconclusive, never vulnerable.
+ */
+export function confirmActiveCase(
+  testCase: ActiveCase,
+  baselines: readonly ActiveObservation[],
+  observations: ActiveObservations
+): ActiveEvaluation {
+  const screening = screenActiveCase(testCase, baselines, observations);
+  if (screening.outcome !== 'candidate')
+    return { verdict: screening.outcome, reason: screening.reason, facts: screening.facts };
+  const oracle = testCase.oracle;
+  const unreproduced = (facts: ActiveFacts = {}): ActiveEvaluation => ({
+    verdict: 'inconclusive',
+    reason: 'The signal did not reproduce with fresh values.',
+    facts: { ...screening.facts, ...facts },
+  });
+  const vulnerable = (facts: ActiveFacts = {}): ActiveEvaluation => ({
+    verdict: 'vulnerable',
+    reason: `${screening.reason} The signal reproduced with fresh values.`,
+    facts: { ...screening.facts, ...facts, reproduced: true },
+  });
+  if (oracle.kind === 'sql-error') {
+    const again = observations['break-again'];
+    if (again === undefined) return unreproduced();
+    return sqlErrorEngine(again.body) === null ? unreproduced() : vulnerable();
+  }
+  if (oracle.kind === 'sql-boolean') {
+    const truthy = observations['true-again'];
+    const falsy = observations['false-again'];
+    const firstFalse = observations.false;
+    const baseline = stableBaseline(baselines, testCase.base);
+    if (
+      truthy === undefined ||
+      falsy === undefined ||
+      firstFalse === undefined ||
+      baseline === null
+    )
+      return unreproduced();
+    if (truthy.truncated || falsy.truncated) return unreproduced();
+    const trueSame =
+      activeFingerprint(truthy, [probeValue(testCase, 'true-again'), testCase.base]) === baseline;
+    const falseFingerprint = activeFingerprint(falsy, [
+      probeValue(testCase, 'false-again'),
+      testCase.base,
+    ]);
+    const sameFalse =
+      falseFingerprint ===
+      activeFingerprint(firstFalse, [probeValue(testCase, 'false'), testCase.base]);
+    if (!trueSame || falseFingerprint === baseline || !sameFalse)
+      return unreproduced({ false_responses_match: sameFalse });
+    return vulnerable();
+  }
+  const second = observations.second;
+  if (second === undefined) return unreproduced();
+  if (oracle.kind === 'arithmetic') {
+    if (baselines.some((entry) => entry.body.includes(oracle.products[1]))) return unreproduced();
+    return second.body.includes(oracle.products[1]) ? vulnerable() : unreproduced();
+  }
+  if (oracle.kind === 'html-tag')
+    return isHtml(second) && second.body.includes(`<${oracle.markers[1]}>`)
+      ? vulnerable()
+      : unreproduced();
+  if (oracle.kind === 'html-attribute')
+    return isHtml(second) && attributeBreakout(second.body, oracle.markers[1], oracle.quote)
+      ? vulnerable()
+      : unreproduced();
+  if (oracle.kind === 'file-signature')
+    return hasFileSignature(second.body, oracle.file) ? vulnerable() : unreproduced();
+  if (oracle.kind === 'redirect')
+    return redirectHost(second) === oracle.hosts[1] ? vulnerable() : unreproduced();
+  const allowed = second.headers['access-control-allow-origin'];
+  const credentials = (second.headers['access-control-allow-credentials'] ?? '').toLowerCase();
+  return allowed === oracle.origins[1] && credentials === 'true' ? vulnerable() : unreproduced();
+}
+
+interface FindingText {
+  readonly name: string;
+  readonly severity: RedteamFindingInput['severity'];
+  readonly confidence: RedteamFindingInput['confidence'];
+  readonly impact: string;
+  readonly remediation: string;
+  readonly limits: string;
+}
+
+const FINDING_TEXT: Readonly<Record<RedteamActiveTechnique, FindingText>> = {
+  'sqli-error': {
+    name: 'SQL injection',
+    severity: 'high',
+    confidence: 'confirmed',
+    impact:
+      'Input reaches a database query as SQL text. An attacker who can send this parameter can usually read or change data the application user can reach. This test proved only that the query syntax can be broken.',
+    remediation:
+      'Bind this value as a query parameter or use a query builder that does so. Do not build SQL text from request input, and do not return database error text to clients.',
+    limits:
+      'No data was read and no statement was added; the payload was a single quote character.',
+  },
+  'sqli-boolean': {
+    name: 'SQL injection (boolean differential)',
+    severity: 'high',
+    confidence: 'likely',
+    impact:
+      'A condition supplied in this parameter changes which rows the query returns, which indicates that the value is evaluated as SQL. An attacker could use the same behaviour to infer stored data one condition at a time.',
+    remediation:
+      'Bind this value as a query parameter or use a query builder that does so. Do not build SQL text from request input.',
+    limits:
+      'The payloads only narrowed the existing query with AND conditions. No data was read, no OR condition was used and nothing was delayed.',
+  },
+  'xss-reflected': {
+    name: 'Reflected HTML injection (cross-site scripting)',
+    severity: 'medium',
+    confidence: 'likely',
+    impact:
+      'Markup sent in this parameter is written into an HTML page unencoded. A crafted link can therefore add elements or attributes to the page seen by another user. Script execution in a browser was not demonstrated and depends on the page context and any content security policy.',
+    remediation:
+      'Encode this value for the HTML context it is written into (element text or attribute value), preferably with the template engine default encoding, and keep a restrictive content security policy.',
+    limits: 'The payload was an inert marker element or attribute; no script was sent.',
+  },
+  'ssti-arithmetic': {
+    name: 'Server-side template injection',
+    severity: 'high',
+    confidence: 'confirmed',
+    impact:
+      'An expression sent in this parameter was evaluated by a server-side template or expression engine. Depending on the engine this commonly leads to reading server data or running code.',
+    remediation:
+      'Never compile request input as a template. Pass it to the template as data, and use a logic-less or sandboxed engine where user-supplied templates are a requirement.',
+    limits: 'The payload multiplied two random integers; nothing else was evaluated.',
+  },
+  'traversal-file': {
+    name: 'Path traversal',
+    severity: 'high',
+    confidence: 'confirmed',
+    impact:
+      'This parameter selects a file outside the intended directory. An attacker could read configuration, source code or credentials that the application process can read.',
+    remediation:
+      'Resolve the requested name against the intended base directory and reject any result outside it, or map identifiers to files instead of accepting paths.',
+    limits:
+      'One world-readable system file was requested and only its signature was compared; its content was not stored.',
+  },
+  'redirect-external': {
+    name: 'Open redirect',
+    severity: 'low',
+    confidence: 'confirmed',
+    impact:
+      'This parameter sends the browser to any external site. Attackers use such links for phishing under the trusted host name and to leak tokens carried in the redirect.',
+    remediation:
+      'Redirect only to relative paths or to an allowlist of hosts, and reject scheme-relative and backslash forms.',
+    limits:
+      'The redirect target was a name under the reserved .invalid domain and was not followed.',
+  },
+  'cmdi-arithmetic': {
+    name: 'Operating system command injection',
+    severity: 'critical',
+    confidence: 'confirmed',
+    impact:
+      'Input in this parameter was interpreted by a command shell. An attacker could run commands as the application process.',
+    remediation:
+      'Do not pass request input to a shell. Call the program directly with an argument array, and validate the value against a strict allowlist.',
+    limits:
+      'The payload asked the shell to print the product of two random integers; no other command was sent.',
+  },
+  'cors-credentialed': {
+    name: 'Cross-origin access with credentials for any origin',
+    severity: 'medium',
+    confidence: 'confirmed',
+    impact:
+      'The response allows an arbitrary origin to read it with the user credentials. A malicious site could read this response for a signed-in visitor.',
+    remediation:
+      'Allow credentials only for an explicit allowlist of trusted origins. Never reflect the request Origin header or allow the null origin together with credentials.',
+    limits:
+      'The test sent an Origin header under the reserved .invalid domain and read only the response headers.',
+  },
+};
+
+export interface ActiveFindingContext {
+  readonly method: string;
+  /** The surface location as stored; never a resolved URL with a query string. */
+  readonly location: string;
+  readonly authenticated: boolean;
+}
+
+function printable(value: string): string {
+  return JSON.stringify(value);
+}
+
+function cutText(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 3)}...`;
+}
+
+/** The severity a confirmed case of this technique is reported with. */
+export function activeSeverity(technique: RedteamActiveTechnique): RedteamFindingInput['severity'] {
+  return FINDING_TEXT[technique].severity;
+}
+
+/** The candidate finding for a case that `confirmActiveCase` judged vulnerable. */
+export function activeFinding(
+  testCase: ActiveCase,
+  evaluation: ActiveEvaluation,
+  context: ActiveFindingContext
+): RedteamFindingInput {
+  const text = FINDING_TEXT[testCase.technique];
+  const where =
+    testCase.point === null
+      ? `${context.method} ${context.location}`
+      : `${context.method} ${context.location}, ${testCase.point.in} parameter ${printable(testCase.point.name)}`;
+  const steps: string[] = [
+    `Catalog ${REDTEAM_ACTIVE_CATALOG_VERSION}, technique ${testCase.technique} (${testCase.variant}).`,
+    `Target: ${where}. ${context.authenticated ? 'Sent with the selected test principal.' : 'Sent without credentials.'}`,
+    'Every other declared parameter kept its benign base value.',
+  ];
+  const probes = [...testCase.primary, ...testCase.confirm];
+  probes.forEach((probe, index) => {
+    const detail =
+      probe.value !== undefined
+        ? `set the parameter to ${printable(probe.value)}`
+        : `send the header Origin: ${probe.headers?.origin ?? ''}`;
+    steps.push(`${index + 1}. Request "${probe.id}": ${detail}.`);
+  });
+  steps.push(`Observed: ${evaluation.reason}`);
+  const facts = Object.entries(evaluation.facts)
+    .map(([name, value]) => `${name}=${String(value)}`)
+    .join(', ');
+  if (facts.length > 0) steps.push(`Recorded facts: ${facts}.`);
+  steps.push(text.limits);
+  return {
+    title: cutText(
+      testCase.point === null
+        ? `${text.name} at ${context.method} ${context.location}`
+        : `${text.name} in ${context.method} ${context.location} (${testCase.point.in} parameter ${testCase.point.name})`,
+      500
+    ),
+    severity: text.severity,
+    confidence: text.confidence,
+    reproduction: cutText(steps.join('\n'), 10_000),
+    impact: text.impact,
+    remediation: text.remediation,
+  };
+}
+
+export interface ActiveDiscoveredParam {
+  readonly name: string;
+  readonly in: 'query' | 'form';
+  readonly value: string;
+}
+
+export interface ActiveDiscovered {
+  readonly method: 'GET' | 'POST';
+  /** Path only, never a query string. */
+  readonly path: string;
+  readonly params: readonly ActiveDiscoveredParam[];
+}
+
+interface HtmlTag {
+  readonly name: string;
+  readonly closing: boolean;
+  readonly attributes: ReadonlyMap<string, string>;
+}
+
+const MAX_TAG_CHARS = 4096;
+
+function isSpace(character: string): boolean {
+  return character === ' ' || character === '\n' || character === '\t' || character === '\r';
+}
+
+function isNameCharacter(character: string): boolean {
+  return /^[A-Za-z0-9_:.-]$/.test(character);
+}
+
+function decodeEntities(value: string): string {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&#x27;', "'")
+    .replaceAll('&amp;', '&');
+}
+
+function parseAttributes(source: string): Map<string, string> {
+  const attributes = new Map<string, string>();
+  let index = 0;
+  while (index < source.length && attributes.size < 40) {
+    while (index < source.length && (isSpace(source[index]!) || source[index] === '/')) index += 1;
+    let name = '';
+    while (index < source.length && isNameCharacter(source[index]!)) {
+      name += source[index]!;
+      index += 1;
+    }
+    if (name.length === 0) {
+      index += 1;
+      continue;
+    }
+    while (index < source.length && isSpace(source[index]!)) index += 1;
+    let value = '';
+    if (source[index] === '=') {
+      index += 1;
+      while (index < source.length && isSpace(source[index]!)) index += 1;
+      const quote = source[index];
+      if (quote === '"' || quote === "'") {
+        const end = source.indexOf(quote, index + 1);
+        const stop = end === -1 ? source.length : end;
+        value = source.slice(index + 1, stop);
+        index = stop + 1;
+      } else {
+        const start = index;
+        while (index < source.length && !isSpace(source[index]!)) index += 1;
+        value = source.slice(start, index);
+      }
+    }
+    const key = name.toLowerCase();
+    if (!attributes.has(key)) attributes.set(key, decodeEntities(value));
+  }
+  return attributes;
+}
+
+/**
+ * A single pass over the markup. The position of the next `>` is searched once and reused while
+ * it is still ahead, so the cost stays linear even for markup made only of `<`.
+ */
+function htmlTags(html: string, limit: number): HtmlTag[] {
+  const tags: HtmlTag[] = [];
+  let position = 0;
+  let close = -2;
+  while (tags.length < limit) {
+    const open = html.indexOf('<', position);
+    if (open === -1) break;
+    let index = open + 1;
+    const closing = html[index] === '/';
+    if (closing) index += 1;
+    let name = '';
+    while (index < html.length && name.length < 20 && /^[A-Za-z0-9]$/.test(html[index]!)) {
+      name += html[index]!;
+      index += 1;
+    }
+    if (name.length === 0) {
+      position = open + 1;
+      continue;
+    }
+    if (close < index) close = html.indexOf('>', index);
+    if (close === -1) break;
+    if (close - index > MAX_TAG_CHARS) {
+      position = open + 1;
+      continue;
+    }
+    tags.push({
+      name: name.toLowerCase(),
+      closing,
+      attributes: closing ? new Map<string, string>() : parseAttributes(html.slice(index, close)),
+    });
+    position = close + 1;
+  }
+  return tags;
+}
+
+function sameOriginPath(reference: string, page: URL): URL | null {
+  const trimmed = reference.trim();
+  if (trimmed.length === 0 || trimmed.length > 2000 || trimmed.startsWith('#')) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed, page);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.origin !== page.origin || url.username !== '' || url.password !== '') return null;
+  return url;
+}
+
+function validParamName(name: string): boolean {
+  return name.length > 0 && name.length <= 200 && name.trim().length > 0 && !name.includes('\0');
+}
+
+/**
+ * Same-origin links and forms of an HTML page, with the parameter values the page itself uses.
+ * Those values make realistic baselines; nothing here follows a link or submits a form.
+ */
+export function discoverActiveLinks(
+  html: string,
+  pageUrl: string,
+  limit: number = REDTEAM_ACTIVE_LIMITS.maxDiscoveredPerPage
+): ActiveDiscovered[] {
+  let page: URL;
+  try {
+    page = new URL(pageUrl);
+  } catch {
+    return [];
+  }
+  const found = new Map<string, ActiveDiscovered>();
+  const add = (entry: ActiveDiscovered): void => {
+    if (found.size >= limit) return;
+    const key = `${entry.method} ${entry.path} ${entry.params
+      .map((param) => `${param.in}:${param.name}`)
+      .sort()
+      .join(',')}`;
+    if (!found.has(key)) found.set(key, entry);
+  };
+  let form: { method: 'GET' | 'POST'; url: URL; params: ActiveDiscoveredParam[] } | null = null;
+  const closeForm = (): void => {
+    if (form === null) return;
+    const inherited: ActiveDiscoveredParam[] =
+      form.method === 'GET'
+        ? []
+        : [...form.url.searchParams.entries()]
+            .filter(([name]) => validParamName(name))
+            .slice(0, 20)
+            .map(([name, value]) => ({ name, in: 'query' as const, value: value.slice(0, 200) }));
+    add({ method: form.method, path: form.url.pathname, params: [...inherited, ...form.params] });
+    form = null;
+  };
+  for (const tag of htmlTags(html.slice(0, REDTEAM_ACTIVE_LIMITS.maxBodyChars), 5000)) {
+    if (tag.name === 'form') {
+      closeForm();
+      if (tag.closing) continue;
+      const method = (tag.attributes.get('method') ?? 'get').toLowerCase();
+      if (method !== 'get' && method !== 'post') continue;
+      const url = sameOriginPath(tag.attributes.get('action') ?? page.pathname, page);
+      if (url === null) continue;
+      form = { method: method === 'post' ? 'POST' : 'GET', url, params: [] };
+      continue;
+    }
+    if (tag.closing) continue;
+    if (tag.name === 'a' || tag.name === 'area') {
+      const href = tag.attributes.get('href');
+      if (href === undefined) continue;
+      const url = sameOriginPath(href, page);
+      if (url === null) continue;
+      add({
+        method: 'GET',
+        path: url.pathname,
+        params: [...url.searchParams.entries()]
+          .filter(([name]) => validParamName(name))
+          .slice(0, 20)
+          .map(([name, value]) => ({ name, in: 'query' as const, value: value.slice(0, 200) })),
+      });
+      continue;
+    }
+    if (
+      form !== null &&
+      (tag.name === 'input' || tag.name === 'select' || tag.name === 'textarea')
+    ) {
+      const name = tag.attributes.get('name');
+      const type = (tag.attributes.get('type') ?? 'text').toLowerCase();
+      if (name === undefined || !validParamName(name) || form.params.length >= 40) continue;
+      if (type === 'submit' || type === 'button' || type === 'file' || type === 'image') continue;
+      if (form.params.some((param) => param.name === name)) continue;
+      form.params.push({
+        name,
+        in: form.method === 'POST' ? 'form' : 'query',
+        value: (tag.attributes.get('value') ?? '').slice(0, 200),
+      });
+    }
+  }
+  closeForm();
+  return [...found.values()];
+}
+
+/**
+ * Matches a concrete path against a surface location template. Returns the value of each path
+ * parameter, or null when the path is not an instance of the template.
+ */
+export function matchActiveLocation(template: string, path: string): Map<string, string> | null {
+  let templatePath = template;
+  if (/^https?:\/\//i.test(template)) {
+    try {
+      templatePath = decodeURI(new URL(template).pathname);
+    } catch {
+      return null;
+    }
+  }
+  const cut = templatePath.search(/[?#]/);
+  const left = (cut === -1 ? templatePath : templatePath.slice(0, cut)).split('/');
+  const right = path.split('/');
+  if (left.length !== right.length) return null;
+  const values = new Map<string, string>();
+  for (let index = 0; index < left.length; index += 1) {
+    const expected = left[index]!;
+    const actual = right[index]!;
+    const placeholder = /^\{([A-Za-z0-9_.-]{1,200})\}$/.exec(expected);
+    if (placeholder !== null) {
+      if (actual.length === 0) return null;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(actual);
+      } catch {
+        return null;
+      }
+      values.set(placeholder[1]!, decoded);
+    } else if (expected !== actual) return null;
+  }
+  return values;
+}
+
+/** A discovered link or form as a surface for human review. */
+export function activeDiscoveredSurface(entry: ActiveDiscovered): RedteamSurfaceInput {
+  return {
+    kind: 'route',
+    location: entry.path.slice(0, 2000),
+    method: entry.method,
+    reach: 'unknown',
+    params: entry.params.slice(0, 100).map((param) => ({
+      name: param.name,
+      in: param.in,
+      tags:
+        param.value.length > 0 && param.value.length <= 72 && param.value.isWellFormed()
+          ? [`example:${param.value}`]
+          : [],
+    })),
+    tags: ['discovered'],
+    note: 'Found in a response during active checks. Review before testing.',
+    source: 'active-discovery',
+  };
+}
+
+export const redteamActiveResultSchema = z.strictObject({
+  check_id: z.guid(),
+  surface_id: z.guid(),
+  check_class: z.enum(REDTEAM_ACTIVE_CLASSES),
+  verdict: z.enum(REDTEAM_ACTIVE_VERDICTS),
+  technique: z.enum(REDTEAM_ACTIVE_TECHNIQUES).nullable(),
+  requests: z.int().min(0),
+  reason: z.string().max(1000),
+});
+export type RedteamActiveResult = z.output<typeof redteamActiveResultSchema>;

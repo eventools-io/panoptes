@@ -1,0 +1,824 @@
+import { describe, expect, it } from 'vitest';
+import {
+  REDTEAM_ACTIVE_CLASSES,
+  REDTEAM_ACTIVE_LIMITS,
+  activeBaseValue,
+  activeCaseCost,
+  activeCases,
+  activeDiscoveredSurface,
+  activeFinding,
+  activeFingerprint,
+  activePoints,
+  buildActiveRequest,
+  confirmActiveCase,
+  discoverActiveLinks,
+  matchActiveLocation,
+  planActiveChecks,
+  redteamActiveInputSchema,
+  screenActiveCase,
+  sqlErrorEngine,
+  type ActiveCase,
+  type ActiveCheck,
+  type ActiveObservation,
+  type ActiveObservations,
+  type ActiveRandom,
+  type ActiveSurface,
+} from './redteam-active.js';
+import {
+  REDTEAM_CHECK_CLASSES,
+  redteamFindingInputSchema,
+  redteamSurfaceInputSchema,
+} from './redteam.js';
+
+const WORKFLOW = '11111111-1111-4111-8111-111111111111';
+const SURFACE = '22222222-2222-4222-8222-222222222222';
+const CHECK = '33333333-3333-4333-8333-333333333333';
+
+function sequence(): ActiveRandom {
+  let tokens = 0;
+  let numbers = 0;
+  return {
+    token: () => `t${String((tokens += 1)).padStart(7, '0')}`,
+    int: (min, max) => min + ((numbers += 7) % (max - min + 1)),
+  };
+}
+
+function observed(
+  body: string,
+  status = 200,
+  headers: Record<string, string> = { 'content-type': 'text/html; charset=utf-8' }
+): ActiveObservation {
+  return { status, headers, body, truncated: false };
+}
+
+function surface(overrides: Partial<ActiveSurface> = {}): ActiveSurface {
+  return {
+    id: SURFACE,
+    kind: 'route',
+    location: '/api/accounts',
+    method: 'GET',
+    params: [{ name: 'name', in: 'query', tags: ['string'] }],
+    review_status: 'not_required',
+    ...overrides,
+  };
+}
+
+function check(overrides: Partial<ActiveCheck> = {}): ActiveCheck {
+  return {
+    id: CHECK,
+    surface_id: SURFACE,
+    check_class: 'sqli',
+    status: 'todo',
+    review_status: 'not_required',
+    risk_score: 62,
+    ...overrides,
+  };
+}
+
+function only(cases: ActiveCase[], technique: string, variant: string): ActiveCase {
+  const found = cases.find((entry) => entry.technique === technique && entry.variant === variant);
+  if (found === undefined) throw new Error(`no ${technique} ${variant} case`);
+  return found;
+}
+
+const POINT = { name: 'name', in: 'query' } as const;
+
+describe('active check input', () => {
+  it('requires acknowledgement and applies bounded defaults', () => {
+    const parsed = redteamActiveInputSchema.parse({ workflow_id: WORKFLOW, acknowledged: true });
+    expect(parsed).toMatchObject({
+      include_mutating: false,
+      recheck: false,
+      discover: true,
+      max_requests: REDTEAM_ACTIVE_LIMITS.defaultRequests,
+    });
+    expect(
+      redteamActiveInputSchema.safeParse({ workflow_id: WORKFLOW, acknowledged: false }).success
+    ).toBe(false);
+    expect(redteamActiveInputSchema.safeParse({ workflow_id: WORKFLOW }).success).toBe(false);
+  });
+
+  it('refuses out-of-range budgets, duplicates and unknown fields', () => {
+    const base = { workflow_id: WORKFLOW, acknowledged: true };
+    for (const bad of [
+      { max_requests: 9 },
+      { max_requests: 2001 },
+      { surface_ids: [] },
+      { surface_ids: [SURFACE, SURFACE] },
+      { check_classes: ['sqli', 'sqli'] },
+      { check_classes: ['authn'] },
+      { payload: "' OR 1=1" },
+    ])
+      expect(redteamActiveInputSchema.safeParse({ ...base, ...bad }).success).toBe(false);
+  });
+
+  it('settles only classes that the ledger already knows', () => {
+    const ledger = new Set<string>(REDTEAM_CHECK_CLASSES);
+    for (const name of REDTEAM_ACTIVE_CLASSES) expect(ledger.has(name)).toBe(true);
+  });
+});
+
+describe('active check planning', () => {
+  it('orders eligible checks by risk and explains every skipped one', () => {
+    const second = '44444444-4444-4444-8444-444444444444';
+    const plan = planActiveChecks({
+      surfaces: [surface(), surface({ id: second, method: 'POST', location: '/api/feedback' })],
+      checks: [
+        check({ id: 'a', risk_score: 40, check_class: 'xss' }),
+        check({ id: 'b', risk_score: 70 }),
+        check({ id: 'c', surface_id: second }),
+        check({ id: 'd', check_class: 'authn' }),
+        check({ id: 'e', status: 'pass', check_class: 'ssti' }),
+        check({ id: 'f', review_status: 'pending', check_class: 'cmdi' }),
+      ],
+      includeMutating: false,
+      recheck: false,
+      forbiddenClasses: [],
+      forbiddenMethods: [],
+    });
+    expect(plan.tasks.map((task) => task.check_id)).toEqual(['b', 'a']);
+    expect(plan.skipped.map((entry) => [entry.check_id, entry.reason])).toEqual([
+      ['f', 'A review of this check is pending.'],
+      ['c', 'A write-method surface needs the include_mutating option.'],
+    ]);
+  });
+
+  it('never plans DELETE, HEAD, forbidden, rejected or parameterless work', () => {
+    const ids = ['s1', 's2', 's3', 's4', 's5'];
+    const plan = planActiveChecks({
+      surfaces: [
+        surface({ id: ids[0]!, method: 'DELETE' }),
+        surface({ id: ids[1]!, method: 'HEAD' }),
+        surface({ id: ids[2]!, method: 'PUT' }),
+        surface({ id: ids[3]!, review_status: 'rejected' }),
+        surface({ id: ids[4]!, params: [{ name: 'x-trace', in: 'header', tags: [] }] }),
+      ],
+      checks: ids.map((id) => check({ id: `c-${id}`, surface_id: id })),
+      includeMutating: true,
+      recheck: false,
+      forbiddenClasses: [],
+      forbiddenMethods: ['put'],
+    });
+    expect(plan.tasks).toEqual([]);
+    expect(plan.skipped.map((entry) => entry.reason)).toEqual([
+      'DELETE surfaces are never tested automatically.',
+      'A HEAD surface returns no body to evaluate.',
+      'Excluded by the engagement rules.',
+      'The surface is pending review or rejected.',
+      'The surface declares no path, query, JSON or form parameter to test.',
+    ]);
+  });
+
+  it('tests write methods and settled checks only on request', () => {
+    const post = surface({
+      method: 'POST',
+      params: [{ name: 'message', in: 'json', tags: [] }],
+    });
+    const options = {
+      surfaces: [post],
+      checks: [check({ status: 'finding' })],
+      forbiddenClasses: [],
+      forbiddenMethods: [],
+    };
+    expect(planActiveChecks({ ...options, includeMutating: true, recheck: false }).tasks).toEqual(
+      []
+    );
+    expect(
+      planActiveChecks({ ...options, includeMutating: true, recheck: true }).tasks
+    ).toHaveLength(1);
+    expect(
+      planActiveChecks({
+        ...options,
+        includeMutating: true,
+        recheck: false,
+        surfaceIds: [SURFACE],
+      }).skipped[0]?.reason
+    ).toBe('The check is finding; select recheck to test it again.');
+  });
+
+  it('plans a surface-level exposure check without parameters', () => {
+    const plan = planActiveChecks({
+      surfaces: [surface({ kind: 'service', params: [], location: 'https://example.test/' })],
+      checks: [check({ check_class: 'exposure' }), check({ id: 'x', check_class: 'sqli' })],
+      includeMutating: false,
+      recheck: false,
+      forbiddenClasses: [],
+      forbiddenMethods: [],
+    });
+    expect(plan.tasks.map((task) => [task.check_class, task.points])).toEqual([['exposure', []]]);
+    expect(plan.skipped[0]?.reason).toBe('Active checks test HTTP route surfaces.');
+  });
+
+  it('tries the most relevant parameters first and caps them', () => {
+    const params = ['a', 'b', 'c', 'd', 'e', 'next', 'g', 'redirect_url'].map((name) => ({
+      name,
+      in: 'query' as const,
+      tags: [],
+    }));
+    const plan = planActiveChecks({
+      surfaces: [surface({ params })],
+      checks: [check({ check_class: 'open-redirect' })],
+      includeMutating: false,
+      recheck: false,
+      forbiddenClasses: [],
+      forbiddenMethods: [],
+    });
+    const names = plan.tasks[0]?.points.map((point) => point.name);
+    expect(names?.slice(0, 2)).toEqual(['next', 'redirect_url']);
+    expect(names).toHaveLength(REDTEAM_ACTIVE_LIMITS.maxPointsPerCheck);
+  });
+});
+
+describe('active request building', () => {
+  it('derives benign base values from examples, types and names', () => {
+    expect(activeBaseValue({ name: 'status', tags: ['string', 'example:open'] })).toBe('open');
+    expect(activeBaseValue({ name: 'status', tags: ['example=a=b'] })).toBe('a=b');
+    expect(activeBaseValue({ name: 'total', tags: ['Integer'] })).toBe('1');
+    expect(activeBaseValue({ name: 'invoice_id', tags: [] })).toBe('1');
+    expect(activeBaseValue({ name: 'active', tags: ['boolean'] })).toBe('true');
+    expect(activeBaseValue({ name: 'q', tags: [] })).toBe('panoptes');
+  });
+
+  it('encodes every value so a payload cannot add a parameter or a path segment', () => {
+    const target = surface({
+      location: '/files/{name}?ignored=1#fragment',
+      params: [
+        { name: 'name', in: 'path', tags: [] },
+        { name: 'q', in: 'query', tags: [] },
+        { name: 'x-trace', in: 'header', tags: [] },
+      ],
+    });
+    const bases = new Map([
+      ['path:name', 'welcome.txt'],
+      ['query:q', 'a b'],
+    ]);
+    expect(buildActiveRequest(target, bases)).toEqual({
+      method: 'GET',
+      location: '/files/welcome.txt?q=a%20b',
+    });
+    const injected = buildActiveRequest(target, bases, {
+      point: { name: 'name', in: 'path' },
+      value: '../../etc/passwd?x=1&y=2#z',
+    });
+    expect(injected.location).toBe('/files/..%2F..%2Fetc%2Fpasswd%3Fx%3D1%26y%3D2%23z?q=a%20b');
+    const query = buildActiveRequest(target, bases, {
+      point: { name: 'q', in: 'query' },
+      value: "x' AND '1'='1&admin=1",
+    });
+    expect(query.location).toBe("/files/welcome.txt?q=x'%20AND%20'1'%3D'1%26admin%3D1");
+  });
+
+  it('builds JSON and form bodies only for body methods', () => {
+    const json = surface({
+      method: 'POST',
+      params: [
+        { name: 'message', in: 'json', tags: [] },
+        { name: 'rating', in: 'json', tags: ['integer'] },
+        { name: '__proto__', in: 'json', tags: [] },
+        { name: 'legacy', in: 'form', tags: [] },
+      ],
+    });
+    const request = buildActiveRequest(
+      json,
+      new Map([
+        ['json:message', 'hello'],
+        ['json:rating', '4'],
+        ['json:__proto__', 'plain'],
+      ]),
+      { point: { name: 'rating', in: 'json' }, value: '4 AND 1=1' }
+    );
+    expect(request.content_type).toBe('application/json');
+    expect(JSON.parse(request.body ?? '')).toEqual(
+      JSON.parse('{"message":"hello","rating":"4 AND 1=1","__proto__":"plain"}')
+    );
+    expect(activePoints(json).map((point) => point.in)).toEqual(['json', 'json', 'json']);
+    const form = buildActiveRequest(
+      surface({ method: 'PUT', params: [{ name: 'note', in: 'form', tags: [] }] }),
+      new Map([['form:note', 'a&b']])
+    );
+    expect(form).toMatchObject({
+      body: 'note=a%26b',
+      content_type: 'application/x-www-form-urlencoded',
+    });
+    expect(
+      buildActiveRequest(
+        surface({ params: [{ name: 'note', in: 'json', tags: [] }] }),
+        new Map(),
+        null,
+        { origin: 'null' }
+      )
+    ).toEqual({ method: 'GET', location: '/api/accounts', headers: { origin: 'null' } });
+  });
+});
+
+describe('active payload catalog', () => {
+  it('never widens a query, stacks a statement, delays or names a destructive command', () => {
+    const forbidden = [
+      / OR /i,
+      /UNION/i,
+      /SLEEP|WAITFOR|BENCHMARK|PG_SLEEP/i,
+      /DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE/i,
+      /--|\/\*|#\s/,
+      /\b(rm|curl|wget|nc|bash|sh|cat|powershell|del)\b/i,
+      /<script|onerror|onload|javascript:/i,
+    ];
+    for (const name of REDTEAM_ACTIVE_CLASSES) {
+      const cases = activeCases(name, name === 'exposure' ? null : POINT, '7', sequence());
+      expect(cases.length).toBeGreaterThan(0);
+      for (const entry of cases) {
+        expect(entry.check_class).toBe(name);
+        expect(activeCaseCost(entry)).toBe(entry.primary.length + entry.confirm.length);
+        for (const probe of [...entry.primary, ...entry.confirm]) {
+          const text = `${probe.value ?? ''} ${Object.values(probe.headers ?? {}).join(' ')}`;
+          for (const pattern of forbidden) expect(pattern.test(text), text).toBe(false);
+          expect(/^[\x20-\x7e\n]*$/.test(text)).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('uses reserved names for every external reference', () => {
+    const hosts = [
+      ...activeCases('open-redirect', POINT, 'x', sequence()),
+      ...activeCases('exposure', null, '', sequence()),
+    ].flatMap((entry) =>
+      [...entry.primary, ...entry.confirm].map((probe) => probe.value ?? probe.headers?.origin)
+    );
+    for (const value of hosts)
+      expect(value === 'null' || /\.invalid\/?$/.test(value ?? '')).toBe(true);
+  });
+
+  it('adds a numeric boolean case only for a numeric base and has no point-free injection', () => {
+    const numeric = activeCases('sqli', POINT, '7', sequence()).map((entry) => entry.variant);
+    const text = activeCases('sqli', POINT, 'open', sequence()).map((entry) => entry.variant);
+    expect(numeric).toContain('numeric');
+    expect(text).not.toContain('numeric');
+    expect(activeCases('sqli', null, 'open', sequence())).toEqual([]);
+  });
+
+  it('uses fresh values for the confirmation probes', () => {
+    for (const name of ['xss', 'ssti', 'cmdi', 'open-redirect'] as const)
+      for (const entry of activeCases(name, POINT, 'x', sequence()))
+        expect(entry.primary[0]?.value).not.toBe(entry.confirm[0]?.value);
+  });
+});
+
+describe('sql injection proof', () => {
+  const baseline = [observed('[{"name":"open"}]'), observed('[{"name":"open"}]')];
+  const sqlite = "SQLITE_ERROR: unrecognized token: \"'open''\"";
+
+  it('confirms error-based injection only when the error reproduces', () => {
+    const testCase = only(
+      activeCases('sqli', POINT, 'open', sequence()),
+      'sqli-error',
+      'single-quote'
+    );
+    const primary: ActiveObservations = {
+      break: observed(sqlite, 500),
+      balanced: observed('[]'),
+    };
+    expect(screenActiveCase(testCase, baseline, primary)).toMatchObject({
+      outcome: 'candidate',
+      facts: { engine: 'SQLite', balanced_clean: true },
+    });
+    expect(confirmActiveCase(testCase, baseline, primary).verdict).toBe('inconclusive');
+    expect(
+      confirmActiveCase(testCase, baseline, { ...primary, 'break-again': observed('[]') }).verdict
+    ).toBe('inconclusive');
+    const confirmed = confirmActiveCase(testCase, baseline, {
+      ...primary,
+      'break-again': observed(sqlite, 500),
+    });
+    expect(confirmed.verdict).toBe('vulnerable');
+    expect(confirmed.facts.reproduced).toBe(true);
+  });
+
+  it('does not accept error text that the baseline already shows', () => {
+    const testCase = only(
+      activeCases('sqli', POINT, 'open', sequence()),
+      'sqli-error',
+      'single-quote'
+    );
+    const docs = observed('Docs: You have an error in your SQL syntax means ...');
+    expect(screenActiveCase(testCase, [docs, docs], { break: docs, balanced: docs }).outcome).toBe(
+      'inconclusive'
+    );
+  });
+
+  it('treats a bare server error, a block page or a clean response as no proof', () => {
+    const testCase = only(
+      activeCases('sqli', POINT, 'open', sequence()),
+      'sqli-error',
+      'single-quote'
+    );
+    expect(
+      screenActiveCase(testCase, baseline, {
+        break: observed('Internal Server Error', 500),
+        balanced: observed('[]'),
+      }).outcome
+    ).toBe('inconclusive');
+    expect(
+      screenActiveCase(testCase, baseline, {
+        break: observed('Request blocked', 403),
+        balanced: observed('Request blocked', 403),
+      }).outcome
+    ).toBe('resisted');
+    expect(
+      screenActiveCase(testCase, baseline, { break: observed('[]'), balanced: observed('[]') })
+        .outcome
+    ).toBe('resisted');
+    expect(screenActiveCase(testCase, baseline, { break: observed('[]') }).outcome).toBe(
+      'inconclusive'
+    );
+    expect(screenActiveCase(testCase, [], {}).outcome).toBe('inconclusive');
+  });
+
+  it('recognises the error text of each supported engine and nothing in ordinary prose', () => {
+    expect(sqlErrorEngine('ERROR: syntax error at or near "AND"')).toBe('PostgreSQL');
+    expect(sqlErrorEngine('You have an error in your SQL syntax; check the manual')).toBe('MySQL');
+    expect(sqlErrorEngine('Unclosed quotation mark after the character string')).toBe('SQL Server');
+    expect(sqlErrorEngine('ORA-01756: quoted string not properly terminated')).toBe('Oracle');
+    expect(sqlErrorEngine('near "AND": syntax error')).toBe('SQLite');
+    expect(sqlErrorEngine('Your search for "sql error" returned no rows.')).toBeNull();
+  });
+
+  it('confirms a boolean differential only from a stable baseline and a repeated pair', () => {
+    const testCase = only(activeCases('sqli', POINT, 'open', sequence()), 'sqli-boolean', 'string');
+    const primary: ActiveObservations = {
+      true: observed('[{"name":"open"}]'),
+      false: observed('[]'),
+    };
+    expect(screenActiveCase(testCase, baseline, primary).outcome).toBe('candidate');
+    expect(
+      confirmActiveCase(testCase, baseline, {
+        ...primary,
+        'true-again': observed('[{"name":"open"}]'),
+        'false-again': observed('[]'),
+      }).verdict
+    ).toBe('vulnerable');
+    expect(
+      confirmActiveCase(testCase, baseline, {
+        ...primary,
+        'true-again': observed('[{"name":"open"}]'),
+        'false-again': observed('[{"name":"open"}]'),
+      }).verdict
+    ).toBe('inconclusive');
+    expect(
+      confirmActiveCase(testCase, baseline, {
+        ...primary,
+        'true-again': observed('[{"name":"open"}]'),
+        'false-again': observed('{"error":"rate limited"}', 429),
+      }).verdict
+    ).toBe('inconclusive');
+  });
+
+  it('resists when both conditions behave alike or the value is only echoed', () => {
+    const testCase = only(activeCases('sqli', POINT, 'open', sequence()), 'sqli-boolean', 'string');
+    const truthy = testCase.primary[0]?.value ?? '';
+    const falsy = testCase.primary[1]?.value ?? '';
+    expect(
+      screenActiveCase(testCase, baseline, { true: observed('[]'), false: observed('[]') }).outcome
+    ).toBe('resisted');
+    expect(
+      screenActiveCase(testCase, baseline, {
+        true: observed('[{"name":"open"}]'),
+        false: observed('[{"name":"open"}]'),
+      }).outcome
+    ).toBe('resisted');
+    const echo = (value: string): ActiveObservation => observed(`<p>No match for ${value}</p>`);
+    expect(
+      screenActiveCase(testCase, [echo('open'), echo('open')], {
+        true: echo(truthy),
+        false: echo(falsy),
+      }).outcome
+    ).toBe('resisted');
+  });
+
+  it('refuses to conclude from an unstable or truncated baseline', () => {
+    const testCase = only(activeCases('sqli', POINT, 'open', sequence()), 'sqli-boolean', 'string');
+    const primary = { true: observed('one'), false: observed('two') };
+    expect(screenActiveCase(testCase, [observed('one'), observed('three')], primary).outcome).toBe(
+      'inconclusive'
+    );
+    expect(screenActiveCase(testCase, [observed('one')], primary).outcome).toBe('inconclusive');
+    expect(
+      screenActiveCase(testCase, [observed('one'), observed('one')], {
+        true: { ...observed('one'), truncated: true },
+        false: observed('two'),
+      }).outcome
+    ).toBe('inconclusive');
+  });
+
+  it('masks identifiers and timestamps but not content when comparing responses', () => {
+    const left = observed(
+      '{"request":"5b2c7d1e-0f7a-4c57-9a55-0d4d3e1f2a6b","at":"2027-01-01T10:00:00.123Z","n":1234567,"rows":3}'
+    );
+    const right = observed(
+      '{"request":"9a1c7d1e-0f7a-4c57-9a55-0d4d3e1f2a6c","at":"2027-01-02 11:30:01","n":7654321,"rows":3}'
+    );
+    expect(activeFingerprint(left, '')).toBe(activeFingerprint(right, ''));
+    expect(activeFingerprint(left, '')).not.toBe(
+      activeFingerprint(observed(left.body.replace('"rows":3', '"rows":0')), '')
+    );
+    expect(activeFingerprint(observed('x', 200), '')).not.toBe(
+      activeFingerprint(observed('x', 404), '')
+    );
+    expect(activeFingerprint(observed('a &lt;b&gt; c'), '<b>')).toBe(
+      activeFingerprint(observed('a  c'), '')
+    );
+  });
+});
+
+describe('markup, template, command, file, redirect and cross-origin proof', () => {
+  const baseline = [observed('<p>hello</p>')];
+
+  it('confirms tag injection only in an HTML response', () => {
+    const testCase = only(activeCases('xss', POINT, 'x', sequence()), 'xss-reflected', 'tag');
+    const [first, second] =
+      testCase.oracle.kind === 'html-tag' ? testCase.oracle.markers : ['', ''];
+    const primary = { first: observed(`<p>x<${first}></p>`) };
+    expect(screenActiveCase(testCase, baseline, primary).outcome).toBe('candidate');
+    expect(
+      confirmActiveCase(testCase, baseline, {
+        ...primary,
+        second: observed(`<p>x<${second}></p>`),
+      }).verdict
+    ).toBe('vulnerable');
+    expect(
+      screenActiveCase(testCase, baseline, { first: observed(`<p>x&lt;${first}&gt;</p>`) })
+    ).toMatchObject({ outcome: 'resisted', facts: { reflected: true } });
+    expect(
+      screenActiveCase(testCase, baseline, {
+        first: observed(`{"msg":"x<${first}>"}`, 200, { 'content-type': 'application/json' }),
+      }).reason
+    ).toBe('The value is reflected unencoded, but not in an HTML response.');
+    expect(
+      confirmActiveCase(testCase, baseline, {
+        ...primary,
+        second: observed(`x<${second}>`, 200, { 'content-type': 'text/plain' }),
+      }).verdict
+    ).toBe('inconclusive');
+  });
+
+  it('confirms an attribute breakout only inside a quoted attribute value', () => {
+    const testCase = only(
+      activeCases('xss', POINT, 'x', sequence()),
+      'xss-reflected',
+      'double-quoted-attribute'
+    );
+    const [first, second] =
+      testCase.oracle.kind === 'html-attribute' ? testCase.oracle.markers : ['', ''];
+    const inside = (marker: string): ActiveObservation =>
+      observed(`<input name="display" value="x" ${marker}="1">`);
+    expect(
+      confirmActiveCase(testCase, baseline, { first: inside(first), second: inside(second) })
+        .verdict
+    ).toBe('vulnerable');
+    expect(
+      screenActiveCase(testCase, baseline, { first: observed(`<p>x" ${first}="1</p>`) }).outcome
+    ).toBe('resisted');
+    expect(
+      screenActiveCase(testCase, baseline, {
+        first: observed(`<input value="x&quot; ${first}=&quot;1">`),
+      }).outcome
+    ).toBe('resisted');
+    expect(
+      screenActiveCase(testCase, baseline, {
+        first: observed(`<a title="t">text" ${first}="1</a>`),
+      }).outcome
+    ).toBe('resisted');
+  });
+
+  it('confirms arithmetic evaluation only when a second product appears too', () => {
+    for (const name of ['ssti', 'cmdi'] as const) {
+      const testCase = activeCases(name, POINT, 'x', sequence())[0]!;
+      const products = testCase.oracle.kind === 'arithmetic' ? testCase.oracle.products : ['', ''];
+      const primary = { first: observed(`Hello x${products[0]}`) };
+      expect(screenActiveCase(testCase, baseline, primary).outcome).toBe('candidate');
+      expect(
+        confirmActiveCase(testCase, baseline, {
+          ...primary,
+          second: observed(`Hello x${products[1]}`),
+        }).verdict
+      ).toBe('vulnerable');
+      expect(
+        confirmActiveCase(testCase, baseline, { ...primary, second: observed('Hello x') }).verdict
+      ).toBe('inconclusive');
+      expect(
+        screenActiveCase(testCase, baseline, {
+          first: observed(`Hello ${testCase.primary[0]?.value ?? ''}`),
+        }).outcome
+      ).toBe('resisted');
+      expect(screenActiveCase(testCase, [observed(`n=${products[0]}`)], primary).outcome).toBe(
+        'inconclusive'
+      );
+    }
+  });
+
+  it('confirms a traversal only from the system file signature', () => {
+    const testCase = activeCases('path-traversal', POINT, 'welcome.txt', sequence())[0]!;
+    const passwd = observed('root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1::/:/sbin/nologin', 200, {
+      'content-type': 'text/plain',
+    });
+    expect(confirmActiveCase(testCase, baseline, { first: passwd, second: passwd }).verdict).toBe(
+      'vulnerable'
+    );
+    expect(
+      screenActiveCase(testCase, baseline, { first: observed('invalid name', 400) }).outcome
+    ).toBe('resisted');
+    expect(
+      screenActiveCase(testCase, baseline, { first: observed('the root: user is described here') })
+        .outcome
+    ).toBe('resisted');
+    expect(screenActiveCase(testCase, [passwd], { first: passwd }).outcome).toBe('inconclusive');
+    const windows = only(
+      activeCases('path-traversal', POINT, 'a', sequence()),
+      'traversal-file',
+      'windows'
+    );
+    const ini = observed('; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n');
+    expect(confirmActiveCase(windows, baseline, { first: ini, second: ini }).verdict).toBe(
+      'vulnerable'
+    );
+  });
+
+  it('confirms an open redirect only to the supplied host', () => {
+    const cases = activeCases('open-redirect', { name: 'next', in: 'query' }, '/', sequence());
+    for (const testCase of cases) {
+      const hosts = testCase.oracle.kind === 'redirect' ? testCase.oracle.hosts : ['', ''];
+      const redirect = (value: string | undefined, status = 302): ActiveObservation =>
+        observed('', status, value === undefined ? {} : { location: value });
+      expect(
+        confirmActiveCase(testCase, baseline, {
+          first: redirect(testCase.primary[0]?.value),
+          second: redirect(testCase.confirm[0]?.value),
+        }).verdict
+      ).toBe('vulnerable');
+      for (const safe of [
+        redirect('/'),
+        redirect(`/login?next=${encodeURIComponent(`https://${hosts[0]}/`)}`),
+        redirect(`https://example.test/?u=https://${hosts[0]}/`),
+        redirect(testCase.primary[0]?.value, 200),
+        redirect(undefined),
+      ])
+        expect(screenActiveCase(testCase, baseline, { first: safe }).outcome).toBe('resisted');
+    }
+  });
+
+  it('confirms credentialed cross-origin access only for the reflected origin', () => {
+    const [reflected, nullOrigin] = activeCases('exposure', null, '', sequence());
+    const origins = reflected?.oracle.kind === 'cors' ? reflected.oracle.origins : ['', ''];
+    const cors = (origin: string, credentials = 'true'): ActiveObservation =>
+      observed('{}', 200, {
+        'access-control-allow-origin': origin,
+        'access-control-allow-credentials': credentials,
+      });
+    expect(
+      confirmActiveCase(reflected!, baseline, {
+        first: cors(origins[0]),
+        second: cors(origins[1]),
+      }).verdict
+    ).toBe('vulnerable');
+    expect(
+      confirmActiveCase(nullOrigin!, baseline, { first: cors('null'), second: cors('null') })
+        .verdict
+    ).toBe('vulnerable');
+    for (const safe of [
+      cors('*'),
+      cors('https://app.example.com'),
+      cors(origins[0], 'false'),
+      observed('{}', 200, { 'access-control-allow-origin': origins[0] }),
+      observed('{}'),
+    ])
+      expect(screenActiveCase(reflected!, baseline, { first: safe }).outcome).toBe('resisted');
+  });
+
+  it('does not rule a signal out of a truncated response', () => {
+    const cut = { ...observed('<p>partial'), truncated: true };
+    for (const name of ['xss', 'ssti', 'cmdi', 'path-traversal'] as const) {
+      const testCase = activeCases(name, POINT, 'x', sequence())[0]!;
+      expect(screenActiveCase(testCase, baseline, { first: cut }).outcome).toBe('inconclusive');
+    }
+  });
+});
+
+describe('candidate finding text', () => {
+  it('states the proof, the limits and a valid finding draft for every technique', () => {
+    for (const name of REDTEAM_ACTIVE_CLASSES) {
+      for (const testCase of activeCases(
+        name,
+        name === 'exposure' ? null : POINT,
+        '7',
+        sequence()
+      )) {
+        const finding = activeFinding(
+          testCase,
+          { verdict: 'vulnerable', reason: 'Observed reason.', facts: { status: 200 } },
+          { method: 'GET', location: '/api/accounts', authenticated: false }
+        );
+        expect(redteamFindingInputSchema.safeParse(finding).success).toBe(true);
+        expect(finding.reproduction).toContain('panoptes-active-v1');
+        expect(finding.reproduction).toContain(testCase.technique);
+        expect(finding.reproduction).toContain('Sent without credentials.');
+        expect(finding.reproduction).toContain('status=200');
+        expect(/^[\x20-\x7e\n]*$/.test(finding.reproduction)).toBe(true);
+        expect(finding.title).toContain('GET /api/accounts');
+      }
+    }
+  });
+
+  it('keeps a very long parameter name inside the stored limits', () => {
+    const point = { name: 'n'.repeat(200), in: 'query' } as const;
+    const testCase = activeCases('sqli', point, 'x'.repeat(200), sequence())[0]!;
+    const finding = activeFinding(
+      testCase,
+      { verdict: 'vulnerable', reason: 'r', facts: {} },
+      { method: 'GET', location: `/${'p'.repeat(1990)}`, authenticated: true }
+    );
+    expect(finding.title.length).toBeLessThanOrEqual(500);
+    expect(redteamFindingInputSchema.safeParse(finding).success).toBe(true);
+    expect(finding.reproduction).toContain('Sent with the selected test principal.');
+  });
+});
+
+describe('discovery from responses', () => {
+  const page = 'http://127.0.0.1:4000/index';
+  const html = `
+    <html><body>
+      <a href="/api/invoices?status=open&amp;page=2">Invoices</a>
+      <a href='/files?name=welcome.txt'>File</a>
+      <a href="https://other.example.test/x?y=1">elsewhere</a>
+      <a href="javascript:alert(1)">no</a>
+      <a href="#top">top</a>
+      <a href="//127.0.0.1:4000/go?next=/home">go</a>
+      <form action="/search" method="get"><input name="q" value="ledger"><input type="submit" name="go"></form>
+      <form method=POST action="/api/feedback?source=index">
+        <textarea name="message"></textarea><select name="rating"></select>
+        <input type="file" name="upload"><input type="hidden" name="csrf" value="abc">
+      </form>
+      <a href="/admin/purge">purge</a>
+    </body></html>`;
+
+  it('collects same-origin links and forms with the values the page uses', () => {
+    const found = discoverActiveLinks(html, page);
+    expect(found).toEqual([
+      {
+        method: 'GET',
+        path: '/api/invoices',
+        params: [
+          { name: 'status', in: 'query', value: 'open' },
+          { name: 'page', in: 'query', value: '2' },
+        ],
+      },
+      {
+        method: 'GET',
+        path: '/files',
+        params: [{ name: 'name', in: 'query', value: 'welcome.txt' }],
+      },
+      { method: 'GET', path: '/go', params: [{ name: 'next', in: 'query', value: '/home' }] },
+      { method: 'GET', path: '/search', params: [{ name: 'q', in: 'query', value: 'ledger' }] },
+      {
+        method: 'POST',
+        path: '/api/feedback',
+        params: [
+          { name: 'source', in: 'query', value: 'index' },
+          { name: 'message', in: 'form', value: '' },
+          { name: 'rating', in: 'form', value: '' },
+          { name: 'csrf', in: 'form', value: 'abc' },
+        ],
+      },
+      { method: 'GET', path: '/admin/purge', params: [] },
+    ]);
+  });
+
+  it('is bounded and tolerates hostile markup', () => {
+    expect(discoverActiveLinks(html, page, 2)).toHaveLength(2);
+    expect(discoverActiveLinks(html, 'not a url')).toEqual([]);
+    const hostile = `${'<a href="'.repeat(5000)}${'<'.repeat(100_000)}<a href=/ok>`;
+    const started = Date.now();
+    expect(discoverActiveLinks(hostile, page).map((entry) => entry.path)).toEqual(['/ok']);
+    expect(discoverActiveLinks('<a href="/never-closed'.repeat(20_000), page)).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(
+      discoverActiveLinks(`<a href="/x?${'a=1&'.repeat(100)}">x</a>`, page)[0]?.params
+    ).toHaveLength(20);
+  });
+
+  it('turns a discovery into a reviewable surface and matches it to a template', () => {
+    const [first] = discoverActiveLinks(html, page);
+    const draft = activeDiscoveredSurface(first!);
+    expect(redteamSurfaceInputSchema.safeParse(draft).success).toBe(true);
+    expect(draft.params[0]).toEqual({ name: 'status', in: 'query', tags: ['example:open'] });
+    expect(draft.source).toBe('active-discovery');
+    expect(matchActiveLocation('/api/ledger/{id}', '/api/ledger/42')).toEqual(
+      new Map([['id', '42']])
+    );
+    expect(matchActiveLocation('https://example.test/files/{name}?x=1', '/files/a%20b')).toEqual(
+      new Map([['name', 'a b']])
+    );
+    expect(matchActiveLocation('/api/ledger/{id}', '/api/ledger/42/lines')).toBeNull();
+    expect(matchActiveLocation('/api/ledger/{id}', '/api/other/42')).toBeNull();
+    expect(matchActiveLocation('/api/ledger/{id}', '/api/ledger/')).toBeNull();
+    expect(matchActiveLocation('/api/ledger/{id}', '/api/ledger/%E0%A4%A')).toBeNull();
+  });
+});

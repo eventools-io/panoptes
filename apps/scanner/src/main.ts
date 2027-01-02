@@ -32,6 +32,7 @@ import {
   INVENTORY_SYNC,
   K8S_POSTURE_SCAN,
   NUCLEI_PASSIVE_SCAN,
+  REDTEAM_ACTIVE,
   REDTEAM_AGENT,
   REDTEAM_OFFENSIVE,
   REDTEAM_MAP,
@@ -95,6 +96,7 @@ import {
   registryUserAgent,
 } from './supply/registry.js';
 import { surfaceCheck } from './surface/check.js';
+import { redteamActive } from './redteam/active.js';
 import { redteamAgent } from './redteam/agent.js';
 import { redteamMap } from './redteam/map.js';
 import { redteamOffensive } from './redteam/offensive.js';
@@ -634,6 +636,7 @@ export function handlersFor(
         token: () => token.read(),
       })
     );
+    handlers.set(REDTEAM_ACTIVE, redteamActive());
   }
   return handlers;
 }
