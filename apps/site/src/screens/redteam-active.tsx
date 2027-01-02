@@ -304,6 +304,9 @@ export function RedteamActivePanel({
   // Candidates this session decided, or learned that someone else decided. The server confirmed
   // each one, so it leaves the list at once instead of waiting for the next read.
   const [settled, setSettled] = useState<Readonly<Record<string, true>>>({});
+  // How many decisions this session has made. A page of candidates that was read while one
+  // was made may or may not count it, so such a page is not shown.
+  const decisions = useRef(0);
   const [actingId, setActingId] = useState<string | null>(null);
   // The candidate whose acceptance is being confirmed. The dialog holds it even when a fresh
   // read no longer lists it, so a confirmation never vanishes under the reviewer: the server
@@ -448,6 +451,7 @@ export function RedteamActivePanel({
         conflict = true;
       }
       moveFocus.current = true;
+      decisions.current += 1;
       setSettled((current) => ({ ...current, [candidate.id]: true }));
       setAccepting(null);
       setOutcome({
@@ -469,12 +473,17 @@ export function RedteamActivePanel({
     const held = new Set(list.candidates.map((candidate) => candidate.id));
     // A read from the start that begins meanwhile reads this page too.
     depth.current = list.candidates.length + CANDIDATE_PAGE_SIZE;
+    const decided = decisions.current;
     more.run(async () => {
       const page = await api.call(
         CANDIDATE_OPERATION,
         candidateQuery(workflow.id, cursor),
         redteamCandidateListSchema
       );
+      // A decision was made while this page was read. Its count may already leave that
+      // candidate out, and the list still holds the row, so the two would not add up. The
+      // read from the start that follows every decision reads this page too.
+      if (decisions.current !== decided) return;
       // An answer that arrives after a newer read from the start is not shown: that read asked
       // for this page as well.
       setGrown({ base, list: candidateMerge(list, page) });

@@ -1470,8 +1470,14 @@ export const redteamAgentReview = defineCapability({
               select status from redteam_checks where id = ${run.check_id} for update`;
             nextStatus = check?.status ?? 'todo';
           }
+          // A candidate of the active-testing lanes that still waits holds the check for
+          // review, as it does when a draft is rejected.
+          const [lane] = await tx<{ waiting: boolean }[]>`
+            select exists (select 1 from redteam_findings
+              where check_id = ${run.check_id} and agent_run_id is null
+                and review_status = 'pending') as waiting`;
           await tx`
-            update redteam_checks set review_status = 'accepted',
+            update redteam_checks set review_status = ${lane?.waiting === true ? 'pending' : 'accepted'},
               status = ${nextStatus},
               note = ${input.note ?? output.summary}, updated_at = ${now} where id = ${run.check_id}`;
         }
@@ -1509,9 +1515,9 @@ export const redteamAgentReview = defineCapability({
 /**
  * The review state of a check after a rejection of one of its candidates or agent drafts. It
  * stays `pending` while another candidate of the active-testing lanes or another agent draft
- * waits. Once nothing waits, a check with an accepted lane candidate is `accepted`, whichever
- * decision came last, and otherwise no review is required. Both review operations use it, so
- * the outcome does not depend on their order.
+ * waits. Once nothing waits, a check of which a lane candidate or an agent draft was accepted
+ * is `accepted`, whichever decision came last, and otherwise no review is required. Both
+ * review operations use it, so the outcome does not depend on their order.
  */
 export async function redteamCheckReviewAfter(
   tx: TransactionSql,
@@ -1519,7 +1525,7 @@ export async function redteamCheckReviewAfter(
   decided: { readonly findingId?: string; readonly agentRunId?: string }
 ): Promise<{
   readonly review: 'pending' | 'accepted' | 'not_required';
-  /** Whether a lane candidate of the check was accepted, whatever still waits. */
+  /** Whether a lane candidate or an agent draft of the check was accepted, whatever waits. */
   readonly accepted: boolean;
 }> {
   const [state] = await tx<{ held: boolean; accepted: boolean }[]>`
@@ -1531,9 +1537,14 @@ export async function redteamCheckReviewAfter(
         where check_id = ${checkId} and review_status = 'pending'
           and id is distinct from ${decided.agentRunId ?? null}::uuid)
     ) as held,
-    exists (select 1 from redteam_findings
-      where check_id = ${checkId} and agent_run_id is null and review_status = 'accepted'
-        and id is distinct from ${decided.findingId ?? null}::uuid) as accepted`;
+    (
+      exists (select 1 from redteam_findings
+        where check_id = ${checkId} and agent_run_id is null and review_status = 'accepted'
+          and id is distinct from ${decided.findingId ?? null}::uuid)
+      or exists (select 1 from redteam_agent_runs
+        where check_id = ${checkId} and review_status = 'accepted'
+          and id is distinct from ${decided.agentRunId ?? null}::uuid)
+    ) as accepted`;
   const accepted = state?.accepted === true;
   return {
     review: state?.held === true ? 'pending' : accepted ? 'accepted' : 'not_required',

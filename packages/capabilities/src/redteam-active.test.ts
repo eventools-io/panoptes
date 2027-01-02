@@ -617,6 +617,35 @@ describe('active red-team capabilities', () => {
           review_status: 'accepted',
         });
       }
+      // The other way round: the draft is accepted and the candidate rejected. While the
+      // candidate waits, accepting the draft does not close the review of the check.
+      for (const draftFirst of [true, false]) {
+        const mixed = await seed(owner);
+        const lane = await candidate(owner, mixed);
+        const [draftRun] = await owner<{ id: string }[]>`
+          insert into redteam_agent_runs
+            (workflow_id, check_id, surface_id, role, state, output, review_status)
+          values (${mixed.workflowId}, ${mixed.checkId}, ${mixed.surfaceId}, 'hunt', 'done',
+            ${owner.json({
+              assessment: 'needs_evidence',
+              summary: 'Synthetic draft',
+              note: 'No finding is supported.',
+              new_surfaces: [],
+            })}, 'pending')
+          returning id`;
+        const acceptDraft = () =>
+          call(app, admin, 'redteam.agent_review', { id: draftRun!.id, decision: 'accepted' });
+        const rejectCandidate = () =>
+          call(app, reviewer, 'redteam.finding_review', { id: lane, decision: 'rejected' });
+        await (draftFirst ? acceptDraft() : rejectCandidate());
+        const [between] = await owner<{ review_status: string }[]>`
+          select review_status from redteam_checks where id = ${mixed.checkId}`;
+        expect(between?.review_status, String(draftFirst)).toBe('pending');
+        await (draftFirst ? rejectCandidate() : acceptDraft());
+        const [settled] = await owner<{ review_status: string }[]>`
+          select review_status from redteam_checks where id = ${mixed.checkId}`;
+        expect(settled?.review_status, String(draftFirst)).toBe('accepted');
+      }
       // Three candidates: one accepted, one rejected, one still waiting. The check stays in
       // review, and the rejection does not replace the note of a check that has a finding.
       const three = await seed(owner);
