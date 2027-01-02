@@ -31,6 +31,7 @@ import {
   redteamSurfaceParamSchema,
   redteamTemplatesJobSchema,
   type RedteamActiveClass,
+  type RedteamRequester,
   type RedteamSurfaceParam,
   type RedteamTemplateProfile,
 } from '@panoptes/core';
@@ -42,7 +43,14 @@ import type { JobContext, JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { ADMISSION_REFUSALS, createAdmissionGate, type AdmissionGate } from './admission.js';
 import { startEgressProxy, type EgressProxy } from './egress-proxy.js';
-import { continuePipeline } from './pipeline.js';
+import {
+  PipelineSettled,
+  continuePipeline,
+  endPipeline,
+  skipStage,
+  withPipeline,
+  type PipelineStage,
+} from './pipeline.js';
 import { redteamProbeInternals } from './probe.js';
 import {
   TEMPLATE_PROFILE_DIRECTORIES,
@@ -82,6 +90,7 @@ export const EGRESS_CA_FILE = 'egress-ca.pem';
 const ENDING_REFUSALS: ReadonlySet<string> = new Set([
   ADMISSION_REFUSALS.cancelled,
   ADMISSION_REFUSALS.consent,
+  ADMISSION_REFUSALS.requester,
   ADMISSION_REFUSALS.policy,
   ADMISSION_REFUSALS.principal,
 ]);
@@ -227,6 +236,7 @@ interface Lane {
 interface LaneInput {
   readonly workflow_id: string;
   readonly principal_id?: string | undefined;
+  readonly requested_by: RedteamRequester | undefined;
   readonly max_requests: number;
   readonly include_mutating: boolean;
 }
@@ -302,6 +312,7 @@ async function openLane(
     workflow,
     origins,
     principal,
+    requester: input.requested_by,
     includeMutating: input.include_mutating,
     maxRequests: input.max_requests,
     signal,
@@ -394,14 +405,17 @@ async function openLane(
 
 /**
  * Records, where the operator will see it, that a run could not start, and returns the error
- * to throw. A job that only failed would otherwise leave the workflow silent about why.
+ * to throw. A job that only failed would otherwise leave the workflow silent about why. A stage
+ * of an assessment that cannot start does not end the chain: the stage after it does not need
+ * this tool.
  */
 async function unavailable(
   ctx: JobContext,
-  workflowId: string,
+  stage: PipelineStage,
   tool: 'katana' | 'nuclei',
   message: string
 ): Promise<Error> {
+  const workflowId = stage.workflowId;
   const lane = tool === 'katana' ? 'Crawl with katana' : 'Template run with nuclei';
   const summary = `${lane} could not start: ${message}.`;
   try {
@@ -414,7 +428,12 @@ async function unavailable(
   } catch {
     // The job error below still reports the cause.
   }
-  return new Error(message);
+  try {
+    await skipStage(ctx.db, { ...stage, discovered: [], now: new Date() });
+  } catch {
+    // The chain ends here; the job error below still reports the cause.
+  }
+  return new PipelineSettled(message);
 }
 
 function exitLabel(exit: ToolExit): string {
@@ -481,7 +500,7 @@ async function storeEndpoints(lane: Lane, endpoints: readonly ToolEndpoint[]): P
          source_path, source_line, origin, review_status, created_at, updated_at)
       values
         (${lane.workflow.id},
-         ${`redteam-active:${lane.workflow.id}:${sha256(JSON.stringify([entry.method, entry.origin, entry.path]))}`},
+         ${`redteam-active:${lane.workflow.id}:${sha256(JSON.stringify([entry.method, entry.origin, draft.location]))}`},
          'route', ${entry.origin === base ? draft.location : `${entry.origin}${draft.location}`},
          ${entry.method}, 'unknown', ${lane.db.json(draft.params)},
          ${['discovered', 'katana']}::text[],
@@ -524,85 +543,100 @@ function surfaceUrls(lane: Lane, parameterised: boolean): string[] {
 export function redteamCrawl(config: RedteamToolConfig): JobHandler {
   const run = config.run ?? runTool;
   return async (job, ctx) => {
-    const { pipeline, ...input } = readPayload(job.payload.text, redteamCrawlJobSchema);
-    if (config.katanaBin === undefined)
-      throw await unavailable(
-        ctx,
-        input.workflow_id,
-        'katana',
-        'the katana binary is not configured for this scanner'
-      );
-    const opened = await openLane(ctx, { ...input, include_mutating: false }, config);
-    if ('skipped' in opened) return { skipped: 1, reason: opened.skipped };
-    const lane = opened.lane;
-    try {
-      const seeds = new Set<string>([...lane.origins].map((origin) => `${origin}/`));
-      for (const url of surfaceUrls(lane, false)) seeds.add(url);
-      const listFile = path.join(lane.home, 'seeds.txt');
-      await writeFile(listFile, `${[...seeds].slice(0, 500).join('\n')}\n`, { mode: 0o600 });
-      const configFile = path.join(lane.home, 'katana.yaml');
-      await writeFile(configFile, katanaConfig(lane.proxy.url), { mode: 0o600 });
-      const exit = await run({
-        command: config.katanaBin,
-        args: katanaArgs({
-          listFile,
-          configFile,
-          origins: [...lane.origins],
-          depth: input.depth,
-          maxPages: Math.min(input.max_requests, 2000),
-          durationSeconds: CRAWL_DURATION_SECONDS,
-          rate: lane.workflow.rate_limit,
-        }),
-        cwd: lane.home,
-        home: lane.home,
-        timeoutMs: CRAWL_TIMEOUT_MS,
-        signal: lane.signal,
-      });
-      if (exit.kind === 'missing')
+    const {
+      pipeline,
+      requested_by: requester,
+      ...input
+    } = readPayload(job.payload.text, redteamCrawlJobSchema);
+    const stage: PipelineStage = {
+      workflowId: input.workflow_id,
+      stage: 'crawl',
+      principalId: input.principal_id,
+      requester,
+      pipeline,
+    };
+    return withPipeline(ctx.db, stage, async () => {
+      const katanaBin = config.katanaBin;
+      if (katanaBin === undefined)
         throw await unavailable(
           ctx,
-          input.workflow_id,
+          stage,
           'katana',
-          'the katana binary is not installed'
+          'the katana binary is not configured for this scanner'
         );
-      const ended = lane.ended();
-      const parsed = parseKatanaOutput(ended === null ? exit.stdout : '');
-      const storedIds = ended === null ? await storeEndpoints(lane, parsed.items) : [];
-      const stored = storedIds.length;
-      const continued =
-        ended === null && !lane.signal.aborted
-          ? await continuePipeline(lane.db, {
-              workflowId: lane.workflow.id,
-              principalId: input.principal_id,
-              pipeline,
-              discovered: storedIds,
-              now: lane.now(),
-            })
-          : { accepted_surfaces: 0, next_stage: null };
-      const summary = {
-        tool: 'katana',
-        workflow_id: lane.workflow.id,
-        exit: exitLabel(exit),
-        halted: ended,
-        endpoints: parsed.items.length,
-        output_lines: parsed.lines,
-        output_malformed: parsed.malformed,
-        output_truncated: parsed.truncated,
-        surfaces_for_review: stored,
-        accepted_surfaces: continued.accepted_surfaces,
-        next_stage: continued.next_stage,
-        ...traffic(lane),
-      };
-      await recordEvidence(
-        lane,
-        `Crawl with katana: ${lane.gate.used()} requests, ${parsed.items.length} endpoints seen, ${stored} new surfaces stored for review.`,
-        { tool: 'katana', depth: input.depth, max_requests: input.max_requests, seeds: seeds.size },
-        summary
+      const opened = await openLane(
+        ctx,
+        { ...input, include_mutating: false, requested_by: requester },
+        config
       );
-      return summary;
-    } finally {
-      await lane.close();
-    }
+      if ('skipped' in opened) {
+        await endPipeline(ctx.db, stage, ADMISSION_REFUSALS.consent);
+        return { skipped: 1, reason: opened.skipped };
+      }
+      const lane = opened.lane;
+      try {
+        const seeds = new Set<string>([...lane.origins].map((origin) => `${origin}/`));
+        for (const url of surfaceUrls(lane, false)) seeds.add(url);
+        const listFile = path.join(lane.home, 'seeds.txt');
+        await writeFile(listFile, `${[...seeds].slice(0, 500).join('\n')}\n`, { mode: 0o600 });
+        const configFile = path.join(lane.home, 'katana.yaml');
+        await writeFile(configFile, katanaConfig(lane.proxy.url), { mode: 0o600 });
+        const exit = await run({
+          command: katanaBin,
+          args: katanaArgs({
+            listFile,
+            configFile,
+            origins: [...lane.origins],
+            depth: input.depth,
+            maxPages: Math.min(input.max_requests, 2000),
+            durationSeconds: CRAWL_DURATION_SECONDS,
+            rate: lane.workflow.rate_limit,
+          }),
+          cwd: lane.home,
+          home: lane.home,
+          timeoutMs: CRAWL_TIMEOUT_MS,
+          signal: lane.signal,
+        });
+        if (exit.kind === 'missing')
+          throw await unavailable(ctx, stage, 'katana', 'the katana binary is not installed');
+        const ended = lane.ended();
+        const parsed = parseKatanaOutput(ended === null ? exit.stdout : '');
+        const storedIds = ended === null ? await storeEndpoints(lane, parsed.items) : [];
+        const stored = storedIds.length;
+        const continued =
+          ended === null && !lane.signal.aborted
+            ? await continuePipeline(lane.db, { ...stage, discovered: storedIds, now: lane.now() })
+            : await endPipeline(lane.db, stage, ended ?? ADMISSION_REFUSALS.cancelled);
+        const summary = {
+          tool: 'katana',
+          workflow_id: lane.workflow.id,
+          exit: exitLabel(exit),
+          halted: ended,
+          endpoints: parsed.items.length,
+          output_lines: parsed.lines,
+          output_malformed: parsed.malformed,
+          output_truncated: parsed.truncated,
+          surfaces_for_review: stored,
+          accepted_surfaces: continued.accepted_surfaces,
+          next_stage: continued.next_stage,
+          ...traffic(lane),
+        };
+        await recordEvidence(
+          lane,
+          `Crawl with katana: ${lane.gate.used()} requests, ${parsed.items.length} endpoints seen, ${stored} new surfaces stored for review.`,
+          {
+            tool: 'katana',
+            depth: input.depth,
+            max_requests: input.max_requests,
+            seeds: seeds.size,
+          },
+          summary
+        );
+        return summary;
+      } finally {
+        await lane.close();
+      }
+    });
   };
 }
 
@@ -721,6 +755,25 @@ async function storeMatches(
         caution =
           'Caution: the native active check for this class on this surface resisted, with a baseline control. Verify before accepting.';
     }
+    // The sweep of well-known sensitive paths proves an exposed file by its content. A template
+    // that matches the same path describes the same file under another name.
+    const base = lane.workflow.base_url === null ? null : new URL(lane.workflow.base_url).origin;
+    const sweptAs = [` at GET ${match.origin}${match.path}`];
+    if (match.origin === base) sweptAs.push(` at GET ${match.path}`);
+    const [swept] = await lane.db<{ proven: boolean }[]>`
+      select exists (
+        select 1 from redteam_findings
+        where workflow_id = ${lane.workflow.id} and check_id is null
+          and review_status in ('pending', 'accepted')
+          and reproduction like '%, technique exposure-file (%'
+          and right(title, char_length(suffix)) = suffix
+      ) as proven
+      from unnest(${sweptAs}::text[]) as suffix
+      order by proven desc limit 1`;
+    if (swept?.proven === true) {
+      totals.corroborated += 1;
+      continue;
+    }
     const candidate = candidateFor(match, label, caution);
     const saved = await lane.db.begin('isolation level read committed', async (tx) => {
       await tx`select pg_advisory_xact_lock(hashtextextended(${`redteam-active:${lane.workflow.id}`}, 0))`;
@@ -798,198 +851,208 @@ async function completedGroups(lane: Lane, profiles: readonly string[]): Promise
 export function redteamTemplates(config: RedteamToolConfig): JobHandler {
   const run = config.run ?? runTool;
   return async (job, ctx) => {
-    const { pipeline, ...input } = readPayload(job.payload.text, redteamTemplatesJobSchema);
-    const fail = (message: string): Promise<Error> =>
-      unavailable(ctx, input.workflow_id, 'nuclei', message);
-    if (config.nucleiBin === undefined)
-      throw await fail('the nuclei binary is not configured for this scanner');
-    const root = config.templatesRoot?.replace(/\/+$/, '');
-    if (root === undefined || !(await directoryExists(root)))
-      throw await fail('the template snapshot is not installed in this scanner');
-    for (const profile of input.profiles)
-      if (!(await directoryExists(path.join(root, TEMPLATE_PROFILE_DIRECTORIES[profile]))))
-        throw await fail('a selected template profile is not part of the installed snapshot');
-    const opened = await openLane(ctx, input, config);
-    if ('skipped' in opened) return { skipped: 1, reason: opened.skipped };
-    const lane = opened.lane;
-    try {
-      const proxyFile = path.join(lane.home, 'proxy.txt');
-      await writeFile(proxyFile, `${lane.proxy.url}\n`, { mode: 0o600 });
-      const groups: { profile: RedteamTemplateProfile; directory: string }[] = [];
+    const {
+      pipeline,
+      requested_by: requester,
+      ...input
+    } = readPayload(job.payload.text, redteamTemplatesJobSchema);
+    const stage: PipelineStage = {
+      workflowId: input.workflow_id,
+      stage: 'templates',
+      principalId: input.principal_id,
+      requester,
+      pipeline,
+    };
+    return withPipeline(ctx.db, stage, async () => {
+      const fail = (message: string): Promise<Error> => unavailable(ctx, stage, 'nuclei', message);
+      const nucleiBin = config.nucleiBin;
+      if (nucleiBin === undefined)
+        throw await fail('the nuclei binary is not configured for this scanner');
+      const root = config.templatesRoot?.replace(/\/+$/, '');
+      if (root === undefined || !(await directoryExists(root)))
+        throw await fail('the template snapshot is not installed in this scanner');
       for (const profile of input.profiles)
-        for (const directory of await templateGroups(root, profile))
-          groups.push({ profile, directory });
-      // A profile too large for one time-boxed job continues where the last run stopped.
-      const done = await completedGroups(lane, input.profiles);
-      const origins = [...lane.origins];
-      const fuzzTargets = input.profiles.includes('dast') ? surfaceUrls(lane, true) : [];
-      const originsFile = path.join(lane.home, 'origins.txt');
-      const fuzzFile = path.join(lane.home, 'fuzz.txt');
-      await writeFile(originsFile, `${origins.join('\n')}\n`, { mode: 0o600 });
-      await writeFile(fuzzFile, `${fuzzTargets.join('\n')}\n`, { mode: 0o600 });
-      const totals: Stored = {
-        created: 0,
-        existing: 0,
-        informational: 0,
-        foreign: 0,
-        unanswered: 0,
-        corroborated: 0,
-        excluded: 0,
-      };
-      const completed = [...done].filter((group) =>
-        groups.some((entry) => entry.directory === group)
-      );
-      const exits: string[] = [];
-      const excluded: string[] = [];
-      let matches = 0;
-      let malformed = 0;
-      let stopped: string | null = null;
-      const stopAt = performance.now() + (config.templatesTimeoutMs ?? TEMPLATES_TIMEOUT_MS);
-      for (const group of groups) {
-        if (done.has(group.directory)) continue;
-        if (lane.ended() !== null || lane.signal.aborted) break;
-        const remainingMs = stopAt - performance.now();
-        if (remainingMs < 15_000) {
-          stopped = 'The run reached its time limit.';
-          break;
-        }
-        if (lane.gate.remaining() === 0) {
-          stopped = ADMISSION_REFUSALS.budget;
-          break;
-        }
-        // The engagement rules are read again for each group. A class forbidden since the run
-        // was queued is neither run as a profile nor reached through its tags.
-        const forbidden = await forbiddenClasses(lane);
-        const profileClass = REDTEAM_TEMPLATE_PROFILE_CLASSES[group.profile];
-        if (
-          forbidden === null ||
-          (profileClass !== null && forbidden.includes(profileClass)) ||
-          redteamUnenforceableTemplateClasses(forbidden).length > 0
-        ) {
-          exits.push(`${group.directory}: excluded by the engagement rules`);
-          excluded.push(group.directory);
-          continue;
-        }
-        // The tool gets its exclusions once, as arguments. If the rules change while it runs,
-        // the next request ends it; nothing it found under the old rules is stored.
-        const startedWith = redteamForbiddenTemplateTags(forbidden).join(',');
-        lane.watchRules((now) =>
-          (profileClass !== null && now.includes(profileClass)) ||
-          redteamUnenforceableTemplateClasses(now).length > 0 ||
-          redteamForbiddenTemplateTags(now).join(',') !== startedWith
-            ? RULES_CHANGED
-            : null
-        );
-        const dast = group.profile === 'dast';
-        if (dast && fuzzTargets.length === 0) {
-          exits.push(`${group.directory}: no parameterised target`);
-          completed.push(group.directory);
-          continue;
-        }
-        const exit = await run({
-          command: config.nucleiBin,
-          args: nucleiActiveArgs({
-            listFile: dast ? fuzzFile : originsFile,
-            templatesRoot: root,
-            directories: [group.directory],
-            dast,
-            proxyFile,
-            rate: lane.workflow.rate_limit,
-            includeIntrusive: input.include_mutating,
-            forbiddenTags: redteamForbiddenTemplateTags(forbidden),
-          }),
-          cwd: lane.home,
-          home: lane.home,
-          timeoutMs: remainingMs,
-          signal: lane.signal,
-        });
-        lane.watchRules(null);
-        if (exit.kind === 'missing') throw await fail('the nuclei binary is not installed');
-        exits.push(`${group.directory}: ${exitLabel(exit)}`);
-        if (lane.ended() !== null) break;
-        // Read the rules once more before anything is stored.
-        const after = await forbiddenClasses(lane);
-        if (
-          after === null ||
-          (profileClass !== null && after.includes(profileClass)) ||
-          redteamForbiddenTemplateTags(after).join(',') !== startedWith
-        ) {
-          stopped = RULES_CHANGED;
-          break;
-        }
-        const parsed = parseNucleiActiveOutput(exit.stdout);
-        malformed += parsed.malformed;
-        matches += parsed.items.length;
-        await storeMatches(
-          lane,
-          parsed.items,
-          group.directory,
-          totals,
-          redteamForbiddenTemplateTags(after)
-        );
-        // A group counts as covered only when the tool ran it to the end inside the budget.
-        const exhausted = (lane.refusals.get(ADMISSION_REFUSALS.budget) ?? 0) > 0;
-        if (exit.kind === 'exited' && !exhausted) completed.push(group.directory);
-        else {
-          stopped =
-            exit.kind === 'timed_out'
-              ? 'The run reached its time limit.'
-              : exhausted
-                ? ADMISSION_REFUSALS.budget
-                : `The tool ended early (${exitLabel(exit)}).`;
-          break;
-        }
+        if (!(await directoryExists(path.join(root, TEMPLATE_PROFILE_DIRECTORIES[profile]))))
+          throw await fail('a selected template profile is not part of the installed snapshot');
+      const opened = await openLane(ctx, { ...input, requested_by: requester }, config);
+      if ('skipped' in opened) {
+        await endPipeline(ctx.db, stage, ADMISSION_REFUSALS.consent);
+        return { skipped: 1, reason: opened.skipped };
       }
-      const continued =
-        lane.ended() === null && !lane.signal.aborted
-          ? await continuePipeline(lane.db, {
-              workflowId: lane.workflow.id,
-              principalId: input.principal_id,
-              pipeline,
-              discovered: [],
-              now: lane.now(),
-            })
-          : { accepted_surfaces: 0, next_stage: null };
-      const remaining = groups.filter(
-        (entry) => !completed.includes(entry.directory) && !excluded.includes(entry.directory)
-      ).length;
-      const summary = {
-        tool: 'nuclei',
-        workflow_id: lane.workflow.id,
-        profiles: input.profiles,
-        exits,
-        halted: lane.ended(),
-        stopped,
-        completed_groups: completed,
-        excluded_groups: excluded,
-        remaining_groups: remaining,
-        resumed_groups: done.size,
-        matches,
-        candidates_created: totals.created,
-        candidates_existing: totals.existing,
-        corroborated_matches: totals.corroborated,
-        excluded_matches: totals.excluded,
-        informational_matches: totals.informational,
-        out_of_scope_matches: totals.foreign,
-        unanswered_matches: totals.unanswered,
-        output_malformed: malformed,
-        next_stage: continued.next_stage,
-        ...traffic(lane),
-      };
-      await recordEvidence(
-        lane,
-        `Template run with nuclei (${input.profiles.join(', ')}): ${lane.gate.used()} requests, ${matches} matches, ${totals.created} new candidates for review, ${completed.length} of ${groups.length} template groups covered.`,
-        {
+      const lane = opened.lane;
+      try {
+        const proxyFile = path.join(lane.home, 'proxy.txt');
+        await writeFile(proxyFile, `${lane.proxy.url}\n`, { mode: 0o600 });
+        const groups: { profile: RedteamTemplateProfile; directory: string }[] = [];
+        for (const profile of input.profiles)
+          for (const directory of await templateGroups(root, profile))
+            groups.push({ profile, directory });
+        // A profile too large for one time-boxed job continues where the last run stopped.
+        const done = await completedGroups(lane, input.profiles);
+        const origins = [...lane.origins];
+        const fuzzTargets = input.profiles.includes('dast') ? surfaceUrls(lane, true) : [];
+        const originsFile = path.join(lane.home, 'origins.txt');
+        const fuzzFile = path.join(lane.home, 'fuzz.txt');
+        await writeFile(originsFile, `${origins.join('\n')}\n`, { mode: 0o600 });
+        await writeFile(fuzzFile, `${fuzzTargets.join('\n')}\n`, { mode: 0o600 });
+        const totals: Stored = {
+          created: 0,
+          existing: 0,
+          informational: 0,
+          foreign: 0,
+          unanswered: 0,
+          corroborated: 0,
+          excluded: 0,
+        };
+        const completed = [...done].filter((group) =>
+          groups.some((entry) => entry.directory === group)
+        );
+        const exits: string[] = [];
+        const excluded: string[] = [];
+        let matches = 0;
+        let malformed = 0;
+        let stopped: string | null = null;
+        const stopAt = performance.now() + (config.templatesTimeoutMs ?? TEMPLATES_TIMEOUT_MS);
+        for (const group of groups) {
+          if (done.has(group.directory)) continue;
+          if (lane.ended() !== null || lane.signal.aborted) break;
+          const remainingMs = stopAt - performance.now();
+          if (remainingMs < 15_000) {
+            stopped = 'The run reached its time limit.';
+            break;
+          }
+          if (lane.gate.remaining() === 0) {
+            stopped = ADMISSION_REFUSALS.budget;
+            break;
+          }
+          // The engagement rules are read again for each group. A class forbidden since the run
+          // was queued is neither run as a profile nor reached through its tags.
+          const forbidden = await forbiddenClasses(lane);
+          const profileClass = REDTEAM_TEMPLATE_PROFILE_CLASSES[group.profile];
+          if (
+            forbidden === null ||
+            (profileClass !== null && forbidden.includes(profileClass)) ||
+            redteamUnenforceableTemplateClasses(forbidden).length > 0
+          ) {
+            exits.push(`${group.directory}: excluded by the engagement rules`);
+            excluded.push(group.directory);
+            continue;
+          }
+          // The tool gets its exclusions once, as arguments. If the rules change while it runs,
+          // the next request ends it; nothing it found under the old rules is stored.
+          const startedWith = redteamForbiddenTemplateTags(forbidden).join(',');
+          lane.watchRules((now) =>
+            (profileClass !== null && now.includes(profileClass)) ||
+            redteamUnenforceableTemplateClasses(now).length > 0 ||
+            redteamForbiddenTemplateTags(now).join(',') !== startedWith
+              ? RULES_CHANGED
+              : null
+          );
+          const dast = group.profile === 'dast';
+          if (dast && fuzzTargets.length === 0) {
+            exits.push(`${group.directory}: no parameterised target`);
+            completed.push(group.directory);
+            continue;
+          }
+          const exit = await run({
+            command: nucleiBin,
+            args: nucleiActiveArgs({
+              listFile: dast ? fuzzFile : originsFile,
+              templatesRoot: root,
+              directories: [group.directory],
+              dast,
+              proxyFile,
+              rate: lane.workflow.rate_limit,
+              includeIntrusive: input.include_mutating,
+              forbiddenTags: redteamForbiddenTemplateTags(forbidden),
+            }),
+            cwd: lane.home,
+            home: lane.home,
+            timeoutMs: remainingMs,
+            signal: lane.signal,
+          });
+          lane.watchRules(null);
+          if (exit.kind === 'missing') throw await fail('the nuclei binary is not installed');
+          exits.push(`${group.directory}: ${exitLabel(exit)}`);
+          if (lane.ended() !== null) break;
+          // Read the rules once more before anything is stored.
+          const after = await forbiddenClasses(lane);
+          if (
+            after === null ||
+            (profileClass !== null && after.includes(profileClass)) ||
+            redteamForbiddenTemplateTags(after).join(',') !== startedWith
+          ) {
+            stopped = RULES_CHANGED;
+            break;
+          }
+          const parsed = parseNucleiActiveOutput(exit.stdout);
+          malformed += parsed.malformed;
+          matches += parsed.items.length;
+          await storeMatches(
+            lane,
+            parsed.items,
+            group.directory,
+            totals,
+            redteamForbiddenTemplateTags(after)
+          );
+          // A group counts as covered only when the tool ran it to the end inside the budget.
+          const exhausted = (lane.refusals.get(ADMISSION_REFUSALS.budget) ?? 0) > 0;
+          if (exit.kind === 'exited' && !exhausted) completed.push(group.directory);
+          else {
+            stopped =
+              exit.kind === 'timed_out'
+                ? 'The run reached its time limit.'
+                : exhausted
+                  ? ADMISSION_REFUSALS.budget
+                  : `The tool ended early (${exitLabel(exit)}).`;
+            break;
+          }
+        }
+        const continued =
+          lane.ended() === null && !lane.signal.aborted
+            ? await continuePipeline(lane.db, { ...stage, discovered: [], now: lane.now() })
+            : await endPipeline(lane.db, stage, lane.ended() ?? ADMISSION_REFUSALS.cancelled);
+        const remaining = groups.filter(
+          (entry) => !completed.includes(entry.directory) && !excluded.includes(entry.directory)
+        ).length;
+        const summary = {
           tool: 'nuclei',
+          workflow_id: lane.workflow.id,
           profiles: input.profiles,
-          include_mutating: input.include_mutating,
-          max_requests: input.max_requests,
-        },
-        summary
-      );
-      return summary;
-    } finally {
-      await lane.close();
-    }
+          exits,
+          halted: lane.ended(),
+          stopped,
+          completed_groups: completed,
+          excluded_groups: excluded,
+          remaining_groups: remaining,
+          resumed_groups: done.size,
+          matches,
+          candidates_created: totals.created,
+          candidates_existing: totals.existing,
+          corroborated_matches: totals.corroborated,
+          excluded_matches: totals.excluded,
+          informational_matches: totals.informational,
+          out_of_scope_matches: totals.foreign,
+          unanswered_matches: totals.unanswered,
+          output_malformed: malformed,
+          next_stage: continued.next_stage,
+          ...traffic(lane),
+        };
+        await recordEvidence(
+          lane,
+          `Template run with nuclei (${input.profiles.join(', ')}): ${lane.gate.used()} requests, ${matches} matches, ${totals.created} new candidates for review, ${completed.length} of ${groups.length} template groups covered.`,
+          {
+            tool: 'nuclei',
+            profiles: input.profiles,
+            include_mutating: input.include_mutating,
+            max_requests: input.max_requests,
+          },
+          summary
+        );
+        return summary;
+      } finally {
+        await lane.close();
+      }
+    });
   };
 }

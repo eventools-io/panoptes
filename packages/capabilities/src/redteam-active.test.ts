@@ -199,7 +199,8 @@ describe('active red-team capabilities', () => {
       const { workflowId } = await seed(owner);
       const adminId = await insertAccount(owner);
       const admin: Actor = { kind: 'account', id: adminId, scopes: ['admin'] };
-      const agent = tokenActor(randomUUID(), ['admin'], { ownerAccountId: adminId });
+      const agentId = randomUUID();
+      const agent = tokenActor(agentId, ['admin'], { ownerAccountId: adminId });
       const base = { workflow_id: workflowId, acknowledged: true };
       const crawl = (await call(app, agent, 'redteam.crawl_queue', base)) as {
         scan_job: { id: string; kind: string; deduplicated: boolean };
@@ -217,10 +218,17 @@ describe('active red-team capabilities', () => {
       expect(again.scan_job).toMatchObject({ id: crawl.scan_job.id, deduplicated: true });
       const queued = await owner<{ kind: string; payload: Record<string, unknown> }[]>`
         select kind, payload from scan_jobs where kind like 'redteam.%' order by kind`;
+      // Each job names who asked for it: the scanner stops the run when that authority ends.
       expect(queued).toEqual([
         {
           kind: 'redteam.crawl',
-          payload: { workflow_id: workflowId, acknowledged: true, depth: 3, max_requests: 1000 },
+          payload: {
+            workflow_id: workflowId,
+            acknowledged: true,
+            depth: 3,
+            max_requests: 1000,
+            requested_by: { account_id: adminId, token_id: agentId },
+          },
         },
         {
           kind: 'redteam.templates',
@@ -230,9 +238,22 @@ describe('active red-team capabilities', () => {
             profiles: ['exposures', 'dast'],
             include_mutating: false,
             max_requests: 500,
+            requested_by: { account_id: adminId },
           },
         },
       ]);
+      // The requester and the pipeline are the platform's to set, never the caller's.
+      for (const forged of [
+        { requested_by: { account_id: adminId } },
+        { pipeline: { accept_discovered: true, steps: [] } },
+      ])
+        for (const name of [
+          'redteam.active_queue',
+          'redteam.crawl_queue',
+          'redteam.templates_queue',
+          'redteam.assessment_queue',
+        ])
+          await expectCode(call(app, admin, name, { ...base, ...forged }), 'invalid_input');
       // Default sign-in templates send credentials; they need the explicit write opt-in.
       await expectCode(
         call(app, admin, 'redteam.templates_queue', { ...base, profiles: ['default-logins'] }),
@@ -294,7 +315,8 @@ describe('active red-team capabilities', () => {
     withRuntimeTestDb(async (app, owner) => {
       const { workflowId } = await seed(owner);
       const adminId = await insertAccount(owner);
-      const agent = tokenActor(randomUUID(), ['admin'], { ownerAccountId: adminId });
+      const agentId = randomUUID();
+      const agent = tokenActor(agentId, ['admin'], { ownerAccountId: adminId });
       const base = { workflow_id: workflowId, acknowledged: true };
       const queued = (await call(app, agent, 'redteam.assessment_queue', {
         ...base,
@@ -302,9 +324,18 @@ describe('active red-team capabilities', () => {
       })) as { stages: string[]; scan_job: { id: string; kind: string } };
       expect(queued.stages).toEqual(['crawl', 'active', 'templates']);
       expect(queued.scan_job.kind).toBe('redteam.crawl');
-      const [job] = await owner<{ payload: { pipeline: unknown }; max_attempts: number }[]>`
-        select payload, max_attempts from scan_jobs where id = ${queued.scan_job.id}`;
+      const [job] = await owner<
+        { payload: { pipeline: unknown; requested_by: unknown }; max_attempts: number }[]
+      >`select payload, max_attempts from scan_jobs where id = ${queued.scan_job.id}`;
       expect(job?.max_attempts).toBe(1);
+      expect(job?.payload.requested_by).toEqual({ account_id: adminId, token_id: agentId });
+      // A stage that is already queued holds its place without a pipeline, so a second
+      // assessment is refused instead of being reported as queued.
+      await expectCode(call(app, agent, 'redteam.assessment_queue', base), 'conflict');
+      const [crawls] = await owner<{ count: number }[]>`
+        select count(*)::int as count from scan_jobs
+        where kind = 'redteam.crawl' and payload ->> 'workflow_id' = ${workflowId}`;
+      expect(crawls?.count).toBe(1);
       expect(job?.payload.pipeline).toEqual({
         accept_discovered: true,
         steps: [

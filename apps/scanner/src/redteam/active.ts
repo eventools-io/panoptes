@@ -54,7 +54,7 @@ import type { JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { activeRequest, type ActiveRequest, type ActiveResponse } from './active-transport.js';
 import { ADMISSION_REFUSALS, createAdmissionGate, type AdmissionGate } from './admission.js';
-import { continuePipeline } from './pipeline.js';
+import { continuePipeline, endPipeline, withPipeline, type PipelineStage } from './pipeline.js';
 import { redteamProbeInternals } from './probe.js';
 
 const workflowRow = redteamRecords.redteam_workflows.row;
@@ -90,6 +90,7 @@ const FATAL_REFUSALS: ReadonlySet<string> = new Set([
   ADMISSION_REFUSALS.cancelled,
   ADMISSION_REFUSALS.budget,
   ADMISSION_REFUSALS.consent,
+  ADMISSION_REFUSALS.requester,
   ADMISSION_REFUSALS.policy,
   ADMISSION_REFUSALS.principal,
   ADMISSION_REFUSALS.https,
@@ -218,6 +219,7 @@ async function send(run: Run, spec: ActiveRequestSpec): Promise<Sent> {
     url,
     method: spec.method,
     credentialed: run.authorization !== undefined,
+    body: spec.body,
   });
   if (!admission.allow) {
     const fatal = FATAL_REFUSALS.has(admission.reason);
@@ -780,7 +782,7 @@ async function storeDiscovered(run: Run): Promise<string[]> {
          source_path, source_line, origin, review_status, created_at, updated_at)
       values
         (${run.workflow.id},
-         ${`redteam-active:${run.workflow.id}:${sha256(JSON.stringify([entry.method, origin, entry.path]))}`},
+         ${`redteam-active:${run.workflow.id}:${sha256(JSON.stringify([entry.method, origin, draft.location]))}`},
          ${draft.kind}, ${location}, ${draft.method ?? null}, ${draft.reach},
          ${run.db.json(draft.params)}, ${draft.tags}::text[], ${draft.note ?? null},
          ${draft.source}, null, null, 'deterministic', 'pending', ${now}, ${now})
@@ -846,205 +848,219 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
     config.sleep ??
     ((ms: number) => new Promise<void>((resolveSleep) => setTimeout(resolveSleep, ms)));
   return async (job, ctx) => {
-    const { pipeline, ...input } = readPayload(job.payload.text, redteamActiveJobSchema);
-    const [rawWorkflow] =
-      await ctx.db`select * from redteam_workflows where id = ${input.workflow_id}`;
-    if (!rawWorkflow) return { skipped: 1 };
-    const workflow = workflowRow.parse(rawWorkflow);
-    if (!workflow.write_acknowledged) return { skipped: 1, reason: 'write_not_acknowledged' };
-    if (workflow.execution_mode !== 'offensive') return { skipped: 1, reason: 'not_offensive' };
-    const [scopeRows, surfaceRows, checkRows, principalRows] = await Promise.all([
-      ctx.db`select * from redteam_scope_rules where workflow_id = ${workflow.id}`,
-      ctx.db`select * from redteam_surfaces where workflow_id = ${workflow.id} order by created_at, id`,
-      ctx.db`select * from redteam_checks where workflow_id = ${workflow.id}`,
-      input.principal_id === undefined
-        ? Promise.resolve([])
-        : ctx.db`select * from redteam_principals
+    const {
+      pipeline,
+      requested_by: requester,
+      ...input
+    } = readPayload(job.payload.text, redteamActiveJobSchema);
+    const stage: PipelineStage = {
+      workflowId: input.workflow_id,
+      stage: 'active',
+      principalId: input.principal_id,
+      requester,
+      pipeline,
+    };
+    return withPipeline(ctx.db, stage, async () => {
+      const [rawWorkflow] =
+        await ctx.db`select * from redteam_workflows where id = ${input.workflow_id}`;
+      if (!rawWorkflow) return { skipped: 1 };
+      const workflow = workflowRow.parse(rawWorkflow);
+      if (!workflow.write_acknowledged || workflow.execution_mode !== 'offensive') {
+        await endPipeline(ctx.db, stage, ADMISSION_REFUSALS.consent);
+        return {
+          skipped: 1,
+          reason: workflow.write_acknowledged ? 'not_offensive' : 'write_not_acknowledged',
+        };
+      }
+      const [scopeRows, surfaceRows, checkRows, principalRows] = await Promise.all([
+        ctx.db`select * from redteam_scope_rules where workflow_id = ${workflow.id}`,
+        ctx.db`select * from redteam_surfaces where workflow_id = ${workflow.id} order by created_at, id`,
+        ctx.db`select * from redteam_checks where workflow_id = ${workflow.id}`,
+        input.principal_id === undefined
+          ? Promise.resolve([])
+          : ctx.db`select * from redteam_principals
             where id = ${input.principal_id} and workflow_id = ${workflow.id}`,
-    ]);
-    const scopes = scopeRows.map((row) => scopeRow.parse(row));
-    const surfaces = surfaceRows.map(parseSurface);
-    const checks = new Map(
-      checkRows.map((row) => {
-        const check = checkRow.parse(row);
-        return [check.id, check] as const;
-      })
-    );
-    let principal: Principal | null = null;
-    let authorization: string | undefined;
-    if (input.principal_id !== undefined) {
-      principal = principalRows[0] === undefined ? null : principalRow.parse(principalRows[0]);
-      if (principal === null || principal.authorization_ciphertext === null)
-        throw new Error('the selected principal is missing or has no sealed authorization');
-      const key = await readModelKeyEncryptionKey(config.env ?? process.env);
-      try {
-        authorization = redteamProbeInternals.decryptAuthorization(principal, workflow.id, key);
-      } finally {
-        key?.fill(0);
+      ]);
+      const scopes = scopeRows.map((row) => scopeRow.parse(row));
+      const surfaces = surfaceRows.map(parseSurface);
+      const checks = new Map(
+        checkRows.map((row) => {
+          const check = checkRow.parse(row);
+          return [check.id, check] as const;
+        })
+      );
+      let principal: Principal | null = null;
+      let authorization: string | undefined;
+      if (input.principal_id !== undefined) {
+        principal = principalRows[0] === undefined ? null : principalRow.parse(principalRows[0]);
+        if (principal === null || principal.authorization_ciphertext === null)
+          throw new Error('the selected principal is missing or has no sealed authorization');
+        const key = await readModelKeyEncryptionKey(config.env ?? process.env);
+        try {
+          authorization = redteamProbeInternals.decryptAuthorization(principal, workflow.id, key);
+        } finally {
+          key?.fill(0);
+        }
+        if (authorization === undefined)
+          throw new Error('the selected principal did not decrypt to an authorization value');
       }
-      if (authorization === undefined)
-        throw new Error('the selected principal did not decrypt to an authorization value');
-    }
-    const added =
-      input.coverage === 'full'
-        ? await ensureCoverage(ctx.db, workflow, surfaces, checks, input, now())
-        : 0;
-    const plan = planActiveChecks({
-      surfaces,
-      checks: [...checks.values()],
-      ...(input.check_classes === undefined ? {} : { classes: input.check_classes }),
-      ...(input.surface_ids === undefined ? {} : { surfaceIds: input.surface_ids }),
-      includeMutating: input.include_mutating,
-      recheck: input.recheck,
-      forbiddenClasses: workflow.forbidden_classes,
-      forbiddenMethods: workflow.forbidden_methods,
-    });
-    const byId = new Map(surfaces.map((surface) => [surface.id, surface] as const));
-    const origins = new Set<string>();
-    for (const task of plan.tasks) {
-      const surface = byId.get(task.surface_id);
-      const origin = surface === undefined ? null : surfaceOrigin(surface, workflow.base_url);
-      if (origin !== null) origins.add(origin);
-    }
-    const run: Run = {
-      db: ctx.db,
-      signal: ctx.signal,
-      workflow,
-      scopes,
-      input,
-      gate: createAdmissionGate({
-        db: ctx.db,
-        workflow,
-        origins,
-        principal,
+      const added =
+        input.coverage === 'full'
+          ? await ensureCoverage(ctx.db, workflow, surfaces, checks, input, now())
+          : 0;
+      const plan = planActiveChecks({
+        surfaces,
+        checks: [...checks.values()],
+        ...(input.check_classes === undefined ? {} : { classes: input.check_classes }),
+        ...(input.surface_ids === undefined ? {} : { surfaceIds: input.surface_ids }),
         includeMutating: input.include_mutating,
-        maxRequests: input.max_requests,
-        signal: ctx.signal,
-        resolve,
-        now,
-        sleep,
-      }),
-      request,
-      random: config.random ?? cryptoActiveRandom,
-      now,
-      timeoutMs: config.timeoutMs ?? REQUEST_TIMEOUT_MS,
-      ca: config.ca,
-      authorization,
-      principal,
-      stopAt: performance.now() + (config.maxRunMs ?? ACTIVE_MAX_RUN_MS),
-      surfaces,
-      observed: new Map<string, Map<string, string>>(),
-      discovered: new Map<string, ActiveDiscovered>(),
-      halted: null,
-    };
-    // The start page usually links the application's real parameter values. One request for it
-    // buys realistic baselines for everything that follows.
-    if (plan.tasks.length > 0 && workflow.base_url !== null) {
-      const start = resolveTarget(workflow.base_url, null);
-      if (start !== null && origins.has(start.origin)) {
-        const sent = await send(run, {
-          method: 'GET',
-          location: `${start.origin}${start.pathname}`,
-        });
-        if (sent.ok) learn(run, sent.response, sent.url);
-      }
-    }
-    // The sweep looks beyond the mapped surfaces, so a run restricted to selected surfaces
-    // does not include it.
-    const sweep =
-      plan.tasks.length > 0 &&
-      input.surface_ids === undefined &&
-      (input.check_classes ?? ['exposure']).includes('exposure')
-        ? await sweepExposedFiles(run, origins)
-        : { tested: 0, candidates: 0, requests: 0 };
-    const baselines = new Map<string, Baseline>();
-    const results: RedteamActiveResult[] = [];
-    for (const task of plan.tasks) {
-      const check = checks.get(task.check_id);
-      const surface = byId.get(task.surface_id);
-      if (check === undefined || surface === undefined) continue;
-      if (run.halted !== null || ctx.signal.aborted) {
-        results.push({
-          check_id: task.check_id,
-          surface_id: task.surface_id,
-          check_class: task.check_class,
-          verdict: 'not_run',
-          technique: null,
-          requests: 0,
-          reason: run.halted ?? ADMISSION_REFUSALS.cancelled,
-        });
-        continue;
-      }
-      const [current] = await ctx.db<{ forbidden_classes: string[] }[]>`
-        select forbidden_classes from redteam_workflows where id = ${workflow.id}`;
-      if (current === undefined || current.forbidden_classes.includes(task.check_class)) {
-        results.push({
-          check_id: task.check_id,
-          surface_id: task.surface_id,
-          check_class: task.check_class,
-          verdict: 'not_run',
-          technique: null,
-          requests: 0,
-          reason: 'Excluded by the engagement rules.',
-        });
-        continue;
-      }
-      results.push(await runTask(run, task, check, surface, baselines));
-    }
-    const ended =
-      ctx.signal.aborted ||
-      run.halted === ADMISSION_REFUSALS.consent ||
-      run.halted === ADMISSION_REFUSALS.cancelled ||
-      run.halted === ADMISSION_REFUSALS.policy ||
-      run.halted === ADMISSION_REFUSALS.principal;
-    const discoveredIds = ended ? [] : await storeDiscovered(run);
-    const discovered = discoveredIds.length;
-    // An assessment continues with its next stage unless this one lost its authority.
-    const continued = ended
-      ? { accepted_surfaces: 0, next_stage: null }
-      : await continuePipeline(ctx.db, {
-          workflowId: workflow.id,
-          principalId: input.principal_id,
-          pipeline,
-          discovered: discoveredIds,
-          now: now(),
-        });
-    const tally = (verdict: RedteamActiveResult['verdict']): number =>
-      results.filter((entry) => entry.verdict === verdict).length;
-    const summary = {
-      catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
-      workflow_id: workflow.id,
-      requests: run.gate.used(),
-      max_requests: input.max_requests,
-      vulnerable: tally('vulnerable'),
-      resisted: tally('resisted'),
-      inconclusive: tally('inconclusive'),
-      blocked: tally('blocked'),
-      not_run: tally('not_run'),
-      skipped: plan.skipped.length,
-      coverage: input.coverage,
-      checks_added: added,
-      exposed_files_tested: sweep.tested,
-      exposed_file_candidates: sweep.candidates,
-      discovered_surfaces: discovered,
-      accepted_surfaces: continued.accepted_surfaces,
-      next_stage: continued.next_stage,
-      halted: run.halted,
-    };
-    await recordEvidence(
-      run,
-      null,
-      `Active checks run: ${summary.requests} requests; ${summary.vulnerable} vulnerable, ${summary.resisted} resisted, ${summary.inconclusive} inconclusive, ${summary.blocked} blocked, ${summary.not_run} not run, ${summary.skipped} skipped; ${discovered} surfaces found for review.`,
-      {
-        catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
-        principal: principal?.name ?? 'anonymous',
-        include_mutating: input.include_mutating,
         recheck: input.recheck,
+        forbiddenClasses: workflow.forbidden_classes,
+        forbiddenMethods: workflow.forbidden_methods,
+      });
+      const byId = new Map(surfaces.map((surface) => [surface.id, surface] as const));
+      const origins = new Set<string>();
+      for (const task of plan.tasks) {
+        const surface = byId.get(task.surface_id);
+        const origin = surface === undefined ? null : surfaceOrigin(surface, workflow.base_url);
+        if (origin !== null) origins.add(origin);
+      }
+      const run: Run = {
+        db: ctx.db,
+        signal: ctx.signal,
+        workflow,
+        scopes,
+        input,
+        gate: createAdmissionGate({
+          db: ctx.db,
+          workflow,
+          origins,
+          principal,
+          requester,
+          includeMutating: input.include_mutating,
+          maxRequests: input.max_requests,
+          signal: ctx.signal,
+          resolve,
+          now,
+          sleep,
+        }),
+        request,
+        random: config.random ?? cryptoActiveRandom,
+        now,
+        timeoutMs: config.timeoutMs ?? REQUEST_TIMEOUT_MS,
+        ca: config.ca,
+        authorization,
+        principal,
+        stopAt: performance.now() + (config.maxRunMs ?? ACTIVE_MAX_RUN_MS),
+        surfaces,
+        observed: new Map<string, Map<string, string>>(),
+        discovered: new Map<string, ActiveDiscovered>(),
+        halted: null,
+      };
+      // The start page usually links the application's real parameter values. One request for it
+      // buys realistic baselines for everything that follows.
+      if (plan.tasks.length > 0 && workflow.base_url !== null) {
+        const start = resolveTarget(workflow.base_url, null);
+        if (start !== null && origins.has(start.origin)) {
+          const sent = await send(run, {
+            method: 'GET',
+            location: `${start.origin}${start.pathname}`,
+          });
+          if (sent.ok) learn(run, sent.response, sent.url);
+        }
+      }
+      // The sweep looks beyond the mapped surfaces, so a run restricted to selected surfaces
+      // does not include it.
+      const sweep =
+        plan.tasks.length > 0 &&
+        input.surface_ids === undefined &&
+        (input.check_classes ?? ['exposure']).includes('exposure')
+          ? await sweepExposedFiles(run, origins)
+          : { tested: 0, candidates: 0, requests: 0 };
+      const baselines = new Map<string, Baseline>();
+      const results: RedteamActiveResult[] = [];
+      for (const task of plan.tasks) {
+        const check = checks.get(task.check_id);
+        const surface = byId.get(task.surface_id);
+        if (check === undefined || surface === undefined) continue;
+        if (run.halted !== null || ctx.signal.aborted) {
+          results.push({
+            check_id: task.check_id,
+            surface_id: task.surface_id,
+            check_class: task.check_class,
+            verdict: 'not_run',
+            technique: null,
+            requests: 0,
+            reason: run.halted ?? ADMISSION_REFUSALS.cancelled,
+          });
+          continue;
+        }
+        const [current] = await ctx.db<{ forbidden_classes: string[] }[]>`
+        select forbidden_classes from redteam_workflows where id = ${workflow.id}`;
+        if (current === undefined || current.forbidden_classes.includes(task.check_class)) {
+          results.push({
+            check_id: task.check_id,
+            surface_id: task.surface_id,
+            check_class: task.check_class,
+            verdict: 'not_run',
+            technique: null,
+            requests: 0,
+            reason: 'Excluded by the engagement rules.',
+          });
+          continue;
+        }
+        results.push(await runTask(run, task, check, surface, baselines));
+      }
+      const ended =
+        ctx.signal.aborted ||
+        run.halted === ADMISSION_REFUSALS.consent ||
+        run.halted === ADMISSION_REFUSALS.requester ||
+        run.halted === ADMISSION_REFUSALS.cancelled ||
+        run.halted === ADMISSION_REFUSALS.policy ||
+        run.halted === ADMISSION_REFUSALS.principal;
+      const discoveredIds = ended ? [] : await storeDiscovered(run);
+      const discovered = discoveredIds.length;
+      // An assessment continues with its next stage unless this one lost its authority.
+      const continued = ended
+        ? await endPipeline(ctx.db, stage, run.halted ?? ADMISSION_REFUSALS.cancelled)
+        : await continuePipeline(ctx.db, { ...stage, discovered: discoveredIds, now: now() });
+      const tally = (verdict: RedteamActiveResult['verdict']): number =>
+        results.filter((entry) => entry.verdict === verdict).length;
+      const summary = {
+        catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
+        workflow_id: workflow.id,
+        requests: run.gate.used(),
         max_requests: input.max_requests,
-      },
-      { ...summary, skipped_reasons: plan.skipped.slice(0, 200) }
-    );
-    return { ...summary, results, skipped_checks: plan.skipped.slice(0, 200) };
+        vulnerable: tally('vulnerable'),
+        resisted: tally('resisted'),
+        inconclusive: tally('inconclusive'),
+        blocked: tally('blocked'),
+        not_run: tally('not_run'),
+        skipped: plan.skipped.length,
+        coverage: input.coverage,
+        checks_added: added,
+        exposed_files_tested: sweep.tested,
+        exposed_file_candidates: sweep.candidates,
+        discovered_surfaces: discovered,
+        accepted_surfaces: continued.accepted_surfaces,
+        next_stage: continued.next_stage,
+        halted: run.halted,
+      };
+      await recordEvidence(
+        run,
+        null,
+        `Active checks run: ${summary.requests} requests; ${summary.vulnerable} vulnerable, ${summary.resisted} resisted, ${summary.inconclusive} inconclusive, ${summary.blocked} blocked, ${summary.not_run} not run, ${summary.skipped} skipped; ${discovered} surfaces found for review.`,
+        {
+          catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
+          principal: principal?.name ?? 'anonymous',
+          include_mutating: input.include_mutating,
+          recheck: input.recheck,
+          max_requests: input.max_requests,
+        },
+        { ...summary, skipped_reasons: plan.skipped.slice(0, 200) }
+      );
+      return { ...summary, results, skipped_checks: plan.skipped.slice(0, 200) };
+    });
   };
 }
 

@@ -18,6 +18,7 @@ import {
   redteamRecords,
   redteamUnenforceableTemplateClasses,
   redteamTemplatesInputSchema,
+  type RedteamRequester,
   type RedteamTemplateProfile,
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
@@ -154,7 +155,8 @@ export const redteamActiveQueue = defineCapability({
 
 /**
  * Queues one job of a kind for a workflow and moves a planned workflow to testing. The dedupe
- * key allows one queued or running job of each kind per workflow.
+ * key allows one queued or running job of each kind per workflow. The job carries who asked for
+ * it, so that the scanner can stop the run when that requester loses the authority.
  */
 async function queueRun(
   ctx: HandlerCtx,
@@ -162,13 +164,20 @@ async function queueRun(
   input: RunSelection & Record<string, unknown>,
   selection: RunSelection = input
 ) {
-  await requireRedteamOperator(ctx);
+  const accountId = await requireRedteamOperator(ctx);
   const workflow = await admitActiveRun(ctx.db, selection);
+  const requester: RedteamRequester | undefined =
+    accountId === null
+      ? undefined
+      : {
+          account_id: accountId,
+          ...(ctx.actor.kind === 'token' ? { token_id: ctx.actor.id } : {}),
+        };
   const job = await enqueueScanJob(
     { db: ctx.db, actor: ctx.actor, now: ctx.now() },
     {
       kind,
-      payload: input,
+      payload: requester === undefined ? input : { ...input, requested_by: requester },
       dedupe_key: `${kind.replace('.', ':')}:${workflow.id}`,
       priority: 10,
       max_attempts: 1,
@@ -236,6 +245,13 @@ export const redteamAssessmentQueue = defineCapability({
         ...(plan.stages.includes('templates') ? { profiles: input.profiles } : {}),
       }
     );
+    // The job that already holds this stage's place carries no pipeline, so returning it would
+    // promise a chain that nothing will run.
+    if (queued.scan_job.deduplicated)
+      throw new PanoptesError(
+        'conflict',
+        `A ${plan.first.stage} run is already queued or running for this workflow. Queue the assessment when it has finished.`
+      );
     return { ...queued, stages: plan.stages };
   },
 });

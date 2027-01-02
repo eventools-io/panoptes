@@ -3,7 +3,8 @@
 // Every request that an active check or a bundled tool wants to send passes through `admit`
 // first. Nothing is cached between requests: the workflow, its scope rules and the selected
 // principal are read again each time, so revoking consent, narrowing scope or changing a
-// credential stops the very next request. A refusal is a fixed sentence without target data.
+// credential stops the very next request. So does the requester of the run losing the authority
+// to run active tests. A refusal is a fixed sentence without target data.
 
 import type { LookupAddress } from 'node:dns';
 import {
@@ -12,8 +13,9 @@ import {
   redteamRecords,
   redteamScopeAllows,
   type RedteamHttpMethod,
+  type RedteamRequester,
 } from '@panoptes/core';
-import type { Sql } from '@panoptes/db';
+import type { Sql, TransactionSql } from '@panoptes/db';
 import type { z } from 'zod';
 import { isPrivateAddress } from '../net.js';
 import { redteamProbeInternals } from './probe.js';
@@ -47,6 +49,8 @@ export interface AdmissionRequest {
   readonly method: string;
   /** True when the request carries the selected principal's authorization value. */
   readonly credentialed?: boolean;
+  /** The request body, when the caller built it. It is searched for a method override. */
+  readonly body?: string | undefined;
 }
 
 export interface AdmissionConfig {
@@ -56,6 +60,11 @@ export interface AdmissionConfig {
   /** Origins this job may address. Scope rules still decide each URL inside them. */
   readonly origins: ReadonlySet<string>;
   readonly principal: Principal | null;
+  /**
+   * Who asked for the run. Checked again for every request. Undefined only for a job that the
+   * platform queued itself, which no public operation can do.
+   */
+  readonly requester: RedteamRequester | undefined;
   readonly includeMutating: boolean;
   readonly maxRequests: number;
   readonly signal: AbortSignal;
@@ -80,6 +89,7 @@ export const ADMISSION_REFUSALS = {
   override: 'A request that names a method override is not sent.',
   target: 'The target is outside the origins selected for this run.',
   consent: 'The workflow consent, mode or target changed.',
+  requester: 'The requester of this run may no longer run active tests.',
   forbidden: 'The engagement rules forbid this method.',
   scope: 'The target is outside the engagement scope.',
   dns: 'DNS or private-address policy refused the target.',
@@ -123,6 +133,22 @@ async function currentPolicy(
   };
 }
 
+/**
+ * Whether the requester of a run is still an active administrator, and the token still valid
+ * when one was used. The scanner role cannot read accounts or tokens; the database answers
+ * this one question for it.
+ */
+export async function requesterActive(
+  db: Sql | TransactionSql,
+  requester: RedteamRequester | undefined
+): Promise<boolean> {
+  if (requester === undefined) return true;
+  const [row] = await db<{ active: boolean | null }[]>`
+    select redteam_requester_active(
+      ${requester.account_id}::uuid, ${requester.token_id ?? null}::uuid) as active`;
+  return row?.active === true;
+}
+
 /** Builds the gate one job uses for all of its target traffic. */
 export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
   let used = 0;
@@ -142,6 +168,8 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     // Some frameworks let a parameter replace the request method. The target would then act on
     // a method that no rule here judged, so such a request is not sent at all.
     if (namesMethodOverride(url.search)) return refuse(ADMISSION_REFUSALS.override);
+    if (request.body !== undefined && namesMethodOverride(request.body))
+      return refuse(ADMISSION_REFUSALS.override);
     if (
       (url.protocol !== 'http:' && url.protocol !== 'https:') ||
       url.username !== '' ||
@@ -151,8 +179,12 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
       return refuse(ADMISSION_REFUSALS.target);
     const credentialed = request.credentialed === true;
     if (credentialed && url.protocol !== 'https:') return refuse(ADMISSION_REFUSALS.https);
-    const first = await currentPolicy(config.db, started.id);
+    const [first, mayStart] = await Promise.all([
+      currentPolicy(config.db, started.id),
+      requesterActive(config.db, config.requester),
+    ]);
     if (first === null || !consents(first.workflow)) return refuse(ADMISSION_REFUSALS.consent);
+    if (!mayStart) return refuse(ADMISSION_REFUSALS.requester);
     if (first.workflow.forbidden_methods.includes(method))
       return refuse(ADMISSION_REFUSALS.forbidden);
     if (!redteamScopeAllows(first.scopes, url.toString()).allowed)
@@ -183,8 +215,12 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (slot === null) return refuse(ADMISSION_REFUSALS.rate);
     // Read everything again after the wait for a slot. A change made while this request was
     // queued must not be outrun by it.
-    const final = await currentPolicy(config.db, started.id);
+    const [final, maySend] = await Promise.all([
+      currentPolicy(config.db, started.id),
+      requesterActive(config.db, config.requester),
+    ]);
     if (final === null || !consents(final.workflow)) return refuse(ADMISSION_REFUSALS.consent);
+    if (!maySend) return refuse(ADMISSION_REFUSALS.requester);
     if (!samePolicy(first.workflow, final.workflow)) return refuse(ADMISSION_REFUSALS.policy);
     if (!redteamScopeAllows(final.scopes, url.toString()).allowed)
       return refuse(ADMISSION_REFUSALS.scope);

@@ -16,6 +16,17 @@ import { namesMethodOverride } from '@panoptes/core';
 import { pinnedLookup } from '../net.js';
 import { createEgressAuthority } from './egress-cert.js';
 
+/** The character sets a request body may declare and still be searched for a method override. */
+const SEARCHABLE_CHARSETS: ReadonlySet<string> = new Set([
+  'utf-8',
+  'utf8',
+  'us-ascii',
+  'ascii',
+  'iso-8859-1',
+  'latin1',
+]);
+const CHARSET_PARAMETER = /charset\s*=\s*"?([^";,\s]*)/gi;
+
 export type EgressAdmission =
   | {
       readonly allow: true;
@@ -468,7 +479,13 @@ class Exchange {
     }
     if (this.hasBody) {
       const encoding = (req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
-      if (encoding !== 'identity' && encoding !== '') {
+      // A body in a character set this proxy does not read (EBCDIC, UTF-7) would hide a name
+      // from the search below while the target still reads it.
+      const charsets = [...(req.headers['content-type'] ?? '').matchAll(CHARSET_PARAMETER)];
+      if (
+        (encoding !== 'identity' && encoding !== '') ||
+        charsets.some((match) => !SEARCHABLE_CHARSETS.has((match[1] ?? '').toLowerCase()))
+      ) {
         this.refuse(400, 'request body not accepted');
         return;
       }
@@ -478,7 +495,12 @@ class Exchange {
         this.abort('client closed');
         return;
       }
-      if (namesMethodOverride(body.toString('latin1'))) {
+      // Read the bytes both ways: byte for byte, which also shows UTF-16 and overlong forms,
+      // and as UTF-8, which shows full-width characters.
+      if (
+        namesMethodOverride(body.toString('latin1')) ||
+        namesMethodOverride(body.toString('utf8'))
+      ) {
         this.refuse(403, 'method override not sent');
         return;
       }

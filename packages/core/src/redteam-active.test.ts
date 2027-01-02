@@ -21,6 +21,7 @@ import {
   activeBaseValue,
   activeCaseCost,
   activeCases,
+  activeDiscoveredRoute,
   activeDiscoveredSurface,
   activeFinding,
   activeFingerprint,
@@ -291,8 +292,11 @@ describe('active request building', () => {
   it('never sends a parameter that a framework reads as the request method', () => {
     for (const name of ['_method', '_METHOD', ' _method ', 'X-HTTP-Method-Override', '_httpMethod'])
       expect(isMethodOverrideName(name), name).toBe(true);
-    for (const name of ['method', 'payment_method', '_methods'])
-      expect(isMethodOverrideName(name)).toBe(false);
+    // What a target's parser may read as that name: PHP turns ".", " ", "+" and "[" into "_".
+    for (const name of ['.method', ' .method', '[method', '+method', '__method', 'X-HTTP-Method'])
+      expect(isMethodOverrideName(name), name).toBe(true);
+    for (const name of ['method', 'payment_method', '_methods', 'payment.method', 'a[method]'])
+      expect(isMethodOverrideName(name), name).toBe(false);
     const target = surface({
       method: 'POST',
       params: [
@@ -336,7 +340,33 @@ describe('active request building', () => {
     ])
       expect(namesMethodOverride(text), text).toBe(true);
     for (const text of [
+      // Names that become "_method" in the target's parser, and the header-style names.
+      '.method=DELETE',
+      'a=1&%2Emethod=DELETE',
+      'a=1&+method=DELETE',
+      'a=1&%5Bmethod=DELETE',
+      'Content-Disposition: form-data; name=".method"\r\n\r\nDELETE',
+      'x-http-method=DELETE',
+      'X-Method-Override=PUT',
+      'httpMethod=DELETE',
+      // Encodings of the underscore that a lenient decoder undoes.
+      '%c1%9fmethod=DELETE',
+      '\u00c1\u009fmethod=DELETE',
+      '\uff3fmethod=DELETE',
+      '%u005fmethod=DELETE',
+      '&#95;method=DELETE',
+      '&#x5f;method=DELETE',
+      '{"\\x5fmethod":"DELETE"}',
+      'name="=5Fmethod"',
+      '_\0m\0e\0t\0h\0o\0d\0=\0D',
+    ])
+      expect(namesMethodOverride(text), text).toBe(true);
+    for (const text of [
       '',
+      '{"jsonrpc":"2.0","method":"tools/list"}',
+      'payment.method=card',
+      'filter[method]=card',
+      'a=5f&b=method',
       'payment_method=card',
       '{"payment_method":"card"}',
       'method=GET',
@@ -946,6 +976,42 @@ describe('full coverage and tool inputs', () => {
       expect(name === null || ledger.has(name)).toBe(true);
     for (const tags of Object.values(REDTEAM_TEMPLATE_CLASS_TAGS))
       for (const tag of tags) expect(tag).toMatch(/^[a-z0-9-]{1,40}$/);
+  });
+
+  it('reads an identifier in a crawled path as a path parameter, and a name as a name', () => {
+    expect(activeDiscoveredRoute('/api/ledger/42')).toEqual({
+      location: '/api/ledger/{id}',
+      params: [{ name: 'id', value: '42' }],
+    });
+    expect(
+      activeDiscoveredRoute('/tenants/7/invoices/0b6f7c1e-9f3a-4c55-8d2e-5a1f0c9e7b21/lines')
+    ).toEqual({
+      location: '/tenants/{id}/invoices/{id2}/lines',
+      params: [
+        { name: 'id', value: '7' },
+        { name: 'id2', value: '0b6f7c1e-9f3a-4c55-8d2e-5a1f0c9e7b21' },
+      ],
+    });
+    expect(activeDiscoveredRoute('/files/9f86d081884c7d659a2feaa0c55ad015').location).toBe(
+      '/files/{id}'
+    );
+    // Versions, dates, slugs and file names are names of the route itself.
+    for (const path of ['/', '/api/v2/ledger', '/2026-01/report.pdf', '/users/ada', '/a1b2c3'])
+      expect(activeDiscoveredRoute(path), path).toEqual({ location: path, params: [] });
+    // Only the first four identifiers become parameters; a deeper path keeps the rest as seen.
+    expect(activeDiscoveredRoute('/1/2/3/4/5').location).toBe('/{id}/{id2}/{id3}/{id4}/5');
+    const draft = activeDiscoveredSurface({
+      method: 'GET',
+      path: '/api/ledger/42',
+      params: [{ name: 'year', in: 'query', value: '2026' }],
+    });
+    expect(draft.location).toBe('/api/ledger/{id}');
+    expect(draft.params).toEqual([
+      { name: 'id', in: 'path', tags: ['example:42'] },
+      { name: 'year', in: 'query', tags: ['example:2026'] },
+    ]);
+    // The stored template matches the other records of the same route, so they add no surface.
+    expect(matchActiveLocation(draft.location, '/api/ledger/43')).toEqual(new Map([['id', '43']]));
   });
 
   it('plans an assessment in a fixed order, whatever order the caller names', () => {

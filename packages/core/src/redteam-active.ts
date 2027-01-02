@@ -415,16 +415,28 @@ export function redteamAssessmentPlan(input: RedteamAssessmentInput): {
   return { first: { stage: head, payload }, stages };
 }
 
-/** The job payloads of the three lanes: the public input plus the pipeline the job continues. */
-export const redteamActiveJobSchema = redteamActiveInputSchema.safeExtend({
-  pipeline: redteamPipelineSchema.optional(),
+/**
+ * Who asked for a run: the administrator, and the API token when one was used. The scanner
+ * checks for every request that this requester may still run active tests.
+ */
+export const redteamRequesterSchema = z.strictObject({
+  account_id: z.guid(),
+  token_id: z.guid().optional(),
 });
-export const redteamCrawlJobSchema = redteamCrawlInputSchema.safeExtend({
+export type RedteamRequester = z.output<typeof redteamRequesterSchema>;
+
+const jobExtras = {
   pipeline: redteamPipelineSchema.optional(),
-});
-export const redteamTemplatesJobSchema = redteamTemplatesInputSchema.safeExtend({
-  pipeline: redteamPipelineSchema.optional(),
-});
+  requested_by: redteamRequesterSchema.optional(),
+};
+
+/**
+ * The job payloads of the three lanes: the public input, plus the requester and the pipeline
+ * the job continues. The public inputs are strict, so a caller cannot supply either.
+ */
+export const redteamActiveJobSchema = redteamActiveInputSchema.safeExtend(jobExtras);
+export const redteamCrawlJobSchema = redteamCrawlInputSchema.safeExtend(jobExtras);
+export const redteamTemplatesJobSchema = redteamTemplatesInputSchema.safeExtend(jobExtras);
 
 export interface ActiveSurface {
   readonly id: string;
@@ -500,33 +512,67 @@ const NUMERIC_TAGS: ReadonlySet<string> = new Set([
   'double',
 ]);
 
-/** Whether a parameter name is one that frameworks read as a request-method override. */
-export function isMethodOverrideName(name: string): boolean {
-  const normal = name.trim().toLowerCase().replaceAll('-', '_');
-  return normal === '_method' || normal === 'x_http_method_override' || normal === '_httpmethod';
+// A "_method" parameter, with everything a target's parser may read as its underscore: PHP
+// turns ".", " ", "+" and an unmatched "[" in a name into "_". The name must start at a
+// boundary, so "payment_method" is not one. The other two alternatives cover the header-style
+// names that some frameworks also read from a form or a query ("X-HTTP-Method-Override",
+// "X-HTTP-Method", "X-Method-Override", "_httpMethod").
+const METHOD_OVERRIDE_TEXT =
+  /(?:^|[^a-z0-9])[_.\s+[]+method(?:[^a-z0-9_]|$)|http[-_.\s+]*method|method[-_.\s+]*override/;
+
+const fromHex = (_match: string, hex: string): string => String.fromCharCode(parseInt(hex, 16));
+
+/** One round of the encodings a target may undo before it reads a parameter name. */
+function decodeOnce(text: string): string {
+  return (
+    text
+      .replace(/%u([0-9a-f]{4})/g, fromHex)
+      .replace(/%([0-9a-f]{2})/g, fromHex)
+      .replace(/\\u([0-9a-f]{4})/g, fromHex)
+      .replace(/\\x([0-9a-f]{2})/g, fromHex)
+      .replace(/&#x([0-9a-f]{1,6});?/g, fromHex)
+      .replace(/&#([0-9]{1,7});?/g, (_match, digits: string) =>
+        String.fromCharCode(parseInt(digits, 10))
+      )
+      // An overlong two-byte UTF-8 sequence that a lenient decoder reads as an ASCII character.
+      // The lead byte is matched in both cases, because the text is lowercased between rounds.
+      .replace(/[\u00c0\u00c1\u00e0\u00e1][\u0080-\u00bf]/g, (pair) =>
+        String.fromCharCode(((pair.charCodeAt(0) & 0x01) << 6) | (pair.charCodeAt(1) & 0x3f))
+      )
+      .replaceAll('\0', '')
+      .normalize('NFKC')
+      .toLowerCase()
+  );
 }
 
-const METHOD_OVERRIDE_TEXT =
-  /(?:^|[^a-z0-9])_(?:http)?method(?:[^a-z0-9_]|$)|http[-_]method[-_]override/;
-
-/**
- * Whether a query string or a request body names a parameter that frameworks read as the
- * request method. The text is normalised first (percent-encoding, JSON escapes, NUL bytes and
- * case, repeatedly), because the target's parser, not this one, decides what the name is. The
- * answer errs towards yes: a request it flags is not sent, it is never rewritten.
- */
-export function namesMethodOverride(text: string): boolean {
-  let normal = text.replaceAll('\0', '').toLowerCase();
+function unwrap(text: string): string {
+  let normal = decodeOnce(text);
   for (let round = 0; round < 3; round += 1) {
-    const next = normal
-      .replace(/%([0-9a-f]{2})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)))
-      .replace(/\\u([0-9a-f]{4})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)))
-      .replaceAll('\0', '')
-      .toLowerCase();
+    const next = decodeOnce(normal);
     if (next === normal) break;
     normal = next;
   }
-  return METHOD_OVERRIDE_TEXT.test(normal);
+  return normal;
+}
+
+/**
+ * Whether a query string or a request body names a parameter that frameworks read as the
+ * request method. The text is normalised first (percent, JSON, HTML and quoted-printable
+ * escapes, overlong and full-width characters, NUL bytes and case, repeatedly), because the
+ * target's parser, not this one, decides what the name is. The answer errs towards yes: a
+ * request it flags is not sent, it is never rewritten.
+ */
+export function namesMethodOverride(text: string): boolean {
+  const normal = unwrap(text);
+  if (METHOD_OVERRIDE_TEXT.test(normal)) return true;
+  // Quoted-printable ("=5F") is read separately: undoing it everywhere could also hide a name.
+  const printable = normal.replace(/=([0-9a-f]{2})/g, fromHex);
+  return printable !== normal && METHOD_OVERRIDE_TEXT.test(unwrap(printable));
+}
+
+/** Whether a parameter name is one that frameworks read as a request-method override. */
+export function isMethodOverrideName(name: string): boolean {
+  return namesMethodOverride(`&${name.trim()}=`);
 }
 
 function isActiveClass(value: string): value is RedteamActiveClass {
@@ -2204,20 +2250,55 @@ export function matchActiveLocation(template: string, path: string): Map<string,
 }
 
 /** A discovered link or form as a surface for human review. */
+// A path segment that reads as an identifier, not as a name: a number, a UUID or a long
+// hexadecimal string. "v2", "2026-01" and "report.pdf" are names.
+const IDENTIFIER_SEGMENT =
+  /^(?:[0-9]{1,20}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,64})$/i;
+const MAX_INFERRED_PATH_PARAMS = 4;
+
+/**
+ * The route behind a concrete path that a crawl saw. A link shows "/api/ledger/42", never
+ * "/api/ledger/{id}", so a segment that reads as an identifier becomes a path parameter with
+ * the seen value as its example. Without this the identifier could never be tested, and every
+ * record of one route would become a surface of its own.
+ */
+export function activeDiscoveredRoute(path: string): {
+  location: string;
+  params: { name: string; value: string }[];
+} {
+  const params: { name: string; value: string }[] = [];
+  const segments = path.split('/').map((segment) => {
+    if (params.length >= MAX_INFERRED_PATH_PARAMS || !IDENTIFIER_SEGMENT.test(segment))
+      return segment;
+    const name = params.length === 0 ? 'id' : `id${params.length + 1}`;
+    params.push({ name, value: segment });
+    return `{${name}}`;
+  });
+  return { location: segments.join('/'), params };
+}
+
 export function activeDiscoveredSurface(entry: ActiveDiscovered): RedteamSurfaceInput {
+  const route = activeDiscoveredRoute(entry.path.slice(0, 2000));
   return {
     kind: 'route',
-    location: entry.path.slice(0, 2000),
+    location: route.location,
     method: entry.method,
     reach: 'unknown',
-    params: entry.params.slice(0, 100).map((param) => ({
-      name: param.name,
-      in: param.in,
-      tags:
-        param.value.length > 0 && param.value.length <= 72 && param.value.isWellFormed()
-          ? [`example:${param.value}`]
-          : [],
-    })),
+    params: [
+      ...route.params.map((param) => ({
+        name: param.name,
+        in: 'path' as const,
+        tags: [`example:${param.value}`],
+      })),
+      ...entry.params.slice(0, 100).map((param) => ({
+        name: param.name,
+        in: param.in,
+        tags:
+          param.value.length > 0 && param.value.length <= 72 && param.value.isWellFormed()
+            ? [`example:${param.value}`]
+            : [],
+      })),
+    ],
     tags: ['discovered'],
     note: 'Found in a response during active checks. Review before testing.',
     source: 'active-discovery',

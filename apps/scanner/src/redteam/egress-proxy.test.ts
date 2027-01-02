@@ -500,14 +500,29 @@ describe('egress proxy: plain HTTP', SLOW, () => {
       ['_method=DELETE', undefined],
       [Buffer.from('_method=DELETE', 'utf16le'), form],
       ['_Method=DELETE', form],
+      // Names that a target's parser turns into "_method", and header-style names in a form.
+      ['a=1&.method=DELETE', form],
+      ['a=1&%2Emethod=DELETE', form],
+      [multipart('".method"'), 'multipart/form-data; boundary=b'],
+      ['X-HTTP-Method=DELETE', form],
+      // An overlong underscore, and a full-width one, which only the UTF-8 reading shows.
+      [Buffer.from([0xc1, 0x9f, ...Buffer.from('method=DELETE')]), form],
+      [Buffer.from('\uff3fmethod=DELETE', 'utf8'), form],
     ];
     for (const [body, type] of cases)
       expect((await post(body, type)).status, `${String(body)} as ${type ?? 'no type'}`).toBe(403);
-    // A compressed body cannot be read here, so it is not sent either.
+    // A compressed body cannot be read here, so it is not sent either. Nor is a body in a
+    // character set that would hide a name from the search.
     expect((await post('a=1', form, { 'Content-Encoding': 'gzip' })).status).toBe(400);
+    for (const charset of ['ibm037', 'utf-7', 'utf-16', '"ibm500"'])
+      expect((await post('a=1', `${form}; charset=${charset}`)).status, charset).toBe(400);
+    expect((await post('a=1', `${form}; charset=utf-8; charset=ibm037`)).status).toBe(400);
     expect(upstream.hits.length).toBe(sent);
     // Admission is not even asked about such a request.
     expect(admitted.length).toBe(admittedBefore);
+    // The character sets the search reads are sent as usual.
+    for (const charset of ['UTF-8', 'iso-8859-1', '"utf-8"'])
+      expect((await post('a=1', `${form}; charset=${charset}`)).status, charset).toBe(200);
     await proxy.close();
     await upstream.close();
   });

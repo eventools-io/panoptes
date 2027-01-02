@@ -209,6 +209,22 @@ async function scratch(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'redteam-tools-test-'));
 }
 
+async function administrator(owner: Sql): Promise<string> {
+  const [row] = await owner<{ id: string }[]>`
+    insert into accounts (email, display_name, role)
+    values (${`${randomUUID()}@example.com`}, 'Synthetic operator', 'admin') returning id`;
+  return row!.id;
+}
+
+/** The notes an assessment left in the workflow evidence, oldest first. */
+async function assessmentNotes(owner: Sql, workflowId: string): Promise<string[]> {
+  const rows = await owner<{ summary: string }[]>`
+    select summary from redteam_evidence
+    where workflow_id = ${workflowId} and request_meta ->> 'assessment' = 'true'
+    order by created_at, id`;
+  return rows.map((row) => row.summary);
+}
+
 const line = (value: unknown): string => JSON.stringify(value);
 type Summary = Record<string, unknown>;
 
@@ -375,8 +391,12 @@ describe('red-team crawl lane', () => {
           },
         ];
         const accepting = await seed(owner, target.origin);
+        const requester = { account_id: await administrator(owner) };
         const summary = (await handler(
-          job(accepting, { pipeline: { accept_discovered: true, steps } }),
+          job(accepting, {
+            pipeline: { accept_discovered: true, steps },
+            requested_by: requester,
+          }),
           context(scanner)
         )) as Summary;
         expect(summary).toMatchObject({
@@ -405,8 +425,13 @@ describe('red-team crawl lane', () => {
               include_mutating: false,
               max_requests: 500,
               pipeline: { accept_discovered: true, steps: [steps[1]] },
+              // The next stage answers for the same requester.
+              requested_by: requester,
             },
           },
+        ]);
+        expect(await assessmentNotes(owner, accepting)).toEqual([
+          'The crawl stage accepted 1 discovered surfaces, as the assessment asked.',
         ]);
         // Without the opt-in the discovery waits for a person, and the chain still continues.
         const reviewing = await seed(owner, target.origin);
@@ -435,6 +460,189 @@ describe('red-team crawl lane', () => {
           select count(*)::int as count from scan_jobs
           where kind like 'redteam.%' and payload ->> 'workflow_id' = ${revoked}`;
         expect(jobs?.count).toBe(0);
+        // Where the chain ended, and why, is in the workflow evidence.
+        expect(await assessmentNotes(owner, revoked)).toEqual([
+          'The assessment ended at the crawl stage: The workflow consent, mode or target changed. The active and templates stages did not run.',
+        ]);
+        // The last stage of a chain says that the assessment is finished.
+        const last = await seed(owner, target.origin);
+        await handler(
+          job(last, { pipeline: { accept_discovered: false, steps: [] } }),
+          context(scanner)
+        );
+        expect(await assessmentNotes(owner, last)).toEqual([
+          'The assessment finished with the crawl stage.',
+        ]);
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('ends a run and its chain when the requester loses the authority', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const steps = [
+          { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 500 },
+        ];
+        const workflowId = await seed(owner, target.origin);
+        const accountId = await administrator(owner);
+        const statuses: number[] = [];
+        const run = fakeTool([], async (proxyUrl) => {
+          statuses.push(await throughProxy(proxyUrl, `${target.origin}/`));
+          await owner`update accounts set role = 'member' where id = ${accountId}`;
+          // The refusal ends the run, so the proxy may close before it answers.
+          statuses.push(await throughProxy(proxyUrl, `${target.origin}/reports`).catch(() => 0));
+          return line({ request: { method: 'GET', endpoint: `${target.origin}/reports` } });
+        });
+        const summary = (await redteamCrawl({ scratchDir, katanaBin: '/opt/fake/katana', run })(
+          job(workflowId, {
+            pipeline: { accept_discovered: true, steps },
+            requested_by: { account_id: accountId },
+          }),
+          context(scanner)
+        )) as Summary;
+        expect(statuses[0]).toBe(200);
+        expect(statuses[1]).not.toBe(200);
+        expect(target.seen.map((entry) => entry.path)).toEqual(['/']);
+        expect(summary).toMatchObject({
+          halted: 'The requester of this run may no longer run active tests.',
+          surfaces_for_review: 0,
+          accepted_surfaces: 0,
+          next_stage: null,
+        });
+        const [stored] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_surfaces
+          where workflow_id = ${workflowId} and source = 'katana'`;
+        expect(stored?.count).toBe(0);
+        const [jobs] = await owner<{ count: number }[]>`
+          select count(*)::int as count from scan_jobs where kind like 'redteam.%'`;
+        expect(jobs?.count).toBe(0);
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The assessment ended at the crawl stage: The requester of this run may no longer run active tests. The active stage did not run.',
+        ]);
+        // A requester who lost the authority while the stage finished cleanly is caught when
+        // the next stage would be queued: nothing is accepted and nothing is queued.
+        const second = await seed(owner, target.origin);
+        const late = await administrator(owner);
+        const clean = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          await owner`update accounts set disabled_at = now() where id = ${late}`;
+          return line({ request: { method: 'GET', endpoint: `${target.origin}/reports` } });
+        });
+        const ended = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: clean })(
+          job(second, {
+            pipeline: { accept_discovered: true, steps },
+            requested_by: { account_id: late },
+          }),
+          context(scanner)
+        )) as Summary;
+        expect(ended).toMatchObject({
+          halted: null,
+          surfaces_for_review: 1,
+          accepted_surfaces: 0,
+          next_stage: null,
+        });
+        const [pending] = await owner<{ review_status: string }[]>`
+          select review_status from redteam_surfaces
+          where workflow_id = ${second} and source = 'katana'`;
+        expect(pending?.review_status).toBe('pending');
+        expect(await assessmentNotes(owner, second)).toEqual([
+          'The assessment ended at the crawl stage: The requester of this run may no longer run active tests. The active stage did not run.',
+        ]);
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('says where a chain ended when the next stage is taken, cannot start or fails', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const active = {
+          stage: 'active',
+          coverage: 'full',
+          include_mutating: false,
+          max_requests: 500,
+        };
+        const pipeline = { accept_discovered: false, steps: [active] };
+        const run = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          return '';
+        });
+        // A run of the next stage that someone queued on its own holds the place. It carries
+        // no pipeline, so the summary must not claim that the chain continues.
+        const taken = await seed(owner, target.origin);
+        await owner`
+          insert into scan_jobs (kind, payload, dedupe_key, max_attempts, lease_seconds)
+          values ('redteam.active', ${owner.json({ workflow_id: taken, acknowledged: true })},
+            ${`redteam:active:${taken}`}, 1, 1800)`;
+        const held = (await redteamCrawl({ scratchDir, katanaBin: '/x', run })(
+          job(taken, { pipeline }),
+          context(scanner)
+        )) as Summary;
+        expect(held).toMatchObject({ next_stage: null });
+        const [jobs] = await owner<{ count: number }[]>`
+          select count(*)::int as count from scan_jobs
+          where kind = 'redteam.active' and payload ->> 'workflow_id' = ${taken}`;
+        expect(jobs?.count).toBe(1);
+        expect(await assessmentNotes(owner, taken)).toEqual([
+          'The assessment ended at the crawl stage: A run of the next stage was already queued or running for this workflow. The active stage did not run.',
+        ]);
+        // A scanner without the crawler: the job fails, and the chain goes on with the stage
+        // that does not need it.
+        const bare = await seed(owner, target.origin);
+        await expect(
+          redteamCrawl({ scratchDir, run })(job(bare, { pipeline }), context(scanner))
+        ).rejects.toThrow('the katana binary is not configured for this scanner');
+        const next = await owner<{ kind: string; payload: { pipeline: unknown } }[]>`
+          select kind, payload from scan_jobs
+          where kind like 'redteam.%' and payload ->> 'workflow_id' = ${bare}`;
+        expect(next).toEqual([
+          expect.objectContaining({
+            kind: 'redteam.active',
+            payload: expect.objectContaining({
+              pipeline: { accept_discovered: false, steps: [] },
+            }) as unknown,
+          }),
+        ]);
+        expect(await assessmentNotes(owner, bare)).toEqual([
+          'The crawl stage could not start. The assessment continues with the active stage.',
+        ]);
+        // With no stage left, a stage that cannot start ends the chain with that reason.
+        const alone = await seed(owner, target.origin);
+        await expect(
+          redteamCrawl({ scratchDir, run })(
+            job(alone, { pipeline: { accept_discovered: false, steps: [] } }),
+            context(scanner)
+          )
+        ).rejects.toThrow('the katana binary is not configured for this scanner');
+        expect(await assessmentNotes(owner, alone)).toEqual([
+          'The assessment ended at the crawl stage: The stage could not start.',
+        ]);
+        // Any other failure ends the chain, and the workflow says so.
+        const broken = await seed(owner, target.origin);
+        await expect(
+          redteamCrawl({ scratchDir, katanaBin: '/x', run })(
+            job(broken, { pipeline, principal_id: randomUUID() }),
+            context(scanner)
+          )
+        ).rejects.toThrow('the selected principal is missing or has no sealed authorization');
+        expect(await assessmentNotes(owner, broken)).toEqual([
+          'The assessment ended at the crawl stage: The stage failed. The scan job has the reason. The active stage did not run.',
+        ]);
+        const [after] = await owner<{ count: number }[]>`
+          select count(*)::int as count from scan_jobs
+          where kind like 'redteam.%' and payload ->> 'workflow_id' = ${broken}`;
+        expect(after?.count).toBe(0);
+        // A run that is not part of an assessment leaves no such note.
+        const single = await seed(owner, target.origin);
+        await redteamCrawl({ scratchDir, katanaBin: '/x', run })(job(single), context(scanner));
+        expect(await assessmentNotes(owner, single)).toEqual([]);
       } finally {
         await target.close();
         await rm(scratchDir, { recursive: true, force: true });
@@ -873,19 +1081,35 @@ describe('red-team template lane', () => {
              remediation, review_status)
           values (${workflowId}, ${proven}, ${surface!.id}, 'Reflected HTML injection', 'medium',
             'likely', 'native', 'native', 'native', 'pending')`;
-        const match = (id: string, tags: string[]) =>
+        // The sweep of sensitive paths proved an exposed file; a rejected proof counts for nothing.
+        for (const [path, status] of [
+          ['/.env', 'pending'],
+          ['/.git/config', 'rejected'],
+        ] as const)
+          await owner`
+            insert into redteam_findings
+              (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+               remediation, review_status)
+            values (${workflowId}, null, null, ${`Environment file exposed at GET ${path}`}, 'high',
+              'confirmed', 'Catalog panoptes-active-v1, technique exposure-file (env).', 'native',
+              'native', ${status})`;
+        const match = (id: string, tags: string[], at = '/search?q=x') =>
           line({
             'template-id': id,
             info: { name: `Template ${id}`, severity: 'high', tags },
-            'matched-at': `${target.origin}/search?q=x`,
-            fuzzing_parameter: 'q',
+            'matched-at': `${target.origin}${at}`,
+            ...(at.includes('?') ? { fuzzing_parameter: 'q' } : {}),
           });
         const run = fakeTool([], async (proxyUrl) => {
           await throughProxy(proxyUrl, `${target.origin}/search?q=x`);
+          await throughProxy(proxyUrl, `${target.origin}/.env`);
+          await throughProxy(proxyUrl, `${target.origin}/.git/config`);
           return [
             match('reflected-xss', ['dast', 'xss']),
             match('error-sqli', ['dast', 'sqli']),
             match('crlf', ['dast', 'crlf']),
+            match('laravel-env', ['exposure'], '/.env'),
+            match('git-config', ['exposure'], '/.git/config'),
           ].join('\n');
         });
         const summary = (await redteamTemplates({ ...config, run })(
@@ -893,16 +1117,18 @@ describe('red-team template lane', () => {
           context(scanner)
         )) as Summary;
         expect(summary).toMatchObject({
-          matches: 3,
-          corroborated_matches: 1,
-          candidates_created: 2,
+          matches: 5,
+          corroborated_matches: 2,
+          candidates_created: 3,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
           select title, reproduction from redteam_findings
-          where workflow_id = ${workflowId} and check_id is null order by title`;
+          where workflow_id = ${workflowId} and check_id is null
+            and reproduction like 'Nuclei template %' order by title`;
         expect(stored.map((entry) => entry.title)).toEqual([
           `Template crlf at ${target.origin}/search`,
           `Template error-sqli at ${target.origin}/search`,
+          `Template git-config at ${target.origin}/.git/config`,
         ]);
         expect(stored[0]?.reproduction).not.toContain('Caution:');
         expect(stored[1]?.reproduction).toContain(
