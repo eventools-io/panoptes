@@ -15,6 +15,7 @@
 import { z } from 'zod';
 import {
   REDTEAM_CHECK_CLASS_WEIGHTS,
+  redteamSurfaceInputSchema,
   type RedteamCheckClass,
   type RedteamFindingInput,
   type RedteamHttpMethod,
@@ -281,6 +282,13 @@ export type RedteamTemplatesInput = z.output<typeof redteamTemplatesInputSchema>
 export const REDTEAM_REVIEW_NOTE_MAX = 9_900;
 
 export const REDTEAM_ASSESSMENT_STAGES = ['crawl', 'active', 'templates'] as const;
+/**
+ * How often the active stage of an assessment may run again. Active checks discover surfaces
+ * too (links and forms in the responses they read). With accept_discovered those are accepted
+ * when the stage ends, and the stage runs again so that they are tested in the same assessment.
+ * Each round has the stage's own request budget.
+ */
+export const REDTEAM_ASSESSMENT_ACTIVE_ROUNDS = 2;
 export type RedteamAssessmentStage = (typeof REDTEAM_ASSESSMENT_STAGES)[number];
 
 /**
@@ -364,6 +372,8 @@ const pipelineStepSchema = z.discriminatedUnion('stage', [
 export const redteamPipelineSchema = z.strictObject({
   accept_discovered: z.boolean(),
   steps: z.array(pipelineStepSchema).max(REDTEAM_ASSESSMENT_STAGES.length),
+  /** How many times the active stage has already run again for surfaces it accepted itself. */
+  active_rounds: z.int().min(0).max(REDTEAM_ASSESSMENT_ACTIVE_ROUNDS).optional(),
 });
 export type RedteamPipeline = z.output<typeof redteamPipelineSchema>;
 
@@ -523,13 +533,13 @@ const NUMERIC_TAGS: ReadonlySet<string> = new Set([
 // turns ".", " ", "+" and an unmatched "[" in a name into "_". The name must start at a
 // boundary, so "payment_method" is not one. The other two alternatives cover the header-style
 // names that some frameworks also read from a form or a query ("X-HTTP-Method-Override",
-// "X-HTTP-Method", "X-Method-Override", "_httpMethod").
+// "X-HTTP-Method", "X-Method-Override", "X-Tunneled-Method", "_httpMethod").
 //
 // Nothing here repeats without a bound. One separator before "method" is enough: a separator
 // is itself a boundary, so a longer run adds nothing, and a run that the pattern had to walk
 // would make the search quadratic on a body made of separators.
 const METHOD_OVERRIDE_TEXT =
-  /(?:^|[^a-z0-9])[_.\s+[]method(?:[^a-z0-9_]|$)|http[-_.\s+]{0,8}method|method[-_.\s+]{0,8}override/;
+  /(?:^|[^a-z0-9])[_.\s+[]method(?:[^a-z0-9_]|$)|(?:http|tunneled)[-_.\s+]{0,8}method|method[-_.\s+]{0,8}override/;
 
 const fromHex = (_match: string, hex: string): string => String.fromCharCode(parseInt(hex, 16));
 
@@ -899,6 +909,8 @@ export interface ActiveObservation {
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string;
   readonly truncated: boolean;
+  /** True when the body arrived in a content encoding that the transport did not decode. */
+  readonly undecoded?: boolean;
 }
 
 export interface ActiveProbe {
@@ -1254,6 +1266,9 @@ export function activeCases(
 ): ActiveCase[] {
   if (checkClass === 'exposure') {
     const file = location === undefined ? undefined : exposedFileAt(location);
+    // A surface that names a sensitive file asks one question: is the file served? A
+    // cross-origin test of a path that should answer 404 would say nothing.
+    if (file !== undefined) return [exposedFileCase(file)];
     const origins: [string, string] = [
       `https://${random.token()}.cors-check.invalid`,
       `https://${random.token()}.cors-check.invalid`,
@@ -1281,7 +1296,6 @@ export function activeCases(
         confirm: [{ id: 'second', headers: { origin: 'null' } }],
         oracle: { kind: 'cors', origins: ['null', 'null'] },
       },
-      ...(file === undefined ? [] : [exposedFileCase(file)]),
     ];
   }
   if (point === null) return [];
@@ -1322,6 +1336,7 @@ export function activeCases(
       confirm: [
         { id: 'true-again', value: `${base}' AND '${second}'='${second}` },
         { id: 'false-again', value: `${base}' AND '${second}'='${second + 1}` },
+        { id: 'base-again', value: base },
       ],
       oracle: { kind: 'sql-boolean' },
     });
@@ -1340,6 +1355,7 @@ export function activeCases(
         confirm: [
           { id: 'true-again', value: `${base} AND ${second}=${second}` },
           { id: 'false-again', value: `${base} AND ${second}=${second + 1}` },
+          { id: 'base-again', value: base },
         ],
         oracle: { kind: 'sql-boolean' },
       });
@@ -1397,6 +1413,9 @@ export function activeCases(
       { variant: 'encoded', value: `${'..%2f'.repeat(8)}etc%2fpasswd`, file: 'passwd' },
       { variant: 'windows', value: `${'..\\'.repeat(8)}windows\\win.ini`, file: 'win-ini' },
     ];
+    // The control names a file that cannot exist, in the same place. A page that shows the
+    // file's content for that name too is showing text about the file, not reading it.
+    const missing = random.token();
     return files.map((entry) => ({
       id: caseId('traversal-file', entry.variant, point),
       check_class: 'path-traversal',
@@ -1405,7 +1424,16 @@ export function activeCases(
       point,
       base,
       primary: [{ id: 'first', value: entry.value }],
-      confirm: [{ id: 'second', value: entry.value }],
+      confirm: [
+        { id: 'second', value: entry.value },
+        {
+          id: 'control',
+          value:
+            entry.file === 'passwd'
+              ? entry.value.replace(/passwd$/, `passwd-${missing}`)
+              : entry.value.replace(/win\.ini$/, `win-${missing}.ini`),
+        },
+      ],
       oracle: { kind: 'file-signature', file: entry.file },
     }));
   }
@@ -1438,46 +1466,47 @@ export function activeCaseCost(testCase: ActiveCase): number {
   return testCase.primary.length + testCase.confirm.length;
 }
 
-const SQL_ERROR_SIGNATURES: readonly { engine: string; needles: readonly string[] }[] = [
+// Each pattern is text that a database driver writes and that a template, a JSON parser or a
+// search page does not: "syntax error" alone is not one of them.
+const SQL_ERROR_SIGNATURES: readonly { engine: string; patterns: readonly RegExp[] }[] = [
   {
     engine: 'SQLite',
-    needles: [
-      'sqlite_error',
-      'sqlite3.operationalerror',
-      'sqlite3::sqlexception',
-      'unrecognized token:',
-      '": syntax error',
+    patterns: [
+      /sqlite_error/,
+      /sqlite3\.operationalerror/,
+      /sqlite3::sqlexception/,
+      /unrecognized token: "/,
+      /near "[^"\n]{0,120}": syntax error/,
     ],
   },
   {
     engine: 'PostgreSQL',
-    needles: [
-      'syntax error at or near',
-      'unterminated quoted string at or near',
-      'pg::syntaxerror',
-      'org.postgresql.util.psqlexception',
+    patterns: [
+      /syntax error at or near "/,
+      /unterminated quoted string at or near/,
+      /pg::syntaxerror/,
+      /org\.postgresql\.util\.psqlexception/,
     ],
   },
   {
     engine: 'MySQL',
-    needles: [
-      'you have an error in your sql syntax',
-      'check the manual that corresponds to your mysql',
-      'check the manual that corresponds to your mariadb',
-      'mysqlsyntaxerrorexception',
+    patterns: [
+      /you have an error in your sql syntax/,
+      /check the manual that corresponds to your (?:mysql|mariadb)/,
+      /mysqlsyntaxerrorexception/,
     ],
   },
   {
     engine: 'SQL Server',
-    needles: [
-      'unclosed quotation mark after the character string',
-      'incorrect syntax near',
-      'microsoft ole db provider for sql server',
+    patterns: [
+      /unclosed quotation mark after the character string/,
+      /incorrect syntax near '[^'\n]{0,120}'/,
+      /microsoft ole db provider for sql server/,
     ],
   },
   {
     engine: 'Oracle',
-    needles: ['ora-00933', 'ora-01756', 'ora-00921', 'quoted string not properly terminated'],
+    patterns: [/ora-00933/, /ora-01756/, /ora-00921/, /quoted string not properly terminated/],
   },
 ];
 
@@ -1485,7 +1514,7 @@ const SQL_ERROR_SIGNATURES: readonly { engine: string; needles: readonly string[
 export function sqlErrorEngine(body: string): string | null {
   const lower = body.toLowerCase();
   for (const signature of SQL_ERROR_SIGNATURES)
-    if (signature.needles.some((needle) => lower.includes(needle))) return signature.engine;
+    if (signature.patterns.some((pattern) => pattern.test(lower))) return signature.engine;
   return null;
 }
 
@@ -1518,8 +1547,23 @@ export function activeFingerprint(
   for (const value of typeof sent === 'string' ? [sent] : sent) {
     if (value.length === 0) continue;
     forms.add(value);
-    forms.add(encodeURIComponent(value));
-    forms.add(escapeHtml(value));
+    // Percent-encoding as JavaScript writes it and as stricter encoders do (PHP and Java also
+    // escape the apostrophe and the brackets), with "+" for a space, in either case of the hex.
+    const loose = encodeURIComponent(value);
+    const strict = loose.replace(
+      /[!'()*]/g,
+      (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+    );
+    for (const encoded of [loose, strict])
+      for (const spaced of [encoded, encoded.replaceAll('%20', '+')]) {
+        forms.add(spaced);
+        forms.add(spaced.replace(/%[0-9A-F]{2}/g, (escape) => escape.toLowerCase()));
+      }
+    const html = escapeHtml(value);
+    forms.add(html);
+    // The apostrophe has three more spellings: PHP writes &#039;, Python &#x27;, XML &apos;.
+    for (const apostrophe of ['&#039;', '&#x27;', '&apos;'])
+      forms.add(html.replaceAll('&#39;', apostrophe));
     forms.add(JSON.stringify(value).slice(1, -1));
   }
   for (const form of [...forms].sort((left, right) => right.length - left.length))
@@ -1537,11 +1581,78 @@ function isHtml(observation: ActiveObservation): boolean {
   return type.includes('text/html') || type.includes('application/xhtml');
 }
 
+const RAW_TEXT_ELEMENTS = [
+  'script',
+  'style',
+  'textarea',
+  'title',
+  'xmp',
+  'noembed',
+  'noframes',
+  'iframe',
+  'plaintext',
+] as const;
+
+/**
+ * The parts of an HTML body where a "<" does not start an element: comments and the content of
+ * script, style and the other raw-text elements. A marker reflected there was not parsed as
+ * markup, so it proves nothing about markup injection. One pass over the body.
+ */
+function inertRanges(body: string): readonly (readonly [number, number])[] {
+  const lower = body.toLowerCase();
+  const ranges: [number, number][] = [];
+  let at = 0;
+  while (at < lower.length) {
+    const open = lower.indexOf('<', at);
+    if (open === -1) break;
+    if (lower.startsWith('<!--', open)) {
+      const close = lower.indexOf('-->', open + 4);
+      const end = close === -1 ? lower.length : close + 3;
+      ranges.push([open, end]);
+      at = end;
+      continue;
+    }
+    const name = RAW_TEXT_ELEMENTS.find((element) => {
+      if (!lower.startsWith(element, open + 1)) return false;
+      const after = lower[open + 1 + element.length];
+      return after === undefined || after === '>' || after === '/' || isSpace(after);
+    });
+    if (name === undefined) {
+      at = open + 1;
+      continue;
+    }
+    const tagEnd = lower.indexOf('>', open);
+    if (tagEnd === -1) break;
+    const close = name === 'plaintext' ? -1 : lower.indexOf(`</${name}`, tagEnd + 1);
+    const end = close === -1 ? lower.length : close;
+    ranges.push([tagEnd + 1, end]);
+    at = end;
+  }
+  return ranges;
+}
+
+function inert(ranges: readonly (readonly [number, number])[], index: number): boolean {
+  return ranges.some(([from, to]) => index >= from && index < to);
+}
+
+/** Whether the needle occurs where the browser parses markup. */
+function parsedAsMarkup(body: string, needle: string): boolean {
+  const ranges = inertRanges(body);
+  for (let found = body.indexOf(needle); found >= 0; found = body.indexOf(needle, found + 1))
+    if (!inert(ranges, found)) return true;
+  return false;
+}
+
 /** Whether the marker broke out of a quoted attribute value in an HTML body. */
 function attributeBreakout(body: string, marker: string, quote: '"' | "'"): boolean {
   const needle = `${quote} ${marker}=${quote}1`;
+  const ranges = inertRanges(body);
   let from = 0;
   for (let found = body.indexOf(needle, from); found >= 0; found = body.indexOf(needle, from)) {
+    if (inert(ranges, found)) {
+      from = found + needle.length;
+      continue;
+    }
     // Walk back to the quote that opened this value. It must directly follow `=`, and no tag
     // boundary may sit between it and the reflected value.
     const floor = Math.max(0, found - 2048);
@@ -1617,11 +1728,66 @@ function probeValue(testCase: ActiveCase, id: string): string {
   return probe?.value ?? '';
 }
 
+/** A status with which a target turns a request away before the application judges its input. */
+function turnedAway(status: number): boolean {
+  return status === 401 || status === 403 || status === 407 || status === 429 || status === 503;
+}
+
+/**
+ * Why "resisted" would say nothing about the application: the benign request never reached a
+ * working handler, the target throttled or refused a probe, or a body could not be read. A
+ * check that such a case decided would be a pass for a payload that nothing evaluated.
+ */
+function notEvaluated(
+  testCase: ActiveCase,
+  baselines: readonly ActiveObservation[],
+  observations: ActiveObservations
+): ActiveScreening | null {
+  const oracle = testCase.oracle;
+  // The sweep of sensitive paths has no benign request: each path is its own question.
+  if (oracle.kind === 'exposed-file') return null;
+  const probes = Object.values(observations).filter(
+    (entry): entry is ActiveObservation => entry !== undefined
+  );
+  if ([...baselines, ...probes].some((entry) => entry.undecoded === true))
+    return inconclusive('A response arrived in a content encoding that was not decoded.');
+  // A redirecting endpoint answers a benign value with a redirect; every other handler with 2xx.
+  const ceiling = oracle.kind === 'redirect' ? 400 : 300;
+  const served = baselines.find((entry) => entry.status >= 200 && entry.status < ceiling);
+  if (served === undefined)
+    return inconclusive(
+      `The benign request was answered with HTTP ${baselines[0]?.status ?? 0}, so the check did not reach a working handler.`,
+      { baseline_status: baselines[0]?.status ?? 0 }
+    );
+  for (const probe of probes) {
+    if (!turnedAway(probe.status) || baselines.some((entry) => entry.status === probe.status))
+      continue;
+    return inconclusive(
+      probe.status === 429 || probe.status === 503
+        ? `The target throttled a probe or was unavailable (HTTP ${probe.status}), so the payload was not evaluated.`
+        : `The target refused a probe (HTTP ${probe.status}) that it answers for a benign value, so the application did not evaluate the payload.`,
+      { probe_status: probe.status }
+    );
+  }
+  return null;
+}
+
 /**
  * Judges the primary probes of a case. Only a candidate is worth the confirmation requests; a
- * status code, a changed length or a reflected value alone never makes one.
+ * status code, a changed length or a reflected value alone never makes one. "Resisted" means
+ * that the application evaluated the payloads and showed no signal, and nothing less.
  */
 export function screenActiveCase(
+  testCase: ActiveCase,
+  baselines: readonly ActiveObservation[],
+  observations: ActiveObservations
+): ActiveScreening {
+  const screening = screenProbes(testCase, baselines, observations);
+  if (screening.outcome !== 'resisted') return screening;
+  return notEvaluated(testCase, baselines, observations) ?? screening;
+}
+
+function screenProbes(
   testCase: ActiveCase,
   baselines: readonly ActiveObservation[],
   observations: ActiveObservations
@@ -1647,12 +1813,18 @@ export function screenActiveCase(
         broken_status: broken.status,
       });
     }
-    return candidate('A quote produced database error text that the baseline does not show.', {
-      engine,
-      broken_status: broken.status,
-      balanced_status: balanced.status,
-      balanced_clean: sqlErrorEngine(balanced.body) === null,
-    });
+    // A balanced pair of quotes is a valid string. If it fails the same way, the error is not
+    // about the quote that this check added.
+    if (sqlErrorEngine(balanced.body) !== null)
+      return inconclusive('An unbalanced and a balanced quote both produced database error text.', {
+        engine,
+        broken_status: broken.status,
+        balanced_status: balanced.status,
+      });
+    return candidate(
+      'An unbalanced quote produced database error text; a balanced quote and the baseline do not show it.',
+      { engine, broken_status: broken.status, balanced_status: balanced.status }
+    );
   }
   if (oracle.kind === 'sql-boolean') {
     const truthy = observations.true;
@@ -1672,6 +1844,16 @@ export function screenActiveCase(
         true_matches_baseline: trueSame,
         false_matches_baseline: falseSame,
       });
+    // A throttle, a filter or a server error also changes the response. That is a difference
+    // in who answered, not in what the query returned.
+    if (
+      (turnedAway(falsy.status) || falsy.status >= 500) &&
+      !baselines.some((entry) => entry.status === falsy.status)
+    )
+      return inconclusive(
+        `The false condition was answered with HTTP ${falsy.status}, which is not a difference in query results.`,
+        { true_status: truthy.status, false_status: falsy.status }
+      );
     return candidate(
       'A true condition kept the baseline response and a false condition changed it.',
       { true_status: truthy.status, false_status: falsy.status }
@@ -1696,7 +1878,7 @@ export function screenActiveCase(
     const marker = oracle.markers[0];
     const found =
       oracle.kind === 'html-tag'
-        ? first.body.includes(`<${marker}>`)
+        ? parsedAsMarkup(first.body, `<${marker}>`)
         : attributeBreakout(first.body, marker, oracle.quote);
     if (!found) {
       if (first.truncated) return inconclusive(TRUNCATED);
@@ -1814,7 +1996,12 @@ export function confirmActiveCase(
       activeFingerprint(firstFalse, [probeValue(testCase, 'false'), testCase.base]);
     if (!trueSame || falseFingerprint === baseline || !sameFalse)
       return unreproduced({ false_responses_match: sameFalse });
-    return vulnerable();
+    // The benign request once more, after the pairs: a page that changed by itself in the
+    // meantime would explain the difference as well.
+    const baseAgain = observations['base-again'];
+    if (baseAgain === undefined || activeFingerprint(baseAgain, testCase.base) !== baseline)
+      return unreproduced({ baseline_still_matches: false });
+    return vulnerable({ baseline_still_matches: true });
   }
   const second = observations.second;
   if (second === undefined) return unreproduced();
@@ -1823,15 +2010,26 @@ export function confirmActiveCase(
     return second.body.includes(oracle.products[1]) ? vulnerable() : unreproduced();
   }
   if (oracle.kind === 'html-tag')
-    return isHtml(second) && second.body.includes(`<${oracle.markers[1]}>`)
+    return isHtml(second) && parsedAsMarkup(second.body, `<${oracle.markers[1]}>`)
       ? vulnerable()
       : unreproduced();
   if (oracle.kind === 'html-attribute')
     return isHtml(second) && attributeBreakout(second.body, oracle.markers[1], oracle.quote)
       ? vulnerable()
       : unreproduced();
-  if (oracle.kind === 'file-signature')
-    return hasFileSignature(second.body, oracle.file) ? vulnerable() : unreproduced();
+  if (oracle.kind === 'file-signature') {
+    if (!hasFileSignature(second.body, oracle.file)) return unreproduced();
+    const control = observations.control;
+    if (control === undefined) return unreproduced();
+    if (hasFileSignature(control.body, oracle.file))
+      return {
+        verdict: 'inconclusive',
+        reason:
+          'A file name that cannot exist shows the same content, so the response is text about the file and not the file.',
+        facts: { ...screening.facts, control_shows_signature: true },
+      };
+    return vulnerable({ control_shows_signature: false });
+  }
   if (oracle.kind === 'redirect')
     return redirectHost(second) === oracle.hosts[1] ? vulnerable() : unreproduced();
   if (oracle.kind === 'exposed-file') {
@@ -2031,6 +2229,8 @@ export interface ActiveDiscoveredParam {
   readonly name: string;
   readonly in: 'query' | 'form';
   readonly value: string;
+  /** True for the value of a hidden or password field. It is used in the run and never kept. */
+  readonly sensitive?: boolean;
 }
 
 export interface ActiveDiscovered {
@@ -2243,6 +2443,7 @@ export function discoverActiveLinks(
         name,
         in: form.method === 'POST' ? 'form' : 'query',
         value: (tag.attributes.get('value') ?? '').slice(0, 200),
+        ...(type === 'hidden' || type === 'password' ? { sensitive: true } : {}),
       });
     }
   }
@@ -2314,11 +2515,46 @@ export function activeDiscoveredRoute(path: string): {
   return { location: segments.join('/'), params };
 }
 
+// Parameter names that usually carry a secret or a per-session value. Keeping such a value
+// with a surface would store it, show it wherever surfaces are listed, and replay it later.
+const SECRET_PARAM_NAME =
+  /pass|pwd|secret|token|csrf|xsrf|auth|session|nonce|otp|jwt|bearer|credential|signature|api[-_]?key|(?:^|[-_.[])(?:key|code|sid|sig)(?:$|[-_.\]])/i;
+
+/** Whether the text holds a NUL, another C0 control character or DEL. */
+function hasControlCharacter(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * The value of a discovered parameter that may be kept as its example, or null. Kept are short,
+ * printable values that read as ordinary input. Left out are values of hidden and password
+ * fields, of parameters whose name suggests a secret, and values that look like a token.
+ */
+export function activeExampleValue(param: ActiveDiscoveredParam): string | null {
+  const value = param.value;
+  if (param.sensitive === true || value.length === 0 || value.length > 72) return null;
+  if (!value.isWellFormed() || hasControlCharacter(value)) return null;
+  if (SECRET_PARAM_NAME.test(param.name)) return null;
+  const tokenLike =
+    value.length >= 20 &&
+    /^[A-Za-z0-9+/_=.~-]+$/.test(value) &&
+    /[A-Za-z]/.test(value) &&
+    /[0-9]/.test(value);
+  return tokenLike ? null : value;
+}
+
+const MAX_SURFACE_LOCATION = 2000;
+
 export function activeDiscoveredSurface(entry: ActiveDiscovered): RedteamSurfaceInput {
-  const route = activeDiscoveredRoute(entry.path.slice(0, 2000));
+  const route = activeDiscoveredRoute(entry.path);
   return {
     kind: 'route',
-    location: route.location,
+    // Cut after the identifiers became placeholders: a placeholder is longer than a digit.
+    location: route.location.slice(0, MAX_SURFACE_LOCATION),
     method: entry.method,
     reach: 'unknown',
     params: [
@@ -2327,19 +2563,81 @@ export function activeDiscoveredSurface(entry: ActiveDiscovered): RedteamSurface
         in: 'path' as const,
         tags: [`example:${param.value}`],
       })),
-      ...entry.params.slice(0, 100).map((param) => ({
-        name: param.name,
-        in: param.in,
-        tags:
-          param.value.length > 0 && param.value.length <= 72 && param.value.isWellFormed()
-            ? [`example:${param.value}`]
-            : [],
-      })),
+      ...entry.params.slice(0, 100).map((param) => {
+        const example = activeExampleValue(param);
+        return {
+          name: param.name,
+          in: param.in,
+          tags: example === null ? [] : [`example:${example}`],
+        };
+      }),
     ],
     tags: ['discovered'],
     note: 'Found in a response during active checks. Review before testing.',
     source: 'active-discovery',
   };
+}
+
+export interface ActiveDiscoveredAt extends ActiveDiscovered {
+  /** The origin the entry was seen on, for example https://app.example.test. */
+  readonly origin: string;
+}
+
+export interface ActiveDiscoveredDraft {
+  readonly origin: string;
+  readonly method: 'GET' | 'POST';
+  readonly draft: RedteamSurfaceInput;
+}
+
+/**
+ * The surfaces behind what a run discovered: one per method, origin and route, with the
+ * parameters of every sighting of that route. A listing of two hundred records is one surface,
+ * and a route seen once with "q" and once with "sort" has both. Everything here comes from a
+ * target's responses, so each draft is checked against the surface schema, with its location
+ * as it will be stored, and an entry that does not pass is counted and left out.
+ */
+export function activeDiscoveredSurfaces(
+  entries: readonly ActiveDiscoveredAt[],
+  baseOrigin: string | null,
+  limit = 500
+): { drafts: ActiveDiscoveredDraft[]; invalid: number } {
+  const grouped = new Map<string, ActiveDiscoveredDraft>();
+  let invalid = 0;
+  for (const entry of entries) {
+    // A location that is too long is left out, not cut: a cut path is another path.
+    if (activeDiscoveredRoute(entry.path).location.length > MAX_SURFACE_LOCATION) {
+      invalid += 1;
+      continue;
+    }
+    const draft = activeDiscoveredSurface(entry);
+    const key = `${entry.method} ${entry.origin} ${draft.location}`;
+    const known = grouped.get(key);
+    if (known === undefined) {
+      if (grouped.size >= limit) continue;
+      grouped.set(key, { origin: entry.origin, method: entry.method, draft });
+      continue;
+    }
+    const params = [...known.draft.params];
+    for (const param of draft.params) {
+      const at = params.findIndex((held) => held.in === param.in && held.name === param.name);
+      if (at === -1) {
+        if (params.length < 100) params.push(param);
+      } else if (params[at]!.tags.length === 0 && param.tags.length > 0) params[at] = param;
+    }
+    grouped.set(key, { ...known, draft: { ...known.draft, params } });
+  }
+  const drafts: ActiveDiscoveredDraft[] = [];
+  for (const entry of grouped.values()) {
+    const location =
+      entry.origin === baseOrigin ? entry.draft.location : `${entry.origin}${entry.draft.location}`;
+    const parsed = redteamSurfaceInputSchema.safeParse({ ...entry.draft, location });
+    if (!parsed.success || location.length > MAX_SURFACE_LOCATION) {
+      invalid += 1;
+      continue;
+    }
+    drafts.push({ ...entry, draft: { ...entry.draft, location } });
+  }
+  return { drafts, invalid };
 }
 
 export const redteamActiveResultSchema = z.strictObject({

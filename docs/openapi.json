@@ -64313,7 +64313,7 @@
     },
     "/api/v1/capabilities/redteam.finding_review": {
       "post": {
-        "description": "Accepts or rejects a candidate that active checks recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again.\n\nScope: triage. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_finding_review\".",
+        "description": "Accepts or rejects a candidate that an active-testing lane recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again. Agent drafts are not reviewed here.\n\nScope: triage. Write operation (audited on success). Callable with a scoped Bearer API token or signed-in browser session. Exposed as MCP tool \"redteam_finding_review\".",
         "operationId": "redteam.finding_review",
         "requestBody": {
           "content": {

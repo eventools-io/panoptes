@@ -522,6 +522,48 @@ describe('active red-team capabilities', () => {
       ]);
     }));
 
+  it('reviews lane candidates only, and keeps a check open while another candidate waits', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const reviewer = tokenActor(randomUUID(), ['read', 'triage']);
+      // A draft that a model agent wrote has its own, account-only review. This operation is
+      // not a second door to it, for a token or for anyone.
+      const [run] = await owner<{ id: string }[]>`
+        insert into redteam_agent_runs (workflow_id, role) values (${ids.workflowId}, 'recon')
+        returning id`;
+      const [draft] = await owner<{ id: string }[]>`
+        insert into redteam_findings
+          (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+           remediation, agent_run_id, review_status)
+        values
+          (${ids.workflowId}, ${ids.checkId}, ${ids.surfaceId}, 'Synthetic agent draft', 'high',
+           'likely', 'Synthetic reproduction.', 'Synthetic impact.', 'Synthetic remediation.',
+           ${run!.id}, 'pending')
+        returning id`;
+      for (const decision of ['accepted', 'rejected'])
+        await expectCode(
+          call(app, reviewer, 'redteam.finding_review', { id: draft!.id, decision }),
+          'invalid_input'
+        );
+      const [untouched] = await owner<{ review_status: string; finding_id: string | null }[]>`
+        select review_status, finding_id from redteam_findings where id = ${draft!.id}`;
+      expect(untouched).toEqual({ review_status: 'pending', finding_id: null });
+      await owner`delete from redteam_findings where id = ${draft!.id}`;
+      // Two candidates of one check. Accepting the first files a finding; the check stays in
+      // review until the second is decided as well.
+      const first = await candidate(owner, ids);
+      const second = await candidate(owner, ids, 'SQL injection in GET /api/accounts (second)');
+      await call(app, reviewer, 'redteam.finding_review', { id: first, decision: 'accepted' });
+      const state = async (): Promise<{ status: string; review_status: string }> =>
+        (
+          await owner<{ status: string; review_status: string }[]>`
+            select status, review_status from redteam_checks where id = ${ids.checkId}`
+        )[0]!;
+      expect(await state()).toEqual({ status: 'finding', review_status: 'pending' });
+      await call(app, reviewer, 'redteam.finding_review', { id: second, decision: 'accepted' });
+      expect(await state()).toEqual({ status: 'finding', review_status: 'accepted' });
+    }));
+
   it('files an accepted candidate once and links the check to it', () =>
     withRuntimeTestDb(async (app, owner) => {
       const ids = await seed(owner);

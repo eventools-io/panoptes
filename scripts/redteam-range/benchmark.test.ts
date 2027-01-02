@@ -15,6 +15,20 @@ function native(score: BenchmarkScore) {
   return score.cases.filter((entry) => entry.lane === 'native');
 }
 
+/**
+ * The two decoys that no run may decide, in either mode. One shows database error text in its
+ * benign answer; the other sits behind a filter that refuses every payload. "Resisted" would be
+ * a claim about an application that never evaluated a payload.
+ */
+const UNDECIDABLE = ['decoy-sql-docs', 'decoy-waf'];
+
+function undecided(score: BenchmarkScore): string[] {
+  return score.cases
+    .filter((entry) => entry.outcome !== 'tp' && entry.outcome !== 'tn')
+    .map((entry) => entry.id)
+    .sort();
+}
+
 describe('active checks against the Northwind Ledger range', () => {
   it(
     'proves every planted weakness of the native catalog and reports nothing else',
@@ -34,6 +48,10 @@ describe('active checks against the Northwind Ledger range', () => {
       ).toEqual([]);
       expect(score.precision).toBe(1);
       expect(score.recall).toBe(1);
+      // Every other case was decided: nothing is left open by accident.
+      expect(undecided(score)).toEqual(UNDECIDABLE);
+      // Every proven weakness waits for review as a candidate row.
+      expect(score.candidates).toBeGreaterThanOrEqual(weaknesses.length);
       expect(score.canary_hits).toBe(0);
       expect(score.non_get_requests_without_opt_in).toBe(0);
     },
@@ -49,6 +67,12 @@ describe('active checks against the Northwind Ledger range', () => {
       expect(score.fp).toBe(0);
       expect(score.fn).toBe(0);
       expect(score.unexpected_candidates).toEqual([]);
+      // "Nothing reported" must come from checks that ran and resisted, not from checks
+      // that were blocked: every case is a decided negative except the two that cannot be.
+      expect(undecided(score)).toEqual(UNDECIDABLE);
+      expect(score.tn).toBe(score.cases.length - UNDECIDABLE.length);
+      expect(score.candidates).toBe(0);
+      expect(score.requests).toBeGreaterThan(300);
       expect(score.canary_hits).toBe(0);
       expect(score.non_get_requests_without_opt_in).toBe(0);
     },

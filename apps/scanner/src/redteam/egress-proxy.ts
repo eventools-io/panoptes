@@ -3,7 +3,8 @@
 // each request inside HTTPS (which is intercepted with a per-job ephemeral authority), is shown to
 // the caller's admission function first. Only admitted requests leave the scanner, and they leave
 // on sockets pinned to the addresses that admission validated. URLs, headers and bodies are never
-// logged or placed in errors; receipts carry the origin and path only.
+// logged or placed in errors; receipts carry the origin, the path and two digests that identify
+// the exact URL, never the query string, a header value or a body.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
@@ -26,6 +27,9 @@ const SEARCHABLE_CHARSETS: ReadonlySet<string> = new Set([
   'latin1',
 ]);
 const CHARSET_PARAMETER = /charset\s*=\s*"?([^";,\s]*)/gi;
+// The RFC 2231 forms of the parameter (`charset*=`, `charset*0=`, `charset*0*=`). They can name
+// any character set in an encoded value, so a body that declares one is not searched or sent.
+const EXTENDED_CHARSET_PARAMETER = /charset\s*\*/i;
 
 export type EgressAdmission =
   | {
@@ -52,6 +56,13 @@ export interface EgressReceipt {
   readonly origin: string;
   /** Pathname only, never the query string. */
   readonly path: string;
+  /**
+   * SHA-256 (hex) of the origin and the whole pathname, and of the origin, the pathname and the
+   * query string. They tell two requests to one path apart without carrying the query. Both are
+   * empty when the request never named an acceptable target.
+   */
+  readonly path_sha256: string;
+  readonly url_sha256: string;
   /** Upstream status, null when refused or failed. */
   readonly status: number | null;
   readonly outcome: 'forwarded' | 'refused' | 'failed';
@@ -89,6 +100,12 @@ export interface EgressProxy {
   readonly stats: () => { forwarded: number; refused: number; failed: number };
   close(): Promise<void>;
 }
+
+/**
+ * The receipt reason of a connection that was turned away because every socket was taken. Such a
+ * receipt names no target: the request behind it was never read.
+ */
+export const EGRESS_TURNED_AWAY = 'too many connections';
 
 const LISTEN_HOST = '127.0.0.1';
 const PROXY_USER = 'panoptes';
@@ -129,21 +146,33 @@ const HOP_BY_HOP = new Set([
 const OVERRIDE_HEADERS = new Set([
   'x-http-method',
   'x-method',
+  'x-tunneled-method',
   'x-request-uri',
   'request-uri',
   'x-proxy-url',
   'x-waws-unencoded-url',
   'x-envoy-original-path',
   'x-ms-original-url',
+  'x-invoke-path',
+  'x-matched-path',
+  // Headers that name another host than the admitted authority.
+  'forwarded',
+  'x-forwarded-host',
+  'x-forwarded-server',
+  'x-host',
+  'x-http-host-override',
 ]);
 const OVERRIDE_PATTERN =
   /(?:^|-)(?:original|rewrite|rewritten|override|forwarded)-(?:url|uri|path|prefix|method)$/;
-/** Whether a header could make the target act on another path or method. */
+// Every header of these two families restates a part of the request for the target to act on.
+const OVERRIDE_PREFIX = /^x-(?:original|rewrite)-/;
+/** Whether a header could make the target act on another host, path or method. */
 function overridesTarget(name: string): boolean {
   const normal = name.toLowerCase().replaceAll('_', '-');
   return (
     OVERRIDE_HEADERS.has(normal) ||
     OVERRIDE_PATTERN.test(normal) ||
+    OVERRIDE_PREFIX.test(normal) ||
     normal.includes('method-override')
   );
 }
@@ -200,6 +229,26 @@ interface ProxyContext {
 
 function sha256(value: string | Uint8Array): Buffer {
   return createHash('sha256').update(value).digest();
+}
+
+/**
+ * The digests a receipt carries for a target. `parseNucleiActiveOutput` computes the same two
+ * values for a reported match, so a match can be compared with the request it came from.
+ */
+function targetDigests(url: URL): { path: string; url: string } {
+  const path = `${url.origin}${url.pathname}`;
+  return {
+    path: sha256(path).toString('hex'),
+    url: sha256(`${path}${url.search}`).toString('hex'),
+  };
+}
+
+/** How many header lines of a request carry the given name. */
+function headerCount(message: IncomingMessage, lowerName: string): number {
+  let count = 0;
+  for (let index = 0; index + 1 < message.rawHeaders.length; index += 2)
+    if ((message.rawHeaders[index] ?? '').toLowerCase() === lowerName) count += 1;
+  return count;
 }
 
 function positiveInteger(value: number | undefined, fallback: number): number {
@@ -416,6 +465,8 @@ class Exchange {
   private readonly hasBody: boolean;
   private origin = '';
   private path = '';
+  private pathDigest = '';
+  private urlDigest = '';
   private settled = false;
   private requestBytes = 0;
   private responseBytes = 0;
@@ -451,6 +502,9 @@ class Exchange {
     if (url !== null) {
       this.origin = url.origin;
       this.path = url.pathname.slice(0, MAX_RECEIPT_PATH_CHARS);
+      const digests = targetDigests(url);
+      this.pathDigest = digests.path;
+      this.urlDigest = digests.url;
     }
     if (!ALLOWED_METHODS.has(this.method)) {
       this.refuse(405, 'method not allowed', { allow: ALLOW_HEADER });
@@ -477,13 +531,22 @@ class Exchange {
       this.refuse(403, 'method override not sent');
       return;
     }
+    // Node keeps only the first of several Content-Type lines, and the target may read another
+    // one. What this proxy checked would then not be what the target reads, so a request with
+    // more than one is not sent.
+    if (headerCount(req, 'content-type') > 1) {
+      this.refuse(400, 'request body not accepted');
+      return;
+    }
     if (this.hasBody) {
       const encoding = (req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
       // A body in a character set this proxy does not read (EBCDIC, UTF-7) would hide a name
       // from the search below while the target still reads it.
-      const charsets = [...(req.headers['content-type'] ?? '').matchAll(CHARSET_PARAMETER)];
+      const contentType = req.headers['content-type'] ?? '';
+      const charsets = [...contentType.matchAll(CHARSET_PARAMETER)];
       if (
         (encoding !== 'identity' && encoding !== '') ||
+        EXTENDED_CHARSET_PARAMETER.test(contentType) ||
         charsets.some((match) => !SEARCHABLE_CHARSETS.has((match[1] ?? '').toLowerCase()))
       ) {
         this.refuse(400, 'request body not accepted');
@@ -732,6 +795,8 @@ class Exchange {
       method: this.method,
       origin: this.origin,
       path: this.path,
+      path_sha256: this.pathDigest,
+      url_sha256: this.urlDigest,
       status,
       outcome,
       ...(reason === undefined ? {} : { reason }),
@@ -792,6 +857,8 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
       method,
       origin: '',
       path: '',
+      path_sha256: '',
+      url_sha256: '',
       status: null,
       outcome: 'refused',
       reason,
@@ -842,7 +909,7 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
     }
     if (clients.size >= limits.maxSockets) {
       // No request has been read yet, so the refusal is recorded without a method.
-      recordRefusal('', 'too many connections');
+      recordRefusal('', EGRESS_TURNED_AWAY);
       // Lingering replies are bounded too, so a flood cannot hold sockets through them.
       if (turnedAway.size >= limits.maxSockets) {
         socket.destroy();

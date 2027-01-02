@@ -4,7 +4,7 @@
 // workflow without a person approving each request. For every planned check it builds benign
 // baselines, sends the non-destructive payloads of the shared catalog, and lets the deterministic
 // proof predicates in @panoptes/core decide. A proven weakness becomes a candidate finding that
-// waits for human review; it is never filed or confirmed here. Every request passes the
+// waits for review; it is never filed or confirmed here. Every request passes the
 // admission gate first, so scope, DNS pinning, the shared rate limit, the request budget and
 // current consent hold for each one.
 
@@ -21,13 +21,16 @@ import {
   activeCases,
   activeCheckRisk,
   activeCoverageClasses,
-  activeDiscoveredSurface,
+  activeDiscoveredRoute,
+  activeDiscoveredSurfaces,
+  activeFingerprint,
   activeExposedFileCase,
   activeFinding,
   activePoints,
   buildActiveRequest,
   confirmActiveCase,
   discoverActiveLinks,
+  exposedFileMatches,
   matchActiveLocation,
   planActiveChecks,
   redteamActiveJobSchema,
@@ -36,12 +39,13 @@ import {
   redteamSurfaceParamSchema,
   screenActiveCase,
   type ActiveCase,
-  type ActiveDiscovered,
+  type ActiveDiscoveredAt,
   type ActiveFacts,
   type ActiveObservation,
   type ActiveRandom,
   type ActiveRequestSpec,
   type ActiveTask,
+  type RedteamActiveClass,
   type RedteamActiveInput,
   type RedteamActiveResult,
   type RedteamActiveTechnique,
@@ -49,7 +53,7 @@ import {
 } from '@panoptes/core';
 import type { Sql } from '@panoptes/db';
 import { readModelKeyEncryptionKey } from '@panoptes/models';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { activeRequest, type ActiveRequest, type ActiveResponse } from './active-transport.js';
@@ -155,14 +159,26 @@ interface Run {
   readonly ca: string | Buffer | undefined;
   readonly authorization: string | undefined;
   readonly principal: Principal | null;
+  /** The origin of the workflow base URL: the only origin the principal is sent to. */
+  readonly baseOrigin: string | null;
   readonly stopAt: number;
   readonly surfaces: readonly Surface[];
   /** Realistic parameter values seen in the target's own pages, per surface. */
   readonly observed: Map<string, Map<string, string>>;
-  readonly discovered: Map<string, ActiveDiscovered>;
+  /** Unmapped endpoints seen in responses, one entry per method, origin and route. */
+  readonly discovered: Map<string, ActiveDiscoveredAt>;
+  /** Discovered entries that could not be stored as surfaces. */
+  discoveredInvalid: number;
+  /** Throttled answers (HTTP 429 or 503) in a row. */
+  throttled: number;
   /** Why the run stopped early, once it has. */
   halted: string | null;
 }
+
+/** After this many throttled answers in a row, going on would only add load. */
+const THROTTLE_LIMIT = 3;
+export const ACTIVE_THROTTLED =
+  'The target throttled the run (HTTP 429 or 503 three times in a row). Lower the workflow request rate and run again.';
 
 function resolveTarget(location: string, baseUrl: string | null): URL | null {
   if (location.includes('\0')) return null;
@@ -189,6 +205,7 @@ function observation(response: ActiveResponse): ActiveObservation {
     headers: response.headers,
     body: response.body,
     truncated: response.truncated,
+    ...(response.undecoded === true ? { undecoded: true } : {}),
   };
 }
 
@@ -215,10 +232,13 @@ async function send(run: Run, spec: ActiveRequestSpec): Promise<Sent> {
       reason: 'An absolute HTTP(S) target or workflow base URL is required.',
       fatal: false,
     };
+  // The principal belongs to the application at the base URL. Another origin in scope may be
+  // hosted by someone else, and gets the request without it.
+  const authorization = url.origin === run.baseOrigin ? run.authorization : undefined;
   const admission = await run.gate.admit({
     url,
     method: spec.method,
-    credentialed: run.authorization !== undefined,
+    credentialed: authorization !== undefined,
     body: spec.body,
   });
   if (!admission.allow) {
@@ -231,7 +251,7 @@ async function send(run: Run, spec: ActiveRequestSpec): Promise<Sent> {
       url,
       addresses: admission.addresses,
       method: admission.method,
-      ...(run.authorization === undefined ? {} : { authorization: run.authorization }),
+      ...(authorization === undefined ? {} : { authorization }),
       ...(spec.headers === undefined ? {} : { headers: spec.headers }),
       ...(spec.body === undefined ? {} : { body: spec.body }),
       ...(spec.content_type === undefined ? {} : { contentType: spec.content_type }),
@@ -239,9 +259,17 @@ async function send(run: Run, spec: ActiveRequestSpec): Promise<Sent> {
       timeoutMs: run.timeoutMs,
       ...(run.ca === undefined ? {} : { ca: run.ca }),
     });
+    if (response.status === 429 || response.status === 503) {
+      run.throttled += 1;
+      if (run.throttled >= THROTTLE_LIMIT) run.halted = ACTIVE_THROTTLED;
+    } else run.throttled = 0;
     return { ok: true, response, url };
   } catch {
-    return { ok: false, reason: 'The request failed or the target refused it.', fatal: false };
+    return {
+      ok: false,
+      reason: 'The request did not complete (connection, TLS or timeout error).',
+      fatal: false,
+    };
   }
 }
 
@@ -252,6 +280,9 @@ function learn(run: Run, response: ActiveResponse, url: URL): void {
     let known = false;
     for (const surface of run.surfaces) {
       if ((surface.method ?? 'GET') !== entry.method) continue;
+      // A surface that still waits for review is not tested in this run. A new sighting of
+      // it goes on as a discovery, so that its stored parameters are completed.
+      if (surface.review_status === 'pending') continue;
       if (surfaceOrigin(surface, run.workflow.base_url) !== url.origin) continue;
       const path = matchActiveLocation(surface.location, entry.path);
       if (path === null) continue;
@@ -272,10 +303,24 @@ function learn(run: Run, response: ActiveResponse, url: URL): void {
       }
     }
     if (known || !run.input.discover) continue;
-    if (run.discovered.size >= REDTEAM_ACTIVE_LIMITS.maxDiscoveredSurfaces) continue;
     if (!redteamScopeAllows(run.scopes, `${url.origin}${entry.path}`).allowed) continue;
-    const key = `${entry.method} ${url.origin}${entry.path}`;
-    if (!run.discovered.has(key)) run.discovered.set(key, entry);
+    // One entry per route, not per record: a listing of two hundred items is one endpoint,
+    // and a route seen with different parameters has all of them.
+    const key = `${entry.method} ${url.origin}${activeDiscoveredRoute(entry.path).location}`;
+    const held = run.discovered.get(key);
+    if (held === undefined) {
+      if (run.discovered.size < REDTEAM_ACTIVE_LIMITS.maxDiscoveredSurfaces)
+        run.discovered.set(key, { ...entry, origin: url.origin });
+      continue;
+    }
+    const params = [...held.params];
+    for (const param of entry.params) {
+      const at = params.findIndex((have) => have.in === param.in && have.name === param.name);
+      if (at === -1) {
+        if (params.length < 100) params.push(param);
+      } else if (params[at]!.value.length === 0 && param.value.length > 0) params[at] = param;
+    }
+    run.discovered.set(key, { ...held, params });
   }
 }
 
@@ -319,7 +364,29 @@ async function baselineFor(run: Run, surface: Surface): Promise<Baseline> {
           : `The surface answered HTTP ${status} to the selected test principal.`,
       requests,
     };
+  if (responses.some((entry) => entry.undecoded === true))
+    return {
+      bases,
+      responses,
+      blocked:
+        'The surface answers in a content encoding although none was requested, so its responses cannot be read.',
+      requests,
+    };
   return { bases, responses, blocked: null, requests };
+}
+
+/**
+ * Why the benign request shows that a class cannot be tested on this surface, or null. A
+ * handler that answers a benign value with an error, a redirect to somewhere else or a throttle
+ * would answer every payload the same way, and "no signal" would then be read as resistance.
+ * The exposure class is judged per case: a missing file is its own answer.
+ */
+function unservedBaseline(baseline: Baseline, checkClass: RedteamActiveClass): string | null {
+  if (checkClass === 'exposure') return null;
+  const status = baseline.responses[0]?.status ?? 0;
+  const ceiling = checkClass === 'open-redirect' ? 400 : 300;
+  if (status >= 200 && status < ceiling) return null;
+  return `The benign request was answered with HTTP ${status}. Add example values (example:<value> tags) for the parameters or select a test principal, then run again.`;
 }
 
 interface CaseOutcome {
@@ -369,7 +436,33 @@ async function runCase(
       requests,
     };
   const screening = screenActiveCase(testCase, baselines, observations);
-  if (screening.outcome !== 'candidate')
+  if (screening.outcome !== 'candidate') {
+    // The baseline of a surface is taken once, before all of its checks. When the true
+    // condition no longer matches it, the page may simply have changed since; the benign
+    // request once more tells the two apart.
+    if (
+      testCase.oracle.kind === 'sql-boolean' &&
+      screening.outcome === 'resisted' &&
+      screening.facts.true_matches_baseline === false &&
+      baselines[0] !== undefined
+    ) {
+      const fresh = await send(run, buildActiveRequest(surface, baseline.bases));
+      if (fresh.ok) requests += 1;
+      if (
+        !fresh.ok ||
+        activeFingerprint(observation(fresh.response), testCase.base) !==
+          activeFingerprint(baselines[0], testCase.base)
+      )
+        return {
+          testCase,
+          verdict: 'inconclusive',
+          reason:
+            'The benign response changed during the run, so the comparison with it is not reliable.',
+          facts: screening.facts,
+          receipts,
+          requests,
+        };
+    }
     return {
       testCase,
       verdict: screening.outcome,
@@ -378,6 +471,7 @@ async function runCase(
       receipts,
       requests,
     };
+  }
   const refusedConfirm = await sendProbes(testCase.confirm);
   if (refusedConfirm !== null)
     return {
@@ -442,8 +536,27 @@ async function settleCheck(run: Run, check: Check, change: CheckChange): Promise
 }
 
 /**
+ * Settles a check and says so when it could not: a reviewer changed the check while the run
+ * was busy, and that decision stands. The run's own result must not then read as if the
+ * ledger had taken it.
+ */
+async function settle(run: Run, check: Check, change: CheckChange): Promise<boolean> {
+  const settled = await settleCheck(run, check, change);
+  if (!settled)
+    await recordEvidence(
+      run,
+      check.id,
+      'The check changed while the active run was busy. Its status and note were left as they are.',
+      { catalog: REDTEAM_ACTIVE_CATALOG_VERSION },
+      { intended_status: change.status, intended_review_status: change.review_status }
+    );
+  return settled;
+}
+
+/**
  * Records one candidate per proven weakness. A repeated run does not duplicate it. A candidate
  * for a path that no surface maps has no check; it is then unique by its title in the workflow.
+ * Returns the review state of the candidate that now stands for the weakness.
  */
 async function recordCandidate(
   run: Run,
@@ -451,7 +564,7 @@ async function recordCandidate(
   surface: Surface | null,
   outcome: CaseOutcome,
   place: { readonly method: string; readonly location: string }
-): Promise<{ id: string; created: boolean }> {
+): Promise<{ id: string; created: boolean; review_status: string }> {
   const finding = activeFinding(
     outcome.testCase,
     { verdict: 'vulnerable', reason: outcome.reason, facts: outcome.facts },
@@ -470,7 +583,7 @@ async function recordCandidate(
       !(existing.review_status === 'rejected' && run.input.recheck) &&
       existing.review_status !== 'superseded'
     )
-      return { id: existing.id, created: false };
+      return { id: existing.id, created: false, review_status: existing.review_status };
     const now = run.now();
     const [saved] = await tx<{ id: string }[]>`
       insert into redteam_findings
@@ -482,7 +595,7 @@ async function recordCandidate(
          ${finding.remediation}, null, null, false, 'pending', ${now}, ${now})
       returning id`;
     if (saved === undefined) throw new Error('the candidate finding could not be stored');
-    return { id: saved.id, created: true };
+    return { id: saved.id, created: true, review_status: 'pending' };
   });
 }
 
@@ -526,16 +639,19 @@ async function runTask(
   if (baseline === undefined) {
     baseline = await baselineFor(run, surface);
     requests += baseline.requests;
-    if (baseline.blocked === null) baselines.set(surface.id, baseline);
+    // A surface that is blocked stays blocked for its other classes; asking again would only
+    // spend requests. A run that was halted meanwhile decided nothing about the surface.
+    if (baseline.blocked === null || run.halted === null) baselines.set(surface.id, baseline);
   }
-  if (baseline.blocked !== null) {
-    const reason = baseline.blocked;
+  const blocked = baseline.blocked ?? unservedBaseline(baseline, task.check_class);
+  if (blocked !== null) {
+    const reason = blocked;
     if (run.halted !== null) return result('not_run', reason, requests);
     await recordEvidence(run, check.id, `Active check blocked before testing: ${reason}`, meta, {
       verdict: 'blocked',
       requests,
     });
-    await settleCheck(run, check, {
+    await settle(run, check, {
       status: check.status === 'todo' || check.status === 'blocked' ? 'blocked' : check.status,
       review_status: check.review_status,
       note: `Active check blocked: ${reason}`,
@@ -616,27 +732,50 @@ async function runTask(
   );
   if (vulnerable.length > 0) {
     const titles: string[] = [];
+    const decided: string[] = [];
+    let waiting = false;
     for (const outcome of vulnerable) {
       const candidate = await recordCandidate(run, check, surface, outcome, {
         method: surface.method ?? 'GET',
         location: surface.location,
       });
-      titles.push(
-        `${caseLabel(outcome.testCase)}${candidate.created ? '' : ' (already recorded)'}`
-      );
+      if (candidate.created || candidate.review_status === 'pending') {
+        waiting = true;
+        titles.push(
+          `${caseLabel(outcome.testCase)}${candidate.created ? '' : ' (already recorded)'}`
+        );
+      } else decided.push(`${caseLabel(outcome.testCase)} (${candidate.review_status} in review)`);
     }
-    await settleCheck(run, check, {
-      status: check.status,
-      review_status: 'pending',
-      note: `Active check candidate pending human review: ${titles.join('; ')}. ${tally}`,
-      unblock_reason: null,
-    });
-    return result('vulnerable', vulnerable[0]!.reason, requests, vulnerable[0]!.testCase.technique);
+    if (waiting)
+      await settle(run, check, {
+        // A check that passed before and is now proven has no reviewed outcome any more.
+        status: check.status === 'pass' ? 'todo' : check.status,
+        review_status: 'pending',
+        note: `Active check candidate pending review: ${titles.join('; ')}. ${tally}`,
+        unblock_reason: null,
+      });
+    else
+      // Every candidate was already decided. There is nothing new to review, so the check
+      // keeps the review state a person gave it.
+      await settle(run, check, {
+        status: check.status,
+        review_status: check.review_status,
+        note: `Still reproduces: ${decided.join('; ')}. ${tally}`,
+        unblock_reason: check.unblock_reason,
+      });
+    return result(
+      'vulnerable',
+      waiting
+        ? vulnerable[0]!.reason
+        : `${vulnerable[0]!.reason} The candidate was already decided in review: ${decided.join('; ')}.`,
+      requests,
+      vulnerable[0]!.testCase.technique
+    );
   }
   if (unfinished !== null) {
     const reason = `Stopped before every case ran: ${unfinished} ${tally}`;
     if (outcomes.length > 0)
-      await settleCheck(run, check, {
+      await settle(run, check, {
         status: check.status,
         review_status: check.review_status,
         note: `Active check incomplete. ${reason}`,
@@ -648,17 +787,22 @@ async function runTask(
     (outcome) => outcome.verdict === 'inconclusive' || outcome.verdict === 'blocked'
   );
   if (untested.length === 0) {
-    const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.`;
+    const names = task.points.map((point) => `${point.in} ${JSON.stringify(point.name)}`);
+    const tested =
+      names.length === 0
+        ? 'the response as a whole'
+        : `${names.slice(0, 20).join(', ')}${names.length > 20 ? ` and ${names.length - 20} more` : ''}`;
+    const note = `Resisted ${REDTEAM_ACTIVE_CATALOG_VERSION}. Tested: ${tested}. The benign request was answered with HTTP ${baseline.responses[0]?.status ?? 0}. ${tally} This covers the listed techniques and parameters only; it is not an application-wide verdict.`;
     // A recheck never clears an open finding; only a person closes one.
     if (check.status !== 'finding')
-      await settleCheck(run, check, {
+      await settle(run, check, {
         status: 'pass',
         review_status: check.review_status,
         note,
         unblock_reason: null,
       });
     else
-      await settleCheck(run, check, {
+      await settle(run, check, {
         status: check.status,
         review_status: check.review_status,
         note: `Recheck: ${note}`,
@@ -669,7 +813,7 @@ async function runTask(
   const first = untested[0]!;
   const allBlocked = untested.length === outcomes.length && count('inconclusive') === 0;
   const reason = `${caseLabel(first.testCase)}: ${first.reason}`;
-  await settleCheck(run, check, {
+  await settle(run, check, {
     status:
       allBlocked && (check.status === 'todo' || check.status === 'blocked')
         ? 'blocked'
@@ -699,7 +843,21 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
     run.workflow.base_url === null
       ? null
       : (resolveTarget(run.workflow.base_url, null)?.origin ?? null);
+  const meta = (file: { id: string; path: string }, origin: string, requests: number) => ({
+    catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
+    check_class: 'exposure',
+    technique: 'exposure-file',
+    variant: file.id,
+    target: `${origin}${file.path}`,
+    method: 'GET',
+    principal: run.principal?.name ?? 'anonymous',
+    principal_fingerprint: run.principal?.authorization_fingerprint ?? null,
+    requests,
+  });
   for (const origin of origins) {
+    // What this origin answers for a path that cannot exist. Asked once, and only when a file
+    // looks exposed: a target that answers every path with the same content exposes none.
+    let control: ActiveResponse | null | undefined;
     for (const file of ACTIVE_EXPOSED_FILES) {
       if (run.halted !== null) return sweep;
       // The sweep is an exposure test like any other: the rules are read again for each path.
@@ -710,8 +868,12 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
         run.halted = ADMISSION_REFUSALS.budget;
         return sweep;
       }
+      // A surface that maps the path is tested through its own check. One that still waits
+      // for review or was rejected is tested by nobody, so the sweep does not defer to it.
       const mapped = run.surfaces.some(
         (surface) =>
+          surface.review_status !== 'pending' &&
+          surface.review_status !== 'rejected' &&
           surfaceOrigin(surface, run.workflow.base_url) === origin &&
           matchActiveLocation(surface.location, file.path) !== null
       );
@@ -727,12 +889,48 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
         first: observation(first.response),
       };
       if (screenActiveCase(testCase, baseline, observations).outcome !== 'candidate') continue;
+      const undecided = async (reason: string, requests: number): Promise<void> =>
+        recordEvidence(
+          run,
+          null,
+          `Active check exposure-file (${file.id}) at ${origin}${file.path}: inconclusive. ${reason}`,
+          meta(file, origin, requests),
+          { verdict: 'inconclusive', reason }
+        );
+      if (control === undefined) {
+        const asked = await send(run, {
+          method: 'GET',
+          location: `${origin}/.panoptes-control-${run.random.token()}${run.random.token()}`,
+        });
+        control = asked.ok ? asked.response : null;
+        if (asked.ok) sweep.requests += 1;
+      }
+      if (control === null) {
+        await undecided('The control request for a path that cannot exist did not complete.', 1);
+        continue;
+      }
+      if (
+        control.body_sha256 === first.response.body_sha256 ||
+        exposedFileMatches(file, observation(control))
+      ) {
+        await undecided(
+          'A path that cannot exist is answered with the same kind of content, so this is a catch-all answer and not the file.',
+          1
+        );
+        continue;
+      }
       const second = await send(run, spec);
-      if (!second.ok) continue;
+      if (!second.ok) {
+        await undecided(`The first signal could not be reproduced: ${second.reason}`, 1);
+        continue;
+      }
       sweep.requests += 1;
       observations.second = observation(second.response);
       const evaluation = confirmActiveCase(testCase, baseline, observations);
-      if (evaluation.verdict !== 'vulnerable') continue;
+      if (evaluation.verdict !== 'vulnerable') {
+        await undecided(evaluation.reason, 2);
+        continue;
+      }
       const outcome: CaseOutcome = {
         testCase,
         verdict: 'vulnerable',
@@ -748,17 +946,7 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
         run,
         null,
         `Active check exposure-file (${file.id}) at ${origin}${file.path}: vulnerable. ${evaluation.reason}`,
-        {
-          catalog: REDTEAM_ACTIVE_CATALOG_VERSION,
-          check_class: 'exposure',
-          technique: 'exposure-file',
-          variant: file.id,
-          target: `${origin}${file.path}`,
-          method: 'GET',
-          principal: run.principal?.name ?? 'anonymous',
-          principal_fingerprint: run.principal?.authorization_fingerprint ?? null,
-          requests: 2,
-        },
+        meta(file, origin, 2),
         { verdict: 'vulnerable', facts: evaluation.facts, responses: outcome.receipts }
       );
     }
@@ -766,29 +954,62 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
   return sweep;
 }
 
+/**
+ * Stores what the run discovered as surfaces that wait for review. Everything here came from
+ * the target, so an entry that is not a valid surface is counted and left out, and a row that
+ * the database refuses costs that row only. A route that already waits for review gains the
+ * parameters this run saw in addition.
+ */
 async function storeDiscovered(run: Run): Promise<string[]> {
   const stored: string[] = [];
-  for (const [key, entry] of run.discovered) {
-    const draft = activeDiscoveredSurface(entry);
-    const origin = key.slice(key.indexOf(' ') + 1, key.length - entry.path.length);
-    const location =
-      run.workflow.base_url !== null && new URL(run.workflow.base_url).origin === origin
-        ? draft.location
-        : `${origin}${draft.location}`;
+  const { drafts, invalid } = activeDiscoveredSurfaces(
+    [...run.discovered.values()],
+    run.baseOrigin
+  );
+  run.discoveredInvalid += invalid;
+  for (const entry of drafts) {
+    const draft = entry.draft;
+    const route =
+      entry.origin === run.baseOrigin ? draft.location : draft.location.slice(entry.origin.length);
+    const key = `redteam-active:${run.workflow.id}:${sha256(JSON.stringify([entry.method, entry.origin, route]))}`;
     const now = run.now();
-    const inserted = await run.db<{ id: string }[]>`
-      insert into redteam_surfaces
-        (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
-         source_path, source_line, origin, review_status, created_at, updated_at)
-      values
-        (${run.workflow.id},
-         ${`redteam-active:${run.workflow.id}:${sha256(JSON.stringify([entry.method, origin, draft.location]))}`},
-         ${draft.kind}, ${location}, ${draft.method ?? null}, ${draft.reach},
-         ${run.db.json(draft.params)}, ${draft.tags}::text[], ${draft.note ?? null},
-         ${draft.source}, null, null, 'deterministic', 'pending', ${now}, ${now})
-      on conflict (dedupe_key) do nothing
-      returning id`;
-    for (const row of inserted) stored.push(row.id);
+    try {
+      const inserted = await run.db<{ id: string }[]>`
+        insert into redteam_surfaces
+          (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
+           source_path, source_line, origin, review_status, created_at, updated_at)
+        values
+          (${run.workflow.id}, ${key}, ${draft.kind}, ${draft.location}, ${draft.method ?? null},
+           ${draft.reach}, ${run.db.json(draft.params)}, ${draft.tags}::text[],
+           ${draft.note ?? null}, ${draft.source}, null, null, 'deterministic', 'pending',
+           ${now}, ${now})
+        on conflict (dedupe_key) do nothing
+        returning id`;
+      if (inserted[0] !== undefined) {
+        stored.push(inserted[0].id);
+        continue;
+      }
+      const [held] = await run.db<{ id: string; params: unknown; review_status: string }[]>`
+        select id, params, review_status from redteam_surfaces
+        where dedupe_key = ${key} and workflow_id = ${run.workflow.id}`;
+      if (held === undefined || held.review_status !== 'pending' || !Array.isArray(held.params))
+        continue;
+      const params = z.array(redteamSurfaceParamSchema).safeParse(held.params);
+      if (!params.success) continue;
+      const merged = [...params.data];
+      for (const param of draft.params)
+        if (
+          merged.length < 100 &&
+          !merged.some((have) => have.in === param.in && have.name === param.name)
+        )
+          merged.push(param);
+      if (merged.length > params.data.length)
+        await run.db`
+          update redteam_surfaces set params = ${run.db.json(merged)}, updated_at = ${now}
+          where id = ${held.id} and review_status = 'pending'`;
+    } catch {
+      run.discoveredInvalid += 1;
+    }
   }
   return stored;
 }
@@ -904,6 +1125,13 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         if (authorization === undefined)
           throw new Error('the selected principal did not decrypt to an authorization value');
       }
+      const baseOrigin =
+        workflow.base_url === null
+          ? null
+          : (resolveTarget(workflow.base_url, null)?.origin ?? null);
+      // The principal is sent to the base origin only, so without one it could go nowhere.
+      if (authorization !== undefined && baseOrigin === null)
+        throw new Error('a principal needs a workflow base URL');
       const added =
         input.coverage === 'full'
           ? await ensureCoverage(ctx.db, workflow, surfaces, checks, input, now())
@@ -951,10 +1179,13 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         ca: config.ca,
         authorization,
         principal,
+        baseOrigin,
         stopAt: performance.now() + (config.maxRunMs ?? ACTIVE_MAX_RUN_MS),
         surfaces,
         observed: new Map<string, Map<string, string>>(),
-        discovered: new Map<string, ActiveDiscovered>(),
+        discovered: new Map<string, ActiveDiscoveredAt>(),
+        discoveredInvalid: 0,
+        throttled: 0,
         halted: null,
       };
       // The start page usually links the application's real parameter values. One request for it
@@ -1020,10 +1251,6 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         run.halted === ADMISSION_REFUSALS.principal;
       const discoveredIds = ended ? [] : await storeDiscovered(run);
       const discovered = discoveredIds.length;
-      // An assessment continues with its next stage unless this one lost its authority.
-      const continued = ended
-        ? await endPipeline(ctx.db, stage, run.halted ?? ADMISSION_REFUSALS.cancelled)
-        : await continuePipeline(ctx.db, { ...stage, discovered: discoveredIds, now: now() });
       const tally = (verdict: RedteamActiveResult['verdict']): number =>
         results.filter((entry) => entry.verdict === verdict).length;
       const summary = {
@@ -1042,8 +1269,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         exposed_files_tested: sweep.tested,
         exposed_file_candidates: sweep.candidates,
         discovered_surfaces: discovered,
-        accepted_surfaces: continued.accepted_surfaces,
-        next_stage: continued.next_stage,
+        discovered_not_storable: run.discoveredInvalid,
         halted: run.halted,
       };
       await recordEvidence(
@@ -1059,7 +1285,29 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         },
         { ...summary, skipped_reasons: plan.skipped.slice(0, 200) }
       );
-      return { ...summary, results, skipped_checks: plan.skipped.slice(0, 200) };
+      // The chain is settled last, after everything of this stage is stored. An assessment
+      // continues unless this stage lost its authority, or the target throttled it: the next
+      // stage would only add load to a target that asked for less.
+      const continued =
+        ended || run.halted === ACTIVE_THROTTLED
+          ? await endPipeline(ctx.db, stage, run.halted ?? ADMISSION_REFUSALS.cancelled)
+          : await continuePipeline(ctx.db, {
+              ...stage,
+              discovered: discoveredIds,
+              now: now(),
+              again: {
+                coverage: input.coverage,
+                include_mutating: input.include_mutating,
+                max_requests: input.max_requests,
+              },
+            });
+      return {
+        ...summary,
+        accepted_surfaces: continued.accepted_surfaces,
+        next_stage: continued.next_stage,
+        results,
+        skipped_checks: plan.skipped.slice(0, 200),
+      };
     });
   };
 }

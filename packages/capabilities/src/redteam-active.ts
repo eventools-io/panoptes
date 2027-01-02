@@ -269,7 +269,7 @@ export const redteamFindingReview = defineCapability({
   name: 'redteam.finding_review',
   title: 'Review a candidate red-team finding',
   description:
-    'Accepts or rejects a candidate that active checks recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again.',
+    'Accepts or rejects a candidate that an active-testing lane recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again. Agent drafts are not reviewed here.',
   scope: 'triage',
   write: true,
   input: z.strictObject({
@@ -283,6 +283,13 @@ export const redteamFindingReview = defineCapability({
       await ctx.db`select * from redteam_findings where id = ${input.id} for update`;
     if (!existing) throw new PanoptesError('not_found', 'No red-team finding has this ID.');
     const candidate = findingRow.parse(existing);
+    // A draft that a model agent wrote is reviewed by a signed-in person through the agent
+    // review operation. This operation must not be a second door to it.
+    if (candidate.agent_run_id !== null)
+      throw new PanoptesError(
+        'invalid_input',
+        'This finding is an agent draft. Review it with the agent review of its run.'
+      );
     if (candidate.review_status !== 'pending') {
       if (candidate.review_status !== input.decision)
         throw new PanoptesError('conflict', 'Only a pending candidate can be reviewed.');
@@ -383,11 +390,22 @@ export const redteamFindingReview = defineCapability({
         updated_at = ${now}
       where id = ${candidate.id} and review_status = 'pending' returning *`;
     if (!saved) throw new PanoptesError('conflict', 'The candidate review state changed.');
-    if (check !== null)
+    if (check !== null) {
+      // The check has a finding now. Its review stays open while another candidate or an
+      // agent draft of the same check still waits for a decision.
+      const [waiting] = await ctx.db<{ held: boolean }[]>`
+        select (
+          exists (select 1 from redteam_findings
+            where check_id = ${check.id} and id <> ${candidate.id} and review_status = 'pending')
+          or exists (select 1 from redteam_agent_runs
+            where check_id = ${check.id} and review_status = 'pending')
+        ) as held`;
       await ctx.db`
         update redteam_checks set status = 'finding', finding_id = ${filed.filed.id},
-          review_status = 'accepted', note = ${note ?? check.note}, updated_at = ${now}
+          review_status = ${waiting?.held === true ? 'pending' : 'accepted'},
+          note = ${note ?? check.note}, updated_at = ${now}
         where id = ${check.id}`;
+    }
     return { finding: redteamFindingFromRow(saved) };
   },
 });

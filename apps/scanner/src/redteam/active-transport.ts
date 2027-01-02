@@ -47,6 +47,11 @@ export interface ActiveResponse {
   readonly truncated: boolean;
   readonly body_bytes: number;
   readonly body_sha256: string;
+  /**
+   * True when the target sent the body in a content encoding although the request asked for
+   * none. The body is then not text that a proof predicate can read.
+   */
+  readonly undecoded?: boolean;
 }
 
 export type ActiveRequest = (options: ActiveRequestOptions) => Promise<ActiveResponse>;
@@ -119,6 +124,10 @@ export const activeRequest: ActiveRequest = async (options) => {
         const value = response.headers[name];
         if (typeof value === 'string') selected[name] = value.slice(0, 2000);
       }
+      const encoding = String(response.headers['content-encoding'] ?? '')
+        .trim()
+        .toLowerCase();
+      const undecoded = encoding !== '' && encoding !== 'identity';
       const done = (): void => {
         const raw = Buffer.concat(chunks, bytes);
         finish({
@@ -128,6 +137,7 @@ export const activeRequest: ActiveRequest = async (options) => {
           truncated,
           body_bytes: raw.byteLength,
           body_sha256: createHash('sha256').update(raw).digest('hex'),
+          ...(undecoded ? { undecoded } : {}),
         });
       };
       response.on('data', (chunk: Buffer) => {

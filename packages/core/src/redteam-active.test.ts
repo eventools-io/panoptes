@@ -23,6 +23,8 @@ import {
   activeCases,
   activeDiscoveredRoute,
   activeDiscoveredSurface,
+  activeDiscoveredSurfaces,
+  activeExampleValue,
   activeFinding,
   activeFingerprint,
   activePoints,
@@ -503,8 +505,15 @@ describe('sql injection proof', () => {
     };
     expect(screenActiveCase(testCase, baseline, primary)).toMatchObject({
       outcome: 'candidate',
-      facts: { engine: 'SQLite', balanced_clean: true },
+      facts: { engine: 'SQLite' },
     });
+    // A balanced pair of quotes that fails the same way says the error is about something else.
+    expect(
+      screenActiveCase(testCase, baseline, {
+        break: observed(sqlite, 500),
+        balanced: observed(sqlite, 500),
+      }).outcome
+    ).toBe('inconclusive');
     expect(confirmActiveCase(testCase, baseline, primary).verdict).toBe('inconclusive');
     expect(
       confirmActiveCase(testCase, baseline, { ...primary, 'break-again': observed('[]') }).verdict
@@ -542,12 +551,6 @@ describe('sql injection proof', () => {
       }).outcome
     ).toBe('inconclusive');
     expect(
-      screenActiveCase(testCase, baseline, {
-        break: observed('Request blocked', 403),
-        balanced: observed('Request blocked', 403),
-      }).outcome
-    ).toBe('resisted');
-    expect(
       screenActiveCase(testCase, baseline, { break: observed('[]'), balanced: observed('[]') })
         .outcome
     ).toBe('resisted');
@@ -557,13 +560,77 @@ describe('sql injection proof', () => {
     expect(screenActiveCase(testCase, [], {}).outcome).toBe('inconclusive');
   });
 
+  it('never reads a throttle, a filter or an unreachable handler as resistance', () => {
+    const cases: ActiveCase[] = [
+      only(activeCases('sqli', POINT, 'open', sequence()), 'sqli-error', 'single-quote'),
+      only(activeCases('sqli', POINT, 'open', sequence()), 'sqli-boolean', 'string'),
+      only(activeCases('xss', POINT, 'open', sequence()), 'xss-reflected', 'tag'),
+      activeCases('ssti', POINT, 'open', sequence())[0]!,
+      activeCases('cmdi', POINT, 'open', sequence())[0]!,
+      activeCases('path-traversal', POINT, 'open', sequence())[0]!,
+      activeCases('open-redirect', POINT, 'open', sequence())[0]!,
+    ];
+    const every = (testCase: ActiveCase, answer: ActiveObservation): ActiveObservations =>
+      Object.fromEntries(testCase.primary.map((probe) => [probe.id, answer]));
+    for (const testCase of cases) {
+      const name = `${testCase.technique} ${testCase.variant}`;
+      // The application answers the benign request and then every probe is turned away.
+      for (const status of [429, 503, 403, 401]) {
+        const screening = screenActiveCase(
+          testCase,
+          baseline,
+          every(testCase, observed('turned away', status))
+        );
+        expect(screening.outcome, `${name} probes ${status}`).toBe('inconclusive');
+      }
+      // The benign request itself never reached a working handler.
+      for (const status of [302, 404, 400, 429, 500, 503]) {
+        if (status === 302 && testCase.oracle.kind === 'redirect') continue;
+        const answer = observed('not here', status);
+        const screening = screenActiveCase(testCase, [answer, answer], every(testCase, answer));
+        expect(screening.outcome, `${name} baseline ${status}`).toBe('inconclusive');
+      }
+      // A body that was not decoded cannot show a signal, so its absence proves nothing.
+      expect(
+        screenActiveCase(
+          testCase,
+          baseline,
+          every(testCase, { ...observed('\u001f\u008b'), undecoded: true })
+        ).outcome,
+        `${name} undecoded`
+      ).toBe('inconclusive');
+    }
+    // A target that answers a benign value with 403 as well is judged as before.
+    const guarded = [observed('Forbidden', 403), observed('Forbidden', 403)];
+    const tag = only(activeCases('xss', POINT, 'open', sequence()), 'xss-reflected', 'tag');
+    expect(screenActiveCase(tag, guarded, every(tag, observed('Forbidden', 403))).outcome).toBe(
+      'inconclusive'
+    );
+    // A positive proof stands whatever the status: the page evaluated the expression.
+    const template = activeCases('ssti', POINT, 'open', sequence())[0]!;
+    const product = template.oracle.kind === 'arithmetic' ? template.oracle.products[0] : '';
+    expect(
+      screenActiveCase(template, baseline, { first: observed(`Result ${product}`, 403) }).outcome
+    ).toBe('candidate');
+  });
+
   it('recognises the error text of each supported engine and nothing in ordinary prose', () => {
     expect(sqlErrorEngine('ERROR: syntax error at or near "AND"')).toBe('PostgreSQL');
     expect(sqlErrorEngine('You have an error in your SQL syntax; check the manual')).toBe('MySQL');
     expect(sqlErrorEngine('Unclosed quotation mark after the character string')).toBe('SQL Server');
     expect(sqlErrorEngine('ORA-01756: quoted string not properly terminated')).toBe('Oracle');
     expect(sqlErrorEngine('near "AND": syntax error')).toBe('SQLite');
+    expect(sqlErrorEngine("Incorrect syntax near 'open'.")).toBe('SQL Server');
     expect(sqlErrorEngine('Your search for "sql error" returned no rows.')).toBeNull();
+    // Parser messages of other languages are not database errors.
+    for (const text of [
+      'Unexpected token: syntax error in template line 3',
+      'yaml: line 2: unrecognized token: }',
+      'SyntaxError: "x": syntax error',
+      'incorrect syntax near the end of the expression',
+      'syntax error at or near line 4 of the stylesheet',
+    ])
+      expect(sqlErrorEngine(text), text).toBeNull();
   });
 
   it('confirms a boolean differential only from a stable baseline and a repeated pair', () => {
@@ -573,13 +640,53 @@ describe('sql injection proof', () => {
       false: observed('[]'),
     };
     expect(screenActiveCase(testCase, baseline, primary).outcome).toBe('candidate');
+    const pairs = {
+      ...primary,
+      'true-again': observed('[{"name":"open"}]'),
+      'false-again': observed('[]'),
+    };
+    expect(testCase.confirm.map((probe) => probe.id)).toEqual([
+      'true-again',
+      'false-again',
+      'base-again',
+    ]);
     expect(
       confirmActiveCase(testCase, baseline, {
-        ...primary,
-        'true-again': observed('[{"name":"open"}]'),
-        'false-again': observed('[]'),
+        ...pairs,
+        'base-again': observed('[{"name":"open"}]'),
       }).verdict
     ).toBe('vulnerable');
+    // Without the benign request after the pairs, or when the page changed by itself in the
+    // meantime, the difference is not attributed to the condition.
+    expect(confirmActiveCase(testCase, baseline, pairs).verdict).toBe('inconclusive');
+    expect(
+      confirmActiveCase(testCase, baseline, { ...pairs, 'base-again': observed('[]') }).verdict
+    ).toBe('inconclusive');
+    // A status difference alone is never a finding: a throttle or a filter answers the false
+    // condition, twice, with the same page.
+    for (const status of [429, 403, 500, 503]) {
+      const turned = observed('{"error":"try later"}', status);
+      const throttled = { true: observed('[{"name":"open"}]'), false: turned };
+      expect(screenActiveCase(testCase, baseline, throttled).outcome, String(status)).toBe(
+        'inconclusive'
+      );
+      expect(
+        confirmActiveCase(testCase, baseline, {
+          ...throttled,
+          'true-again': observed('[{"name":"open"}]'),
+          'false-again': turned,
+          'base-again': observed('[{"name":"open"}]'),
+        }).verdict,
+        String(status)
+      ).toBe('inconclusive');
+    }
+    // A false condition that turns "found" into "not found" is a difference in results.
+    expect(
+      screenActiveCase(testCase, baseline, {
+        true: observed('[{"name":"open"}]'),
+        false: observed('{"error":"no such record"}', 404),
+      }).outcome
+    ).toBe('candidate');
     expect(
       confirmActiveCase(testCase, baseline, {
         ...primary,
@@ -650,6 +757,18 @@ describe('sql injection proof', () => {
     expect(activeFingerprint(observed('a &lt;b&gt; c'), '<b>')).toBe(
       activeFingerprint(observed('a  c'), '')
     );
+    // The apostrophe as PHP, Python and XML write it, and a form-encoded echo.
+    const value = "open' AND '4'='4";
+    for (const echoed of [
+      'open&#039; AND &#039;4&#039;=&#039;4',
+      'open&#x27; AND &#x27;4&#x27;=&#x27;4',
+      'open&apos; AND &apos;4&apos;=&apos;4',
+      'open%27+AND+%274%27%3D%274',
+      'open%27%20and%20%274%27%3d%274'.replace('and', 'AND'),
+    ])
+      expect(activeFingerprint(observed(`<p>No match for ${echoed}</p>`), value), echoed).toBe(
+        activeFingerprint(observed('<p>No match for </p>'), '')
+      );
   });
 });
 
@@ -682,6 +801,30 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
         second: observed(`x<${second}>`, 200, { 'content-type': 'text/plain' }),
       }).verdict
     ).toBe('inconclusive');
+    // Where the browser does not parse markup, a reflected tag is text: inside a script, a
+    // comment, a textarea or a title.
+    for (const inertPage of [
+      `<script>var q = {"term":"x<${first}>"};</script><p>x</p>`,
+      `<!-- searched for x<${first}> --><p>x</p>`,
+      `<textarea>x<${first}></textarea>`,
+      `<title>x<${first}></title><p>x</p>`,
+      `<style>/* x<${first}> */</style>`,
+    ])
+      expect(
+        screenActiveCase(testCase, baseline, { first: observed(inertPage) }).outcome,
+        inertPage
+      ).toBe('resisted');
+    // After the raw-text element ends, markup is markup again.
+    expect(
+      screenActiveCase(testCase, baseline, {
+        first: observed(`<script>var a = 1;</script><p>x<${first}></p>`),
+      }).outcome
+    ).toBe('candidate');
+    // A megabyte of unclosed tags is scanned once.
+    const started = Date.now();
+    screenActiveCase(testCase, baseline, { first: observed('<script '.repeat(130_000)) });
+    screenActiveCase(testCase, baseline, { first: observed('<'.repeat(1_000_000)) });
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it('confirms an attribute breakout only inside a quoted attribute value', () => {
@@ -744,8 +887,19 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
     const passwd = observed('root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1::/:/sbin/nologin', 200, {
       'content-type': 'text/plain',
     });
+    const missing = observed('No such file', 404, { 'content-type': 'text/plain' });
+    expect(testCase.confirm.map((probe) => probe.id)).toEqual(['second', 'control']);
+    expect(testCase.confirm[1]?.value).toMatch(/etc\/passwd-t[0-9]{7}$/);
+    expect(
+      confirmActiveCase(testCase, baseline, { first: passwd, second: passwd, control: missing })
+        .verdict
+    ).toBe('vulnerable');
+    // A page that shows the same text for a file name that cannot exist is about the file.
+    expect(
+      confirmActiveCase(testCase, baseline, { first: passwd, second: passwd, control: passwd })
+    ).toMatchObject({ verdict: 'inconclusive', facts: { control_shows_signature: true } });
     expect(confirmActiveCase(testCase, baseline, { first: passwd, second: passwd }).verdict).toBe(
-      'vulnerable'
+      'inconclusive'
     );
     expect(
       screenActiveCase(testCase, baseline, { first: observed('invalid name', 400) }).outcome
@@ -761,9 +915,10 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
       'windows'
     );
     const ini = observed('; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n');
-    expect(confirmActiveCase(windows, baseline, { first: ini, second: ini }).verdict).toBe(
-      'vulnerable'
-    );
+    expect(windows.confirm[1]?.value).toMatch(/windows\\win-t[0-9]{7}\.ini$/);
+    expect(
+      confirmActiveCase(windows, baseline, { first: ini, second: ini, control: missing }).verdict
+    ).toBe('vulnerable');
   });
 
   it('confirms an open redirect only to the supplied host', () => {
@@ -896,13 +1051,10 @@ describe('exposed file proof', () => {
       'cors-credentialed',
       'cors-credentialed',
     ]);
-    expect(mapped.map((entry) => entry.technique)).toEqual([
-      'cors-credentialed',
-      'cors-credentialed',
-      'exposure-file',
-    ]);
+    // A surface that names a sensitive file asks one question: is the file served?
+    expect(mapped.map((entry) => entry.technique)).toEqual(['exposure-file']);
     const finding = activeFinding(
-      mapped[2]!,
+      mapped[0]!,
       { verdict: 'vulnerable', reason: 'Observed.', facts: { file: 'env-file' } },
       { method: 'GET', location: '/.env', authenticated: false }
     );
@@ -1022,6 +1174,117 @@ describe('full coverage and tool inputs', () => {
     ]);
     // The stored template matches the other records of the same route, so they add no surface.
     expect(matchActiveLocation(draft.location, '/api/ledger/43')).toEqual(new Map([['id', '43']]));
+  });
+
+  it('stores what a target shows only when it is safe to keep and valid as a surface', () => {
+    // A value is kept as an example only when it reads as ordinary input.
+    const value = (name: string, text: string, sensitive = false): string | null =>
+      activeExampleValue({ name, in: 'query', value: text, ...(sensitive ? { sensitive } : {}) });
+    expect(value('q', 'ledger')).toBe('ledger');
+    expect(value('year', '2026')).toBe('2026');
+    expect(value('author', 'Ada Lovelace')).toBeNull();
+    for (const [name, text] of [
+      ['csrf_token', 'abc'],
+      ['password', 'hunter2'],
+      ['session', '1'],
+      ['api_key', 'x'],
+      ['code', '123456'],
+      ['sig', 'af31'],
+      ['state', 'eyJhbGciOiJIUzI1NiJ9abc123'],
+      ['next', 'a\u0000b'],
+      ['q', 'a\nb'],
+      ['q', ''],
+      ['q', 'x'.repeat(73)],
+    ] as const)
+      expect(value(name, text), `${name}=${text}`).toBeNull();
+    expect(value('display', 'Ada', true)).toBeNull();
+    // A hidden or a password field is marked by the page reader.
+    const [form] = discoverActiveLinks(
+      '<form method="post" action="/profile"><input type="hidden" name="step" value="2">' +
+        '<input type="password" name="pin" value="0000"><input name="display" value="Ada"></form>',
+      'https://app.example.test/'
+    );
+    expect(form?.params).toEqual([
+      { name: 'step', in: 'form', value: '2', sensitive: true },
+      { name: 'pin', in: 'form', value: '0000', sensitive: true },
+      { name: 'display', in: 'form', value: 'Ada' },
+    ]);
+    expect(activeDiscoveredSurface(form!).params).toEqual([
+      { name: 'step', in: 'form', tags: [] },
+      { name: 'pin', in: 'form', tags: [] },
+      { name: 'display', in: 'form', tags: ['example:Ada'] },
+    ]);
+    // One surface per route, with the parameters of every sighting; a listing is one surface.
+    const origin = 'https://app.example.test';
+    const merged = activeDiscoveredSurfaces(
+      [
+        { origin, method: 'GET', path: '/s', params: [{ name: 'q', in: 'query', value: '' }] },
+        {
+          origin,
+          method: 'GET',
+          path: '/s',
+          params: [
+            { name: 'sort', in: 'query', value: 'asc' },
+            { name: 'q', in: 'query', value: 'ledger' },
+          ],
+        },
+        {
+          origin,
+          method: 'GET',
+          path: '/item/41',
+          params: [{ name: 'a', in: 'query', value: '1' }],
+        },
+        {
+          origin,
+          method: 'GET',
+          path: '/item/42',
+          params: [{ name: 'b', in: 'query', value: '2' }],
+        },
+        { origin: 'https://files.example.test', method: 'GET', path: '/item/42', params: [] },
+      ],
+      origin
+    );
+    expect(merged.invalid).toBe(0);
+    expect(
+      merged.drafts.map((entry) => [
+        entry.draft.location,
+        entry.draft.params.map((param) => `${param.in}:${param.name}=${param.tags.join('')}`),
+      ])
+    ).toEqual([
+      ['/s', ['query:q=example:ledger', 'query:sort=example:asc']],
+      ['/item/{id}', ['path:id=example:41', 'query:a=example:1', 'query:b=example:2']],
+      ['https://files.example.test/item/{id}', ['path:id=example:42']],
+    ]);
+    // What cannot be a surface is counted and left out, and never reaches the database: a NUL
+    // in a name, and a location that is too long once its identifiers are placeholders or its
+    // origin is in front.
+    const hostile = activeDiscoveredSurfaces(
+      [
+        {
+          origin,
+          method: 'GET',
+          path: '/ok',
+          params: [{ name: 'a\u0000b', in: 'query', value: '1' }],
+        },
+        {
+          origin,
+          method: 'GET',
+          path: '/fine',
+          params: [{ name: 'q', in: 'query', value: 'a\u0000' }],
+        },
+        {
+          origin: 'https://other.example.test',
+          method: 'GET',
+          path: `/${'a'.repeat(1990)}`,
+          params: [],
+        },
+        { origin, method: 'GET', path: `/1/${'\u4e2d'.repeat(1996)}`, params: [] },
+      ],
+      origin
+    );
+    expect(hostile.invalid).toBe(3);
+    expect(hostile.drafts.map((entry) => entry.draft.location)).toEqual(['/fine']);
+    expect(hostile.drafts[0]?.draft.params).toEqual([{ name: 'q', in: 'query', tags: [] }]);
   });
 
   it('plans an assessment in a fixed order, whatever order the caller names', () => {
@@ -1203,7 +1466,7 @@ describe('discovery from responses', () => {
           { name: 'source', in: 'query', value: 'index' },
           { name: 'message', in: 'form', value: '' },
           { name: 'rating', in: 'form', value: '' },
-          { name: 'csrf', in: 'form', value: 'abc' },
+          { name: 'csrf', in: 'form', value: 'abc', sensitive: true },
         ],
       },
       { method: 'GET', path: '/admin/purge', params: [] },

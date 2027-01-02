@@ -882,6 +882,43 @@ function normalizeDotSegments(raw: string): string {
   );
 }
 
+/**
+ * A path as servers that are lenient about segments read it. Tomcat, Jetty and Spring drop a
+ * ";parameter" from a segment, so "/public/..;/admin" is "/admin" to them. IIS and Windows file
+ * systems drop trailing dots and spaces, so "/admin." and "/admin%20" are "/admin". A segment
+ * of dots only is left for the dot-segment step.
+ */
+function lenientSegments(raw: string, params: boolean, trailing: boolean): string {
+  return raw
+    .replaceAll('\\', '/')
+    .split('/')
+    .map((segment) => {
+      let next = segment;
+      if (params) {
+        const cut = next.indexOf(';');
+        if (cut !== -1) next = next.slice(0, cut);
+      }
+      if (trailing) {
+        const trimmed = next.replace(/[. ]+$/, '');
+        // "." and ".." keep their meaning; "...", which is a name on most systems, loses it.
+        next = trimmed === '' && /^\.{1,2} *$/.test(next) ? next.trimEnd() : trimmed;
+      }
+      return next;
+    })
+    .join('/');
+}
+
+/** Whether the text holds a NUL, another C0 control character or DEL. */
+function hasControlCharacter(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+const MAX_PATH_VARIANTS = 96;
+
 function pathVariants(raw: string): readonly string[] | null {
   const initial = raw.startsWith('/') ? raw : `/${raw}`;
   const variants = new Set<string>();
@@ -890,12 +927,25 @@ function pathVariants(raw: string): readonly string[] | null {
     // A malformed or deeply nested encoding cannot be proven to stay inside the
     // authorized path. Return null so path-scoped includes refuse and excludes win.
     if (/%(?![0-9a-fA-F]{2})/.test(current)) return null;
-    variants.add(current);
-    variants.add(normalizeDotSegments(current));
-    variants.add(current.replaceAll('\\', '/').replace(/\/{2,}/g, '/'));
+    // Nor can a path with a NUL or another control character: servers cut, drop or reject
+    // them in ways no rule can anticipate.
+    if (hasControlCharacter(current)) return null;
+    for (const form of [current, current.normalize('NFKC')]) {
+      variants.add(form);
+      variants.add(normalizeDotSegments(form));
+      variants.add(form.replaceAll('\\', '/').replace(/\/{2,}/g, '/'));
+      // The readings of lenient servers, each followed by dot-segment removal, because
+      // "..;" only becomes ".." once its parameter is dropped.
+      variants.add(normalizeDotSegments(lenientSegments(form, true, false)));
+      variants.add(normalizeDotSegments(lenientSegments(form, false, true)));
+      variants.add(normalizeDotSegments(lenientSegments(form, true, true)));
+    }
     const decoded = decodePath(current);
     if (decoded === null) return null;
-    if (decoded === current) return [...variants].slice(0, 64);
+    if (decoded === current) {
+      // More readings than can be compared are treated like an unreadable path.
+      return variants.size > MAX_PATH_VARIANTS ? null : [...variants];
+    }
     current = decoded;
   }
   return null;
@@ -933,7 +983,12 @@ function pathMatches(rule: ParsedRedteamScope, targetPath: string, exclude: bool
   const targetVariants = pathVariants(targetPath);
   const ruleVariants = pathVariants(rule.path);
   if (targetVariants === null || ruleVariants === null) return exclude;
-  const matches = (target: string, pattern: string): boolean => pathGlobMatches(pattern, target);
+  // An exclude is compared without regard to case: many servers route "/Admin" to "/admin",
+  // and an exclude that a capital letter defeats protects nothing. An include stays exact.
+  const matches = (target: string, pattern: string): boolean =>
+    exclude
+      ? pathGlobMatches(pattern.toLowerCase(), target.toLowerCase())
+      : pathGlobMatches(pattern, target);
   return exclude
     ? targetVariants.some((target) => ruleVariants.some((pattern) => matches(target, pattern)))
     : targetVariants.every((target) => ruleVariants.some((pattern) => matches(target, pattern)));

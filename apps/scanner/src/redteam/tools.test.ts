@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http, {
   createServer,
@@ -7,7 +9,7 @@ import http, {
   type ServerResponse,
 } from 'node:http';
 import https from 'node:https';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import tls from 'node:tls';
@@ -22,6 +24,7 @@ import {
   EGRESS_CA_FILE,
   redteamCrawl,
   redteamTemplates,
+  runTool,
   type RedteamToolConfig,
   type ToolExit,
   type ToolRun,
@@ -143,10 +146,13 @@ interface Recorded {
   home: string;
 }
 
-/** Stands in for a bundled binary: sends the given requests through the proxy, prints `stdout`. */
+/**
+ * Stands in for a bundled binary: sends the given requests through the proxy, prints `stdout`.
+ * A tool that is to end in another way than with exit code 0 returns its whole exit.
+ */
 function fakeTool(
   recorded: Recorded[],
-  behave: (proxyUrl: string, run: ToolRun) => Promise<string>
+  behave: (proxyUrl: string, run: ToolRun) => Promise<string | ToolExit>
 ): (run: ToolRun) => Promise<ToolExit> {
   return async (run) => {
     recorded.push({ command: run.command, args: run.args, home: run.home });
@@ -157,6 +163,7 @@ function fakeTool(
     const proxyUrl = text.startsWith('proxy: ') ? (JSON.parse(text.slice(7)) as string) : text;
     if (run.signal.aborted) return { kind: 'aborted', stdout: '' };
     const stdout = await behave(proxyUrl, run);
+    if (typeof stdout !== 'string') return stdout;
     if (run.signal.aborted) return { kind: 'aborted', stdout };
     return { kind: 'exited', code: 0, stdout };
   };
@@ -241,8 +248,27 @@ async function assessmentNotes(owner: Sql, workflowId: string): Promise<string[]
   return rows.map((row) => row.summary);
 }
 
+/** The summaries the lanes themselves left in the workflow evidence, oldest first. */
+async function laneEvidence(
+  owner: Sql,
+  workflowId: string
+): Promise<{ summary: string; response_meta: Record<string, unknown> }[]> {
+  return owner<{ summary: string; response_meta: Record<string, unknown> }[]>`
+    select summary, response_meta from redteam_evidence
+    where workflow_id = ${workflowId} and request_meta ->> 'tool' is not null
+    order by created_at, id`;
+}
+
 const line = (value: unknown): string => JSON.stringify(value);
 type Summary = Record<string, unknown>;
+const BUDGET_USED = 'The request budget of this run is used up.';
+const STAGE_FAILED_NOTE = 'The stage failed. The scan job has the reason.';
+const ACTIVE_STEP = {
+  stage: 'active',
+  coverage: 'full',
+  include_mutating: false,
+  max_requests: 500,
+};
 
 describe('red-team crawl lane', () => {
   it('stores only in-scope, unmapped endpoints for review and refuses the rest at the proxy', () =>
@@ -843,6 +869,337 @@ describe('red-team crawl lane', () => {
         await rm(scratchDir, { recursive: true, force: true });
       }
     }));
+
+  it('stops the crawler at the request budget and keeps what it found', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const statuses: number[] = [];
+        let stoppedAt = -1;
+        const run = fakeTool([], async (proxyUrl, toolRun) => {
+          for (let index = 0; index < 13; index += 1) {
+            statuses.push(await throughProxy(proxyUrl, `${target.origin}/c${index}`));
+            if (toolRun.signal.aborted && stoppedAt === -1) stoppedAt = index;
+          }
+          return [0, 1]
+            .map((index) =>
+              line({ request: { method: 'GET', endpoint: `${target.origin}/c${index}` } })
+            )
+            .join('\n');
+        });
+        const summary = (await redteamCrawl({ scratchDir, katanaBin: '/opt/fake/katana', run })(
+          job(workflowId, {
+            max_requests: 10,
+            pipeline: { accept_discovered: false, steps: [ACTIVE_STEP] },
+          }),
+          context(scanner)
+        )) as Summary;
+        // The eleventh request is the first refusal, and it stops the tool. The run itself is
+        // not ended: the proxy still answers, the output is kept and the chain goes on.
+        expect(statuses.filter((status) => status === 200)).toHaveLength(10);
+        expect(stoppedAt).toBe(10);
+        expect(summary).toMatchObject({
+          exit: 'aborted',
+          halted: null,
+          stopped: BUDGET_USED,
+          abnormal_exit: null,
+          requests: 10,
+          surfaces_for_review: 2,
+          next_stage: 'active',
+        });
+        expect(summary.refusal_reasons).toEqual({ [BUDGET_USED]: 3 });
+        const [evidence] = await laneEvidence(owner, workflowId);
+        expect(evidence?.summary).toBe(
+          `Crawl with katana: 10 requests, 2 endpoints seen, 2 new surfaces stored for review. ${BUDGET_USED}`
+        );
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('fails when the crawler broke before it reached the target and keeps a partial result', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const pipeline = { accept_discovered: false, steps: [ACTIVE_STEP] };
+        const exits: ToolExit[] = [
+          { kind: 'exited', code: 2, stdout: '' },
+          { kind: 'killed', stdout: '' },
+          { kind: 'oversize', stdout: 'x' },
+        ];
+        for (const exit of exits) {
+          const workflowId = await seed(owner, target.origin);
+          const label = exit.kind === 'exited' ? 'exited 2' : exit.kind;
+          await expect(
+            redteamCrawl({
+              scratchDir,
+              katanaBin: '/x',
+              run: fakeTool([], () => Promise.resolve(exit)),
+            })(job(workflowId, { pipeline }), context(scanner))
+          ).rejects.toThrow(
+            `the crawler ended with an error before it reached the target (${label})`
+          );
+          // The job failed, so the chain ends with a note, and no summary claims a clean crawl.
+          expect(await assessmentNotes(owner, workflowId)).toEqual([
+            `The assessment ended at the crawl stage: ${STAGE_FAILED_NOTE} The active stage did not run.`,
+          ]);
+          expect(await laneEvidence(owner, workflowId)).toEqual([]);
+        }
+        expect(target.seen).toEqual([]);
+        const [queued] = await owner<{ count: number }[]>`
+          select count(*)::int as count from scan_jobs where kind like 'redteam.%'`;
+        expect(queued?.count).toBe(0);
+        // A crawler that broke after it reached the target leaves a partial result, marked so.
+        const partial = await seed(owner, target.origin);
+        const broke = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          return {
+            kind: 'exited',
+            code: 2,
+            stdout: line({ request: { method: 'GET', endpoint: `${target.origin}/reports` } }),
+          };
+        });
+        const summary = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: broke })(
+          job(partial, { pipeline }),
+          context(scanner)
+        )) as Summary;
+        expect(summary).toMatchObject({
+          exit: 'exited 2',
+          halted: null,
+          stopped: 'The tool ended early (exited 2).',
+          abnormal_exit: 'exited 2',
+          surfaces_for_review: 1,
+          next_stage: 'active',
+        });
+        const [evidence] = await laneEvidence(owner, partial);
+        expect(evidence?.summary).toBe(
+          'Crawl with katana: 1 requests, 1 endpoints seen, 1 new surfaces stored for review. The tool ended abnormally (exited 2); the result is partial.'
+        );
+        // A binary that is present but cannot be executed is a tool that could not start.
+        const unusable = join(scratchDir, 'katana-without-exec-bit');
+        await writeFile(unusable, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+        const blocked = await seed(owner, target.origin);
+        await expect(
+          redteamCrawl({ scratchDir: join(scratchDir, 'work'), katanaBin: unusable })(
+            job(blocked, { pipeline }),
+            context(scanner)
+          )
+        ).rejects.toThrow('the katana binary is not installed');
+        expect((await laneEvidence(owner, blocked)).map((entry) => entry.summary)).toEqual([
+          'Crawl with katana could not start: the katana binary is not installed.',
+        ]);
+        expect(await assessmentNotes(owner, blocked)).toEqual([
+          'The crawl stage could not start. The assessment continues with the active stage.',
+        ]);
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('writes its summary before the chain moves, and says so when the chain cannot move', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        await mkdir(join(root, 'http', 'exposures'), { recursive: true });
+        const config: RedteamToolConfig = {
+          scratchDir: join(root, 'scratch'),
+          katanaBin: '/opt/fake/katana',
+          nucleiBin: '/opt/fake/nuclei',
+          templatesRoot: root,
+          run: fakeTool([], async (proxyUrl) => {
+            await throughProxy(proxyUrl, `${target.origin}/`);
+            return line({ request: { method: 'GET', endpoint: `${target.origin}/reports` } });
+          }),
+        };
+        const pipeline = { accept_discovered: true, steps: [ACTIVE_STEP] };
+        // What the chain did next is in the returned summary only: the evidence row is written
+        // before the next stage is queued.
+        const first = await seed(owner, target.origin);
+        const summary = (await redteamCrawl(config)(
+          job(first, { pipeline }),
+          context(scanner)
+        )) as Summary;
+        expect(summary).toMatchObject({ accepted_surfaces: 1, next_stage: 'active' });
+        const [row] = await laneEvidence(owner, first);
+        expect(row?.response_meta).toMatchObject({ tool: 'katana', surfaces_for_review: 1 });
+        expect(row?.response_meta).not.toHaveProperty('next_stage');
+        expect(row?.response_meta).not.toHaveProperty('accepted_surfaces');
+        // The summary cannot be written: nothing is queued, so the note that the chain ended
+        // is true.
+        await owner.unsafe(`
+          create function test_refuse_lane_summary() returns trigger language plpgsql as $$
+          begin
+            if new.request_meta ->> 'tool' is not null and new.response_meta ? 'requests' then
+              raise exception 'synthetic evidence failure';
+            end if;
+            return new;
+          end $$;
+          create trigger test_refuse_lane_summary before insert on redteam_evidence
+            for each row execute function test_refuse_lane_summary();`);
+        const crawl = await seed(owner, target.origin);
+        await expect(
+          redteamCrawl(config)(job(crawl, { pipeline }), context(scanner))
+        ).rejects.toThrow();
+        expect(await assessmentNotes(owner, crawl)).toEqual([
+          `The assessment ended at the crawl stage: ${STAGE_FAILED_NOTE} The active stage did not run.`,
+        ]);
+        const templates = await seed(owner, target.origin);
+        await expect(
+          redteamTemplates(config)(
+            job(templates, {
+              profiles: ['exposures'],
+              pipeline: { accept_discovered: false, steps: [] },
+            }),
+            context(scanner)
+          )
+        ).rejects.toThrow();
+        // Without the fix this would read "The assessment finished with the templates stage."
+        expect(await assessmentNotes(owner, templates)).toEqual([
+          `The assessment ended at the templates stage: ${STAGE_FAILED_NOTE}`,
+        ]);
+        const [queued] = await owner<{ count: number }[]>`
+          select count(*)::int as count from scan_jobs
+          where kind like 'redteam.%' and payload ->> 'workflow_id' in (${crawl}, ${templates})`;
+        expect(queued?.count).toBe(0);
+        // Discoveries are not accepted either, because acceptance belongs to the same step.
+        const [pending] = await owner<{ review_status: string }[]>`
+          select review_status from redteam_surfaces
+          where workflow_id = ${crawl} and source = 'katana'`;
+        expect(pending?.review_status).toBe('pending');
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('ends the chain with a note when a stage that cannot start cannot queue the next one', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const scratchDir = await scratch();
+      try {
+        const workflowId = await seed(owner, 'http://127.0.0.1:9');
+        await owner.unsafe(`
+          create function test_refuse_job() returns trigger language plpgsql as $$
+          begin raise exception 'synthetic queue failure'; end $$;
+          create trigger test_refuse_job before insert on scan_jobs
+            for each row execute function test_refuse_job();`);
+        await expect(
+          redteamCrawl({ scratchDir })(
+            job(workflowId, { pipeline: { accept_discovered: false, steps: [ACTIVE_STEP] } }),
+            context(scanner)
+          )
+        ).rejects.toThrow('the katana binary is not configured for this scanner');
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The crawl stage could not start. The assessment continues with the active stage.',
+          'The assessment ended at the crawl stage: The stage could not start. The active stage did not run.',
+        ]);
+      } finally {
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('sends the sealed principal to the origin of the base URL only', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const authority = createEgressAuthority();
+      const target = await startSecureTarget(authority);
+      // Another origin that the scope selects, as a service that a third party hosts would be.
+      const partner = await startSecureTarget(authority);
+      const scratchDir = await scratch();
+      const key = Buffer.alloc(32, 7);
+      const keyFile = join(scratchDir, 'host-key');
+      await writeFile(keyFile, key, { mode: 0o400 });
+      const secret = 'Bearer synthetic-base-origin-principal';
+      try {
+        const workflowId = await seed(owner, target.origin, {
+          scopes: [
+            { pattern: `localhost:${target.port}` },
+            { pattern: `localhost:${partner.port}` },
+          ],
+        });
+        await owner`
+          insert into redteam_surfaces
+            (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', ${`${partner.origin}/shared`},
+            'GET', 'anyone', '[]'::jsonb, 'test')`;
+        const sealed = sealOpaqueSecret(`redteam-principal:${workflowId}:avery`, secret, key);
+        const [principal] = await owner<{ id: string }[]>`
+          insert into redteam_principals
+            (workflow_id, name, role, tenant, authorization_iv, authorization_ciphertext,
+             authorization_auth_tag, authorization_masked, authorization_fingerprint)
+          values
+            (${workflowId}, 'avery', 'user', 'northwind', ${sealed.iv}, ${sealed.ciphertext},
+             ${sealed.authTag}, 'Configured', ${sealed.secretFingerprint}) returning id`;
+        const statuses: number[] = [];
+        const run = fakeTool([], async (proxyUrl, toolRun) => {
+          const ca = await readFile(join(toolRun.home, EGRESS_CA_FILE), 'utf8');
+          for (const url of [`${target.origin}/account`, `${partner.origin}/shared`])
+            statuses.push(await throughProxy(proxyUrl, url, 'GET', ca));
+          return '';
+        });
+        const config: RedteamToolConfig = {
+          scratchDir: join(scratchDir, 'work'),
+          katanaBin: '/opt/fake/katana',
+          run,
+          env: { ...process.env, PANOPTES_MODEL_KEY_ENCRYPTION_KEY_FILE: keyFile },
+          upstreamCa: authority.certPem,
+        };
+        const summary = (await redteamCrawl(config)(
+          job(workflowId, { principal_id: principal!.id }),
+          context(scanner)
+        )) as Summary;
+        expect(statuses).toEqual([200, 200]);
+        expect(summary).toMatchObject({ forwarded: 2, refused: 0, principal: 'avery' });
+        expect(target.seen).toEqual([{ method: 'GET', path: '/account', authorization: secret }]);
+        // The other origin is tested, but without the credential.
+        expect(partner.seen).toEqual([
+          { method: 'GET', path: '/shared', authorization: undefined },
+        ]);
+        // The template lane follows the same rule, and the principal is part of what a run is
+        // allowed to do: a run without it does not continue a run with it.
+        const templatesRoot = join(scratchDir, 'templates');
+        await mkdir(join(templatesRoot, 'http', 'exposures'), { recursive: true });
+        const templates = redteamTemplates({
+          ...config,
+          nucleiBin: '/opt/fake/nuclei',
+          templatesRoot,
+        });
+        const signedIn = (await templates(
+          job(workflowId, { profiles: ['exposures'], principal_id: principal!.id }),
+          context(scanner)
+        )) as Summary;
+        const anonymous = (await templates(
+          job(workflowId, { profiles: ['exposures'] }),
+          context(scanner)
+        )) as Summary;
+        expect(target.seen.map((entry) => entry.authorization)).toEqual([
+          secret,
+          secret,
+          undefined,
+        ]);
+        expect(partner.seen.map((entry) => entry.authorization)).toEqual([
+          undefined,
+          undefined,
+          undefined,
+        ]);
+        expect(signedIn.resume_key).toMatch(/^[0-9a-f]{64}$/);
+        expect(anonymous.resume_key).not.toBe(signedIn.resume_key);
+        // Without a base URL no origin is the workflow's own, so a principal cannot be used.
+        await owner`update redteam_workflows set base_url = null where id = ${workflowId}`;
+        await expect(
+          redteamCrawl(config)(job(workflowId, { principal_id: principal!.id }), context(scanner))
+        ).rejects.toThrow('a principal needs a workflow base URL');
+        expect(partner.seen).toHaveLength(3);
+      } finally {
+        await target.close();
+        await partner.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
 });
 
 describe('red-team template lane', () => {
@@ -916,7 +1273,9 @@ describe('red-team template lane', () => {
           exits: ['http/exposures: exited 0', 'http/misconfiguration: exited 0', 'dast: exited 0'],
           halted: null,
           stopped: null,
-          completed_groups: ['http/exposures', 'http/misconfiguration', 'dast'],
+          // The misconfiguration group sent nothing, so it is not covered; it is not a failure.
+          completed_groups: ['http/exposures', 'dast'],
+          skipped_groups: ['http/misconfiguration'],
           remaining_groups: 0,
           matches: 5,
           candidates_created: 2,
@@ -967,7 +1326,7 @@ describe('red-team template lane', () => {
             surface: null,
           },
           {
-            title: `Reflected value at ${target.origin}/search`,
+            title: `Reflected value at ${target.origin}/search (parameter q)`,
             severity: 'medium',
             confidence: 'likely',
             review_status: 'pending',
@@ -1185,8 +1544,8 @@ describe('red-team template lane', () => {
           where workflow_id = ${workflowId} and check_id is null
             and reproduction like 'Nuclei template %' order by title`;
         expect(stored.map((entry) => entry.title)).toEqual([
-          `Template crlf at ${target.origin}/search`,
-          `Template error-sqli at ${target.origin}/search`,
+          `Template crlf at ${target.origin}/search (parameter q)`,
+          `Template error-sqli at ${target.origin}/search (parameter q)`,
           `Template git-config at ${target.origin}/.git/config`,
         ]);
         expect(stored[0]?.reproduction).not.toContain('Caution:');
@@ -1326,4 +1685,1042 @@ describe('red-team template lane', () => {
         await rm(root, { recursive: true, force: true });
       }
     }));
+
+  /** The template group a fake tool run was started for, as the snapshot names it. */
+  const groupOf = (run: { readonly args: readonly string[] }): string => {
+    const directory = run.args[run.args.indexOf('-t') + 1] ?? '';
+    return directory.endsWith('/dast') ? 'dast' : `http/${directory.split('/http/')[1] ?? ''}`;
+  };
+  const template = (id: string, at: string, extra: Record<string, unknown> = {}): string =>
+    line({
+      'template-id': id,
+      info: { name: `Template ${id}`, severity: 'high', ...((extra.info as object) ?? {}) },
+      'matched-at': at,
+      ...Object.fromEntries(Object.entries(extra).filter(([name]) => name !== 'info')),
+    });
+  const titles = async (owner: Sql, workflowId: string): Promise<string[]> =>
+    (
+      await owner<{ title: string }[]>`
+        select title from redteam_findings where workflow_id = ${workflowId} order by title`
+    ).map((row) => row.title);
+
+  it('stores a match only when its own request is on record as forwarded', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures']);
+        const statuses: Record<string, number> = {};
+        const run = fakeTool([], async (proxyUrl) => {
+          for (const [name, at, method] of [
+            // One template posts to the start page and is refused; another one reads it.
+            ['write', '/', 'POST'],
+            ['read', '/', 'GET'],
+            ['exact', '/a?x=1', 'GET'],
+            ['override', '/a?x=2&_method=DELETE', 'GET'],
+            ['clean', '/b?y=1', 'GET'],
+            ['excluded', '/admin/x', 'GET'],
+            ['refused-only', '/c?_method=PUT', 'GET'],
+            ['first-payload', '/d?q=1&_method=x', 'GET'],
+            ['second-payload', '/d?q=2', 'GET'],
+          ] as const)
+            statuses[name] = await throughProxy(proxyUrl, `${target.origin}${at}`, method);
+          return [
+            template('start-page', `${target.origin}/`),
+            template('exact', `${target.origin}/a?x=1`),
+            // The tool names a URL that is not on record; the path decides.
+            template('beside-refusal', `${target.origin}/a?x=3`),
+            template('other-spelling', `${target.origin}/b?y=%31`),
+            template('excluded', `${target.origin}/admin/x`),
+            // The tool read the proxy's own answer here.
+            template('proxy-answer', `${target.origin}/c?_method=PUT`),
+            template('path-never-forwarded', `${target.origin}/c`),
+            template('never-requested', `${target.origin}/never`),
+            // One match with two payloads: the first was refused, the second forwarded.
+            template('payloads', `${target.origin}/d?q=1&_method=x`, { fuzzing_parameter: 'q' }),
+            template('payloads', `${target.origin}/d?q=2`, { fuzzing_parameter: 'q' }),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, { profiles: ['exposures'] }),
+          context(scanner)
+        )) as Summary;
+        expect(statuses).toEqual({
+          write: 403,
+          read: 200,
+          exact: 200,
+          override: 403,
+          clean: 200,
+          excluded: 403,
+          'refused-only': 403,
+          'first-payload': 403,
+          'second-payload': 200,
+        });
+        expect(summary).toMatchObject({
+          stopped: null,
+          completed_groups: ['http/exposures'],
+          matches: 9,
+          candidates_created: 5,
+          unanswered_matches: 4,
+          out_of_scope_matches: 0,
+        });
+        const stored = await owner<{ title: string; reproduction: string }[]>`
+          select title, reproduction from redteam_findings
+          where workflow_id = ${workflowId} order by title`;
+        expect(stored.map((entry) => entry.title)).toEqual([
+          `Template beside-refusal at ${target.origin}/a`,
+          `Template exact at ${target.origin}/a`,
+          `Template other-spelling at ${target.origin}/b`,
+          `Template payloads at ${target.origin}/d (parameter q)`,
+          `Template start-page at ${target.origin}/`,
+        ]);
+        const caution =
+          'Another request to this path was refused by the proxy during the run. Verify before accepting.';
+        expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([
+          true,
+          false,
+          false,
+          false,
+          false,
+        ]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('stops the tool at the first budget refusal and keeps what it found inside the budget', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'http/misconfiguration']);
+        const statuses: number[] = [];
+        let stoppedAt = -1;
+        const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
+          // Ten requests fit. The tool then asks for two of the same paths again.
+          for (const index of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 9]) {
+            statuses.push(await throughProxy(proxyUrl, `${target.origin}/p${index}`));
+            if (toolRun.signal.aborted && stoppedAt === -1) stoppedAt = statuses.length;
+          }
+          return [
+            template('first', `${target.origin}/p0`),
+            template('last', `${target.origin}/p9`),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, {
+            profiles: ['exposures', 'misconfiguration'],
+            max_requests: 10,
+            pipeline: { accept_discovered: false, steps: [] },
+          }),
+          context(scanner)
+        )) as Summary;
+        expect(statuses).toEqual([...new Array<number>(10).fill(200), 403, 403]);
+        // The first refusal stopped the tool, so the second group was not started.
+        expect(stoppedAt).toBe(11);
+        expect(recorded).toHaveLength(1);
+        expect(summary).toMatchObject({
+          exits: ['http/exposures: aborted'],
+          halted: null,
+          stopped: BUDGET_USED,
+          completed_groups: [],
+          remaining_groups: 2,
+          requests: 10,
+          // The refused repeats do not take away what the same paths answered before.
+          matches: 2,
+          candidates_created: 2,
+          unanswered_matches: 0,
+          // The group had the whole budget to itself and still did not finish.
+          unfit_groups: ['http/exposures'],
+          limit_note:
+            'The template group http/exposures did not fit the limits of one run. Raise max_requests or the workflow request rate.',
+        });
+        expect(summary.refusal_reasons).toEqual({ [BUDGET_USED]: 2 });
+        // A used-up budget is not an ended run: the chain goes on.
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The assessment finished with the templates stage.',
+        ]);
+        const [evidence] = await laneEvidence(owner, workflowId);
+        expect(evidence?.summary).toBe(
+          `Template run with nuclei (exposures, misconfiguration): 10 requests, 2 matches, 2 new candidates for review, 0 of 2 template groups covered. ${BUDGET_USED} The template group http/exposures did not fit the limits of one run. Raise max_requests or the workflow request rate.`
+        );
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('stops a tool whose refusals outgrow the record and stores only what is on record', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'http/misconfiguration']);
+        let stopped = false;
+        const run = fakeTool([], async (proxyUrl, toolRun) => {
+          if (groupOf(toolRun) !== 'http/exposures') {
+            await throughProxy(proxyUrl, `${target.origin}/server-status`);
+            return '';
+          }
+          await throughProxy(proxyUrl, `${target.origin}/ok`);
+          for (let index = 0; index < 5; index += 1)
+            await throughProxy(proxyUrl, `${target.origin}/admin/r${index}`);
+          stopped = toolRun.signal.aborted;
+          // What happens after the record is full is not on record, forwarded or not.
+          await throughProxy(proxyUrl, `${target.origin}/late`);
+          await throughProxy(proxyUrl, `${target.origin}/after?_method=PUT`);
+          return [
+            template('on-record', `${target.origin}/ok`),
+            template('forwarded-late', `${target.origin}/late`),
+            // The tool read the proxy's own refusal here, and the record does not show it.
+            template('proxy-answer', `${target.origin}/after?_method=PUT`),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run, maxTrackedTargets: 5 })(
+          job(workflowId, { profiles: ['exposures', 'misconfiguration'] }),
+          context(scanner)
+        )) as Summary;
+        expect(stopped).toBe(true);
+        const full =
+          'The run refused more requests than it keeps on record. Matches without a forwarded request on record were discarded.';
+        expect(summary).toMatchObject({
+          exits: ['http/exposures: aborted', 'http/misconfiguration: exited 0'],
+          halted: null,
+          stopped: full,
+          // The group is not covered, and the next group still ran with a record of its own.
+          completed_groups: ['http/misconfiguration'],
+          remaining_groups: 1,
+          matches: 3,
+          candidates_created: 1,
+          unanswered_matches: 2,
+        });
+        expect(await titles(owner, workflowId)).toEqual([
+          `Template on-record at ${target.origin}/ok`,
+        ]);
+        const [evidence] = await laneEvidence(owner, workflowId);
+        expect(evidence?.summary).toContain(`1 of 2 template groups covered. ${full}`);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('does not count a group as covered when the tool broke or its requests were refused', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const origin = `http://localhost:${target.port}`;
+        const workflowId = await seed(owner, origin, {
+          scopes: [
+            { pattern: `localhost:${target.port}` },
+            { pattern: `${origin}/admin/*`, exclude: true },
+          ],
+        });
+        const config = await snapshot(root, [
+          'http/exposures',
+          'http/misconfiguration',
+          'http/technologies',
+          'http/exposed-panels',
+          'http/vulnerabilities',
+          'http/cves/2026',
+        ]);
+        // The name resolves to the loopback target, except for one request of one group.
+        let failNext = false;
+        const resolve = (): Promise<LookupAddress[]> => {
+          if (failNext) {
+            failNext = false;
+            return Promise.reject(new Error('synthetic DNS failure'));
+          }
+          return Promise.resolve([{ address: '127.0.0.1', family: 4 }]);
+        };
+        const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
+          switch (groupOf(toolRun)) {
+            case 'http/exposures':
+              // The tool broke after a match: the match is kept, the group is not covered.
+              await throughProxy(proxyUrl, `${origin}/.git/config`);
+              return {
+                kind: 'exited',
+                code: 2,
+                stdout: template('git-config', `${origin}/.git/config`),
+              };
+            case 'http/misconfiguration':
+              await throughProxy(proxyUrl, `${origin}/server-status`);
+              return '';
+            case 'http/technologies':
+              // What nuclei does when its filters leave no template of the directory.
+              return {
+                kind: 'exited',
+                code: 1,
+                stdout: '',
+                stderr: '[FTL] Could not run nuclei: no templates provided for scan\n',
+              };
+            case 'http/exposed-panels':
+              // Every request was refused, so the clean exit says nothing about the target.
+              await throughProxy(proxyUrl, `${origin}/admin/panel`);
+              return '';
+            case 'http/vulnerabilities':
+              await throughProxy(proxyUrl, `${origin}/one`);
+              failNext = true;
+              await throughProxy(proxyUrl, `${origin}/two`);
+              return '';
+            default:
+              await throughProxy(proxyUrl, `${origin}/cve`);
+              return { kind: 'killed', stdout: '' };
+          }
+        });
+        const handler = redteamTemplates({ ...config, run, resolve });
+        const input = {
+          profiles: [
+            'exposures',
+            'misconfiguration',
+            'technologies',
+            'exposed-panels',
+            'vulnerabilities',
+            'cves',
+          ],
+        };
+        const summary = (await handler(job(workflowId, input), context(scanner))) as Summary;
+        expect(summary).toMatchObject({
+          exits: [
+            'http/exposures: exited 2',
+            'http/misconfiguration: exited 0',
+            'http/technologies: no template to run',
+            'http/exposed-panels: exited 0',
+            'http/vulnerabilities: exited 0',
+            'http/cves/2026: killed',
+          ],
+          halted: null,
+          // The first reason a group was not covered; the later groups still ran.
+          stopped: 'The tool ended early (exited 2).',
+          abnormal_exits: ['http/exposures: exited 2', 'http/cves/2026: killed'],
+          incomplete_groups: [
+            'http/exposures: The tool ended early (exited 2).',
+            'http/exposed-panels: No request of a template group reached the target.',
+            'http/vulnerabilities: The rate limit, the DNS policy or the connection limit of the proxy refused requests of a template group.',
+            'http/cves/2026: The tool ended early (killed).',
+          ],
+          completed_groups: ['http/misconfiguration'],
+          skipped_groups: ['http/technologies'],
+          remaining_groups: 4,
+          candidates_created: 1,
+        });
+        expect(summary.refusal_reasons).toEqual({
+          'The target is outside the engagement scope.': 1,
+          'DNS or private-address policy refused the target.': 1,
+        });
+        const [evidence] = await laneEvidence(owner, workflowId);
+        expect(evidence?.summary).toBe(
+          'Template run with nuclei (exposures, misconfiguration, technologies, exposed-panels, vulnerabilities, cves): 4 requests, 1 matches, 1 new candidates for review, 1 of 6 template groups covered. The tool ended abnormally (http/exposures: exited 2; http/cves/2026: killed). No request of a template group reached the target. The rate limit, the DNS policy or the connection limit of the proxy refused requests of a template group.'
+        );
+        // The next run takes the covered group as done and runs every other group again.
+        recorded.length = 0;
+        const again = (await handler(job(workflowId, input), context(scanner))) as Summary;
+        expect(again.resumed_groups).toBe(1);
+        expect(recorded.map(groupOf)).toEqual([
+          'http/exposures',
+          'http/technologies',
+          'http/exposed-panels',
+          'http/vulnerabilities',
+          'http/cves/2026',
+        ]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('does not trust a clean exit when the proxy turned connections of the tool away', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures']);
+        let busy = 0;
+        const run = fakeTool([], async (proxyUrl) => {
+          const proxy = new URL(proxyUrl);
+          // The tool holds the only socket of this proxy, so its next connection is turned
+          // away with the proxy's own answer, before the proxy reads what it asked for.
+          const held = net.connect(Number(proxy.port), proxy.hostname);
+          await once(held, 'connect');
+          // The proxy answers 503 and closes at once; a client that is still writing its
+          // request can see the close before the answer. Both are the same refusal.
+          busy = await throughProxy(proxyUrl, `${target.origin}/.git/config`).catch(() => 503);
+          held.destroy();
+          let status = 503;
+          while (status === 503)
+            status = await throughProxy(proxyUrl, `${target.origin}/.git/config?v=1`).catch(
+              () => 503
+            );
+          return [
+            template('forwarded', `${target.origin}/.git/config?v=1`),
+            // The URL of the request that was turned away: not on record, at a forwarded path.
+            template('turned-away', `${target.origin}/.git/config`),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run, proxySockets: 1 })(
+          job(workflowId, { profiles: ['exposures'] }),
+          context(scanner)
+        )) as Summary;
+        expect(busy).toBe(503);
+        const throttled =
+          'The rate limit, the DNS policy or the connection limit of the proxy refused requests of a template group.';
+        expect(summary).toMatchObject({
+          exits: ['http/exposures: exited 0'],
+          halted: null,
+          stopped: throttled,
+          incomplete_groups: [`http/exposures: ${throttled}`],
+          completed_groups: [],
+          remaining_groups: 1,
+          requests: 1,
+          candidates_created: 2,
+          // No gate refusal happened; the count of its own shows what the tool met.
+          refusal_reasons: {},
+        });
+        expect(summary.turned_away).toBeGreaterThanOrEqual(1);
+        const stored = await owner<{ title: string; reproduction: string }[]>`
+          select title, reproduction from redteam_findings
+          where workflow_id = ${workflowId} order by title`;
+        expect(stored.map((entry) => entry.title)).toEqual([
+          `Template forwarded at ${target.origin}/.git/config`,
+          `Template turned-away at ${target.origin}/.git/config`,
+        ]);
+        const caution =
+          'The proxy refused a request of the run without reading its target. Verify before accepting.';
+        expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([false, true]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('fails a run whose tool broke before any request reached the target', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const config = await snapshot(root, ['http/exposures', 'http/misconfiguration']);
+        const input = {
+          profiles: ['exposures', 'misconfiguration'],
+          pipeline: { accept_discovered: false, steps: [] },
+        };
+        const exits: ToolExit[] = [
+          { kind: 'exited', code: 2, stdout: '' },
+          { kind: 'killed', stdout: '' },
+          { kind: 'oversize', stdout: template('cut', `${target.origin}/`) },
+        ];
+        for (const exit of exits) {
+          const workflowId = await seed(owner, target.origin);
+          const label = exit.kind === 'exited' ? 'exited 2' : exit.kind;
+          await expect(
+            redteamTemplates({ ...config, run: fakeTool([], () => Promise.resolve(exit)) })(
+              job(workflowId, input),
+              context(scanner)
+            )
+          ).rejects.toThrow(
+            `the template tool ended with an error before it reached the target (${label})`
+          );
+          expect(await assessmentNotes(owner, workflowId)).toEqual([
+            `The assessment ended at the templates stage: ${STAGE_FAILED_NOTE}`,
+          ]);
+          // No summary, so no group of such a run can count as covered later.
+          expect(await laneEvidence(owner, workflowId)).toEqual([]);
+          expect(await titles(owner, workflowId)).toEqual([]);
+        }
+        expect(target.seen).toEqual([]);
+        // A directory without a usable template is not a broken tool: nothing ran, nothing failed.
+        const empty = await seed(owner, target.origin);
+        const idle = (await redteamTemplates({
+          ...config,
+          run: fakeTool([], () =>
+            Promise.resolve({
+              kind: 'exited',
+              code: 1,
+              stdout: '',
+              stderr: '[FTL] Could not run nuclei: no templates provided for scan\n',
+            })
+          ),
+        })(job(empty, input), context(scanner))) as Summary;
+        expect(idle).toMatchObject({
+          stopped: null,
+          abnormal_exits: [],
+          completed_groups: [],
+          skipped_groups: ['http/exposures', 'http/misconfiguration'],
+          remaining_groups: 0,
+        });
+        expect(await assessmentNotes(owner, empty)).toEqual([
+          'The assessment finished with the templates stage.',
+        ]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('continues an unfinished run only when the later run is allowed the same things', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const other = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const groups = ['http/cves/2025', 'http/cves/2026', 'http/technologies'];
+        const config = await snapshot(root, groups);
+        const moved = await snapshot(other, groups);
+        const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
+          for (let index = 0; index < 6; index += 1)
+            await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/${index}`);
+          return '';
+        });
+        const handler = redteamTemplates({ ...config, run });
+        /** Runs once and returns how many groups it took over and which ones it started. */
+        const attempt = async (
+          input: Record<string, unknown>,
+          use = handler
+        ): Promise<{ resumed: unknown; ran: string[]; key: unknown; remaining: unknown }> => {
+          recorded.length = 0;
+          const summary = (await use(
+            job(workflowId, { profiles: ['cves'], ...input }),
+            context(scanner)
+          )) as Summary;
+          return {
+            resumed: summary.resumed_groups,
+            ran: recorded.map(groupOf),
+            key: summary.resume_key,
+            remaining: summary.remaining_groups,
+          };
+        };
+        // The budget ends inside the second group.
+        const first = await attempt({ max_requests: 10 });
+        expect(first).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(first.ran).toEqual(['http/cves/2026', 'http/cves/2025']);
+        expect(first.key).toMatch(/^[0-9a-f]{64}$/);
+        // A note that the tool could not start is newer than that progress and is not progress.
+        await expect(
+          redteamTemplates({ scratchDir: config.scratchDir, templatesRoot: root })(
+            job(workflowId, { profiles: ['cves'] }),
+            context(scanner)
+          )
+        ).rejects.toThrow('the nuclei binary is not configured for this scanner');
+        // A run with write methods is another run: it starts from the beginning.
+        const writing = await attempt({ max_requests: 10, include_mutating: true });
+        expect(writing).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(writing.ran).toEqual(['http/cves/2026', 'http/cves/2025']);
+        expect(writing.key).not.toBe(first.key);
+        // The same run as the first continues it, although neither newer row is its own. The
+        // request budget is not part of what a run is allowed to test.
+        const second = await attempt({ max_requests: 100 });
+        expect(second).toMatchObject({ resumed: 1, remaining: 0, key: first.key });
+        expect(second.ran).toEqual(['http/cves/2025']);
+        // Unfinished again, then each other difference on its own.
+        expect(await attempt({ max_requests: 10 })).toMatchObject({ resumed: 0, remaining: 1 });
+        await owner`update redteam_workflows set forbidden_classes = array['xss']
+          where id = ${workflowId}`;
+        const ruled = await attempt({ max_requests: 10 });
+        expect(ruled).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(ruled.key).not.toBe(first.key);
+        await owner`update redteam_workflows set forbidden_classes = '{}' where id = ${workflowId}`;
+        const elsewhere = await attempt(
+          { max_requests: 10 },
+          redteamTemplates({ ...moved, scratchDir: config.scratchDir, run })
+        );
+        expect(elsewhere).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(elsewhere.key).not.toBe(first.key);
+        await owner`
+          insert into redteam_surfaces (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${workflowId}, ${`tool-${randomUUID()}`}, 'route',
+            ${`http://localhost:${target.port}/other-origin`}, 'GET', 'anyone', '[]'::jsonb, 'test')`;
+        await owner`insert into redteam_scope_rules (workflow_id, pattern, exclude)
+          values (${workflowId}, ${`localhost:${target.port}`}, false)`;
+        const wider = await attempt({ max_requests: 10 });
+        expect(wider).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(wider.key).not.toBe(first.key);
+        await owner`delete from redteam_surfaces
+          where workflow_id = ${workflowId} and location like '%/other-origin'`;
+        // With the first run's rules, origins and snapshot back, its progress counts again.
+        const last = await attempt({ max_requests: 100 });
+        expect(last).toMatchObject({ resumed: 1, remaining: 0, key: first.key });
+        expect(last.ran).toEqual(['http/cves/2025']);
+        // Other profiles are another run; the order in which they are named is not.
+        const pair = await attempt({ profiles: ['cves', 'technologies'], max_requests: 100 });
+        const swapped = await attempt({ profiles: ['technologies', 'cves'], max_requests: 100 });
+        expect(pair.key).not.toBe(first.key);
+        expect(swapped.key).toBe(pair.key);
+        expect(swapped.ran).toEqual(['http/technologies', 'http/cves/2026', 'http/cves/2025']);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+        await rm(other, { recursive: true, force: true });
+      }
+    }));
+
+  it('runs the fuzzing group again once a parameter is mapped', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        await owner`update redteam_surfaces set params = '[]'::jsonb where workflow_id = ${workflowId}`;
+        const config = await snapshot(root, ['dast', 'http/cves/2025', 'http/cves/2026']);
+        const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
+          for (let index = 0; index < 6; index += 1)
+            await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/${index}`);
+          return '';
+        });
+        const handler = redteamTemplates({ ...config, run });
+        // A run with nothing to fuzz is a finished run: the group is not covered, and not left over.
+        const alone = (await handler(
+          job(workflowId, { profiles: ['dast'] }),
+          context(scanner)
+        )) as Summary;
+        expect(recorded).toEqual([]);
+        expect(alone).toMatchObject({
+          exits: ['dast: no parameterised target'],
+          stopped: null,
+          completed_groups: [],
+          skipped_groups: ['dast'],
+          remaining_groups: 0,
+        });
+        // An unfinished run that had nothing to fuzz.
+        const input = { profiles: ['dast', 'cves'], max_requests: 10 };
+        const first = (await handler(job(workflowId, input), context(scanner))) as Summary;
+        expect(recorded.map(groupOf)).toEqual(['http/cves/2026', 'http/cves/2025']);
+        expect(first).toMatchObject({
+          stopped: BUDGET_USED,
+          completed_groups: ['http/cves/2026'],
+          skipped_groups: ['dast'],
+          remaining_groups: 1,
+        });
+        // A parameter is mapped. The run that continues the first one fuzzes it.
+        await owner`
+          update redteam_surfaces
+          set params = ${owner.json([{ name: 'q', in: 'query', tags: ['example:ledger'] }])}
+          where workflow_id = ${workflowId}`;
+        recorded.length = 0;
+        const second = (await handler(
+          job(workflowId, { ...input, max_requests: 100 }),
+          context(scanner)
+        )) as Summary;
+        expect(recorded.map(groupOf)).toEqual(['dast', 'http/cves/2025']);
+        expect(recorded[0]?.args).toContain('-dast');
+        expect(second).toMatchObject({
+          stopped: null,
+          resumed_groups: 1,
+          completed_groups: ['http/cves/2026', 'dast', 'http/cves/2025'],
+          skipped_groups: [],
+          remaining_groups: 0,
+        });
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('says when a group does not fit one run and lets the other groups run first next time', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/cves/2024', 'http/cves/2025', 'http/cves/2026']);
+        // The newest group needs twelve requests; the other two need three each.
+        const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
+          const group = groupOf(toolRun);
+          for (let index = 0; index < (group === 'http/cves/2026' ? 12 : 3); index += 1)
+            await throughProxy(proxyUrl, `${target.origin}/${group}/${index}`);
+          return '';
+        });
+        const handler = redteamTemplates({ ...config, run });
+        const attempt = async (maxRequests: number): Promise<Summary> => {
+          recorded.length = 0;
+          return (await handler(
+            job(workflowId, { profiles: ['cves'], max_requests: maxRequests }),
+            context(scanner)
+          )) as Summary;
+        };
+        const note =
+          'The template group http/cves/2026 did not fit the limits of one run. Raise max_requests or the workflow request rate.';
+        const first = await attempt(10);
+        expect(recorded.map(groupOf)).toEqual(['http/cves/2026']);
+        expect(first).toMatchObject({
+          stopped: BUDGET_USED,
+          limit_note: note,
+          unfit_groups: ['http/cves/2026'],
+          completed_groups: [],
+          remaining_groups: 3,
+        });
+        // The same limits again: the other groups are covered first, and the run says again
+        // that the large group does not fit, instead of starting it from zero without a word.
+        const second = await attempt(10);
+        expect(recorded.map(groupOf)).toEqual([
+          'http/cves/2025',
+          'http/cves/2024',
+          'http/cves/2026',
+        ]);
+        expect(second).toMatchObject({
+          stopped: BUDGET_USED,
+          limit_note: note,
+          unfit_groups: ['http/cves/2026'],
+          completed_groups: ['http/cves/2025', 'http/cves/2024'],
+          remaining_groups: 1,
+        });
+        // With a budget that holds it, the group is covered and the profile is finished.
+        const third = await attempt(100);
+        expect(recorded.map(groupOf)).toEqual(['http/cves/2026']);
+        expect(third).toMatchObject({
+          stopped: null,
+          limit_note: null,
+          unfit_groups: [],
+          completed_groups: ['http/cves/2025', 'http/cves/2024', 'http/cves/2026'],
+          remaining_groups: 0,
+        });
+        const evidence = await laneEvidence(owner, workflowId);
+        expect(evidence.map((entry) => entry.summary.endsWith(`${BUDGET_USED} ${note}`))).toEqual([
+          true,
+          true,
+          false,
+        ]);
+        // A group that a limit cut after other groups had used part of it is not called too large.
+        const shared = await seed(owner, target.origin);
+        recorded.length = 0;
+        const cut = (await redteamTemplates({
+          ...config,
+          run: fakeTool(recorded, async (proxyUrl, toolRun) => {
+            for (let index = 0; index < 6; index += 1)
+              await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/${index}`);
+            return '';
+          }),
+        })(job(shared, { profiles: ['cves'], max_requests: 10 }), context(scanner))) as Summary;
+        expect(cut).toMatchObject({ stopped: BUDGET_USED, limit_note: null, unfit_groups: [] });
+        // The time limit is the other limit a group may not fit.
+        const slow = await seed(owner, target.origin);
+        const timed = (await redteamTemplates({
+          ...config,
+          run: fakeTool([], async (proxyUrl, toolRun) => {
+            await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/0`);
+            return { kind: 'timed_out', stdout: '' };
+          }),
+        })(job(slow, { profiles: ['cves'] }), context(scanner))) as Summary;
+        expect(timed).toMatchObject({
+          exits: ['http/cves/2026: timed_out'],
+          stopped: 'The run reached its time limit.',
+          limit_note: note,
+          unfit_groups: ['http/cves/2026'],
+        });
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('reports what the candidate limit and the output limit left out, and names the parameter', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'dast']);
+        const hostile = `a\nb\u202e${'x'.repeat(600)}`;
+        const long = `${target.origin}/${'p'.repeat(450)}?q=1`;
+        const run = fakeTool([], async (proxyUrl, toolRun) => {
+          if (groupOf(toolRun) === 'dast') {
+            await throughProxy(proxyUrl, `${target.origin}/search?q=1&lang=2`);
+            await throughProxy(proxyUrl, long);
+            const at = `${target.origin}/search?q=1&lang=2`;
+            return [
+              template('reflection', at, { fuzzing_parameter: 'q' }),
+              template('reflection', at, { fuzzing_parameter: 'lang' }),
+              template('hostile', at, { fuzzing_parameter: hostile }),
+              template('long', long, { fuzzing_parameter: 'q' }),
+            ].join('\n');
+          }
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          // 205 matches that would be candidates, then more lines than one group may report.
+          return Array.from({ length: 520 }, (_value, index) =>
+            template(`t-${index}`, `${target.origin}/`, {
+              info: { severity: index < 205 ? 'low' : 'info' },
+            })
+          ).join('\n');
+        });
+        const handler = redteamTemplates({ ...config, run });
+        const first = (await handler(
+          job(workflowId, { profiles: ['dast'] }),
+          context(scanner)
+        )) as Summary;
+        expect(first).toMatchObject({
+          matches: 4,
+          candidates_created: 4,
+          candidates_over_limit: 0,
+          output_truncated: false,
+        });
+        // Two parameters of one path are two candidates.
+        const named = await titles(owner, workflowId);
+        expect(named.slice(2)).toEqual([
+          `Template reflection at ${target.origin}/search (parameter lang)`,
+          `Template reflection at ${target.origin}/search (parameter q)`,
+        ]);
+        // A hostile name is bounded and printable.
+        expect(named[0]).toBe(
+          `Template hostile at ${target.origin}/search (parameter a\\u{a}b\\u{202e}${'x'.repeat(85)})`
+        );
+        // A long title is cut before the parameter, not through it.
+        expect(named[1]).toHaveLength(500);
+        expect(named[1]?.startsWith(`Template long at ${target.origin}/ppp`)).toBe(true);
+        expect(named[1]?.endsWith('ppp (parameter q)')).toBe(true);
+        const second = (await handler(
+          job(workflowId, { profiles: ['exposures'] }),
+          context(scanner)
+        )) as Summary;
+        expect(second).toMatchObject({
+          matches: 500,
+          candidates_created: 200,
+          candidates_existing: 0,
+          candidates_over_limit: 5,
+          informational_matches: 295,
+          output_truncated: true,
+        });
+        const evidence = await laneEvidence(owner, workflowId);
+        expect(evidence[1]?.summary).toBe(
+          'Template run with nuclei (exposures): 1 requests, 500 matches, 200 new candidates for review, 1 of 1 template groups covered. 5 more matches were left out at the limit of 200 new candidates for one run. The tool reported more matches than one template group may.'
+        );
+        expect(evidence[0]?.summary).toBe(
+          'Template run with nuclei (dast): 2 requests, 4 matches, 4 new candidates for review, 1 of 1 template groups covered.'
+        );
+        // What was left out is not lost: the next run stores it.
+        const third = (await handler(
+          job(workflowId, { profiles: ['exposures'] }),
+          context(scanner)
+        )) as Summary;
+        expect(third).toMatchObject({
+          candidates_created: 5,
+          candidates_existing: 200,
+          candidates_over_limit: 0,
+        });
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('does not repeat an exposure that the native check of the surface already proved', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/misconfiguration']);
+        await owner`
+          insert into redteam_surfaces (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', '/reports', 'GET', 'anyone',
+            '[]'::jsonb, 'test')`;
+        const surfaces = await owner<{ id: string; location: string }[]>`
+          select id, location from redteam_surfaces where workflow_id = ${workflowId}`;
+        const surface = (location: string): string =>
+          surfaces.find((entry) => entry.location === location)!.id;
+        const check = async (location: string, status: string, note: string): Promise<string> =>
+          (
+            await owner<{ id: string }[]>`
+              insert into redteam_checks
+                (workflow_id, surface_id, check_class, risk_score, priority, rationale, status, note,
+                 required_principals, auto_probe)
+              values (${workflowId}, ${surface(location)}, 'exposure', 50, 'medium', 'test',
+                ${status}, ${note}, 'none', 'none') returning id`
+          )[0]!.id;
+        const proven = await check(
+          '/search',
+          'todo',
+          'Active check candidate pending human review'
+        );
+        await check('/reports', 'pass', 'Resisted panoptes-active-v1. 2 of 2 cases ran.');
+        await owner`
+          insert into redteam_findings
+            (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+             remediation, review_status)
+          values (${workflowId}, ${proven}, ${surface('/search')}, 'Credentialed cross-origin read',
+            'medium', 'likely', 'native', 'native', 'native', 'pending')`;
+        const run = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/search`);
+          await throughProxy(proxyUrl, `${target.origin}/reports`);
+          return [
+            template('cors-misconfig', `${target.origin}/search`, {
+              info: { tags: ['cors', 'misconfig'] },
+            }),
+            template('cors-misconfig', `${target.origin}/reports`, {
+              info: { tags: ['cors', 'misconfig'] },
+            }),
+            // A match without an exposure tag is not the weakness that the native check proved.
+            template('header-injection', `${target.origin}/search`, { info: { tags: ['crlf'] } }),
+          ].join('\n');
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, { profiles: ['misconfiguration'] }),
+          context(scanner)
+        )) as Summary;
+        expect(summary).toMatchObject({
+          matches: 3,
+          corroborated_matches: 1,
+          candidates_created: 2,
+        });
+        const stored = await owner<{ title: string; reproduction: string }[]>`
+          select title, reproduction from redteam_findings
+          where workflow_id = ${workflowId} and check_id is null order by title`;
+        expect(stored.map((entry) => entry.title)).toEqual([
+          `Template cors-misconfig at ${target.origin}/reports`,
+          `Template header-injection at ${target.origin}/search`,
+        ]);
+        // The native exposure check tests one technique, so that it resisted is no caution.
+        expect(stored[0]?.reproduction).not.toContain('Caution:');
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('ends the run and its chain when the rules change between two groups', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'http/misconfiguration']);
+        // The rules change right after the first group stored its match: after that group was
+        // checked, and before the next one starts.
+        await owner.unsafe(`
+          create function test_forbid_after_match() returns trigger language plpgsql
+            security definer as $$
+          begin
+            update redteam_workflows set forbidden_classes = array['xss']
+              where id = new.workflow_id;
+            return new;
+          end $$;
+          create trigger test_forbid_after_match after insert on redteam_findings
+            for each row execute function test_forbid_after_match();`);
+        const run = fakeTool(recorded, async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/.git/config`);
+          return template('git-config', `${target.origin}/.git/config`);
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, {
+            profiles: ['exposures', 'misconfiguration'],
+            pipeline: { accept_discovered: false, steps: [] },
+          }),
+          context(scanner)
+        )) as Summary;
+        // The second group never started with arguments from rules that no longer hold. What
+        // the first group found and covered under the rules of its time stays.
+        expect(recorded).toHaveLength(1);
+        expect(summary).toMatchObject({
+          exits: ['http/exposures: exited 0'],
+          halted: 'The engagement rules changed during the run.',
+          completed_groups: ['http/exposures'],
+          remaining_groups: 1,
+          candidates_created: 1,
+          next_stage: null,
+        });
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The assessment ended at the templates stage: The engagement rules changed during the run.',
+        ]);
+        // The next run starts under the new rules, so it does not continue this one.
+        recorded.length = 0;
+        const next = (await redteamTemplates({ ...config, run })(
+          job(workflowId, { profiles: ['exposures', 'misconfiguration'] }),
+          context(scanner)
+        )) as Summary;
+        expect(next).toMatchObject({ halted: null, resumed_groups: 0 });
+        expect(recorded).toHaveLength(2);
+        expect(next.resume_key).not.toBe(summary.resume_key);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('ends the run and its chain when the rules changed by the time the tool exited', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'http/misconfiguration']);
+        const run = fakeTool(recorded, async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/.git/config`);
+          // The rules change, and the tool sends nothing more that could notice it.
+          await owner`update redteam_workflows set forbidden_classes = array['xss']
+            where id = ${workflowId}`;
+          return template('git-config', `${target.origin}/.git/config`);
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, {
+            profiles: ['exposures', 'misconfiguration'],
+            pipeline: { accept_discovered: false, steps: [] },
+          }),
+          context(scanner)
+        )) as Summary;
+        expect(recorded).toHaveLength(1);
+        expect(summary).toMatchObject({
+          exits: ['http/exposures: exited 0'],
+          halted: 'The engagement rules changed during the run.',
+          stopped: null,
+          completed_groups: [],
+          matches: 0,
+          candidates_created: 0,
+          next_stage: null,
+        });
+        expect(await titles(owner, workflowId)).toEqual([]);
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The assessment ended at the templates stage: The engagement rules changed during the run.',
+        ]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+});
+
+describe('bundled tool process', () => {
+  const start = (command: string, args: readonly string[], home: string): Promise<ToolExit> =>
+    runTool({
+      command,
+      args,
+      cwd: home,
+      home,
+      timeoutMs: 60_000,
+      signal: new AbortController().signal,
+    });
+
+  it('reads a binary that cannot be executed as missing and keeps the exit code of one that can', async () => {
+    const home = await scratch();
+    try {
+      const unusable = join(home, 'tool-without-exec-bit');
+      await writeFile(unusable, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+      expect(await start(unusable, [], home)).toEqual({ kind: 'missing', stdout: '' });
+      expect(await start(join(home, 'absent'), [], home)).toEqual({ kind: 'missing', stdout: '' });
+      // Of standard error only a bounded tail is kept, so that one fixed message can be told.
+      const script =
+        "process.stdout.write('out'); process.stderr.write('e'.repeat(5000) + ' tail'); process.exitCode = 3;";
+      const exit = await start(process.execPath, ['-e', script], home);
+      expect(exit).toMatchObject({ kind: 'exited', code: 3, stdout: 'out' });
+      expect(exit.stderr).toHaveLength(2048);
+      expect(exit.stderr?.endsWith('e tail')).toBe(true);
+      expect(await start(process.execPath, ['-e', ''], home)).toEqual({
+        kind: 'exited',
+        code: 0,
+        stdout: '',
+      });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

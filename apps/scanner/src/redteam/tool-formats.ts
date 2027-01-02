@@ -4,6 +4,7 @@
 // against a new upstream release. Tool output is untrusted: every field is bounded, URLs lose
 // their credentials and query strings, and nothing here is executed or followed.
 
+import { createHash } from 'node:crypto';
 import { isMethodOverrideName, type RedteamTemplateProfile } from '@panoptes/core';
 
 /** Template directories, relative to the bundled snapshot root, that each profile runs. */
@@ -334,12 +335,26 @@ export interface NucleiMatch {
   readonly origin: string;
   /** Path only; the query string of a match is dropped. */
   readonly path: string;
+  /** SHA-256 (hex) of the origin and the whole pathname, as an egress receipt carries it. */
+  readonly path_sha256: string;
+  /**
+   * SHA-256 (hex) of the origin, the pathname and the query string of each URL the tool
+   * reported for this match, first seen first, at most `MAX_MATCH_URLS`. It identifies the
+   * request of a match without keeping the query.
+   */
+  readonly url_sha256: readonly string[];
   readonly description: string | null;
   readonly remediation: string | null;
   readonly parameter: string | null;
 }
 
 const SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
+/** How many reported URLs one match keeps a digest of. */
+export const MAX_MATCH_URLS = 8;
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
 
 function tagList(value: unknown): string[] {
   const raw = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
@@ -353,7 +368,7 @@ function tagList(value: unknown): string[] {
 /** Matches from a nuclei JSONL stream, one per template, path and parameter. */
 export function parseNucleiActiveOutput(stdout: string, limit = 500): ToolParse<NucleiMatch> {
   const parsed = jsonLines(stdout);
-  const found = new Map<string, NucleiMatch>();
+  const found = new Map<string, NucleiMatch & { url_sha256: string[] }>();
   let truncated = false;
   for (const value of parsed.values) {
     const line = record(value);
@@ -363,7 +378,10 @@ export function parseNucleiActiveOutput(stdout: string, limit = 500): ToolParse<
     if (line === null || info === null || templateId === null || url === null) continue;
     if (line['matcher-status'] === false) continue;
     const severity = text(info.severity, 20)?.toLowerCase() ?? 'info';
-    const match: NucleiMatch = {
+    // The same two values as the egress proxy puts in a receipt for the request.
+    const target = `${url.origin}${url.pathname}`;
+    const urlDigest = sha256Hex(`${target}${url.search}`);
+    const match = {
       template_id: templateId.replace(/[^A-Za-z0-9_.:-]/g, '_'),
       name: text(info.name, 300) ?? templateId,
       severity: (SEVERITIES.has(severity) ? severity : 'info') as NucleiMatch['severity'],
@@ -371,12 +389,20 @@ export function parseNucleiActiveOutput(stdout: string, limit = 500): ToolParse<
       matcher: text(line['matcher-name'], 200),
       origin: url.origin,
       path: url.pathname.slice(0, 2000),
+      path_sha256: sha256Hex(target),
+      url_sha256: [urlDigest],
       description: text(info.description, 4000),
       remediation: text(info.remediation, 4000),
       parameter: text(line.fuzzing_parameter, 200),
     };
     const key = `${match.template_id} ${match.origin}${match.path} ${match.parameter ?? ''}`;
-    if (found.has(key)) continue;
+    const known = found.get(key);
+    if (known !== undefined) {
+      // The same match with another payload: one match, and one more request that may prove it.
+      if (known.url_sha256.length < MAX_MATCH_URLS && !known.url_sha256.includes(urlDigest))
+        known.url_sha256.push(urlDigest);
+      continue;
+    }
     if (found.size >= limit) {
       truncated = true;
       continue;

@@ -1,4 +1,4 @@
-import { X509Certificate } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { once } from 'node:events';
 import http, {
@@ -414,8 +414,26 @@ describe('egress proxy: plain HTTP', SLOW, () => {
         'X-MS-Original-URL': '/admin/purge',
         'X-Custom-Rewrite-Path': '/admin/purge',
         'Http-Method-Override': 'DELETE',
+        // Headers that name another host, and the rest of the original and rewrite families.
+        'X-Forwarded-Host': 'internal.example.test',
+        'X-Forwarded-Server': 'internal.example.test',
+        'X-Host': 'internal.example.test',
+        Forwarded: 'host=internal.example.test',
+        'X-Original-Host': 'internal.example.test',
+        'X-Original-Request-Uri': '/admin/purge',
+        'X-Invoke-Path': '/admin/purge',
+        'X-Matched-Path': '/admin/purge',
+        'X-Tunneled-Method': 'DELETE',
+        'X-HTTP-Host-Override': 'internal.example.test',
+        'X-Original-Remote-Addr': '127.0.0.1',
+        'X-Rewrite-Anything': '/admin/purge',
+        x_FORWARDED_host: 'internal.example.test',
+        X_Original_Host: 'internal.example.test',
         'X-Kept': 'yes',
         'X-Forwarded-For': '203.0.113.9',
+        // Names that only resemble the families are ordinary custom headers.
+        'X-Originality': 'kept',
+        'X-Hostname-Hint': 'kept',
       },
     });
     expect(reply.status).toBe(200);
@@ -426,7 +444,25 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect(hit.headers['x-kept']).toBe('yes');
     // A client address hint names no other path or method, so it is left alone.
     expect(hit.headers['x-forwarded-for']).toBe('203.0.113.9');
+    expect(hit.headers['x-originality']).toBe('kept');
+    expect(hit.headers['x-hostname-hint']).toBe('kept');
+    // The authority is the admitted one, whatever a header named.
+    expect(hit.headers.host).toBe(`127.0.0.1:${upstream.port}`);
     for (const name of [
+      'x-forwarded-host',
+      'x-forwarded-server',
+      'x-host',
+      'forwarded',
+      'x-original-host',
+      'x-original-request-uri',
+      'x-invoke-path',
+      'x-matched-path',
+      'x-tunneled-method',
+      'x-http-host-override',
+      'x-original-remote-addr',
+      'x-rewrite-anything',
+      'x_forwarded_host',
+      'x_original_host',
       'x_original_url',
       'x-forwarded-uri',
       'x-forwarded-prefix',
@@ -450,7 +486,7 @@ describe('egress proxy: plain HTTP', SLOW, () => {
 
   it('does not send a request that names a method override, in any encoding', async () => {
     const upstream = await startUpstream((_hit, res) => res.end('ok'));
-    const { proxy, admitted } = await startProxy();
+    const { proxy, admitted, receipts } = await startProxy();
     const target = `http://127.0.0.1:${upstream.port}/items`;
     const form = 'application/x-www-form-urlencoded';
     const post = (body: string | Buffer, type?: string, extra: Record<string, string> = {}) =>
@@ -517,6 +553,41 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     for (const charset of ['ibm037', 'utf-7', 'utf-16', '"ibm500"'])
       expect((await post('a=1', `${form}; charset=${charset}`)).status, charset).toBe(400);
     expect((await post('a=1', `${form}; charset=utf-8; charset=ibm037`)).status).toBe(400);
+    // The RFC 2231 forms of the parameter are not decoded, so such a body is not sent.
+    for (const type of [
+      `${form}; charset*=utf-8''ibm037`,
+      `${form}; charset*=''utf-8`,
+      `${form}; CHARSET*0="ibm"; charset*1="037"`,
+      `${form}; charset *= utf-8''utf-7`,
+      `${form}; charset=utf-8; charset*0*=ibm037`,
+    ])
+      expect((await post('a=1', type)).status, type).toBe(400);
+    // Node reads the first Content-Type line only and a target may read another, so a request
+    // with more than one is not sent, whatever they say.
+    for (const types of [
+      [form, `${form}; charset=ibm037`],
+      [`${form}; charset=utf-8`, 'text/plain; charset=utf-7'],
+      [form, form],
+    ]) {
+      const reply = await viaProxy(proxy, target, {
+        method: 'POST',
+        body: 'a=1',
+        headers: { 'Content-Type': types },
+      });
+      expect(reply.status, types.join(' | ')).toBe(400);
+      expect(reply.headers['x-panoptes-egress']).toBe('refused');
+      expect(reply.body).toBe('Request target not accepted by the egress proxy.\n');
+    }
+    expect(receipts.at(-1)).toMatchObject({
+      outcome: 'refused',
+      reason: 'request body not accepted',
+    });
+    // The same holds for a request without a body.
+    const bodiless = await viaProxy(proxy, target, {
+      headers: { 'Content-Type': ['text/plain', 'application/json'] },
+    });
+    expect(bodiless.status).toBe(400);
+    expect(receipts.at(-1)?.reason).toBe('request body not accepted');
     expect(upstream.hits.length).toBe(sent);
     // Admission is not even asked about such a request.
     expect(admitted.length).toBe(admittedBefore);
@@ -1007,6 +1078,25 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect(serialized).not.toContain('QUERYSECRET');
     expect(serialized).not.toContain('api_key');
     expect(serialized).not.toContain('?');
+    // Two digests identify the exact target instead: one of the origin and the whole path, one
+    // that also covers the query. Refused and failed exchanges carry them as well.
+    const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
+    expect(receipts.map((receipt) => [receipt.path_sha256, receipt.url_sha256])).toEqual(
+      ['/ok', '/denied', '/big', '/trace', `/${'p'.repeat(5000)}`].map((path) => [
+        digest(`${base}${path}`),
+        digest(`${base}${path}${query}`),
+      ])
+    );
+    await viaProxy(proxy, `${base}/ok?api_key=OTHER`);
+    await viaProxy(proxy, `${base}/ok`);
+    expect(receipts[5]!.path_sha256).toBe(receipts[0]!.path_sha256);
+    expect(receipts[5]!.url_sha256).not.toBe(receipts[0]!.url_sha256);
+    // Without a query both digests are the same value.
+    expect(receipts[6]!.url_sha256).toBe(receipts[6]!.path_sha256);
+    expect(receipts[6]!.path_sha256).toBe(receipts[0]!.path_sha256);
+    // A request that named no acceptable target has nothing to identify.
+    await viaProxy(proxy, '/relative/path?x=1');
+    expect(receipts[7]).toMatchObject({ outcome: 'refused', path_sha256: '', url_sha256: '' });
   });
 
   it('dials only the addresses admission pinned', async () => {
@@ -1109,6 +1199,8 @@ describe('egress proxy: plain HTTP', SLOW, () => {
         method: '',
         origin: '',
         path: '',
+        path_sha256: '',
+        url_sha256: '',
         status: null,
         outcome: 'refused',
         reason: 'too many connections',
@@ -1420,10 +1512,12 @@ describe('egress proxy: HTTPS interception', SLOW, () => {
           'origin',
           'outcome',
           'path',
+          'path_sha256',
           ...(receipt.reason === undefined ? [] : ['reason']),
           'request_bytes',
           'response_bytes',
           'status',
+          'url_sha256',
         ].sort()
       );
     }

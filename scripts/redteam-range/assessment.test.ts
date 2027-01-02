@@ -3,7 +3,18 @@ import { describe, expect, it } from 'vitest';
 import { runRangeAssessment, type AssessmentScore } from './assessment.js';
 
 const TIMEOUT_MS = 900_000;
-const STAGES = ['redteam.crawl', 'redteam.active', 'redteam.templates'];
+/**
+ * The chain as it must run: the crawl, then the active stage, which runs again (at most twice)
+ * when it accepted surfaces of its own, then the template checks.
+ */
+function expectChain(ran: readonly string[]): void {
+  expect(ran[0]).toBe('redteam.crawl');
+  expect(ran.at(-1)).toBe('redteam.templates');
+  const active = ran.slice(1, -1);
+  expect(active.length).toBeGreaterThanOrEqual(1);
+  expect(active.length).toBeLessThanOrEqual(3);
+  expect(active.every((kind) => kind === 'redteam.active')).toBe(true);
+}
 const realTools =
   process.env.PANOPTES_TEST_REDTEAM_TOOLS === '1' &&
   process.env.PANOPTES_SCANNER_KATANA_BIN !== undefined &&
@@ -27,7 +38,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       const score = await runRangeAssessment('vulnerable');
       await keep(score);
       expect(score.stages).toEqual(['crawl', 'active', 'templates']);
-      expect(score.ran).toEqual(STAGES);
+      expectChain(score.ran);
       // Discovery and proof together: nothing was mapped before the request.
       const weaknesses = score.cases.filter((entry) => entry.kind === 'weakness');
       expect(weaknesses.length).toBe(13);
@@ -52,11 +63,22 @@ describe('a whole assessment against the Northwind Ledger range', () => {
     async () => {
       const score = await runRangeAssessment('fixed');
       await keep(score);
-      expect(score.ran).toEqual(STAGES);
+      expectChain(score.ran);
       expect(score.tp).toBe(0);
       expect(score.fp).toBe(0);
       expect(score.candidates).toBe(0);
       expect(score.unexpected_candidates).toEqual([]);
+      // The silence is earned: everything was discovered, tested and decided, except the two
+      // decoys that no run may decide.
+      expect(score.undiscovered).toEqual([]);
+      expect(score.surfaces_accepted).toBeGreaterThan(0);
+      expect(
+        score.cases
+          .filter((entry) => entry.outcome !== 'tn')
+          .map((entry) => entry.id)
+          .sort()
+      ).toEqual(['decoy-sql-docs', 'decoy-waf']);
+      expect(score.requests).toBeGreaterThan(300);
       expect(score.canary_hits).toBe(0);
     },
     TIMEOUT_MS
@@ -72,7 +94,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       });
       await keep(score);
       expect(score.crawler).toBe('katana');
-      expect(score.ran).toEqual(STAGES);
+      expectChain(score.ran);
       expect(score.cases.filter((entry) => entry.outcome === 'fp')).toEqual([]);
       expect(score.unexpected_candidates).toEqual([]);
       expect(score.canary_hits).toBe(0);

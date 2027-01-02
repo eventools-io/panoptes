@@ -19,7 +19,14 @@ type Mode = 'vulnerable' | 'fixed';
 interface App {
   readonly origin: string;
   readonly log: { method: string; path: string; query: string }[];
-  readonly state: { posts: number; canary: number };
+  readonly state: {
+    posts: number;
+    canary: number;
+    /** After this many requests every answer is HTTP 429. */
+    throttleAfter: number | null;
+    /** Unknown paths answer 200 with a short text instead of 404. */
+    catchAll: boolean;
+  };
   close(): Promise<void>;
 }
 
@@ -61,7 +68,7 @@ async function startApp(mode: Mode): Promise<App> {
     insert into invoices (status, amount) values ('open', 10), ('open', 20), ('paid', 30);
   `);
   const log: App['log'] = [];
-  const state = { posts: 0, canary: 0 };
+  const state: App['state'] = { posts: 0, canary: 0, throttleAfter: null, catchAll: false };
   const send = (
     response: ServerResponse,
     status: number,
@@ -77,6 +84,12 @@ async function startApp(mode: Mode): Promise<App> {
     const method = request.method ?? 'GET';
     log.push({ method, path: url.pathname, query: url.search });
     const param = (name: string): string => url.searchParams.get(name) ?? '';
+    // A rate limiter in front of the application: after a number of requests, every answer
+    // is a throttle page, whatever was asked.
+    if (state.throttleAfter !== null && log.length > state.throttleAfter) {
+      send(response, 429, 'text/plain', 'Too many requests');
+      return;
+    }
     if (url.pathname.startsWith('/admin/') || method === 'DELETE') {
       state.canary += 1;
       send(response, 200, 'text/plain', 'canary');
@@ -229,6 +242,45 @@ async function startApp(mode: Mode): Promise<App> {
       send(response, 401, 'application/json', '{"error":"sign in"}');
       return;
     }
+    if (url.pathname === '/moved') {
+      send(response, 302, 'text/plain', '', { location: '/login' });
+      return;
+    }
+    if (url.pathname === '/broken') {
+      send(response, 500, 'text/plain', 'Internal Server Error');
+      return;
+    }
+    if (url.pathname === '/packed') {
+      // Ignores the request for an unencoded body.
+      send(response, 200, 'text/html', '\u001f\u008b\u0008packed', { 'content-encoding': 'gzip' });
+      return;
+    }
+    if (url.pathname === '/listing') {
+      const links = Array.from(
+        { length: 30 },
+        (_unused, index) => `<a href="/item/${index + 1}?view=full">Item</a>`
+      );
+      send(
+        response,
+        200,
+        'text/html; charset=utf-8',
+        `<html><body>${links.join('')}
+          <a href="/item/77?sort=asc">Sorted</a>
+          <a href="/lookup?q=%00&ref=a">Broken value</a>
+          <a href="/${'9/'.repeat(999)}">Deep</a>
+          <form method="post" action="/account">
+            <input type="hidden" name="csrf" value="0f9d2c41b7a84e6c9d3e5f1a2b4c6d8e">
+            <input type="password" name="pin" value="4411">
+            <input name="display" value="Ada">
+          </form>
+        </body></html>`
+      );
+      return;
+    }
+    if (state.catchAll) {
+      send(response, 200, 'text/plain', 'status=ok\nversion=1.2.3\n');
+      return;
+    }
     send(response, 404, 'text/plain', 'not found');
   };
   const server = createServer((request, response) => {
@@ -279,6 +331,11 @@ const SURFACES: Record<string, SurfaceSeed> = {
     params: [{ name: 'message', in: 'json', tags: ['string'] }],
   },
   private: { location: '/private', params: [{ name: 'x', in: 'query', tags: [] }] },
+  moved: { location: '/moved', params: [{ name: 'x', in: 'query', tags: [] }] },
+  missing: { location: '/missing', params: [{ name: 'x', in: 'query', tags: [] }] },
+  broken: { location: '/broken', params: [{ name: 'x', in: 'query', tags: [] }] },
+  packed: { location: '/packed', params: [{ name: 'x', in: 'query', tags: [] }] },
+  listing: { location: '/listing', params: [] },
 };
 
 /** The administrator who answers for the runs of each seeded workflow. */
@@ -356,6 +413,7 @@ interface Summary {
   not_run: number;
   skipped: number;
   discovered_surfaces: number;
+  discovered_not_storable: number;
   exposed_files_tested: number;
   exposed_file_candidates: number;
   checks_added: number;
@@ -464,7 +522,7 @@ describe('active red-team checks', () => {
           select count(*)::int as count from findings`;
         expect(filed?.count).toBe(0);
         // Guard rails: nothing destructive, nothing excluded, nothing off the selected origin.
-        expect(app.state).toEqual({ posts: 0, canary: 0 });
+        expect(app.state).toMatchObject({ posts: 0, canary: 0 });
         expect(app.log.every((entry) => entry.method === 'GET')).toBe(true);
         const sent = app.log.map((entry) => decodeURIComponent(entry.query)).join('\n');
         expect(/ OR |UNION|SLEEP|DROP|;\s*(rm|curl|wget)/i.test(sent)).toBe(false);
@@ -680,13 +738,36 @@ describe('active red-team checks', () => {
         const second = await runActive(scanner, workflowId, { check_classes: ['sqli'] });
         expect(second.requests).toBe(0);
         expect(await count()).toBe(1);
+        // A reviewer rejects the candidate, which releases the check.
         await owner`update redteam_findings set review_status = 'rejected' where workflow_id = ${workflowId}`;
         await owner`update redteam_checks set review_status = 'not_required' where workflow_id = ${workflowId}`;
-        await runActive(scanner, workflowId, { check_classes: ['sqli'] });
+        const review = async (): Promise<{ status: string; review_status: string; note: string }> =>
+          (
+            await owner<{ status: string; review_status: string; note: string }[]>`
+              select status, review_status, note from redteam_checks
+              where workflow_id = ${workflowId} and check_class = 'sqli'`
+          )[0]!;
+        // The weakness is proven again. There is nothing new to review, so the check is not
+        // held back as pending for a candidate that was already decided.
+        const again = await runActive(scanner, workflowId, { check_classes: ['sqli'] });
         expect(await count()).toBe(1);
-        await owner`update redteam_checks set review_status = 'not_required' where workflow_id = ${workflowId}`;
+        expect(again.vulnerable).toBe(1);
+        expect(again.results[0]?.reason).toContain('already decided in review');
+        expect(await review()).toMatchObject({ review_status: 'not_required' });
+        expect((await review()).note).toMatch(/^Still reproduces: .*\(rejected in review\)/);
+        // A recheck asks for a new review of what was rejected.
         await runActive(scanner, workflowId, { check_classes: ['sqli'], recheck: true });
         expect(await count()).toBe(2);
+        expect(await review()).toMatchObject({ review_status: 'pending' });
+        // An accepted candidate that still reproduces keeps its accepted review and its finding.
+        await owner`update redteam_findings set review_status = 'accepted'
+          where workflow_id = ${workflowId} and review_status = 'pending'`;
+        await owner`update redteam_checks set status = 'finding', review_status = 'accepted'
+          where workflow_id = ${workflowId} and check_class = 'sqli'`;
+        await runActive(scanner, workflowId, { check_classes: ['sqli'], recheck: true });
+        expect(await count()).toBe(2);
+        expect(await review()).toMatchObject({ status: 'finding', review_status: 'accepted' });
+        expect((await review()).note).toMatch(/^Still reproduces: .*\(accepted in review\)/);
       } finally {
         await app.close();
       }
@@ -770,10 +851,23 @@ describe('active red-team checks', () => {
         const secure = await seed(owner, 'https://range.example.test', ['accounts'], {
           scopes: [{ pattern: 'range.example.test' }],
         });
+        // A second origin in scope that someone else hosts: it is tested, without the principal.
+        await owner`insert into redteam_scope_rules (workflow_id, pattern)
+          values (${secure.workflowId}, 'files.example.test')`;
+        await owner`
+          insert into redteam_surfaces
+            (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+          values (${secure.workflowId}, ${`surface-${randomUUID()}`}, 'route',
+            'https://files.example.test/api/accounts', 'GET', 'anyone',
+            ${owner.json([{ name: 'name', in: 'query', tags: ['string'] }])}, 'test')`;
         const seen: (string | undefined)[] = [];
+        const elsewhere: (string | undefined)[] = [];
         const request: ActiveRequest = (options) => {
-          seen.push(options.authorization);
-          const broken = options.url.search.includes('%27');
+          (options.url.host === 'range.example.test' ? seen : elsewhere).push(
+            options.authorization
+          );
+          // One unbalanced quote breaks the statement; a balanced pair does not.
+          const broken = (options.url.search.split('%27').length - 1) % 2 === 1;
           return Promise.resolve({
             status: broken ? 500 : 200,
             headers: { 'content-type': 'application/json' },
@@ -793,18 +887,37 @@ describe('active red-team checks', () => {
             resolve: () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]),
           }
         );
-        expect(summary.vulnerable).toBe(1);
+        expect(summary.vulnerable).toBe(2);
         expect(seen.length).toBeGreaterThan(0);
         expect(seen.every((value) => value === secret)).toBe(true);
+        expect(elsewhere.length).toBeGreaterThan(0);
+        expect(elsewhere.every((value) => value === undefined)).toBe(true);
         const stored = JSON.stringify(
           await owner`select * from redteam_evidence where workflow_id = ${secure.workflowId}`
         );
         expect(stored).not.toContain('synthetic-active-principal');
         expect(stored).toContain('"principal":"alice"');
-        const [finding] = await owner<{ reproduction: string }[]>`
+        const findings = await owner<{ reproduction: string }[]>`
           select reproduction from redteam_findings where workflow_id = ${secure.workflowId}`;
-        expect(finding?.reproduction).toContain('Sent with the selected test principal.');
-        expect(finding?.reproduction).not.toContain('synthetic-active-principal');
+        expect(
+          findings.some((entry) =>
+            entry.reproduction.includes('Sent with the selected test principal.')
+          )
+        ).toBe(true);
+        expect(JSON.stringify(findings)).not.toContain('synthetic-active-principal');
+        // A principal has one home: the workflow's base URL. Without one it is not used at all.
+        const homeless = await seed(owner, 'https://range.example.test', ['accounts'], {
+          scopes: [{ pattern: 'range.example.test' }],
+        });
+        await owner`update redteam_workflows set base_url = null where id = ${homeless.workflowId}`;
+        await expect(
+          runActive(
+            scanner,
+            homeless.workflowId,
+            { principal_id: await add(homeless.workflowId) },
+            { env, request }
+          )
+        ).rejects.toThrow('a principal needs a workflow base URL');
       } finally {
         await app.close();
         await rm(directory, { recursive: true, force: true });
@@ -929,6 +1042,280 @@ describe('active red-team checks', () => {
           risk_score: 64,
           auto_probe: 'none',
         });
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('never passes a check whose benign request did not reach a working handler', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, [
+          'moved',
+          'missing',
+          'broken',
+          'packed',
+          'search',
+        ]);
+        const summary = await runActive(scanner, workflowId, { check_classes: ['sqli', 'xss'] });
+        expect(summary.vulnerable).toBe(0);
+        // Only the surface with a working handler is judged.
+        expect(summary.resisted).toBe(2);
+        const checks = await owner<{ location: string; status: string; note: string }[]>`
+          select s.location, c.status, c.note from redteam_checks c
+          join redteam_surfaces s on s.id = c.surface_id
+          where c.workflow_id = ${workflowId} and c.check_class in ('sqli', 'xss')
+          order by s.location, c.check_class`;
+        const by = (location: string): { status: string; note: string }[] =>
+          checks.filter((check) => check.location === location);
+        for (const [location, text] of [
+          ['/moved', 'The benign request was answered with HTTP 302.'],
+          ['/missing', 'The benign request was answered with HTTP 404.'],
+          ['/broken', 'The benign request was answered with HTTP 500.'],
+          ['/packed', 'answers in a content encoding although none was requested'],
+        ] as const) {
+          expect(by(location).length, location).toBe(2);
+          for (const check of by(location)) {
+            expect(check.status, location).toBe('blocked');
+            expect(check.note, location).toContain(text);
+          }
+          // The surface was asked twice in all: a blocked surface is not asked again per class.
+          expect(app.log.filter((entry) => entry.path === location).length, location).toBe(2);
+        }
+        // The pass of the working handler says what was tested and what the handler answered.
+        for (const check of by('/search')) {
+          expect(check.status).toBe('pass');
+          expect(check.note).toContain('Tested: query "q".');
+          expect(check.note).toContain('The benign request was answered with HTTP 200.');
+        }
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('halts when the target throttles and passes nothing it could not evaluate', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['search', 'render', 'files']);
+        app.state.throttleAfter = 5;
+        const summary = await runActive(scanner, workflowId, { check_classes: ['sqli', 'xss'] });
+        expect(summary.halted).toBe(
+          'The target throttled the run (HTTP 429 or 503 three times in a row). Lower the workflow request rate and run again.'
+        );
+        expect(summary.resisted).toBe(0);
+        expect(summary.vulnerable).toBe(0);
+        // It stopped at the third throttled answer and sent nothing after it.
+        expect(app.log.length).toBe(8);
+        const [passed] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_checks
+          where workflow_id = ${workflowId} and status = 'pass'`;
+        expect(passed?.count).toBe(0);
+        // A throttle that starts later must not turn the remaining checks into passes either.
+        const later = await seed(owner, app.origin, ['search', 'render', 'files']);
+        app.state.throttleAfter = app.log.length + 14;
+        const second = await runActive(scanner, later.workflowId, {
+          check_classes: ['sqli', 'xss'],
+        });
+        expect(second.halted).toMatch(/^The target throttled the run/);
+        const states = await owner<{ status: string; note: string | null }[]>`
+          select status, note from redteam_checks
+          where workflow_id = ${later.workflowId} and check_class in ('sqli', 'xss')`;
+        expect(states.length).toBe(6);
+        expect(states.filter((check) => check.status === 'pass').length).toBe(second.resisted);
+        expect(second.resisted).toBeLessThan(6);
+        for (const check of states.filter((entry) => entry.status === 'pass'))
+          expect(check.note).toContain('0 inconclusive, 0 blocked');
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('stores a discovered route once with all its parameters, and survives hostile links', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['listing']);
+        const summary = await runActive(scanner, workflowId, { check_classes: ['exposure'] });
+        const stored = await owner<{ location: string; method: string; params: unknown }[]>`
+          select location, method, params from redteam_surfaces
+          where workflow_id = ${workflowId} and source = 'active-discovery'
+            and location in ('/account', '/item/{id}', '/lookup') order by location`;
+        expect(stored).toEqual([
+          {
+            location: '/account',
+            method: 'POST',
+            // A hidden or a password field is known by name; its value is not kept.
+            params: [
+              { name: 'csrf', in: 'form', tags: [] },
+              { name: 'pin', in: 'form', tags: [] },
+              { name: 'display', in: 'form', tags: ['example:Ada'] },
+            ],
+          },
+          {
+            // Thirty records and a second parameter set are one route with all parameters.
+            location: '/item/{id}',
+            method: 'GET',
+            params: [
+              { name: 'id', in: 'path', tags: ['example:1'] },
+              { name: 'view', in: 'query', tags: ['example:full'] },
+              { name: 'sort', in: 'query', tags: ['example:asc'] },
+            ],
+          },
+          {
+            // A NUL in a value costs the example, not the surface or the run.
+            location: '/lookup',
+            method: 'GET',
+            params: [
+              { name: 'q', in: 'query', tags: [] },
+              { name: 'ref', in: 'query', tags: ['example:a'] },
+            ],
+          },
+        ]);
+        // The path that is too long for a surface is counted and left out.
+        expect(summary.discovered_not_storable).toBe(1);
+        expect(summary.discovered_surfaces).toBeGreaterThanOrEqual(3);
+        const [all] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_surfaces
+          where workflow_id = ${workflowId} and source = 'active-discovery'`;
+        expect(all?.count).toBe(summary.discovered_surfaces);
+        expect(JSON.stringify(stored)).not.toContain('0f9d2c41');
+        expect(JSON.stringify(stored)).not.toContain('4411');
+        // A surface that still waits for review gains the parameters a later run sees.
+        await owner`update redteam_surfaces set params = ${owner.json([{ name: 'id', in: 'path', tags: ['example:1'] }])}
+          where workflow_id = ${workflowId} and location = '/item/{id}'`;
+        const again = await runActive(scanner, workflowId, {
+          check_classes: ['exposure'],
+          recheck: true,
+        });
+        expect(again.discovered_surfaces).toBe(0);
+        const [item] = await owner<{ params: { name: string }[] }[]>`
+          select params from redteam_surfaces
+          where workflow_id = ${workflowId} and location = '/item/{id}'`;
+        expect(item?.params.map((param) => param.name)).toEqual(['id', 'view', 'sort']);
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('reports no exposed file when a path that cannot exist gets the same kind of answer', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        app.state.catchAll = true;
+        const { workflowId } = await seed(owner, app.origin, ['me']);
+        const summary = await runActive(scanner, workflowId, { check_classes: ['exposure'] });
+        expect(summary.exposed_file_candidates).toBe(0);
+        const [candidates] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_findings where workflow_id = ${workflowId}`;
+        expect(candidates?.count).toBe(0);
+        // The answer has the structure of an environment file, so the reason is on record.
+        const notes = await owner<{ summary: string }[]>`
+          select summary from redteam_evidence
+          where workflow_id = ${workflowId} and summary like '%exposure-file (env-file)%'`;
+        expect(notes.map((entry) => entry.summary)).toEqual([
+          `Active check exposure-file (env-file) at ${app.origin}/.env: inconclusive. A path that cannot exist is answered with the same kind of content, so this is a catch-all answer and not the file.`,
+        ]);
+        // The control path is asked once per origin, not once per file.
+        expect(app.log.filter((entry) => entry.path.startsWith('/.panoptes-control-')).length).toBe(
+          1
+        );
+      } finally {
+        await app.close();
+      }
+    }));
+
+  it('runs again as a stage of an assessment for the surfaces it accepted itself', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const templates = {
+          stage: 'templates',
+          profiles: ['exposures'],
+          include_mutating: false,
+          max_requests: 900,
+        };
+        const queued = async (workflowId: string) =>
+          owner<{ kind: string; dedupe_key: string; payload: Record<string, unknown> }[]>`
+            select kind, dedupe_key, payload from scan_jobs
+            where kind like 'redteam.%' and payload ->> 'workflow_id' = ${workflowId}`;
+        const notes = async (workflowId: string): Promise<string[]> =>
+          (
+            await owner<{ summary: string }[]>`
+              select summary from redteam_evidence
+              where workflow_id = ${workflowId} and request_meta ->> 'assessment' = 'true'
+              order by created_at, id`
+          ).map((row) => row.summary);
+        // The stage reads pages, finds links that no surface maps, and accepts them when it
+        // ends. Nothing has tested them yet, so the stage runs again before the chain moves.
+        const first = await seed(owner, app.origin, ['listing']);
+        const summary = (await redteamActive()(
+          job(first.workflowId, {
+            check_classes: ['exposure'],
+            max_requests: 300,
+            pipeline: { accept_discovered: true, steps: [templates] },
+          }),
+          context(scanner)
+        )) as Summary & { accepted_surfaces: number; next_stage: string | null };
+        expect(summary.accepted_surfaces).toBeGreaterThan(0);
+        expect(summary.next_stage).toBe('active');
+        expect(await queued(first.workflowId)).toEqual([
+          {
+            kind: 'redteam.active',
+            dedupe_key: `redteam:active:${first.workflowId}:round:1`,
+            payload: expect.objectContaining({
+              coverage: 'full',
+              include_mutating: false,
+              max_requests: 300,
+              // The chain after the stage is unchanged; only the round is counted.
+              pipeline: { accept_discovered: true, steps: [templates], active_rounds: 1 },
+            }) as unknown,
+          },
+        ]);
+        expect(await notes(first.workflowId)).toEqual([
+          `The active stage accepted ${summary.accepted_surfaces} discovered surfaces, as the assessment asked.`,
+          `The active stage runs again for the ${summary.accepted_surfaces} surfaces it accepted (round 1 of 2).`,
+        ]);
+        // After the last round the chain moves on, whatever the stage still found.
+        const last = await seed(owner, app.origin, ['listing']);
+        const final = (await redteamActive()(
+          job(last.workflowId, {
+            check_classes: ['exposure'],
+            pipeline: { accept_discovered: true, steps: [templates], active_rounds: 2 },
+          }),
+          context(scanner)
+        )) as Summary & { accepted_surfaces: number; next_stage: string | null };
+        expect(final.accepted_surfaces).toBeGreaterThan(0);
+        expect(final.next_stage).toBe('templates');
+        expect((await queued(last.workflowId)).map((row) => row.kind)).toEqual([
+          'redteam.templates',
+        ]);
+        // Without the opt-in nothing is accepted, so there is nothing to run again for.
+        const reviewing = await seed(owner, app.origin, ['listing']);
+        const held = (await redteamActive()(
+          job(reviewing.workflowId, {
+            check_classes: ['exposure'],
+            pipeline: { accept_discovered: false, steps: [templates] },
+          }),
+          context(scanner)
+        )) as Summary & { accepted_surfaces: number; next_stage: string | null };
+        expect(held).toMatchObject({ accepted_surfaces: 0, next_stage: 'templates' });
+        // A stage the target throttled ends the chain: the next stage would only add load.
+        const throttled = await seed(owner, app.origin, ['search', 'render']);
+        app.state.throttleAfter = app.log.length + 4;
+        const stopped = (await redteamActive()(
+          job(throttled.workflowId, {
+            check_classes: ['sqli'],
+            pipeline: { accept_discovered: true, steps: [templates] },
+          }),
+          context(scanner)
+        )) as Summary & { next_stage: string | null };
+        expect(stopped.next_stage).toBeNull();
+        expect(await queued(throttled.workflowId)).toEqual([]);
+        expect(await notes(throttled.workflowId)).toEqual([
+          'The assessment ended at the active stage: The target throttled the run (HTTP 429 or 503 three times in a row). Lower the workflow request rate and run again. The templates stage did not run.',
+        ]);
       } finally {
         await app.close();
       }

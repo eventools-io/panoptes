@@ -14,7 +14,12 @@ import {
   enqueueScanJob,
   planRedteamWorkflow,
 } from '@panoptes/capabilities';
-import type { RedteamAssessmentStage, RedteamPipeline, RedteamRequester } from '@panoptes/core';
+import {
+  REDTEAM_ASSESSMENT_ACTIVE_ROUNDS,
+  type RedteamAssessmentStage,
+  type RedteamPipeline,
+  type RedteamRequester,
+} from '@panoptes/core';
 import type { Sql, TransactionSql } from '@panoptes/db';
 import { ADMISSION_REFUSALS, requesterActive } from './admission.js';
 
@@ -31,6 +36,15 @@ export interface PipelineStep extends PipelineStage {
   /** Surfaces this stage stored for review. */
   readonly discovered: readonly string[];
   readonly now: Date;
+  /**
+   * The options of the active stage, given by that stage itself. When it accepted surfaces of
+   * its own, it runs again with them before the chain moves on.
+   */
+  readonly again?: {
+    readonly coverage: 'full' | 'ledger';
+    readonly include_mutating: boolean;
+    readonly max_requests: number;
+  };
 }
 
 export interface PipelineResult {
@@ -119,7 +133,17 @@ export async function continuePipeline(db: Sql, step: PipelineStep): Promise<Pip
         returning id`;
       accepted = rows.length;
       if (accepted > 0) {
+        // Planning the new surfaces rewrites the note of every open check. The notes that
+        // this and earlier stages wrote (what is incomplete, what waits for review) must
+        // survive it.
+        const notes = await tx<{ id: string; note: string }[]>`
+          select id, note from redteam_checks
+          where workflow_id = ${step.workflowId} and note is not null`;
         await planRedteamWorkflow(tx, step.workflowId);
+        for (const held of notes)
+          await tx`
+            update redteam_checks set note = ${held.note}
+            where id = ${held.id} and workflow_id = ${step.workflowId} and note is null`;
         await note(
           tx,
           step,
@@ -129,6 +153,37 @@ export async function continuePipeline(db: Sql, step: PipelineStep): Promise<Pip
             requested_by_kind: step.requester.token_id === undefined ? 'account' : 'token',
           }
         );
+      }
+    }
+    const rounds = pipeline.active_rounds ?? 0;
+    if (step.again !== undefined && accepted > 0 && rounds < REDTEAM_ASSESSMENT_ACTIVE_ROUNDS) {
+      // The stage is still the claimed job of its kind, so the round has a key of its own.
+      const round = await enqueueScanJob(
+        { db: tx, actor: { kind: 'system' }, now: step.now },
+        {
+          kind: REDTEAM_ACTIVE,
+          payload: {
+            workflow_id: step.workflowId,
+            acknowledged: true,
+            ...(step.principalId === undefined ? {} : { principal_id: step.principalId }),
+            ...step.again,
+            pipeline: { ...pipeline, active_rounds: rounds + 1 },
+            requested_by: step.requester,
+          },
+          dedupe_key: `redteam:active:${step.workflowId}:round:${rounds + 1}`,
+          priority: 10,
+          max_attempts: 1,
+          lease_seconds: 1800,
+        }
+      );
+      if (!round.deduplicated) {
+        await note(
+          tx,
+          step,
+          `The active stage runs again for the ${accepted} surfaces it accepted (round ${rounds + 1} of ${REDTEAM_ASSESSMENT_ACTIVE_ROUNDS}).`,
+          { next_stage: 'active', active_round: rounds + 1 }
+        );
+        return { accepted_surfaces: accepted, next_stage: 'active' };
       }
     }
     const [next, ...rest] = pipeline.steps;

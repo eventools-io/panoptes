@@ -166,6 +166,14 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (namesMethodOverride(url.search)) return refuse(ADMISSION_REFUSALS.override);
     if (request.body !== undefined && namesMethodOverride(request.body))
       return refuse(ADMISSION_REFUSALS.override);
+    // Some frameworks tunnel the method through a query parameter that is simply called
+    // "method". On a read that name is ordinary; on a write it could turn the request into
+    // a DELETE, so a write with such a parameter is not sent.
+    if (
+      MUTATING.has(method) &&
+      [...url.searchParams.keys()].some((name) => name.trim().toLowerCase() === 'method')
+    )
+      return refuse(ADMISSION_REFUSALS.override);
     if (
       (url.protocol !== 'http:' && url.protocol !== 'https:') ||
       url.username !== '' ||

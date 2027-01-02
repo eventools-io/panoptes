@@ -5,9 +5,11 @@
 // starts a loopback proxy that intercepts HTTPS and asks the same admission gate as the native
 // checks about every single request: consent, scope, DNS pinning, the shared rate limit and the
 // request budget therefore hold for the tool exactly as they do for Panoptes itself. A test
-// principal's authorization is added by the proxy, so the tool never holds the credential.
+// principal's authorization is added by the proxy, and only for the origin of the workflow's
+// base URL, so the tool never holds the credential and no other origin sees it.
 // What a tool reports is untrusted: endpoints become surfaces that wait for review and matches
-// become candidates that wait for review. Nothing is filed here.
+// become candidates that wait for review. A match counts only when the proxy has its request
+// on record as forwarded. Nothing is filed here.
 
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -17,7 +19,7 @@ import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   activeBaseValue,
-  activeDiscoveredSurface,
+  activeDiscoveredSurfaces,
   buildActiveRequest,
   matchActiveLocation,
   REDTEAM_ACTIVE_CLASSES,
@@ -37,12 +39,17 @@ import {
 } from '@panoptes/core';
 import type { Sql } from '@panoptes/db';
 import { readModelKeyEncryptionKey } from '@panoptes/models';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { engineEnvironment } from '../code/engine.js';
 import type { JobContext, JobHandler } from '../loop.js';
 import { readPayload } from '../payload.js';
 import { ADMISSION_REFUSALS, createAdmissionGate, type AdmissionGate } from './admission.js';
-import { startEgressProxy, type EgressProxy } from './egress-proxy.js';
+import {
+  EGRESS_TURNED_AWAY,
+  startEgressProxy,
+  type EgressProxy,
+  type EgressReceipt,
+} from './egress-proxy.js';
 import {
   PipelineSettled,
   continuePipeline,
@@ -80,13 +87,42 @@ export const CRAWL_DURATION_SECONDS = 600;
 /** One template run stops starting work after this long, inside the scanner's job limit. */
 export const TEMPLATES_TIMEOUT_MS = 22 * 60_000;
 const TOOL_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
+/** How much of the end of a tool's standard error is kept, to recognise one fixed message. */
+const TOOL_STDERR_TAIL_BYTES = 2048;
 const MAX_STORED_SURFACES = 500;
 const MAX_CANDIDATES = 200;
-const MAX_UNANSWERED = 20_000;
+/**
+ * How many distinct targets one tool run keeps on record, per outcome. The number is above the
+ * largest request budget, so only refused requests can fill a record.
+ */
+const MAX_TRACKED_TARGETS = 30_000;
+/**
+ * How many connections a tool may hold to the proxy of its run. nuclei opens more than a
+ * hundred while admission is slow, and a connection beyond the limit gets the proxy's own 503
+ * in place of the target's answer.
+ */
+const TOOL_PROXY_SOCKETS = 512;
 const RULES_CHANGED = 'The engagement rules changed during the run.';
+const TIME_LIMIT = 'The run reached its time limit.';
+const TRACKING_FULL =
+  'The run refused more requests than it keeps on record. Matches without a forwarded request on record were discarded.';
+const THROTTLED =
+  'The rate limit, the DNS policy or the connection limit of the proxy refused requests of a template group.';
+const UNREACHED = 'No request of a template group reached the target.';
+const PATH_REFUSAL_CAUTION =
+  'Another request to this path was refused by the proxy during the run. Verify before accepting.';
+const UNREAD_REFUSAL_CAUTION =
+  'The proxy refused a request of the run without reading its target. Verify before accepting.';
+/** What nuclei writes, and ends with an error, when its filters leave no template to run. */
+const NO_TEMPLATES = /no templates provided for scan/i;
+/** Spawn errors that mean the binary cannot be executed at all. */
+const CANNOT_EXECUTE: ReadonlySet<string> = new Set(['ENOENT', 'EACCES', 'ENOEXEC']);
 /** The interception authority of one run, written into the tool's scratch home. */
 export const EGRESS_CA_FILE = 'egress-ca.pem';
-/** Refusals after which a tool would only spin: the run ends and its output is dropped. */
+/**
+ * Refusals after which a tool would only spin: the run ends and its output is dropped. A used-up
+ * request budget also stops the tool, but what it found inside the budget is kept.
+ */
 const ENDING_REFUSALS: ReadonlySet<string> = new Set([
   ADMISSION_REFUSALS.cancelled,
   ADMISSION_REFUSALS.consent,
@@ -110,12 +146,18 @@ export interface ToolExit {
   readonly code?: number;
   /** Everything the tool printed before it ended, also when it was stopped. */
   readonly stdout: string;
+  /**
+   * The end of what the tool wrote to standard error, bounded. It is compared with fixed texts
+   * only; it is never stored, logged or returned.
+   */
+  readonly stderr?: string;
 }
 
 /**
  * Runs a bundled tool in its own process group with the small engine environment (no database
  * URL, no token). Unlike the scan engines, what it printed before a time limit is kept: a crawl
- * or a template run that was cut short still found what it found. Standard error is discarded.
+ * or a template run that was cut short still found what it found. Of standard error only a
+ * short tail is kept. A binary that cannot be executed reads as `missing`.
  */
 export function runTool(run: ToolRun): Promise<ToolExit> {
   return new Promise((resolve) => {
@@ -127,6 +169,7 @@ export function runTool(run: ToolRun): Promise<ToolExit> {
     let reason: 'timed_out' | 'aborted' | 'oversize' | undefined;
     const chunks: Buffer[] = [];
     let bytes = 0;
+    let errorTail: Buffer = Buffer.alloc(0);
     const child = spawn(run.command, [...run.args], {
       cwd: run.cwd,
       env: engineEnvironment(run.home),
@@ -154,7 +197,12 @@ export function runTool(run: ToolRun): Promise<ToolExit> {
       clearTimeout(timer);
       run.signal.removeEventListener('abort', onAbort);
       const stdout = Buffer.concat(chunks, bytes).toString('utf8');
-      resolve(code === undefined ? { kind, stdout } : { kind, code, stdout });
+      resolve({
+        kind,
+        ...(code === undefined ? {} : { code }),
+        stdout,
+        ...(errorTail.length === 0 ? {} : { stderr: errorTail.toString('utf8') }),
+      });
     };
     child.stdout.on('data', (chunk: Buffer) => {
       if (reason !== undefined) return;
@@ -165,10 +213,12 @@ export function runTool(run: ToolRun): Promise<ToolExit> {
       chunks.push(chunk);
       bytes += chunk.length;
     });
-    child.stderr.resume();
+    child.stderr.on('data', (chunk: Buffer) => {
+      errorTail = Buffer.concat([errorTail, chunk]).subarray(-TOOL_STDERR_TAIL_BYTES);
+    });
     child.on('error', (error) => {
-      const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
-      finish(missing ? 'missing' : 'killed');
+      const code: unknown = error instanceof Error && 'code' in error ? error.code : undefined;
+      finish(typeof code === 'string' && CANNOT_EXECUTE.has(code) ? 'missing' : 'killed');
     });
     child.on('close', (code) => {
       killGroup();
@@ -193,6 +243,10 @@ export interface RedteamToolConfig {
   /** An additional trust root for a synthetic HTTPS target in tests. */
   readonly upstreamCa?: string | Buffer;
   readonly templatesTimeoutMs?: number;
+  /** How many distinct targets one template group keeps on record; tests lower it. */
+  readonly maxTrackedTargets?: number;
+  /** How many connections the tool may hold to the proxy of its run; tests lower it. */
+  readonly proxySockets?: number;
 }
 
 function sha256(value: string): string {
@@ -209,6 +263,63 @@ function parseSurface(row: unknown): Surface {
   return { ...parsed, params };
 }
 
+/**
+ * What the proxy did with the requests of one tool run, by the digests a receipt carries. The
+ * tool cannot tell the proxy's own answer from the target's, so a match counts only when its
+ * request is on record as forwarded. Each set is capped. Once one is full the record stops, and
+ * from then on only a forwarded exact URL vouches for a match.
+ */
+class RequestLog {
+  private readonly forwardedUrls = new Set<string>();
+  private readonly forwardedPaths = new Set<string>();
+  private readonly refusedUrls = new Set<string>();
+  private readonly refusedPaths = new Set<string>();
+  private complete = true;
+  /** True once the proxy refused a request whose target it never read. */
+  private unread = false;
+
+  constructor(private readonly cap: number) {}
+
+  record(receipt: EgressReceipt): void {
+    if (receipt.url_sha256 === '') {
+      // Refused before the target was read, for example when every proxy socket was taken.
+      // Which path that request named is not known.
+      if (receipt.outcome !== 'forwarded') this.unread = true;
+      return;
+    }
+    if (!this.complete) return;
+    const forwarded = receipt.outcome === 'forwarded';
+    const urls = forwarded ? this.forwardedUrls : this.refusedUrls;
+    const paths = forwarded ? this.forwardedPaths : this.refusedPaths;
+    urls.add(receipt.url_sha256);
+    paths.add(receipt.path_sha256);
+    if (urls.size >= this.cap || paths.size >= this.cap) this.complete = false;
+  }
+
+  /** True once a set reached its cap. Later requests are not on record. */
+  full(): boolean {
+    return !this.complete;
+  }
+
+  /**
+   * Whether the request of a match reached the target. `refused` and `unknown` matches say
+   * nothing about the target: the first read the proxy's answer, the second is not on record.
+   * The two `beside` verdicts keep a match whose path was forwarded while a refusal may have
+   * been its own request: one at the same path, or one whose target the proxy never read.
+   */
+  verdict(
+    match: NucleiMatch
+  ): 'reached' | 'beside_path_refusal' | 'beside_unread_refusal' | 'refused' | 'unknown' {
+    if (match.url_sha256.some((url) => this.forwardedUrls.has(url))) return 'reached';
+    if (match.url_sha256.every((url) => this.refusedUrls.has(url))) return 'refused';
+    // The tool may spell a URL differently from the request it sent. The path then decides,
+    // but only while the record is complete: an unrecorded refusal could be this request.
+    if (!this.complete || !this.forwardedPaths.has(match.path_sha256)) return 'unknown';
+    if (this.refusedPaths.has(match.path_sha256)) return 'beside_path_refusal';
+    return this.unread ? 'beside_unread_refusal' : 'reached';
+  }
+}
+
 interface Lane {
   readonly db: Sql;
   readonly workflow: Workflow;
@@ -218,13 +329,24 @@ interface Lane {
   readonly principal: Principal | null;
   readonly gate: AdmissionGate;
   readonly proxy: EgressProxy;
+  /** Aborts when the job is cancelled or the run ends. The proxy and the gate stop with it. */
   readonly signal: AbortSignal;
   readonly home: string;
   readonly refusals: Map<string, number>;
-  /** Targets the proxy did not forward. A match there read the proxy's own answer. */
-  readonly unanswered: Set<string>;
   readonly now: () => Date;
   ended(): string | null;
+  /** Ends the run as an ending refusal does: the tool stops and its output is dropped. */
+  end(reason: string): void;
+  /** True once the gate refused a request because the request budget is used up. */
+  exhausted(): boolean;
+  /** Connections the proxy turned away because every socket was taken. */
+  turnedAway(): number;
+  /**
+   * Starts one tool run and returns the signal that stops that tool. Besides the end of the
+   * run, a used-up request budget and a full `log` stop it; the lane itself stays open, so
+   * what the tool found until then is kept. With a `log`, each exchange is recorded in it.
+   */
+  startTool(log: RequestLog | null): AbortSignal;
   /**
    * Sets what the running tool depends on in the engagement rules. Each admitted request calls
    * it with the classes forbidden right now; a sentence it returns ends the run with that reason.
@@ -289,10 +411,20 @@ async function openLane(
   if (origins.size === 0) throw new Error('no in-scope HTTP origin is available for this run');
   let principal: Principal | null = null;
   let authorization: string | undefined;
+  let credentialOrigin: string | null = null;
   if (input.principal_id !== undefined) {
     principal = principalRows[0] === undefined ? null : principalRow.parse(principalRows[0]);
     if (principal === null || principal.authorization_ciphertext === null)
       throw new Error('the selected principal is missing or has no sealed authorization');
+    // The authorization goes to the workflow's own origin only. The scope may select origins
+    // that another party hosts, and those must never see it.
+    try {
+      credentialOrigin = workflow.base_url === null ? null : new URL(workflow.base_url).origin;
+    } catch {
+      // A malformed base URL names no origin.
+    }
+    if (credentialOrigin === null || credentialOrigin === 'null')
+      throw new Error('a principal needs a workflow base URL');
     if ([...origins].some((origin) => !origin.startsWith('https://')))
       throw new Error('a principal can be used only when every selected origin is HTTPS');
     const key = await readModelKeyEncryptionKey(config.env ?? process.env);
@@ -324,28 +456,40 @@ async function openLane(
       ((ms: number) => new Promise<void>((resolveSleep) => setTimeout(resolveSleep, ms))),
   });
   const refusals = new Map<string, number>();
-  const unanswered = new Set<string>();
   let ended: string | null = null;
+  let exhausted = false;
+  let turnedAway = 0;
+  let tool: { readonly stop: AbortController; readonly log: RequestLog | null } | null = null;
   let rules: ((forbidden: readonly string[]) => string | null) | null = null;
+  const end = (reason: string): void => {
+    if (ended !== null) return;
+    ended = reason;
+    stop.abort();
+  };
   const proxy = await startEgressProxy({
     signal,
     token: randomBytes(24).toString('base64url'),
+    maxSockets: config.proxySockets ?? TOOL_PROXY_SOCKETS,
     ...(config.upstreamCa === undefined ? {} : { upstreamCa: config.upstreamCa }),
     onReceipt: (receipt) => {
-      if (receipt.outcome === 'forwarded' || receipt.origin === '') return;
-      if (unanswered.size < MAX_UNANSWERED) unanswered.add(`${receipt.origin}${receipt.path}`);
+      if (receipt.reason === EGRESS_TURNED_AWAY) turnedAway += 1;
+      const current = tool;
+      if (current === null || current.log === null) return;
+      current.log.record(receipt);
+      // A full record cannot vouch for later matches. The tool stops; what is on record is kept.
+      if (current.log.full()) current.stop.abort();
     },
     admit: async ({ url, method }) => {
-      const admission = await gate.admit({
-        url,
-        method,
-        credentialed: authorization !== undefined,
-      });
+      const credentialed = authorization !== undefined && url.origin === credentialOrigin;
+      const admission = await gate.admit({ url, method, credentialed });
       if (!admission.allow) {
         refusals.set(admission.reason, (refusals.get(admission.reason) ?? 0) + 1);
-        if (ENDING_REFUSALS.has(admission.reason) && ended === null) {
-          ended = admission.reason;
-          stop.abort();
+        if (ENDING_REFUSALS.has(admission.reason)) end(admission.reason);
+        else if (admission.reason === ADMISSION_REFUSALS.budget) {
+          // Every further request would get the same answer. The tool stops, the lane stays
+          // open, and what the tool found inside the budget is kept.
+          exhausted = true;
+          tool?.stop.abort();
         }
         return { allow: false, reason: admission.reason };
       }
@@ -353,16 +497,13 @@ async function openLane(
       const veto = rules?.(admission.forbiddenClasses) ?? null;
       if (veto !== null) {
         refusals.set(veto, (refusals.get(veto) ?? 0) + 1);
-        if (ended === null) {
-          ended = veto;
-          stop.abort();
-        }
+        end(veto);
         return { allow: false, reason: veto };
       }
       return {
         allow: true,
         addresses: admission.addresses,
-        ...(authorization === undefined ? {} : { headers: { authorization } }),
+        ...(credentialed && authorization !== undefined ? { headers: { authorization } } : {}),
       };
     },
   });
@@ -389,9 +530,17 @@ async function openLane(
       signal,
       home,
       refusals,
-      unanswered,
       now,
       ended: () => ended,
+      end,
+      exhausted: () => exhausted,
+      turnedAway: () => turnedAway,
+      startTool: (log) => {
+        const control = new AbortController();
+        tool = { stop: control, log };
+        if (exhausted) control.abort();
+        return AbortSignal.any([signal, control.signal]);
+      },
       watchRules: (check) => {
         rules = check;
       },
@@ -431,13 +580,37 @@ async function unavailable(
   try {
     await skipStage(ctx.db, { ...stage, discovered: [], now: new Date() });
   } catch {
-    // The chain ends here; the job error below still reports the cause.
+    // The next stage could not be queued, so the chain ends here, and the workflow says so.
+    try {
+      await endPipeline(ctx.db, stage, 'The stage could not start.');
+    } catch {
+      // The job error below still reports the cause.
+    }
   }
   return new PipelineSettled(message);
 }
 
 function exitLabel(exit: ToolExit): string {
   return exit.kind === 'exited' ? `exited ${exit.code ?? 0}` : exit.kind;
+}
+
+/**
+ * The label of an exit that is an error of the tool itself: a non-zero exit code, a signal
+ * that was not ours, or more output than a run may print. A time limit and a stop of our own
+ * are not errors of the tool.
+ */
+function abnormalExit(exit: ToolExit): string | null {
+  if (exit.kind === 'killed' || exit.kind === 'oversize') return exit.kind;
+  return exit.kind === 'exited' && (exit.code ?? 0) !== 0 ? exitLabel(exit) : null;
+}
+
+function endedEarly(label: string): string {
+  return `The tool ended early (${label}).`;
+}
+
+/** The summary sentence of a run, followed by what kept it from being a clean one. */
+function sentences(base: string, notes: readonly (string | null)[]): string {
+  return [base, ...notes.filter((note): note is string => note !== null)].join(' ');
 }
 
 async function recordEvidence(
@@ -462,6 +635,7 @@ function traffic(lane: Lane): Record<string, unknown> {
     forwarded: stats.forwarded,
     refused: stats.refused,
     failed: stats.failed,
+    turned_away: lane.turnedAway(),
     refusal_reasons: Object.fromEntries(lane.refusals),
     principal: lane.principal?.name ?? 'anonymous',
     principal_fingerprint: lane.principal?.authorization_fingerprint ?? null,
@@ -480,37 +654,72 @@ function knownSurface(
   });
 }
 
-async function storeEndpoints(lane: Lane, endpoints: readonly ToolEndpoint[]): Promise<string[]> {
+/**
+ * Stores what the crawler found as surfaces that wait for review: one per method, origin and
+ * route, with the parameters of every sighting. Crawler output follows the target's content,
+ * so an entry that is not a valid surface is counted and left out, and a row that the database
+ * refuses costs that row only. A route that already waits for review gains the parameters
+ * this crawl saw in addition.
+ */
+async function storeEndpoints(
+  lane: Lane,
+  endpoints: readonly ToolEndpoint[]
+): Promise<{ ids: string[]; invalid: number }> {
   const base = lane.workflow.base_url === null ? null : new URL(lane.workflow.base_url).origin;
-  const stored: string[] = [];
-  for (const entry of endpoints) {
-    if (stored.length >= MAX_STORED_SURFACES) break;
-    if (!lane.origins.has(entry.origin)) continue;
-    if (!redteamScopeAllows(lane.scopes, `${entry.origin}${entry.path}`).allowed) continue;
-    if (knownSurface(lane, entry) !== undefined) continue;
-    const draft = activeDiscoveredSurface({
-      method: entry.method,
-      path: entry.path,
-      params: entry.params,
-    });
+  const wanted = endpoints.filter(
+    (entry) =>
+      lane.origins.has(entry.origin) &&
+      redteamScopeAllows(lane.scopes, `${entry.origin}${entry.path}`).allowed &&
+      // A surface that still waits for review is completed, not skipped.
+      (knownSurface(lane, entry)?.review_status ?? 'pending') === 'pending'
+  );
+  const { drafts, invalid } = activeDiscoveredSurfaces(wanted, base, MAX_STORED_SURFACES);
+  const ids: string[] = [];
+  let refused = invalid;
+  for (const entry of drafts) {
+    const draft = entry.draft;
+    const route =
+      entry.origin === base ? draft.location : draft.location.slice(entry.origin.length);
+    const key = `redteam-active:${lane.workflow.id}:${sha256(JSON.stringify([entry.method, entry.origin, route]))}`;
     const now = lane.now();
-    const inserted = await lane.db<{ id: string }[]>`
-      insert into redteam_surfaces
-        (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
-         source_path, source_line, origin, review_status, created_at, updated_at)
-      values
-        (${lane.workflow.id},
-         ${`redteam-active:${lane.workflow.id}:${sha256(JSON.stringify([entry.method, entry.origin, draft.location]))}`},
-         'route', ${entry.origin === base ? draft.location : `${entry.origin}${draft.location}`},
-         ${entry.method}, 'unknown', ${lane.db.json(draft.params)},
-         ${['discovered', 'katana']}::text[],
-         'Found by the katana crawler. Review before testing.', 'katana', null, null,
-         'deterministic', 'pending', ${now}, ${now})
-      on conflict (dedupe_key) do nothing
-      returning id`;
-    for (const row of inserted) stored.push(row.id);
+    try {
+      const inserted = await lane.db<{ id: string }[]>`
+        insert into redteam_surfaces
+          (workflow_id, dedupe_key, kind, location, method, reach, params, tags, note, source,
+           source_path, source_line, origin, review_status, created_at, updated_at)
+        values
+          (${lane.workflow.id}, ${key}, 'route', ${draft.location}, ${entry.method}, 'unknown',
+           ${lane.db.json(draft.params)}, ${['discovered', 'katana']}::text[],
+           'Found by the katana crawler. Review before testing.', 'katana', null, null,
+           'deterministic', 'pending', ${now}, ${now})
+        on conflict (dedupe_key) do nothing
+        returning id`;
+      if (inserted[0] !== undefined) {
+        ids.push(inserted[0].id);
+        continue;
+      }
+      const [held] = await lane.db<{ id: string; params: unknown; review_status: string }[]>`
+        select id, params, review_status from redteam_surfaces
+        where dedupe_key = ${key} and workflow_id = ${lane.workflow.id}`;
+      if (held === undefined || held.review_status !== 'pending') continue;
+      const params = z.array(redteamSurfaceParamSchema).safeParse(held.params);
+      if (!params.success) continue;
+      const merged = [...params.data];
+      for (const param of draft.params)
+        if (
+          merged.length < 100 &&
+          !merged.some((have) => have.in === param.in && have.name === param.name)
+        )
+          merged.push(param);
+      if (merged.length > params.data.length)
+        await lane.db`
+          update redteam_surfaces set params = ${lane.db.json(merged)}, updated_at = ${now}
+          where id = ${held.id} and review_status = 'pending'`;
+    } catch {
+      refused += 1;
+    }
   }
-  return stored;
+  return { ids, invalid: refused };
 }
 
 /** Concrete, in-scope GET URLs for the reviewed surfaces, with benign parameter values. */
@@ -595,35 +804,61 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
           cwd: lane.home,
           home: lane.home,
           timeoutMs: CRAWL_TIMEOUT_MS,
-          signal: lane.signal,
+          signal: lane.startTool(null),
         });
         if (exit.kind === 'missing')
           throw await unavailable(ctx, stage, 'katana', 'the katana binary is not installed');
         const ended = lane.ended();
+        const live = ended === null && !lane.signal.aborted;
+        const failure = live ? abnormalExit(exit) : null;
+        // A crawler that broke before any request reached the target found nothing. That is a
+        // failed job, not a crawl without results.
+        if (failure !== null && lane.proxy.stats().forwarded === 0)
+          throw new Error(
+            `the crawler ended with an error before it reached the target (${failure})`
+          );
+        // A crawler that exited cleanly without a single request never reached its proxy.
+        // That is a stage that could not run, not a target without pages.
+        const quiet = lane.proxy.stats();
+        if (live && failure === null && quiet.forwarded + quiet.refused + quiet.failed === 0)
+          throw await unavailable(ctx, stage, 'katana', 'the crawler sent no request');
         const parsed = parseKatanaOutput(ended === null ? exit.stdout : '');
-        const storedIds = ended === null ? await storeEndpoints(lane, parsed.items) : [];
+        const kept =
+          ended === null ? await storeEndpoints(lane, parsed.items) : { ids: [], invalid: 0 };
+        const storedIds = kept.ids;
         const stored = storedIds.length;
-        const continued =
-          ended === null && !lane.signal.aborted
-            ? await continuePipeline(lane.db, { ...stage, discovered: storedIds, now: lane.now() })
-            : await endPipeline(lane.db, stage, ended ?? ADMISSION_REFUSALS.cancelled);
+        const early = failure === null ? null : endedEarly(failure);
+        const stopped = !live
+          ? null
+          : lane.exhausted()
+            ? ADMISSION_REFUSALS.budget
+            : (early ?? (exit.kind === 'timed_out' ? TIME_LIMIT : null));
         const summary = {
           tool: 'katana',
           workflow_id: lane.workflow.id,
           exit: exitLabel(exit),
           halted: ended,
+          stopped,
+          abnormal_exit: failure,
           endpoints: parsed.items.length,
           output_lines: parsed.lines,
           output_malformed: parsed.malformed,
           output_truncated: parsed.truncated,
           surfaces_for_review: stored,
-          accepted_surfaces: continued.accepted_surfaces,
-          next_stage: continued.next_stage,
+          endpoints_not_storable: kept.invalid,
           ...traffic(lane),
         };
         await recordEvidence(
           lane,
-          `Crawl with katana: ${lane.gate.used()} requests, ${parsed.items.length} endpoints seen, ${stored} new surfaces stored for review.`,
+          sentences(
+            `Crawl with katana: ${lane.gate.used()} requests, ${parsed.items.length} endpoints seen, ${stored} new surfaces stored for review.`,
+            [
+              failure === null
+                ? null
+                : `The tool ended abnormally (${failure}); the result is partial.`,
+              stopped === early ? null : stopped,
+            ]
+          ),
           {
             tool: 'katana',
             depth: input.depth,
@@ -632,7 +867,16 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
           },
           summary
         );
-        return summary;
+        // The chain moves last. If anything above fails, no next stage is queued, and the note
+        // that the chain ended is true.
+        const continued = live
+          ? await continuePipeline(lane.db, { ...stage, discovered: storedIds, now: lane.now() })
+          : await endPipeline(lane.db, stage, ended ?? ADMISSION_REFUSALS.cancelled);
+        return {
+          ...summary,
+          accepted_surfaces: continued.accepted_surfaces,
+          next_stage: continued.next_stage,
+        };
       } finally {
         await lane.close();
       }
@@ -640,7 +884,10 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
   };
 }
 
-/** The class of the native catalog that a template's tags name, if any. */
+/**
+ * The class of the native catalog that a template's tags name, if any. The tags of `exposure`
+ * are too broad to say that a native check tested the same thing, so it is asked for apart.
+ */
 function nativeClass(match: NucleiMatch): RedteamActiveClass | null {
   for (const checkClass of REDTEAM_ACTIVE_CLASSES) {
     if (checkClass === 'exposure') continue;
@@ -648,6 +895,17 @@ function nativeClass(match: NucleiMatch): RedteamActiveClass | null {
     if (tags.some((tag) => match.tags.includes(tag))) return checkClass;
   }
   return null;
+}
+
+function namesExposure(match: NucleiMatch): boolean {
+  return REDTEAM_TEMPLATE_CLASS_TAGS.exposure.some((tag) => match.tags.includes(tag));
+}
+
+/** A tool-reported name as printable ASCII of a bounded length. */
+function printable(value: string, max: number): string {
+  return value
+    .replace(/[^\x20-\x7e]/gu, (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`)
+    .slice(0, max);
 }
 
 /** The engagement rules as they are now, not as they were when the run started. */
@@ -660,7 +918,7 @@ async function forbiddenClasses(lane: Lane): Promise<string[] | null> {
 function candidateFor(
   match: NucleiMatch,
   label: string,
-  caution: string | null
+  cautions: readonly string[]
 ): {
   title: string;
   severity: NucleiMatch['severity'];
@@ -669,17 +927,21 @@ function candidateFor(
   remediation: string;
 } {
   const where = `${match.origin}${match.path}`;
+  const parameter = match.parameter === null ? null : printable(match.parameter, 100);
   const lines = [
     `Nuclei template ${match.template_id} (${match.severity}) matched at ${where}.`,
     match.matcher === null ? null : `Matcher: ${match.matcher}.`,
-    match.parameter === null ? null : `Fuzzed parameter: ${match.parameter}.`,
+    parameter === null ? null : `Fuzzed parameter: ${parameter}.`,
     match.tags.length === 0 ? null : `Template tags: ${match.tags.join(', ')}.`,
     `Template group: ${label}. Run the same template against this URL to reproduce.`,
-    caution,
+    ...cautions,
     'A template match is evidence to verify, not a confirmed weakness. Raw requests and responses were not stored.',
   ].filter((line): line is string => line !== null);
+  // The parameter is part of the title: two parameters of one path are two candidates. It
+  // comes last, so the rest is cut to make room for it.
+  const suffix = parameter === null ? '' : ` (parameter ${parameter})`;
   return {
-    title: `${match.name} at ${where}`.slice(0, 500),
+    title: `${`${match.name} at ${where}`.slice(0, 500 - suffix.length)}${suffix}`,
     severity: match.severity,
     reproduction: lines.join('\n').slice(0, 10_000),
     impact: (match.description ?? 'See the template reference for the impact of this match.').slice(
@@ -696,6 +958,7 @@ function candidateFor(
 interface Stored {
   created: number;
   existing: number;
+  overLimit: number;
   informational: number;
   foreign: number;
   unanswered: number;
@@ -705,15 +968,17 @@ interface Stored {
 
 async function storeMatches(
   lane: Lane,
+  log: RequestLog,
   matches: readonly NucleiMatch[],
   label: string,
   totals: Stored,
   forbiddenTags: readonly string[]
 ): Promise<void> {
   for (const match of matches) {
-    // The tool cannot tell the proxy's refusal from the target's answer. A match on a request
-    // that never reached the target says nothing about the target.
-    if (lane.unanswered.has(`${match.origin}${match.path}`)) {
+    // The tool cannot tell the proxy's refusal from the target's answer. A match is stored only
+    // when its request is on record as forwarded; any other match says nothing about the target.
+    const verdict = log.verdict(match);
+    if (verdict === 'refused') {
       totals.unanswered += 1;
       continue;
     }
@@ -728,7 +993,10 @@ async function storeMatches(
       totals.foreign += 1;
       continue;
     }
-    if (totals.created >= MAX_CANDIDATES) break;
+    if (verdict === 'unknown') {
+      totals.unanswered += 1;
+      continue;
+    }
     // A template that a forbidden class names is not reported, even if its own tags got it run.
     if (forbiddenTags.some((tag) => match.tags.includes(tag))) {
       totals.excluded += 1;
@@ -736,25 +1004,41 @@ async function storeMatches(
     }
     const surface = knownSurface(lane, { method: 'GET', origin: match.origin, path: match.path });
     const checkClass = nativeClass(match);
-    let caution: string | null = null;
-    if (surface !== undefined && checkClass !== null) {
-      const [native] = await lane.db<{ status: string; note: string | null; proven: boolean }[]>`
-        select c.status, c.note, exists (
+    const classes: string[] = [
+      ...(checkClass === null ? [] : [checkClass]),
+      ...(namesExposure(match) ? ['exposure'] : []),
+    ];
+    const cautions: string[] = [];
+    if (surface !== undefined && classes.length > 0) {
+      const native = await lane.db<
+        { check_class: string; status: string; note: string | null; proven: boolean }[]
+      >`
+        select c.check_class, c.status, c.note, exists (
           select 1 from redteam_findings f
           where f.check_id = c.id and f.review_status in ('pending', 'accepted')
         ) as proven
         from redteam_checks c
-        where c.surface_id = ${surface.id} and c.check_class = ${checkClass}`;
+        where c.surface_id = ${surface.id} and c.check_class = any(${classes}::text[])`;
       // The native catalog already proved this class here with its own reproduction. A second,
       // weaker candidate for the same weakness would only add review work.
-      if (native?.proven === true) {
+      if (native.some((check) => check.proven)) {
         totals.corroborated += 1;
         continue;
       }
-      if (native?.status === 'pass' && (native.note ?? '').startsWith('Resisted'))
-        caution =
-          'Caution: the native active check for this class on this surface resisted, with a baseline control. Verify before accepting.';
+      if (
+        native.some(
+          (check) =>
+            check.check_class === checkClass &&
+            check.status === 'pass' &&
+            (check.note ?? '').startsWith('Resisted')
+        )
+      )
+        cautions.push(
+          'Caution: the native active check for this class on this surface resisted, with a baseline control. Verify before accepting.'
+        );
     }
+    if (verdict === 'beside_path_refusal') cautions.push(PATH_REFUSAL_CAUTION);
+    if (verdict === 'beside_unread_refusal') cautions.push(UNREAD_REFUSAL_CAUTION);
     // The sweep of well-known sensitive paths proves an exposed file by its content. A template
     // that matches the same path describes the same file under another name.
     const base = lane.workflow.base_url === null ? null : new URL(lane.workflow.base_url).origin;
@@ -774,14 +1058,17 @@ async function storeMatches(
       totals.corroborated += 1;
       continue;
     }
-    const candidate = candidateFor(match, label, caution);
+    const candidate = candidateFor(match, label, cautions);
     const saved = await lane.db.begin('isolation level read committed', async (tx) => {
       await tx`select pg_advisory_xact_lock(hashtextextended(${`redteam-active:${lane.workflow.id}`}, 0))`;
       const [prior] = await tx<{ id: string }[]>`
         select id from redteam_findings
         where workflow_id = ${lane.workflow.id} and check_id is null and title = ${candidate.title}
           and review_status <> 'superseded' limit 1`;
-      if (prior !== undefined) return false;
+      if (prior !== undefined) return 'existing' as const;
+      // One run stores a bounded number of candidates. What is left out is counted, not lost
+      // silently: the next run reports it again.
+      if (totals.created >= MAX_CANDIDATES) return 'over_limit' as const;
       const now = lane.now();
       await tx`
         insert into redteam_findings
@@ -791,10 +1078,11 @@ async function storeMatches(
           (${lane.workflow.id}, null, ${surface?.id ?? null}, ${candidate.title},
            ${candidate.severity}, 'likely', ${candidate.reproduction}, ${candidate.impact},
            ${candidate.remediation}, null, null, false, 'pending', ${now}, ${now})`;
-      return true;
+      return 'created' as const;
     });
-    if (saved) totals.created += 1;
-    else totals.existing += 1;
+    if (saved === 'created') totals.created += 1;
+    else if (saved === 'existing') totals.existing += 1;
+    else totals.overLimit += 1;
   }
 }
 
@@ -823,28 +1111,74 @@ async function templateGroups(root: string, profile: RedteamTemplateProfile): Pr
   return directories.map((name) => `${relative}/${name}`);
 }
 
-/** The groups an earlier, unfinished run of the same profiles already completed. */
-async function completedGroups(lane: Lane, profiles: readonly string[]): Promise<Set<string>> {
+/**
+ * What a run was allowed to do, as one value. A later run continues an unfinished one only
+ * when this is the same: other profiles, write methods, another principal, other origins,
+ * other forbidden tags or another snapshot each make the earlier coverage a different one.
+ */
+function resumeKey(
+  lane: Lane,
+  input: { readonly profiles: readonly string[]; readonly include_mutating: boolean },
+  templatesRoot: string,
+  forbiddenTags: readonly string[]
+): string {
+  return sha256(
+    JSON.stringify([
+      [...input.profiles].sort(),
+      input.include_mutating,
+      lane.principal?.id ?? null,
+      [...lane.origins].sort(),
+      [...forbiddenTags].sort(),
+      templatesRoot,
+    ])
+  );
+}
+
+interface Progress {
+  /** Groups an earlier, unfinished run with the same key covered. */
+  readonly completed: Set<string>;
+  /** Groups that did not fit the limits of an earlier run. */
+  readonly unfit: Set<string>;
+}
+
+/**
+ * The progress of the newest run with the same resume key, if that run left groups over. Only
+ * a row with that key counts: a note that the tool could not start carries none.
+ */
+async function priorProgress(lane: Lane, key: string): Promise<Progress> {
   const rows = await lane.db<{ response_meta: unknown }[]>`
     select response_meta from redteam_evidence
     where workflow_id = ${lane.workflow.id} and check_id is null
       and request_meta ->> 'tool' = 'nuclei'
+      and response_meta ->> 'resume_key' = ${key}
     order by created_at desc, id desc limit 1`;
+  const none: Progress = { completed: new Set(), unfit: new Set() };
   const meta = rows[0]?.response_meta;
-  if (typeof meta !== 'object' || meta === null) return new Set();
+  if (typeof meta !== 'object' || meta === null) return none;
   const progress = meta as {
-    profiles?: unknown;
     completed_groups?: unknown;
+    unfit_groups?: unknown;
     remaining_groups?: unknown;
   };
-  const same =
-    Array.isArray(progress.profiles) &&
-    progress.profiles.length === profiles.length &&
-    progress.profiles.every((profile, index) => profile === profiles[index]);
-  if (!same || progress.remaining_groups === 0 || !Array.isArray(progress.completed_groups))
-    return new Set();
-  return new Set(
-    progress.completed_groups.filter((group): group is string => typeof group === 'string')
+  if (progress.remaining_groups === 0 || !Array.isArray(progress.completed_groups)) return none;
+  const names = (value: unknown): Set<string> =>
+    new Set(
+      Array.isArray(value)
+        ? value.filter((group): group is string => typeof group === 'string')
+        : []
+    );
+  return { completed: names(progress.completed_groups), unfit: names(progress.unfit_groups) };
+}
+
+/**
+ * Requests of the run that were refused so far although the rules allowed them: by the rate
+ * limit, by the DNS policy, or because every socket of the proxy was taken.
+ */
+function throttled(lane: Lane): number {
+  return (
+    (lane.refusals.get(ADMISSION_REFUSALS.rate) ?? 0) +
+    (lane.refusals.get(ADMISSION_REFUSALS.dns) ?? 0) +
+    lane.turnedAway()
   );
 }
 
@@ -887,8 +1221,21 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         for (const profile of input.profiles)
           for (const directory of await templateGroups(root, profile))
             groups.push({ profile, directory });
-        // A profile too large for one time-boxed job continues where the last run stopped.
-        const done = await completedGroups(lane, input.profiles);
+        // A profile too large for one time-boxed job continues where the last run stopped, but
+        // only a run that was allowed the same things.
+        const startTags = redteamForbiddenTemplateTags(lane.workflow.forbidden_classes);
+        const key = resumeKey(lane, input, root, startTags);
+        const prior = await priorProgress(lane, key);
+        const named = new Set(groups.map((entry) => entry.directory));
+        const done = new Set([...prior.completed].filter((group) => named.has(group)));
+        const completed = [...done];
+        const unfit = new Set([...prior.unfit].filter((group) => named.has(group)));
+        // A group that did not fit an earlier run goes last, so that it cannot keep the other
+        // groups from running again and again.
+        const order = [
+          ...groups.filter((entry) => !unfit.has(entry.directory)),
+          ...groups.filter((entry) => unfit.has(entry.directory)),
+        ];
         const origins = [...lane.origins];
         const fuzzTargets = input.profiles.includes('dast') ? surfaceUrls(lane, true) : [];
         const originsFile = path.join(lane.home, 'origins.txt');
@@ -898,31 +1245,45 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         const totals: Stored = {
           created: 0,
           existing: 0,
+          overLimit: 0,
           informational: 0,
           foreign: 0,
           unanswered: 0,
           corroborated: 0,
           excluded: 0,
         };
-        const completed = [...done].filter((group) =>
-          groups.some((entry) => entry.directory === group)
-        );
         const exits: string[] = [];
         const excluded: string[] = [];
+        const skipped: string[] = [];
+        const abnormal: string[] = [];
+        const broke = new Set<string>();
+        /** Each group that ran and is not covered, with the reason. */
+        const incomplete: string[] = [];
+        const reasons = new Set<string>();
+        const uncovered = (directory: string, reason: string): void => {
+          incomplete.push(`${directory}: ${reason}`);
+          reasons.add(reason);
+        };
+        let firstFailure: string | null = null;
+        /** The limit of the run that ended it, when one did. */
+        let limit: string | null = null;
+        /** The group that did not fit the limits of one run, when this run met one. */
+        let oversized: string | null = null;
         let matches = 0;
         let malformed = 0;
-        let stopped: string | null = null;
-        const stopAt = performance.now() + (config.templatesTimeoutMs ?? TEMPLATES_TIMEOUT_MS);
-        for (const group of groups) {
+        let truncated = false;
+        const totalMs = config.templatesTimeoutMs ?? TEMPLATES_TIMEOUT_MS;
+        const stopAt = performance.now() + totalMs;
+        for (const group of order) {
           if (done.has(group.directory)) continue;
           if (lane.ended() !== null || lane.signal.aborted) break;
           const remainingMs = stopAt - performance.now();
           if (remainingMs < 15_000) {
-            stopped = 'The run reached its time limit.';
+            limit = TIME_LIMIT;
             break;
           }
-          if (lane.gate.remaining() === 0) {
-            stopped = ADMISSION_REFUSALS.budget;
+          if (lane.exhausted() || lane.gate.remaining() === 0) {
+            limit = ADMISSION_REFUSALS.budget;
             break;
           }
           // The engagement rules are read again for each group. A class forbidden since the run
@@ -938,22 +1299,31 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
             excluded.push(group.directory);
             continue;
           }
-          // The tool gets its exclusions once, as arguments. If the rules change while it runs,
-          // the next request ends it; nothing it found under the old rules is stored.
-          const startedWith = redteamForbiddenTemplateTags(forbidden).join(',');
-          lane.watchRules((now) =>
+          // The tool gets its exclusions once, as arguments, and the progress of the run is
+          // recorded under the rules it started with. Any other set of rules ends the run.
+          const changed = (now: readonly string[]): boolean =>
             (profileClass !== null && now.includes(profileClass)) ||
             redteamUnenforceableTemplateClasses(now).length > 0 ||
-            redteamForbiddenTemplateTags(now).join(',') !== startedWith
-              ? RULES_CHANGED
-              : null
-          );
+            redteamForbiddenTemplateTags(now).join(',') !== startTags.join(',');
+          if (changed(forbidden)) {
+            lane.end(RULES_CHANGED);
+            break;
+          }
           const dast = group.profile === 'dast';
           if (dast && fuzzTargets.length === 0) {
+            // Nothing to fuzz yet. The group is neither covered nor failed: the next run tries
+            // it again, and by then a parameter may be mapped.
             exits.push(`${group.directory}: no parameterised target`);
-            completed.push(group.directory);
+            skipped.push(group.directory);
             continue;
           }
+          // If the rules change while the tool runs, its next request ends the run; nothing it
+          // found under the old rules is stored.
+          lane.watchRules((now) => (changed(now) ? RULES_CHANGED : null));
+          const before = lane.proxy.stats();
+          const throttledBefore = throttled(lane);
+          const usedBefore = lane.gate.used();
+          const log = new RequestLog(config.maxTrackedTargets ?? MAX_TRACKED_TARGETS);
           const exit = await run({
             command: nucleiBin,
             args: nucleiActiveArgs({
@@ -964,83 +1334,153 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
               proxyFile,
               rate: lane.workflow.rate_limit,
               includeIntrusive: input.include_mutating,
-              forbiddenTags: redteamForbiddenTemplateTags(forbidden),
+              forbiddenTags: startTags,
             }),
             cwd: lane.home,
             home: lane.home,
             timeoutMs: remainingMs,
-            signal: lane.signal,
+            signal: lane.startTool(log),
           });
           lane.watchRules(null);
           if (exit.kind === 'missing') throw await fail('the nuclei binary is not installed');
-          exits.push(`${group.directory}: ${exitLabel(exit)}`);
+          const after = lane.proxy.stats();
+          const forwarded = after.forwarded - before.forwarded;
+          const attempts =
+            forwarded + (after.refused - before.refused) + (after.failed - before.failed);
+          const failure = abnormalExit(exit);
+          // A tool that sent nothing had nothing to run: nuclei ends cleanly without a target
+          // it can use, and with an error when its filters leave no template of a directory.
+          const idle =
+            attempts === 0 &&
+            (failure === null ? exit.kind === 'exited' : NO_TEMPLATES.test(exit.stderr ?? ''));
+          exits.push(
+            `${group.directory}: ${idle && failure !== null ? 'no template to run' : exitLabel(exit)}`
+          );
           if (lane.ended() !== null) break;
-          // Read the rules once more before anything is stored.
-          const after = await forbiddenClasses(lane);
-          if (
-            after === null ||
-            (profileClass !== null && after.includes(profileClass)) ||
-            redteamForbiddenTemplateTags(after).join(',') !== startedWith
-          ) {
-            stopped = RULES_CHANGED;
+          // Read the rules once more before anything is stored. A change found here has the
+          // same effect as one that a request of the tool finds.
+          const current = await forbiddenClasses(lane);
+          if (current === null || changed(current)) {
+            lane.end(RULES_CHANGED);
             break;
           }
           const parsed = parseNucleiActiveOutput(exit.stdout);
           malformed += parsed.malformed;
           matches += parsed.items.length;
-          await storeMatches(
-            lane,
-            parsed.items,
-            group.directory,
-            totals,
-            redteamForbiddenTemplateTags(after)
-          );
-          // A group counts as covered only when the tool ran it to the end inside the budget.
-          const exhausted = (lane.refusals.get(ADMISSION_REFUSALS.budget) ?? 0) > 0;
-          if (exit.kind === 'exited' && !exhausted) completed.push(group.directory);
-          else {
-            stopped =
-              exit.kind === 'timed_out'
-                ? 'The run reached its time limit.'
-                : exhausted
-                  ? ADMISSION_REFUSALS.budget
-                  : `The tool ended early (${exitLabel(exit)}).`;
+          truncated ||= parsed.truncated;
+          await storeMatches(lane, log, parsed.items, group.directory, totals, startTags);
+          if (lane.signal.aborted) break;
+          // A group counts as covered only when the tool ran it to the end, without an error,
+          // inside the limits of the run, and its requests reached the target.
+          limit = lane.exhausted()
+            ? ADMISSION_REFUSALS.budget
+            : exit.kind === 'timed_out'
+              ? TIME_LIMIT
+              : null;
+          if (limit !== null) {
+            uncovered(group.directory, limit);
+            // A group that had the whole budget, or nearly the whole time, of the run to itself
+            // cannot finish in any run with these limits.
+            const whole = limit === TIME_LIMIT ? remainingMs >= totalMs * 0.9 : usedBefore === 0;
+            if (whole) unfit.add(group.directory);
+            if (unfit.has(group.directory)) oversized = group.directory;
             break;
           }
+          // After a group that is not covered, the next one still runs while budget and time
+          // remain, so that one failing group does not keep the others from being covered.
+          if (log.full()) uncovered(group.directory, TRACKING_FULL);
+          else if (idle) skipped.push(group.directory);
+          else if (failure !== null) {
+            abnormal.push(`${group.directory}: ${failure}`);
+            firstFailure ??= failure;
+            broke.add(endedEarly(failure));
+            uncovered(group.directory, endedEarly(failure));
+          } else if (exit.kind !== 'exited')
+            uncovered(group.directory, endedEarly(exitLabel(exit)));
+          else if (throttled(lane) > throttledBefore) uncovered(group.directory, THROTTLED);
+          else if (forwarded === 0) uncovered(group.directory, UNREACHED);
+          else {
+            completed.push(group.directory);
+            unfit.delete(group.directory);
+          }
         }
-        const continued =
-          lane.ended() === null && !lane.signal.aborted
-            ? await continuePipeline(lane.db, { ...stage, discovered: [], now: lane.now() })
-            : await endPipeline(lane.db, stage, lane.ended() ?? ADMISSION_REFUSALS.cancelled);
+        const halted = lane.ended();
+        const live = halted === null && !lane.signal.aborted;
+        // One reason stands for the run: the limit that ended it, else a full record, else the
+        // first error of the tool, else the first other reason a group was not covered. The
+        // evidence sentence names every reason.
+        const stopped =
+          limit ??
+          (reasons.has(TRACKING_FULL)
+            ? TRACKING_FULL
+            : firstFailure !== null
+              ? endedEarly(firstFailure)
+              : ([...reasons][0] ?? null));
+        // A tool that broke before any request of the run reached the target tested nothing.
+        // That is a failed job, not a run without matches.
+        if (live && firstFailure !== null && lane.proxy.stats().forwarded === 0)
+          throw new Error(
+            `the template tool ended with an error before it reached the target (${firstFailure})`
+          );
         const remaining = groups.filter(
-          (entry) => !completed.includes(entry.directory) && !excluded.includes(entry.directory)
+          (entry) =>
+            !completed.includes(entry.directory) &&
+            !excluded.includes(entry.directory) &&
+            !skipped.includes(entry.directory)
         ).length;
+        const limitNote =
+          oversized === null
+            ? null
+            : `The template group ${oversized} did not fit the limits of one run. Raise max_requests or the workflow request rate.`;
         const summary = {
           tool: 'nuclei',
           workflow_id: lane.workflow.id,
           profiles: input.profiles,
           exits,
-          halted: lane.ended(),
+          halted,
           stopped,
+          limit_note: limitNote,
+          abnormal_exits: abnormal,
+          incomplete_groups: incomplete,
           completed_groups: completed,
           excluded_groups: excluded,
+          skipped_groups: skipped,
+          unfit_groups: [...unfit],
           remaining_groups: remaining,
           resumed_groups: done.size,
+          resume_key: key,
           matches,
           candidates_created: totals.created,
           candidates_existing: totals.existing,
+          candidates_over_limit: totals.overLimit,
           corroborated_matches: totals.corroborated,
           excluded_matches: totals.excluded,
           informational_matches: totals.informational,
           out_of_scope_matches: totals.foreign,
           unanswered_matches: totals.unanswered,
           output_malformed: malformed,
-          next_stage: continued.next_stage,
+          output_truncated: truncated,
           ...traffic(lane),
         };
         await recordEvidence(
           lane,
-          `Template run with nuclei (${input.profiles.join(', ')}): ${lane.gate.used()} requests, ${matches} matches, ${totals.created} new candidates for review, ${completed.length} of ${groups.length} template groups covered.`,
+          sentences(
+            `Template run with nuclei (${input.profiles.join(', ')}): ${lane.gate.used()} requests, ${matches} matches, ${totals.created} new candidates for review, ${completed.length} of ${groups.length} template groups covered.`,
+            [
+              abnormal.length === 0
+                ? null
+                : `The tool ended abnormally (${abnormal.slice(0, 3).join('; ')}).`,
+              // An abnormal exit is named above, with its group.
+              ...[...reasons, ...(limit === null ? [] : [limit])].filter(
+                (reason, index, all) => !broke.has(reason) && all.indexOf(reason) === index
+              ),
+              limitNote,
+              totals.overLimit === 0
+                ? null
+                : `${totals.overLimit} more matches were left out at the limit of ${MAX_CANDIDATES} new candidates for one run.`,
+              truncated ? 'The tool reported more matches than one template group may.' : null,
+            ]
+          ),
           {
             tool: 'nuclei',
             profiles: input.profiles,
@@ -1049,7 +1489,12 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           },
           summary
         );
-        return summary;
+        // The chain moves last. If anything above fails, no next stage is queued, and the note
+        // that the chain ended is true.
+        const continued = live
+          ? await continuePipeline(lane.db, { ...stage, discovered: [], now: lane.now() })
+          : await endPipeline(lane.db, stage, halted ?? ADMISSION_REFUSALS.cancelled);
+        return { ...summary, next_stage: continued.next_stage };
       } finally {
         await lane.close();
       }

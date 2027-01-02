@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_MATCH_URLS,
   TEMPLATE_PROFILE_DIRECTORIES,
   katanaArgs,
   katanaConfig,
@@ -10,6 +12,7 @@ import {
 } from './tool-formats.js';
 
 const line = (value: unknown): string => JSON.stringify(value);
+const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
 
 describe('katana arguments', () => {
   const args = katanaArgs({
@@ -344,6 +347,12 @@ describe('nuclei output', () => {
         matcher: null,
         origin: 'http://127.0.0.1:60663',
         path: '/.git/config',
+        path_sha256: digest('http://127.0.0.1:60663/.git/config'),
+        // The first line named a query and the third did not: two requests, one match.
+        url_sha256: [
+          digest('http://127.0.0.1:60663/.git/config?token=abc'),
+          digest('http://127.0.0.1:60663/.git/config'),
+        ],
         description: 'Git configuration was detected.',
         remediation: 'Block access to the .git directory.',
         parameter: null,
@@ -356,6 +365,8 @@ describe('nuclei output', () => {
         matcher: 'reflected',
         origin: 'http://127.0.0.1:60663',
         path: '/reflect',
+        path_sha256: digest('http://127.0.0.1:60663/reflect'),
+        url_sha256: [digest('http://127.0.0.1:60663/reflect?q=hellopanoptesmarker7391')],
         description: null,
         remediation: null,
         parameter: 'q',
@@ -368,6 +379,8 @@ describe('nuclei output', () => {
         matcher: null,
         origin: 'http://127.0.0.1:60663',
         path: '/',
+        path_sha256: digest('http://127.0.0.1:60663/'),
+        url_sha256: [digest('http://127.0.0.1:60663/')],
         description: null,
         remediation: null,
         parameter: null,
@@ -391,5 +404,39 @@ describe('nuclei output', () => {
     expect(parsed.truncated).toBe(true);
     expect(parsed.items[0]?.name.length).toBe(300);
     expect(parsed.items[0]?.description?.length).toBe(4000);
+  });
+
+  it('identifies the request of a match by digests of the whole URL, a bounded number of them', () => {
+    const fuzzed = (payload: string): string =>
+      line({
+        'template-id': 'reflection',
+        info: { name: 'Reflected value', severity: 'medium' },
+        'matched-at': `https://app.example.test/search/${'s'.repeat(2500)}?q=${payload}`,
+        fuzzing_parameter: 'q',
+      });
+    const parsed = parseNucleiActiveOutput(
+      [...Array.from({ length: 12 }, (_value, index) => fuzzed(`p${index}`)), fuzzed('p0')].join(
+        '\n'
+      )
+    );
+    expect(parsed.items).toHaveLength(1);
+    const match = parsed.items[0]!;
+    const target = `https://app.example.test/search/${'s'.repeat(2500)}`;
+    // The stored path is cut; the digests cover the path as it was requested.
+    expect(match.path).toHaveLength(2000);
+    expect(match.path_sha256).toBe(digest(target));
+    expect(match.url_sha256).toEqual(
+      Array.from({ length: MAX_MATCH_URLS }, (_value, index) => digest(`${target}?q=p${index}`))
+    );
+    // Credentials and the fragment are not part of a request target; the default port is not either.
+    const [plain] = parseNucleiActiveOutput(
+      line({
+        'template-id': 'x',
+        info: { name: 'X', severity: 'low' },
+        'matched-at': 'https://user:pw@App.Example.Test:443/a?b=1#c',
+      })
+    ).items;
+    expect(plain?.url_sha256).toEqual([digest('https://app.example.test/a?b=1')]);
+    expect(plain?.path_sha256).toBe(digest('https://app.example.test/a'));
   });
 });

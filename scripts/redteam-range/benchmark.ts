@@ -45,6 +45,8 @@ export interface BenchmarkScore {
   readonly unexpected_candidates: readonly string[];
   readonly precision: number | null;
   readonly recall: number | null;
+  /** Candidate rows that wait for review after the runs, whatever check they belong to. */
+  readonly candidates: number;
   readonly requests: number;
   readonly canary_hits: number;
   readonly posts: number;
@@ -134,10 +136,16 @@ function scoreCases(
   const claimed = new Set<string>();
   for (const entry of cases) {
     const surfaceId = surfaces.get(entry.id);
-    const result = results.find(
+    // A check can be run more than once (without and with write methods). The case is scored
+    // by the worst thing any run said about it: one report of a weakness counts.
+    const matching = results.filter(
       (candidate) =>
         candidate.surface_id === surfaceId && candidate.check_class === entry.check_class
     );
+    const result =
+      matching.find((candidate) => candidate.verdict === 'vulnerable') ??
+      matching.find((candidate) => candidate.verdict !== 'not_run') ??
+      matching[0];
     if (result !== undefined) claimed.add(`${result.surface_id} ${result.check_class}`);
     const expected = range.expected(entry.id);
     const verdict = result?.verdict ?? 'not_run';
@@ -238,6 +246,10 @@ export async function runRangeBenchmark(mode: RangeMode): Promise<BenchmarkScore
       const first = scoreCases(range, open, surfaces, [...anonymous.results, ...writes.results]);
       const second = scoreCases(secure, privateCases, authenticated.surfaces, signedIn.results);
       const cases = [...first.scored, ...second.scored];
+      const [candidates] = await owner<{ count: number }[]>`
+        select count(*)::int as count from redteam_findings
+        where workflow_id in (${workflowId}, ${authenticated.workflowId})
+          and review_status = 'pending'`;
       const count = (outcome: BenchmarkCase['outcome']): number =>
         cases.filter((entry) => entry.outcome === outcome).length;
       const tp = count('tp');
@@ -254,6 +266,7 @@ export async function runRangeBenchmark(mode: RangeMode): Promise<BenchmarkScore
         unexpected_candidates: [...first.unexpected, ...second.unexpected],
         precision: tp + fp === 0 ? null : tp / (tp + fp),
         recall: tp + fn === 0 ? null : tp / (tp + fn),
+        candidates: candidates?.count ?? 0,
         requests: anonymous.requests + writes.requests + signedIn.requests,
         canary_hits: range.canaryHits() + secure.canaryHits(),
         posts: range.requests().filter((entry) => entry.method === 'POST').length,

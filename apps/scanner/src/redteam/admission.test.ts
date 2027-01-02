@@ -154,10 +154,26 @@ describe('red-team admission gate', () => {
           query
         ).toEqual({ allow: false, reason: ADMISSION_REFUSALS.override });
       expect(gate.used()).toBe(0);
+      // A query parameter that is simply called "method" tunnels the method in some
+      // frameworks. On a read it is ordinary; on a write it is not sent.
+      const tunnelled = new URL(`${ORIGIN}/ledger?a=1&Method=DELETE`);
+      for (const method of ['POST', 'PUT', 'PATCH'])
+        expect(await gate.admit({ url: tunnelled, method }), method).toEqual({
+          allow: false,
+          reason: ADMISSION_REFUSALS.override,
+        });
+      expect(await gate.admit({ url: tunnelled, method: 'GET' })).toMatchObject({ allow: true });
+      expect(
+        await gate.admit({
+          url: new URL(`${ORIGIN}/ledger?x-tunneled-method=DELETE`),
+          method: 'GET',
+        })
+      ).toEqual({ allow: false, reason: ADMISSION_REFUSALS.override });
+      expect(gate.used()).toBe(1);
       for (const body of ['payment_method=card', '{"jsonrpc":"2.0","method":"ledger.list"}'])
         expect(await gate.admit({ url, method: 'POST', body }), body).toMatchObject({
           allow: true,
         });
-      expect(gate.used()).toBe(2);
+      expect(gate.used()).toBe(3);
     }));
 });

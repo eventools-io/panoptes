@@ -20,7 +20,7 @@ Runs a deterministic, multi-engine scanning and posture pipeline across code, se
 
 ### Where it stops
 
-Panoptes is defensive by default, authorized, and non-destructive outside the explicitly acknowledged red-team `offensive` mode. That mode requires scoped, acknowledged, one-attempt work and human review of every result: offensive actions are queued by an administrator, and active testing is started by an administrator or by an API token with the `run` scope that one owns. It does not make other scans or agents offensive. Say that active testing proves and reproduces a weakness and stores a candidate; never call a candidate or a template match a finding. A scan, control check, or report describes a specific revision at a specific time. A check that did not run is never a pass, and a draft never replaces a human decision. State the evidence, the timestamp, and the gaps.
+Panoptes is defensive by default, authorized, and non-destructive outside the explicitly acknowledged red-team `offensive` mode. That mode requires scoped, acknowledged, one-attempt work and a review of every result before it is filed: offensive actions are queued by an administrator, and active testing is started by an administrator or by an API token with the `run` scope that one owns. It does not make other scans or agents offensive. Say that active testing proves and reproduces a weakness and stores a candidate; never call a candidate or a template match a finding. A scan, control check, or report describes a specific revision at a specific time. A check that did not run is never a pass, and a draft never replaces a human decision. State the evidence, the timestamp, and the gaps.
 
 ## Lead with the operator decision.
 
