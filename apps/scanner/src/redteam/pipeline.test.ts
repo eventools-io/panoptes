@@ -143,7 +143,13 @@ describe('red-team assessment chain', () => {
           pipeline: {
             accept_discovered: false,
             steps: [
-              { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 300 },
+              {
+                stage: 'active',
+                coverage: 'full',
+                include_mutating: false,
+                include_timing: true,
+                max_requests: 300,
+              },
               ...STEPS,
             ],
           },
