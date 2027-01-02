@@ -13,6 +13,7 @@ import tls from 'node:tls';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEgressAuthority } from './egress-cert.js';
 import {
+  relayableHeaderName,
   startEgressProxy,
   type EgressAdmission,
   type EgressProxy,
@@ -1259,6 +1260,57 @@ describe('egress proxy: plain HTTP', SLOW, () => {
     expect((await viaProxy(proxy, target)).status).toBe(200);
     expect(calls).toBe(2);
     expect(proxy.stats()).toEqual({ forwarded: 2, refused: 0, failed: 0 });
+  });
+});
+
+describe('egress proxy: relayed header names', () => {
+  it('relays only HTTP tokens of a bounded length as header names', () => {
+    for (const name of [
+      'X-Upstream',
+      'content-type',
+      'x_custom.header~1',
+      "!#$%&'*+.^_`|~",
+      // A token like any other: it is relayed as a name in a list, never as an object key.
+      '__proto__',
+      'constructor',
+      'a'.repeat(256),
+    ])
+      expect(relayableHeaderName(name), name).toBe(true);
+    for (const name of [
+      '',
+      'a'.repeat(257),
+      'x header',
+      'x:header',
+      'x(header)',
+      'x"header',
+      'x/header',
+      'x[0]',
+      'x\theader',
+      'x\r\nset-cookie',
+      'x\u0000',
+      'x\u00e9',
+      '\u212a-header',
+    ])
+      expect(relayableHeaderName(name), JSON.stringify(name)).toBe(false);
+  });
+
+  it('relays a custom response header of the target and a custom request header of the tool', async () => {
+    const upstream = await startUpstream((_hit, res) => {
+      res.writeHead(200, [...['X-Range-Note', 'from the target'], ...['x_under.score~1', 'kept']]);
+      res.end('ok');
+    });
+    const { proxy } = await startProxy();
+    const reply = await viaProxy(proxy, `http://127.0.0.1:${upstream.port}/`, {
+      headers: { 'X-Tool-Note': 'from the tool', 'x_tool.note~1': 'kept' },
+    });
+    expect(reply.status).toBe(200);
+    expect(reply.rawHeaders).toEqual(
+      expect.arrayContaining(['X-Range-Note', 'from the target', 'x_under.score~1', 'kept'])
+    );
+    const hit = upstream.hits[0]!;
+    expect(hit.rawHeaders).toEqual(
+      expect.arrayContaining(['X-Tool-Note', 'from the tool', 'x_tool.note~1', 'kept'])
+    );
   });
 });
 

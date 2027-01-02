@@ -1,8 +1,8 @@
 // Pure helpers for the active-testing panel of an authorized red-team workflow: launch forms
 // validated with the bounds of the capability schemas, the reasons a launch is unavailable, the
-// site's own sentences for refusals, and the bounded read of the ledgers that hold candidates,
-// surfaces, run summaries and the notes of a full assessment. Nothing here touches the DOM or the
-// network.
+// site's own sentences for refusals, the paged list of the candidates that wait for review, and
+// the bounded read of the ledgers that hold surfaces, run summaries, the notes of a full
+// assessment and the classes of checks. Nothing here touches the DOM or the network.
 //
 // Import the schemas from the leaf module, never from the `@panoptes/core` barrel, so that no
 // Node built-in reaches the browser bundle.
@@ -25,7 +25,7 @@ import {
   type RedteamTemplateProfile,
 } from '@panoptes/core/redteam-active';
 import { errorSentence } from '../errors.js';
-import type { RedteamWorkflowDetail } from './redteam-api.js';
+import type { RedteamCandidatePage, RedteamWorkflowDetail } from './redteam-api.js';
 
 export type CandidateItem = RedteamWorkflowDetail['findings'][number];
 export type SurfaceItem = RedteamWorkflowDetail['surfaces'][number];
@@ -213,7 +213,7 @@ export function reviewErrorSentence(code: string): string {
     case 'not_found':
       return 'This candidate is no longer available. No decision was saved. Refresh the workflow.';
     case 'invalid_input':
-      return 'The server refused this review. Shorten the note to 10000 characters or fewer and try again. No decision was saved.';
+      return `The server refused this review. Shorten the note to ${REVIEW_NOTE_MAX} characters or fewer and try again. No decision was saved.`;
     case 'internal':
       return 'The request did not complete, so the decision may or may not be saved. Refresh the workflow before you decide again.';
     default:
@@ -509,9 +509,152 @@ export function activeCheckSurfaces(surfaces: readonly SurfaceItem[]): SurfaceIt
   );
 }
 
-/** Red-team findings that a run recorded and no reviewer has decided. */
-export function pendingCandidates(findings: readonly CandidateItem[]): CandidateItem[] {
-  return findings.filter((finding) => finding.review_status === 'pending');
+/** The operation that lists the candidates of a workflow that still wait for review. */
+export const CANDIDATE_OPERATION = 'redteam.candidate_list';
+/** Candidates the list shows at first and adds with each further page. */
+export const CANDIDATE_PAGE_SIZE = 50;
+/** The most candidates the operation returns in one answer. */
+export const CANDIDATE_LIMIT_MAX = 200;
+
+/**
+ * The candidates that wait for review, as far as the panel has read them. The operation lists
+ * only candidates nobody has decided, oldest first, so the list is never cut off by findings
+ * that are already decided, however many a workflow holds.
+ */
+export interface CandidateList {
+  readonly candidates: readonly CandidateItem[];
+  /** Where the next page starts, or null when every waiting candidate is listed. */
+  readonly nextCursor: string | null;
+  /** How many candidates waited in all when the newest page was read. */
+  readonly waiting: number;
+}
+
+/** The input for one page of the list: at most `want` candidates after the cursor. */
+export function candidateQuery(
+  workflowId: string,
+  cursor: string | null,
+  want: number = CANDIDATE_PAGE_SIZE
+): { workflow_id: string; limit: number; cursor?: string } {
+  return {
+    workflow_id: workflowId,
+    limit: Math.min(Math.max(Math.trunc(want), 1), CANDIDATE_LIMIT_MAX),
+    ...(cursor === null ? {} : { cursor }),
+  };
+}
+
+/**
+ * Adds a page to the list. A candidate that the list already holds is not added again, and the
+ * count and the cursor are those of the page, which is the newer answer.
+ */
+export function candidateMerge(
+  list: CandidateList | null,
+  page: RedteamCandidatePage
+): CandidateList {
+  const held = list?.candidates ?? [];
+  const known = new Set(held.map((candidate) => candidate.id));
+  return {
+    candidates: [...held, ...page.candidates.filter((candidate) => !known.has(candidate.id))],
+    nextCursor: page.next_cursor,
+    waiting: page.waiting,
+  };
+}
+
+/**
+ * The next read of a list that is read from its start until it holds `depth` candidates, or null
+ * when it holds that many or there are no more. A refresh reads to the depth that was on screen,
+ * so the rows a reviewer reached with Show more stay in the list.
+ */
+export function candidateNext(
+  workflowId: string,
+  list: CandidateList,
+  depth: number
+): ReturnType<typeof candidateQuery> | null {
+  const missing = depth - list.candidates.length;
+  return list.nextCursor === null || missing <= 0
+    ? null
+    : candidateQuery(workflowId, list.nextCursor, missing);
+}
+
+export interface CandidateView {
+  /** The listed candidates that this session has not decided. */
+  readonly shown: readonly CandidateItem[];
+  /** How many candidates wait in all, after the decisions of this session. */
+  readonly waiting: number;
+  /** True when the list does not hold every waiting candidate yet. */
+  readonly more: boolean;
+}
+
+/**
+ * What the panel shows of the list. A candidate that this session decided, or learned that
+ * someone else decided, leaves the list and the count at once. The count drops once for each:
+ * a later read no longer holds the candidate, and its count no longer includes it.
+ */
+export function candidateView(
+  list: CandidateList,
+  settled: Readonly<Record<string, true>>
+): CandidateView {
+  const shown = list.candidates.filter((candidate) => settled[candidate.id] === undefined);
+  const more = list.nextCursor !== null;
+  // Without a next page the list is the whole queue. With one, at least one more candidate waits.
+  const waiting = more
+    ? Math.max(list.waiting - (list.candidates.length - shown.length), shown.length + 1)
+    : shown.length;
+  return { shown, waiting, more };
+}
+
+/** How many candidates wait, and how many of them the list shows. */
+export function candidateCountSentence(view: CandidateView): string {
+  if (view.waiting === 0) return 'No candidate waits for review.';
+  const all =
+    view.waiting === 1
+      ? '1 candidate waits for review.'
+      : `${view.waiting} candidates wait for review.`;
+  if (!view.more) return all;
+  return view.shown.length === 0
+    ? `${all} None of them is listed yet. Select Show more candidates.`
+    : `${all} This list shows the oldest ${view.shown.length}.`;
+}
+
+export const MORE_CANDIDATES_FAILED =
+  'The next candidates were not read. The list is unchanged. Select Show more candidates to try again.';
+
+/** The checks whose class the list needs, each once, in a stable order. */
+export function candidateCheckIds(candidates: readonly CandidateItem[]): string[] {
+  return [
+    ...new Set(
+      candidates.flatMap((candidate) => (candidate.check_id === null ? [] : [candidate.check_id]))
+    ),
+  ].sort();
+}
+
+/** The surface a candidate is linked to, in words. `surfaces` is null while they are unread. */
+export function candidateSurfaceLabel(
+  candidate: CandidateItem,
+  surfaces: readonly SurfaceItem[] | null,
+  reading: boolean
+): string {
+  if (candidate.surface_id === null) return 'None linked';
+  if (surfaces === null)
+    return reading ? 'Reading surfaces...' : 'Linked, but the surfaces were not read';
+  const surface = surfaces.find((item) => item.id === candidate.surface_id);
+  return surface === undefined
+    ? 'Linked, but not among the surfaces this panel read'
+    : `${surface.method ?? surface.kind} ${surface.location.text}`;
+}
+
+/** The class of the check a candidate is linked to, in words. */
+export function candidateCheckLabel(
+  candidate: CandidateItem,
+  classes: Readonly<Record<string, string>> | null,
+  state: 'reading' | 'failed' | 'read'
+): string {
+  if (candidate.check_id === null) return 'None linked';
+  const known = classes !== null && Object.hasOwn(classes, candidate.check_id);
+  if (known) return classes[candidate.check_id] ?? '';
+  if (state === 'reading') return 'Reading the check class...';
+  return state === 'failed'
+    ? 'Linked, but the checks were not read'
+    : 'Linked, but not among the checks this panel read';
 }
 
 export type LatestRuns = Readonly<Record<ActiveRunKind, EvidenceItem | null>>;
@@ -584,26 +727,34 @@ export function latestAssessmentNote(
   return latest;
 }
 
-// The workflow detail returns every ledger oldest first, a page at a time. The newest run summary,
-// the newest assessment note and the newest candidates are therefore on the last pages, so the
-// panel follows the cursors to the end instead of reading the page the screen happens to show.
-// The read is bounded: a ledger longer than the bound is reported as partly read, never as
-// complete.
+// The workflow detail returns every ledger oldest first, a page at a time. The newest run summary
+// and the newest assessment note are therefore on the last pages, so the panel follows the
+// cursors of the evidence and surface ledgers to the end instead of reading the page the screen
+// happens to show. The read is bounded: a ledger longer than the bound is reported as partly
+// read, never as complete. Candidates are not read here: they have a list of their own.
 export const LEDGER_PAGE_SIZE = 200;
 export const LEDGER_MAX_READS = 10;
 
-const LEDGER_LISTS = ['finding', 'evidence', 'surface', 'check'] as const;
+const LEDGER_LISTS = ['evidence', 'surface'] as const;
 type LedgerList = (typeof LEDGER_LISTS)[number];
 /** Undefined before the first read, a cursor while more rows follow, null at the end. */
 type LedgerCursor = string | null | undefined;
 
+// An omitted limit means the server's widest page, so a list that a read does not want asks for
+// one row.
+const UNWANTED = {
+  agent_limit: 1,
+  artifact_limit: 1,
+  finding_limit: 1,
+  evidence_limit: 1,
+  surface_limit: 1,
+  check_limit: 1,
+} as const;
+
 export interface LedgerProgress {
   readonly reads: number;
   readonly cursors: Readonly<Record<LedgerList, LedgerCursor>>;
-  readonly candidates: readonly CandidateItem[];
   readonly surfaces: readonly SurfaceItem[];
-  /** The class of every check read so far, by check ID. */
-  readonly checkClasses: Readonly<Record<string, string>>;
   readonly runs: LatestRuns;
   readonly assessmentNote: EvidenceItem | null;
 }
@@ -611,32 +762,17 @@ export interface LedgerProgress {
 export function ledgerStart(): LedgerProgress {
   return {
     reads: 0,
-    cursors: { finding: undefined, evidence: undefined, surface: undefined, check: undefined },
-    candidates: [],
+    cursors: { evidence: undefined, surface: undefined },
     surfaces: [],
-    checkClasses: {},
     runs: NO_RUNS,
     assessmentNote: null,
   };
 }
 
-function checkClassMissing(progress: LedgerProgress): boolean {
-  return progress.candidates.some(
-    (candidate) =>
-      candidate.check_id !== null && !Object.hasOwn(progress.checkClasses, candidate.check_id)
-  );
-}
-
-// Findings, evidence and surfaces are read to the end. Checks can far outnumber them and serve
-// only to name the class of a candidate, so their read stops once every candidate has its class.
 function wanted(progress: LedgerProgress): Record<LedgerList, boolean> {
-  const { finding, evidence, surface, check } = progress.cursors;
   return {
-    finding: finding !== null,
-    evidence: evidence !== null,
-    surface: surface !== null,
-    check:
-      check !== null && (check === undefined || finding !== null || checkClassMissing(progress)),
+    evidence: progress.cursors.evidence !== null,
+    surface: progress.cursors.surface !== null,
   };
 }
 
@@ -647,16 +783,12 @@ export function ledgerQuery(
 ): Record<string, string | number> | null {
   const want = wanted(progress);
   if (progress.reads >= LEDGER_MAX_READS || !LEDGER_LISTS.some((list) => want[list])) return null;
-  // An omitted limit means the server's widest page, so a list that is not wanted asks for one row.
-  const query: Record<string, string | number> = {
-    id: workflowId,
-    agent_limit: 1,
-    artifact_limit: 1,
-  };
+  const query: Record<string, string | number> = { id: workflowId, ...UNWANTED };
   for (const list of LEDGER_LISTS) {
     const cursor = progress.cursors[list];
-    query[`${list}_limit`] = want[list] ? LEDGER_PAGE_SIZE : 1;
-    if (want[list] && typeof cursor === 'string') query[`${list}_cursor`] = cursor;
+    if (!want[list]) continue;
+    query[`${list}_limit`] = LEDGER_PAGE_SIZE;
+    if (typeof cursor === 'string') query[`${list}_cursor`] = cursor;
   }
   return query;
 }
@@ -667,21 +799,10 @@ export function ledgerMerge(progress: LedgerProgress, page: RedteamWorkflowDetai
   return {
     reads: progress.reads + 1,
     cursors: {
-      finding: want.finding ? page.findings_next_cursor : progress.cursors.finding,
       evidence: want.evidence ? page.evidence_next_cursor : progress.cursors.evidence,
       surface: want.surface ? page.surfaces_next_cursor : progress.cursors.surface,
-      check: want.check ? page.checks_next_cursor : progress.cursors.check,
     },
-    candidates: want.finding
-      ? [...progress.candidates, ...pendingCandidates(page.findings)]
-      : progress.candidates,
     surfaces: want.surface ? [...progress.surfaces, ...page.surfaces] : progress.surfaces,
-    checkClasses: want.check
-      ? {
-          ...progress.checkClasses,
-          ...Object.fromEntries(page.checks.map((check) => [check.id, check.check_class])),
-        }
-      : progress.checkClasses,
     runs: want.evidence ? latestRuns(page.evidence, progress.runs) : progress.runs,
     assessmentNote: want.evidence
       ? latestAssessmentNote(page.evidence, progress.assessmentNote)
@@ -690,31 +811,83 @@ export function ledgerMerge(progress: LedgerProgress, page: RedteamWorkflowDetai
 }
 
 export interface ActiveLedger {
-  readonly candidates: readonly CandidateItem[];
   readonly surfaces: readonly SurfaceItem[];
-  readonly checkClasses: Readonly<Record<string, string>>;
   readonly runs: LatestRuns;
   /** The newest note of a full assessment, or null when the evidence read holds none. */
   readonly assessmentNote: EvidenceItem | null;
   /** True for a ledger the bounded read did not reach the end of. */
-  readonly partial: Readonly<Record<'findings' | 'evidence' | 'surfaces' | 'checks', boolean>>;
+  readonly partial: Readonly<Record<'evidence' | 'surfaces', boolean>>;
   /** Rows of one ledger the bounded read covers at most. */
   readonly rowBound: number;
 }
 
 export function ledgerView(progress: LedgerProgress): ActiveLedger {
   return {
-    candidates: progress.candidates,
     surfaces: progress.surfaces,
-    checkClasses: progress.checkClasses,
     runs: progress.runs,
     assessmentNote: progress.assessmentNote,
     partial: {
-      findings: progress.cursors.finding !== null,
       evidence: progress.cursors.evidence !== null,
       surfaces: progress.cursors.surface !== null,
-      checks: progress.cursors.check !== null && checkClassMissing(progress),
     },
     rowBound: LEDGER_PAGE_SIZE * LEDGER_MAX_READS,
+  };
+}
+
+// A candidate names its check by ID, and the class of that check is in the check ledger. Checks
+// can far outnumber every other ledger and serve here only to name a class, so they are read on
+// demand: pages are read until the class of every listed candidate is known, and the read goes on
+// from where it stopped when the list grows. The read has the same bound as the other ledgers.
+export interface CheckClassProgress {
+  readonly reads: number;
+  readonly cursor: LedgerCursor;
+  /** The class of every check read so far, by check ID. */
+  readonly classes: Readonly<Record<string, string>>;
+}
+
+export function checkClassStart(): CheckClassProgress {
+  return { reads: 0, cursor: undefined, classes: {} };
+}
+
+/** Reads the check ledger from its start again for what is still missing. Known classes stay. */
+export function checkClassRestart(progress: CheckClassProgress): CheckClassProgress {
+  return { reads: 0, cursor: undefined, classes: progress.classes };
+}
+
+/**
+ * The next `redteam.workflow_get` input of the class read, or null when every needed class is
+ * known, the check ledger is at its end, or the read is at its bound.
+ */
+export function checkClassQuery(
+  workflowId: string,
+  progress: CheckClassProgress,
+  checkIds: readonly string[]
+): Record<string, string | number> | null {
+  if (
+    progress.reads >= LEDGER_MAX_READS ||
+    progress.cursor === null ||
+    checkIds.every((id) => Object.hasOwn(progress.classes, id))
+  )
+    return null;
+  return {
+    id: workflowId,
+    ...UNWANTED,
+    check_limit: LEDGER_PAGE_SIZE,
+    ...(typeof progress.cursor === 'string' ? { check_cursor: progress.cursor } : {}),
+  };
+}
+
+/** Adds the answer to the query that `checkClassQuery` built from the same progress. */
+export function checkClassMerge(
+  progress: CheckClassProgress,
+  page: RedteamWorkflowDetail
+): CheckClassProgress {
+  return {
+    reads: progress.reads + 1,
+    cursor: page.checks_next_cursor,
+    classes: {
+      ...progress.classes,
+      ...Object.fromEntries(page.checks.map((check) => [check.id, check.check_class])),
+    },
   };
 }

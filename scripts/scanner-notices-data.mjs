@@ -32,7 +32,7 @@ export const SCANNER_NOTICE_PROVENANCE = [
     repo: 'mongodb/kingfisher',
     baselineVersion: '2.23.0',
     license: 'Apache-2.0',
-    reviewedTags: ['v2.23.0', 'v2.25.0'],
+    reviewedTags: ['v2.23.0', 'v2.25.0', 'v2.26.0'],
     files: [
       {
         name: 'kingfisher-NOTICE',

@@ -808,6 +808,7 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
       `<script>var q = {"term":"x<${first}>"};</script><p>x</p>`,
       `<!-- searched for x<${first}> --><p>x</p>`,
       `<textarea>x<${first}></textarea>`,
+      `<noscript>x<${first}></noscript>`,
       `<title>x<${first}></title><p>x</p>`,
       `<style>/* x<${first}> */</style>`,
     ])
@@ -833,11 +834,60 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
         first: observed(`<script>var a = 1;</script><p>x<${first}></p>`),
       }).outcome
     ).toBe('candidate');
-    // A megabyte of unclosed tags is scanned once.
+    // Inside a quoted attribute value the tag is attribute text. It creates no element.
+    const inValue = (marker: string): ActiveObservation =>
+      observed(`<input name="q" value="x<${marker}>">`);
+    expect(screenActiveCase(testCase, baseline, { first: inValue(first) }).outcome).toBe(
+      'inconclusive'
+    );
+    expect(
+      confirmActiveCase(testCase, baseline, { first: inValue(first), second: inValue(second) })
+        .verdict
+    ).toBe('inconclusive');
+    // Nor is a tag an element inside an end tag, a doctype, a CDATA marker in HTML content
+    // or a processing instruction. Those are read to their own end.
+    for (const page of [
+      `<p>x</p title="x<${first}>">`,
+      `<p>x</p <${first}>`,
+      `<![CDATA[x<${first}>]]><p>x</p>`,
+      `<!doctype x<${first}>`,
+      `<?xml x<${first}>?><p>x</p>`,
+      `</ x<${first}>`,
+    ])
+      expect(screenActiveCase(testCase, baseline, { first: observed(page) }).outcome, page).toBe(
+        'inconclusive'
+      );
+    // After such a span ends, markup is markup again.
+    for (const page of [
+      `<p>x</p title="a>b"><i>x<${first}></i>`,
+      `<!doctype html><p>x<${first}></p>`,
+      `<![CDATA[x]]><p>x<${first}></p>`,
+      `</><p>x<${first}></p>`,
+    ])
+      expect(screenActiveCase(testCase, baseline, { first: observed(page) }).outcome, page).toBe(
+        'candidate'
+      );
+    // After the value and its tag end, markup is markup again.
+    expect(
+      screenActiveCase(testCase, baseline, {
+        first: observed(`<input value="a>b"><p>x<${first}></p>`),
+      }).outcome
+    ).toBe('candidate');
+    // A megabyte of unclosed tags, of comments, or of open quotes is read once.
     const started = Date.now();
-    screenActiveCase(testCase, baseline, { first: observed('<script '.repeat(130_000)) });
-    screenActiveCase(testCase, baseline, { first: observed('<'.repeat(1_000_000)) });
-    expect(Date.now() - started).toBeLessThan(3000);
+    for (const page of [
+      '<script '.repeat(130_000),
+      '<'.repeat(1_000_000),
+      '<!--a-->'.repeat(125_000),
+      '<!--'.repeat(250_000),
+      '<a b="'.repeat(170_000),
+      '<a b=">'.repeat(150_000),
+      '</a b="'.repeat(150_000),
+      '<!x'.repeat(330_000),
+      '</'.repeat(500_000),
+    ])
+      screenActiveCase(testCase, baseline, { first: observed(page) });
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 
   it('confirms an attribute breakout only inside a quoted attribute value', () => {
@@ -857,6 +907,26 @@ describe('markup, template, command, file, redirect and cross-origin proof', () 
     expect(
       screenActiveCase(testCase, baseline, { first: observed(`<p>x" ${first}="1</p>`) }).outcome
     ).toBe('resisted');
+    // Text that only looks like an attribute: the quote closed no value of any tag.
+    for (const text of [
+      `<p>value="x" ${first}="1</p>`,
+      `<p title="t">value="x" ${first}="1</p>`,
+      `<pre>a="b" ${first}="1"</pre>`,
+    ])
+      expect(
+        confirmActiveCase(testCase, baseline, {
+          first: observed(text),
+          second: observed(text.replace(first, second)),
+        }).verdict,
+        text
+      ).toBe('resisted');
+    // The same characters inside a script are not an attribute either, but they are for a
+    // person to look at.
+    expect(
+      screenActiveCase(testCase, baseline, {
+        first: observed(`<script>var v = "x" ${first}="1";</script>`),
+      }).outcome
+    ).toBe('inconclusive');
     expect(
       screenActiveCase(testCase, baseline, {
         first: observed(`<input value="x&quot; ${first}=&quot;1">`),

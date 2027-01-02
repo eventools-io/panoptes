@@ -51,6 +51,8 @@ export interface AdmissionRequest {
   readonly credentialed?: boolean;
   /** The request body, when the caller built it. It is searched for a method override. */
   readonly body?: string | undefined;
+  /** The check class this request serves, when it serves one. Forbidden classes are refused. */
+  readonly checkClass?: string | undefined;
 }
 
 export interface AdmissionConfig {
@@ -88,6 +90,7 @@ export const ADMISSION_REFUSALS = {
   consent: 'The workflow consent, mode or target changed.',
   requester: 'The requester of this run may no longer run active tests.',
   forbidden: 'The engagement rules forbid this method.',
+  forbiddenClass: 'The engagement rules forbid this check class.',
   scope: 'The target is outside the engagement scope.',
   dns: 'DNS or private-address policy refused the target.',
   https: 'Principal authorization requires HTTPS.',
@@ -106,12 +109,14 @@ function sameBytes(left: Uint8Array | null, right: Uint8Array | null): boolean {
 }
 
 function samePolicy(left: Workflow, right: Workflow): boolean {
+  // Compared as sets, in both directions: a stored list may hold a method twice, and a list
+  // of the same length can still forbid something new.
   return (
     left.base_url === right.base_url &&
     left.environment === right.environment &&
     left.rate_limit === right.rate_limit &&
-    left.forbidden_methods.length === right.forbidden_methods.length &&
-    left.forbidden_methods.every((method) => right.forbidden_methods.includes(method))
+    left.forbidden_methods.every((method) => right.forbidden_methods.includes(method)) &&
+    right.forbidden_methods.every((method) => left.forbidden_methods.includes(method))
   );
 }
 
@@ -191,6 +196,11 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (!mayStart) return refuse(ADMISSION_REFUSALS.requester);
     if (first.workflow.forbidden_methods.includes(method))
       return refuse(ADMISSION_REFUSALS.forbidden);
+    if (
+      request.checkClass !== undefined &&
+      first.workflow.forbidden_classes.includes(request.checkClass)
+    )
+      return refuse(ADMISSION_REFUSALS.forbiddenClass);
     if (!redteamScopeAllows(first.scopes, url.toString()).allowed)
       return refuse(ADMISSION_REFUSALS.scope);
     let addresses: readonly LookupAddress[];
@@ -226,6 +236,14 @@ export function createAdmissionGate(config: AdmissionConfig): AdmissionGate {
     if (final === null || !consents(final.workflow)) return refuse(ADMISSION_REFUSALS.consent);
     if (!maySend) return refuse(ADMISSION_REFUSALS.requester);
     if (!samePolicy(first.workflow, final.workflow)) return refuse(ADMISSION_REFUSALS.policy);
+    // The rules as they are now decide, not the rules as they were before the wait.
+    if (final.workflow.forbidden_methods.includes(method))
+      return refuse(ADMISSION_REFUSALS.forbidden);
+    if (
+      request.checkClass !== undefined &&
+      final.workflow.forbidden_classes.includes(request.checkClass)
+    )
+      return refuse(ADMISSION_REFUSALS.forbiddenClass);
     if (!redteamScopeAllows(final.scopes, url.toString()).allowed)
       return refuse(ADMISSION_REFUSALS.scope);
     if (

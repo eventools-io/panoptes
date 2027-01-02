@@ -23,6 +23,7 @@ import {
   buildActiveRequest,
   matchActiveLocation,
   REDTEAM_ACTIVE_CLASSES,
+  REDTEAM_INPUT_LOCATIONS,
   REDTEAM_TEMPLATE_CLASS_TAGS,
   REDTEAM_TEMPLATE_PROFILE_CLASSES,
   redteamCrawlJobSchema,
@@ -90,6 +91,11 @@ const TOOL_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
 /** How much of the end of a tool's standard error is kept, to recognise one fixed message. */
 const TOOL_STDERR_TAIL_BYTES = 2048;
 const MAX_STORED_SURFACES = 500;
+/**
+ * A crawled path longer than this is counted and left out before the scope rules read it. It
+ * is four times what a surface location may hold, so nothing that could be stored is lost.
+ */
+const MAX_ENDPOINT_PATH = 8_000;
 const MAX_CANDIDATES = 200;
 /**
  * How many distinct targets one tool run keeps on record, per outcome. The number is above the
@@ -111,8 +117,12 @@ const THROTTLED =
 const UNREACHED = 'No request of a template group reached the target.';
 const PATH_REFUSAL_CAUTION =
   'Another request to this path was refused by the proxy during the run. Verify before accepting.';
-const UNREAD_REFUSAL_CAUTION =
-  'The proxy refused a request of the run without reading its target. Verify before accepting.';
+const UNRECORDED_REFUSAL_CAUTION =
+  'The proxy refused requests of the run whose target is not on record. Verify before accepting.';
+const OTHER_INPUT_CAUTION =
+  'The native check proved this class on this surface for another input. Verify whether this is the same weakness.';
+const UNDECIDED_CAUTION =
+  'Caution: the native active check for this class on this surface could not decide and waits for a person. Verify before accepting.';
 /** What nuclei writes, and ends with an error, when its filters leave no template to run. */
 const NO_TEMPLATES = /no templates provided for scan/i;
 /** Spawn errors that mean the binary cannot be executed at all. */
@@ -267,7 +277,8 @@ function parseSurface(row: unknown): Surface {
  * What the proxy did with the requests of one tool run, by the digests a receipt carries. The
  * tool cannot tell the proxy's own answer from the target's, so a match counts only when its
  * request is on record as forwarded. Each set is capped. Once one is full the record stops, and
- * from then on only a forwarded exact URL vouches for a match.
+ * from then on only a forwarded exact URL vouches for a match. The record keeps no method: a
+ * URL that was forwarded and also refused is kept, with a caution.
  */
 class RequestLog {
   private readonly forwardedUrls = new Set<string>();
@@ -304,19 +315,25 @@ class RequestLog {
   /**
    * Whether the request of a match reached the target. `refused` and `unknown` matches say
    * nothing about the target: the first read the proxy's answer, the second is not on record.
-   * The two `beside` verdicts keep a match whose path was forwarded while a refusal may have
-   * been its own request: one at the same path, or one whose target the proxy never read.
+   * `reached` is a URL that was forwarded and never refused, or a path of which the same holds.
+   * The two `beside` verdicts keep a match that a refusal makes ambiguous: a request to the
+   * same URL or path was refused (a refused POST beside a forwarded GET, for example), or the
+   * proxy refused requests whose target is not on record.
    */
   verdict(
     match: NucleiMatch
-  ): 'reached' | 'beside_path_refusal' | 'beside_unread_refusal' | 'refused' | 'unknown' {
-    if (match.url_sha256.some((url) => this.forwardedUrls.has(url))) return 'reached';
+  ): 'reached' | 'beside_path_refusal' | 'beside_unrecorded_refusal' | 'refused' | 'unknown' {
+    const forwarded = match.url_sha256.filter((url) => this.forwardedUrls.has(url));
+    if (forwarded.length > 0) {
+      if (forwarded.every((url) => this.refusedUrls.has(url))) return 'beside_path_refusal';
+      return this.complete && !this.unread ? 'reached' : 'beside_unrecorded_refusal';
+    }
     if (match.url_sha256.every((url) => this.refusedUrls.has(url))) return 'refused';
     // The tool may spell a URL differently from the request it sent. The path then decides,
     // but only while the record is complete: an unrecorded refusal could be this request.
     if (!this.complete || !this.forwardedPaths.has(match.path_sha256)) return 'unknown';
     if (this.refusedPaths.has(match.path_sha256)) return 'beside_path_refusal';
-    return this.unread ? 'beside_unread_refusal' : 'reached';
+    return this.unread ? 'beside_unrecorded_refusal' : 'reached';
   }
 }
 
@@ -562,7 +579,9 @@ async function unavailable(
   ctx: JobContext,
   stage: PipelineStage,
   tool: 'katana' | 'nuclei',
-  message: string
+  message: string,
+  /** What the run counted before it gave up, when it got as far as sending requests. */
+  counted: Record<string, unknown> = {}
 ): Promise<Error> {
   const workflowId = stage.workflowId;
   const lane = tool === 'katana' ? 'Crawl with katana' : 'Template run with nuclei';
@@ -572,7 +591,7 @@ async function unavailable(
       insert into redteam_evidence
         (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)
       select id, null, 'probe', ${summary}, ${ctx.db.json({ tool })},
-        ${ctx.db.json({ started: false })}, ${sha256(summary)}, now()
+        ${ctx.db.json({ ...counted, started: false })}, ${sha256(summary)}, now()
       from redteam_workflows where id = ${workflowId}`;
   } catch {
     // The job error below still reports the cause.
@@ -664,19 +683,26 @@ function knownSurface(
 async function storeEndpoints(
   lane: Lane,
   endpoints: readonly ToolEndpoint[]
-): Promise<{ ids: string[]; invalid: number }> {
+): Promise<{ ids: string[]; held: string[]; invalid: number }> {
   const base = lane.workflow.base_url === null ? null : new URL(lane.workflow.base_url).origin;
-  const wanted = endpoints.filter(
+  const selected = endpoints.filter((entry) => lane.origins.has(entry.origin));
+  // The parser keeps a path whole, and the target decides how long it is.
+  const sized = selected.filter((entry) => entry.path.length <= MAX_ENDPOINT_PATH);
+  const wanted = sized.filter(
     (entry) =>
-      lane.origins.has(entry.origin) &&
       redteamScopeAllows(lane.scopes, `${entry.origin}${entry.path}`).allowed &&
       // A surface that still waits for review is completed, not skipped.
       (knownSurface(lane, entry)?.review_status ?? 'pending') === 'pending'
   );
   const { drafts, invalid } = activeDiscoveredSurfaces(wanted, base, MAX_STORED_SURFACES);
   const ids: string[] = [];
-  let refused = invalid;
+  // Surfaces an earlier run stored and that still wait for review. This crawl saw them again,
+  // so they are part of what it discovered.
+  const waiting: string[] = [];
+  let refused = invalid + (selected.length - sized.length);
   for (const entry of drafts) {
+    // An interrupted job stores nothing more.
+    if (lane.signal.aborted) break;
     const draft = entry.draft;
     const route =
       entry.origin === base ? draft.location : draft.location.slice(entry.origin.length);
@@ -702,6 +728,7 @@ async function storeEndpoints(
         select id, params, review_status from redteam_surfaces
         where dedupe_key = ${key} and workflow_id = ${lane.workflow.id}`;
       if (held === undefined || held.review_status !== 'pending') continue;
+      waiting.push(held.id);
       const params = z.array(redteamSurfaceParamSchema).safeParse(held.params);
       if (!params.success) continue;
       const merged = [...params.data];
@@ -719,7 +746,22 @@ async function storeEndpoints(
       refused += 1;
     }
   }
-  return { ids, invalid: refused };
+  return { ids, held: waiting, invalid: refused };
+}
+
+/** The workflow's base URL as a seed for the crawler, when it is an in-scope page of the run. */
+function baseSeed(lane: Lane): string | null {
+  if (lane.workflow.base_url === null) return null;
+  let url: URL;
+  try {
+    url = new URL(lane.workflow.base_url);
+  } catch {
+    return null;
+  }
+  if (url.username !== '' || url.password !== '') return null;
+  url.hash = '';
+  if (!lane.origins.has(url.origin)) return null;
+  return redteamScopeAllows(lane.scopes, url.toString()).allowed ? url.toString() : null;
 }
 
 /** Concrete, in-scope GET URLs for the reviewed surfaces, with benign parameter values. */
@@ -763,6 +805,9 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
       principalId: input.principal_id,
       requester,
       pipeline,
+      // An interrupted job, or one that lost its claim, hands nothing on.
+      signal: ctx.signal,
+      jobId: job.id,
     };
     return withPipeline(ctx.db, stage, async () => {
       const katanaBin = config.katanaBin;
@@ -784,7 +829,12 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
       }
       const lane = opened.lane;
       try {
-        const seeds = new Set<string>([...lane.origins].map((origin) => `${origin}/`));
+        // The base URL itself comes first. When the scope covers a path below the origin only,
+        // the origin root is refused, and the base URL is the one page the crawl can start at.
+        const seeds = new Set<string>();
+        const start = baseSeed(lane);
+        if (start !== null) seeds.add(start);
+        for (const origin of lane.origins) seeds.add(`${origin}/`);
         for (const url of surfaceUrls(lane, false)) seeds.add(url);
         const listFile = path.join(lane.home, 'seeds.txt');
         await writeFile(listFile, `${[...seeds].slice(0, 500).join('\n')}\n`, { mode: 0o600 });
@@ -817,16 +867,29 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
           throw new Error(
             `the crawler ended with an error before it reached the target (${failure})`
           );
-        // A crawler that exited cleanly without a single request never reached its proxy.
-        // That is a stage that could not run, not a target without pages.
-        const quiet = lane.proxy.stats();
-        if (live && failure === null && quiet.forwarded + quiet.refused + quiet.failed === 0)
-          throw await unavailable(ctx, stage, 'katana', 'the crawler sent no request');
-        const parsed = parseKatanaOutput(ended === null ? exit.stdout : '');
-        const kept =
-          ended === null ? await storeEndpoints(lane, parsed.items) : { ids: [], invalid: 0 };
+        // A crawler of which no request reached the target crawled nothing, whether it sent
+        // none or every one was refused. That is a stage that could not run, not a target
+        // without pages. The note keeps the counts, so the refusals say why.
+        if (live && failure === null && lane.proxy.stats().forwarded === 0)
+          throw await unavailable(
+            ctx,
+            stage,
+            'katana',
+            'no request of the crawler reached the target',
+            traffic(lane)
+          );
+        // An ended run and an interrupted job publish nothing. A run that the request budget
+        // stopped is neither, so what it found is kept.
+        const parsed = parseKatanaOutput(live ? exit.stdout : '');
+        const kept = live
+          ? await storeEndpoints(lane, parsed.items)
+          : { ids: [], held: [], invalid: 0 };
         const storedIds = kept.ids;
         const stored = storedIds.length;
+        // What the crawl discovered and a person has not reviewed: new surfaces and surfaces an
+        // earlier crawl left waiting. An assessment that accepts discoveries accepts both.
+        const discovered = [...kept.ids, ...kept.held];
+        const accepts = stage.pipeline?.accept_discovered === true;
         const early = failure === null ? null : endedEarly(failure);
         const stopped = !live
           ? null
@@ -845,6 +908,7 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
           output_malformed: parsed.malformed,
           output_truncated: parsed.truncated,
           surfaces_for_review: stored,
+          surfaces_seen_again: kept.held.length,
           endpoints_not_storable: kept.invalid,
           ...traffic(lane),
         };
@@ -857,6 +921,10 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
                 ? null
                 : `The tool ended abnormally (${failure}); the result is partial.`,
               stopped === early ? null : stopped,
+              // With an assessment that accepts discoveries, the chain says what it accepted.
+              accepts || discovered.length === 0
+                ? null
+                : `${discovered.length} discovered surfaces still wait for review.`,
             ]
           ),
           {
@@ -870,11 +938,12 @@ export function redteamCrawl(config: RedteamToolConfig): JobHandler {
         // The chain moves last. If anything above fails, no next stage is queued, and the note
         // that the chain ended is true.
         const continued = live
-          ? await continuePipeline(lane.db, { ...stage, discovered: storedIds, now: lane.now() })
+          ? await continuePipeline(lane.db, { ...stage, discovered, now: lane.now() })
           : await endPipeline(lane.db, stage, ended ?? ADMISSION_REFUSALS.cancelled);
         return {
           ...summary,
           accepted_surfaces: continued.accepted_surfaces,
+          surfaces_still_pending: discovered.length - continued.accepted_surfaces,
           next_stage: continued.next_stage,
         };
       } finally {
@@ -899,6 +968,16 @@ function nativeClass(match: NucleiMatch): RedteamActiveClass | null {
 
 function namesExposure(match: NucleiMatch): boolean {
   return REDTEAM_TEMPLATE_CLASS_TAGS.exposure.some((tag) => match.tags.includes(tag));
+}
+
+/**
+ * Whether the title of a native candidate names the given parameter. Such a title ends with
+ * the place and the name of the input it proved, as `activeFinding` writes it.
+ */
+function namesParameter(title: string, parameter: string): boolean {
+  return REDTEAM_INPUT_LOCATIONS.some((place) =>
+    title.endsWith(`(${place} parameter ${parameter})`)
+  );
 }
 
 /** A tool-reported name as printable ASCII of a bounded length. */
@@ -975,6 +1054,8 @@ async function storeMatches(
   forbiddenTags: readonly string[]
 ): Promise<void> {
   for (const match of matches) {
+    // An interrupted job stores nothing more.
+    if (lane.signal.aborted) return;
     // The tool cannot tell the proxy's refusal from the target's answer. A match is stored only
     // when its request is on record as forwarded; any other match says nothing about the target.
     const verdict = log.verdict(match);
@@ -1011,20 +1092,24 @@ async function storeMatches(
     const cautions: string[] = [];
     if (surface !== undefined && classes.length > 0) {
       const native = await lane.db<
-        { check_class: string; status: string; note: string | null; proven: boolean }[]
+        { check_class: string; status: string; note: string | null; proven: string[] }[]
       >`
-        select c.check_class, c.status, c.note, exists (
-          select 1 from redteam_findings f
+        select c.check_class, c.status, c.note, array(
+          select f.title from redteam_findings f
           where f.check_id = c.id and f.review_status in ('pending', 'accepted')
         ) as proven
         from redteam_checks c
         where c.surface_id = ${surface.id} and c.check_class = any(${classes}::text[])`;
-      // The native catalog already proved this class here with its own reproduction. A second,
-      // weaker candidate for the same weakness would only add review work.
-      if (native.some((check) => check.proven)) {
+      const proven = native.flatMap((check) => check.proven);
+      // The native catalog already proved this class for this very parameter, with its own
+      // reproduction. A second, weaker candidate for the same weakness would only add review
+      // work. A proof for another input of the surface is not a proof of this match.
+      const parameter = match.parameter;
+      if (parameter !== null && proven.some((title) => namesParameter(title, parameter))) {
         totals.corroborated += 1;
         continue;
       }
+      if (proven.length > 0) cautions.push(OTHER_INPUT_CAUTION);
       if (
         native.some(
           (check) =>
@@ -1036,10 +1121,23 @@ async function storeMatches(
         cautions.push(
           'Caution: the native active check for this class on this surface resisted, with a baseline control. Verify before accepting.'
         );
+      // The native check ran and left the class open, for example because the page shows the
+      // same signal without any payload. A template reads no baseline, so its match may be
+      // that signal.
+      else if (
+        native.some(
+          (check) =>
+            check.check_class === checkClass &&
+            check.status === 'todo' &&
+            (check.note ?? '').startsWith('Active check needs review.')
+        )
+      )
+        cautions.push(UNDECIDED_CAUTION);
     }
     if (verdict === 'beside_path_refusal') cautions.push(PATH_REFUSAL_CAUTION);
-    if (verdict === 'beside_unread_refusal') cautions.push(UNREAD_REFUSAL_CAUTION);
-    // The sweep of well-known sensitive paths proves an exposed file by its content. A template
+    if (verdict === 'beside_unrecorded_refusal') cautions.push(UNRECORDED_REFUSAL_CAUTION);
+    // The native catalog proves an exposed sensitive file by its content: in the sweep of
+    // well-known paths, or with the ledger check of the path when a surface maps it. A template
     // that matches the same path describes the same file under another name.
     const base = lane.workflow.base_url === null ? null : new URL(lane.workflow.base_url).origin;
     const sweptAs = [` at GET ${match.origin}${match.path}`];
@@ -1047,7 +1145,7 @@ async function storeMatches(
     const [swept] = await lane.db<{ proven: boolean }[]>`
       select exists (
         select 1 from redteam_findings
-        where workflow_id = ${lane.workflow.id} and check_id is null
+        where workflow_id = ${lane.workflow.id}
           and review_status in ('pending', 'accepted')
           and reproduction like '%, technique exposure-file (%'
           and right(title, char_length(suffix)) = suffix
@@ -1112,24 +1210,56 @@ async function templateGroups(root: string, profile: RedteamTemplateProfile): Pr
 }
 
 /**
- * What a run was allowed to do, as one value. A later run continues an unfinished one only
- * when this is the same: other profiles, write methods, another principal, other origins,
- * other forbidden tags or another snapshot each make the earlier coverage a different one.
+ * A cheap identity of the installed snapshot: when the ignore file and each named directory
+ * were last changed. A snapshot that is installed anew at the same path has other times. The
+ * root itself is left out, because nuclei may write an index of its own there.
+ */
+async function snapshotIdentity(
+  root: string,
+  directories: readonly string[]
+): Promise<(string | number | null)[][]> {
+  const stamps: (string | number | null)[][] = [];
+  for (const relative of ['.nuclei-ignore', ...[...new Set(directories)].sort()]) {
+    try {
+      const found = await stat(path.join(root, relative));
+      stamps.push([relative, found.mtimeMs, found.isDirectory() ? null : found.size]);
+    } catch {
+      stamps.push([relative, null, null]);
+    }
+  }
+  return stamps;
+}
+
+/**
+ * What a run was allowed to do and what it ran against, as one value. A later run continues an
+ * unfinished one only when this is the same. Other profiles, write methods, another principal
+ * or another authorization of the same one, other scope rules, other forbidden tags, another
+ * snapshot, and other origins or fuzzing targets each make the earlier coverage a different
+ * one.
  */
 function resumeKey(
   lane: Lane,
   input: { readonly profiles: readonly string[]; readonly include_mutating: boolean },
   templatesRoot: string,
-  forbiddenTags: readonly string[]
+  forbiddenTags: readonly string[],
+  snapshot: readonly (string | number | null)[][],
+  fuzzTargets: readonly string[]
 ): string {
   return sha256(
     JSON.stringify([
       [...input.profiles].sort(),
       input.include_mutating,
       lane.principal?.id ?? null,
-      [...lane.origins].sort(),
+      lane.principal?.authorization_fingerprint ?? null,
       [...forbiddenTags].sort(),
       templatesRoot,
+      snapshot,
+      sha256(
+        JSON.stringify(
+          lane.scopes.map((rule) => JSON.stringify([rule.pattern, rule.exclude])).sort()
+        )
+      ),
+      sha256(JSON.stringify([[...lane.origins].sort(), [...fuzzTargets].sort()])),
     ])
   );
 }
@@ -1196,6 +1326,9 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
       principalId: input.principal_id,
       requester,
       pipeline,
+      // An interrupted job, or one that lost its claim, hands nothing on.
+      signal: ctx.signal,
+      jobId: job.id,
     };
     return withPipeline(ctx.db, stage, async () => {
       const fail = (message: string): Promise<Error> => unavailable(ctx, stage, 'nuclei', message);
@@ -1221,10 +1354,23 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
         for (const profile of input.profiles)
           for (const directory of await templateGroups(root, profile))
             groups.push({ profile, directory });
+        const origins = [...lane.origins];
+        const fuzzTargets = input.profiles.includes('dast') ? surfaceUrls(lane, true) : [];
         // A profile too large for one time-boxed job continues where the last run stopped, but
-        // only a run that was allowed the same things.
+        // only a run that was allowed the same things and ran against the same targets with
+        // the same snapshot.
         const startTags = redteamForbiddenTemplateTags(lane.workflow.forbidden_classes);
-        const key = resumeKey(lane, input, root, startTags);
+        const key = resumeKey(
+          lane,
+          input,
+          root,
+          startTags,
+          await snapshotIdentity(root, [
+            ...input.profiles.map((profile) => TEMPLATE_PROFILE_DIRECTORIES[profile]),
+            ...groups.map((entry) => entry.directory),
+          ]),
+          fuzzTargets
+        );
         const prior = await priorProgress(lane, key);
         const named = new Set(groups.map((entry) => entry.directory));
         const done = new Set([...prior.completed].filter((group) => named.has(group)));
@@ -1236,8 +1382,6 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
           ...groups.filter((entry) => !unfit.has(entry.directory)),
           ...groups.filter((entry) => unfit.has(entry.directory)),
         ];
-        const origins = [...lane.origins];
-        const fuzzTargets = input.profiles.includes('dast') ? surfaceUrls(lane, true) : [];
         const originsFile = path.join(lane.home, 'origins.txt');
         const fuzzFile = path.join(lane.home, 'fuzz.txt');
         await writeFile(originsFile, `${origins.join('\n')}\n`, { mode: 0o600 });
@@ -1364,6 +1508,9 @@ export function redteamTemplates(config: RedteamToolConfig): JobHandler {
             lane.end(RULES_CHANGED);
             break;
           }
+          // An interrupted job publishes nothing of the group it was running. A stop at the
+          // request budget is not an interruption: what the tool found inside it is stored.
+          if (lane.signal.aborted) break;
           const parsed = parseNucleiActiveOutput(exit.stdout);
           malformed += parsed.malformed;
           matches += parsed.items.length;

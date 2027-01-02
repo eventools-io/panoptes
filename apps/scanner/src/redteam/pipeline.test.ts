@@ -1,0 +1,147 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import type { RedteamPipeline } from '@panoptes/core';
+import { withScannerTestDb, type Sql } from '@panoptes/db';
+import { continuePipeline, type PipelineStep } from './pipeline.js';
+
+const STEPS: RedteamPipeline['steps'] = [
+  { stage: 'templates', profiles: ['exposures'], include_mutating: false, max_requests: 900 },
+];
+
+async function seed(owner: Sql): Promise<{ workflowId: string; accountId: string }> {
+  const [engagement] = await owner<{ id: string }[]>`
+    insert into pentest_engagements (title, vendor_or_team, methodology, scope_summary)
+    values ('Synthetic chain', 'Example', 'gray_box', 'Northwind Ledger range') returning id`;
+  const [workflow] = await owner<{ id: string }[]>`
+    insert into redteam_workflows
+      (engagement_id, name, mode, environment, base_url, rate_limit, write_acknowledged,
+       execution_mode, auto_advance)
+    values
+      (${engagement!.id}, 'Chain workflow', 'internal', 'local', 'https://app.example.test', 100,
+       true, 'offensive', false) returning id`;
+  const [account] = await owner<{ id: string }[]>`
+    insert into accounts (email, display_name, role)
+    values (${`${randomUUID()}@example.com`}, 'Synthetic operator', 'admin') returning id`;
+  return { workflowId: workflow!.id, accountId: account!.id };
+}
+
+async function stageJob(owner: Sql, workflowId: string, state: string): Promise<string> {
+  const [row] = await owner<{ id: string }[]>`
+    insert into scan_jobs (kind, payload, state, max_attempts, lease_seconds)
+    values ('redteam.active', ${owner.json({ workflow_id: workflowId })}, ${state}, 1, 1800)
+    returning id`;
+  return row!.id;
+}
+
+async function pending(owner: Sql, workflowId: string): Promise<string> {
+  const [row] = await owner<{ id: string }[]>`
+    insert into redteam_surfaces
+      (workflow_id, dedupe_key, kind, location, method, reach, params, source, review_status)
+    values (${workflowId}, ${`chain-${randomUUID()}`}, 'route', '/reports', 'GET', 'unknown',
+      '[]'::jsonb, 'active-discovery', 'pending') returning id`;
+  return row!.id;
+}
+
+async function outcome(owner: Sql, workflowId: string) {
+  const [surface] = await owner<{ review_status: string }[]>`
+    select review_status from redteam_surfaces where workflow_id = ${workflowId}`;
+  const queued = await owner<{ kind: string; dedupe_key: string }[]>`
+    select kind, dedupe_key from scan_jobs
+    where state = 'queued' and payload ->> 'workflow_id' = ${workflowId} order by kind`;
+  const notes = await owner<{ summary: string }[]>`
+    select summary from redteam_evidence
+    where workflow_id = ${workflowId} and request_meta ->> 'assessment' = 'true'
+    order by created_at, id`;
+  return {
+    surface: surface?.review_status,
+    queued: queued.map((row) => row.kind),
+    notes: notes.map((row) => row.summary),
+  };
+}
+
+describe('red-team assessment chain', () => {
+  it('hands nothing on from a stage that was interrupted or lost its job', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const interrupted =
+        'The assessment ended at the active stage: The job was cancelled. The templates stage did not run.';
+      for (const lost of ['aborted', 'failed', 'gone'] as const) {
+        const { workflowId, accountId } = await seed(owner);
+        const discovered = [await pending(owner, workflowId)];
+        const stop = new AbortController();
+        if (lost === 'aborted') stop.abort();
+        const step: PipelineStep = {
+          workflowId,
+          stage: 'active',
+          principalId: undefined,
+          requester: { account_id: accountId },
+          pipeline: { accept_discovered: true, steps: STEPS },
+          discovered,
+          now: new Date(),
+          signal: stop.signal,
+          jobId:
+            lost === 'gone'
+              ? randomUUID()
+              : await stageJob(owner, workflowId, lost === 'failed' ? 'failed' : 'claimed'),
+        };
+        expect(await continuePipeline(scanner, step), lost).toEqual({
+          accepted_surfaces: 0,
+          next_stage: null,
+        });
+        // Nothing of the handoff was committed: the surface still waits, nothing is queued.
+        expect(await outcome(owner, workflowId), lost).toEqual({
+          surface: 'pending',
+          queued: [],
+          notes: [interrupted],
+        });
+      }
+      // The same stage, still holding its job, accepts and hands on.
+      const { workflowId, accountId } = await seed(owner);
+      const discovered = [await pending(owner, workflowId)];
+      expect(
+        await continuePipeline(scanner, {
+          workflowId,
+          stage: 'active',
+          principalId: undefined,
+          requester: { account_id: accountId },
+          pipeline: { accept_discovered: true, steps: STEPS, active_rounds: 2 },
+          discovered,
+          now: new Date(),
+          signal: new AbortController().signal,
+          jobId: await stageJob(owner, workflowId, 'claimed'),
+        })
+      ).toEqual({ accepted_surfaces: 1, next_stage: 'templates' });
+      expect(await outcome(owner, workflowId)).toMatchObject({
+        surface: 'accepted',
+        queued: ['redteam.templates'],
+      });
+    }));
+
+  it('ends the chain when the place of the round it needs is taken by another assessment', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId, accountId } = await seed(owner);
+      const discovered = [await pending(owner, workflowId)];
+      // Another assessment of the same workflow holds round 1 of the active stage.
+      await owner`
+        insert into scan_jobs (kind, payload, dedupe_key, max_attempts, lease_seconds)
+        values ('redteam.active', ${owner.json({ workflow_id: workflowId })},
+          ${`redteam:active:${workflowId}:round:1`}, 1, 1800)`;
+      const result = await continuePipeline(scanner, {
+        workflowId,
+        stage: 'active',
+        principalId: undefined,
+        requester: { account_id: accountId },
+        pipeline: { accept_discovered: true, steps: STEPS },
+        discovered,
+        now: new Date(),
+        again: { coverage: 'full', include_mutating: false, max_requests: 300 },
+      });
+      // The round was not queued for this chain, so the chain does not move on to the
+      // templates either: the surfaces it accepted would go untested by its active stage.
+      expect(result).toEqual({ accepted_surfaces: 1, next_stage: null });
+      const after = await outcome(owner, workflowId);
+      expect(after.queued).toEqual(['redteam.active']);
+      expect(after.notes.at(-1)).toBe(
+        'The assessment ended at the active stage: A run of the next stage was already queued or running for this workflow. The templates stage did not run.'
+      );
+    }));
+});

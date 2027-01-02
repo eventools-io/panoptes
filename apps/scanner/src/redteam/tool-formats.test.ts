@@ -169,6 +169,45 @@ describe('katana output', () => {
     expect(JSON.stringify(parsed.items)).not.toContain('pw');
   });
 
+  it('keeps a long path whole, because a cut path is another endpoint', () => {
+    const long = `/${'p'.repeat(2000)}`;
+    const longer = `/${'q'.repeat(6000)}`;
+    const parsed = parseKatanaOutput(
+      [
+        line({ request: { method: 'GET', endpoint: `http://127.0.0.1:60663${long}?page=2` } }),
+        line({
+          request: { method: 'GET', endpoint: 'http://127.0.0.1:60663/' },
+          response: {
+            forms: [
+              { method: 'POST', action: `http://127.0.0.1:60663${longer}`, parameters: ['a'] },
+            ],
+          },
+        }),
+        // A long query does not cost the endpoint its path or its first parameters.
+        line({
+          request: {
+            method: 'GET',
+            endpoint: `http://127.0.0.1:60663/search?q=1&filler=${'f'.repeat(5000)}&sort=asc`,
+          },
+        }),
+      ].join('\n')
+    );
+    expect(long).toHaveLength(2001);
+    expect(parsed.items.map((entry) => [entry.method, entry.path.length])).toEqual([
+      ['GET', 2001],
+      ['GET', 1],
+      ['POST', 6001],
+      ['GET', 7],
+    ]);
+    expect(parsed.items[0]?.path).toBe(long);
+    expect(parsed.items[2]?.path).toBe(longer);
+    expect(parsed.items[3]?.params).toEqual([
+      { name: 'q', in: 'query', value: '1' },
+      { name: 'filler', in: 'query', value: 'f'.repeat(200) },
+      { name: 'sort', in: 'query', value: 'asc' },
+    ]);
+  });
+
   it('is bounded and survives hostile output', () => {
     const many = Array.from({ length: 50 }, (_value, index) =>
       line({ request: { method: 'GET', endpoint: `http://127.0.0.1:1/p${index}` } })

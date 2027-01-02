@@ -1581,7 +1581,7 @@ function isHtml(observation: ActiveObservation): boolean {
   return type.includes('text/html') || type.includes('application/xhtml');
 }
 
-const RAW_TEXT_ELEMENTS = [
+const RAW_TEXT_ELEMENTS: ReadonlySet<string> = new Set([
   'script',
   'style',
   'textarea',
@@ -1589,102 +1589,199 @@ const RAW_TEXT_ELEMENTS = [
   'xmp',
   'noembed',
   'noframes',
+  // With scripting on, as in an ordinary browser, the content of noscript is text.
+  'noscript',
   'iframe',
   'plaintext',
-] as const;
+]);
+
+type Span = readonly [number, number];
+
+interface MarkupContexts {
+  /** Where a "<" does not start an element: comments, raw-text content, quoted attribute values. */
+  readonly inert: readonly Span[];
+  /** Start tags, from their "<" to just after their ">". */
+  readonly tags: readonly Span[];
+  /** The offsets at which a start tag begins, and where a quoted attribute value ends. */
+  readonly tagStarts: ReadonlySet<number>;
+  readonly valueEnds: ReadonlySet<number>;
+}
+
+function tagNameCharacter(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 45 || code === 58;
+}
+
+let lastBody: string | null = null;
+let lastContexts: MarkupContexts | null = null;
 
 /**
- * The parts of an HTML body where a "<" does not start an element: comments and the content of
- * script, style and the other raw-text elements. A marker reflected there was not parsed as
- * markup, so it proves nothing about markup injection. One pass over the body.
+ * Reads an HTML body the way a browser's tokenizer does, far enough to say where reflected text
+ * is markup: which "<" start a tag, which text is a comment or the content of a raw-text
+ * element, and which text is a quoted attribute value. One pass; every search moves forward.
+ * It is not a browser. Where it cannot tell, the callers treat a reflection as undecided.
  */
-function inertRanges(body: string): readonly (readonly [number, number])[] {
+function markupContexts(body: string): MarkupContexts {
+  if (lastBody === body && lastContexts !== null) return lastContexts;
   // Only ASCII letters are lowered. Full lowercasing can change the length of a string, and
-  // the ranges must be offsets into the body itself.
+  // every offset here must be an offset into the body itself.
   const lower = body.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
-  const ranges: [number, number][] = [];
+  const length = lower.length;
+  const inert: [number, number][] = [];
+  const tags: [number, number][] = [];
+  const tagStarts = new Set<number>();
+  const valueEnds = new Set<number>();
+  // A comment ends at "-->" or "--!>". One forward search finds the first of the two.
+  const commentEnd = /--!?>/g;
   let at = 0;
-  while (at < lower.length) {
+  while (at < length) {
     const open = lower.indexOf('<', at);
     if (open === -1) break;
     if (lower.startsWith('<!--', open)) {
-      // A comment ends at "-->" or "--!>", and "<!-->" and "<!--->" are empty comments.
-      let end: number;
-      if (lower.startsWith('>', open + 4)) end = open + 5;
-      else if (lower.startsWith('->', open + 4)) end = open + 6;
+      let close: number;
+      // "<!-->" and "<!--->" are empty comments.
+      if (lower.startsWith('>', open + 4)) close = open + 5;
+      else if (lower.startsWith('->', open + 4)) close = open + 6;
       else {
-        const plain = lower.indexOf('-->', open + 4);
-        const bang = lower.indexOf('--!>', open + 4);
-        if (plain === -1 && bang === -1) end = lower.length;
-        else if (bang === -1 || (plain !== -1 && plain < bang)) end = plain + 3;
-        else end = bang + 4;
+        commentEnd.lastIndex = open + 4;
+        const match = commentEnd.exec(lower);
+        close = match === null ? length : match.index + match[0].length;
       }
-      ranges.push([open, end]);
-      at = end;
+      inert.push([open, close]);
+      at = close;
       continue;
     }
-    const name = RAW_TEXT_ELEMENTS.find((element) => {
-      if (!lower.startsWith(element, open + 1)) return false;
-      const after = lower[open + 1 + element.length];
-      return after === undefined || after === '>' || after === '/' || isSpace(after);
-    });
-    if (name === undefined) {
+    const first = lower.charCodeAt(open + 1);
+    // "<!" that opens no comment (a doctype, a CDATA marker in HTML content) and "<?" are
+    // bogus comments: everything up to the next ">" is comment text.
+    if (first === 33 || first === 63) {
+      const end = lower.indexOf('>', open + 2);
+      const close = end === -1 ? length : end + 1;
+      inert.push([open, close]);
+      at = close;
+      continue;
+    }
+    let endTag = false;
+    if (first === 47) {
+      const second = lower.charCodeAt(open + 2);
+      if (!(second >= 97 && second <= 122)) {
+        // "</" before anything but a letter is a bogus comment as well.
+        const end = lower.indexOf('>', open + 2);
+        const close = end === -1 ? length : end + 1;
+        inert.push([open, close]);
+        at = close;
+        continue;
+      }
+      endTag = true;
+    } else if (!(first >= 97 && first <= 122)) {
+      // A "<" that is text.
       at = open + 1;
       continue;
     }
-    const tagEnd = lower.indexOf('>', open);
-    if (tagEnd === -1) break;
-    const close = name === 'plaintext' ? -1 : lower.indexOf(`</${name}`, tagEnd + 1);
-    const end = close === -1 ? lower.length : close;
-    ranges.push([tagEnd + 1, end]);
-    at = end;
+    let index = open + (endTag ? 2 : 1);
+    const nameStart = index;
+    while (index < length && tagNameCharacter(lower.charCodeAt(index))) index += 1;
+    const name = lower.slice(nameStart, index);
+    // The rest of the tag. A quote opens a value only right after "=", as in a browser; a
+    // value without a closing quote takes the rest of the document with it. An end tag is
+    // read the same way, and nothing inside it is markup.
+    const values: [number, number][] = [];
+    const ends: number[] = [];
+    let afterEquals = false;
+    let close = -1;
+    while (index < length) {
+      const character = lower[index]!;
+      if (character === '>') {
+        close = index + 1;
+        break;
+      }
+      if ((character === '"' || character === "'") && afterEquals) {
+        const end = lower.indexOf(character, index + 1);
+        if (end === -1) {
+          values.push([index + 1, length]);
+          break;
+        }
+        values.push([index + 1, end]);
+        ends.push(end);
+        index = end + 1;
+        afterEquals = false;
+        continue;
+      }
+      if (character === '=') afterEquals = true;
+      else if (!isSpace(character)) afterEquals = false;
+      index += 1;
+    }
+    if (endTag) {
+      const stop = close === -1 ? length : close;
+      inert.push([open, stop]);
+      at = stop;
+      continue;
+    }
+    tagStarts.add(open);
+    inert.push(...values);
+    for (const end of ends) valueEnds.add(end);
+    if (close === -1) {
+      tags.push([open, length]);
+      break;
+    }
+    tags.push([open, close]);
+    if (!RAW_TEXT_ELEMENTS.has(name)) {
+      at = close;
+      continue;
+    }
+    const rawEnd = name === 'plaintext' ? -1 : lower.indexOf(`</${name}`, close);
+    const stop = rawEnd === -1 ? length : rawEnd;
+    inert.push([close, stop]);
+    at = stop;
   }
-  return ranges;
+  lastBody = body;
+  lastContexts = { inert, tags, tagStarts, valueEnds };
+  return lastContexts;
 }
 
-function inert(ranges: readonly (readonly [number, number])[], index: number): boolean {
-  return ranges.some(([from, to]) => index >= from && index < to);
+function within(spans: readonly Span[], index: number): boolean {
+  // Spans are in document order and do not overlap, so a binary search finds the candidate.
+  let low = 0;
+  let high = spans.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const span = spans[middle]!;
+    if (index < span[0]) high = middle - 1;
+    else if (index >= span[1]) low = middle + 1;
+    else return true;
+  }
+  return false;
 }
 
-/** Whether the needle occurs where the browser parses markup. */
-function parsedAsMarkup(body: string, needle: string): boolean {
-  const ranges = inertRanges(body);
-  for (let found = body.indexOf(needle); found >= 0; found = body.indexOf(needle, found + 1))
-    if (!inert(ranges, found)) return true;
+/** Whether the tag, for example "<pnxabc>", was read as a start tag somewhere in the body. */
+function parsedAsMarkup(body: string, tag: string): boolean {
+  const contexts = markupContexts(body);
+  for (let found = body.indexOf(tag); found >= 0; found = body.indexOf(tag, found + 1))
+    if (contexts.tagStarts.has(found) && !within(contexts.inert, found)) return true;
   return false;
 }
 
 /** Whether the needle occurs where this reading of the page says markup is not parsed. */
 function reflectedInert(body: string, needle: string): boolean {
-  const ranges = inertRanges(body);
+  const contexts = markupContexts(body);
   for (let found = body.indexOf(needle); found >= 0; found = body.indexOf(needle, found + 1))
-    if (inert(ranges, found)) return true;
+    if (
+      within(contexts.inert, found) ||
+      (within(contexts.tags, found) && !contexts.tagStarts.has(found))
+    )
+      return true;
   return false;
 }
 
-/** Whether the marker broke out of a quoted attribute value in an HTML body. */
+/**
+ * Whether the marker broke out of a quoted attribute value: the reflected quote is the one that
+ * closed a value inside a start tag, so the marker after it became an attribute of that tag.
+ * The same characters in text content, or in a value that did not end there, prove nothing.
+ */
 function attributeBreakout(body: string, marker: string, quote: '"' | "'"): boolean {
   const needle = `${quote} ${marker}=${quote}1`;
-  const ranges = inertRanges(body);
-  let from = 0;
-  for (let found = body.indexOf(needle, from); found >= 0; found = body.indexOf(needle, from)) {
-    if (inert(ranges, found)) {
-      from = found + needle.length;
-      continue;
-    }
-    // Walk back to the quote that opened this value. It must directly follow `=`, and no tag
-    // boundary may sit between it and the reflected value.
-    const floor = Math.max(0, found - 2048);
-    for (let index = found - 1; index >= floor; index -= 1) {
-      const character = body[index];
-      if (character === '<' || character === '>') break;
-      if (character === quote) {
-        if (index > 0 && body[index - 1] === '=') return true;
-        break;
-      }
-    }
-    from = found + needle.length;
-  }
+  const contexts = markupContexts(body);
+  for (let found = body.indexOf(needle); found >= 0; found = body.indexOf(needle, found + 1))
+    if (contexts.valueEnds.has(found) && within(contexts.tags, found)) return true;
   return false;
 }
 

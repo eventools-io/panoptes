@@ -1030,15 +1030,21 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
               ))}
             </section>
           ) : null}
-          {active ? (
-            <RedteamActivePanel
-              key={active.id}
-              workflow={active}
-              detail={detail}
-              busy={action.busy}
-              onChanged={reload}
-            />
-          ) : null}
+        </>
+      ) : null}
+      {/* Outside the detail, so that it stays mounted for its workflow while another ledger page
+          loads: a review note that is typed but not sent is then kept. */}
+      {active ? (
+        <RedteamActivePanel
+          key={active.id}
+          workflow={active}
+          detail={detail}
+          busy={action.busy}
+          onChanged={reload}
+        />
+      ) : null}
+      {detail ? (
+        <>
           <section>
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-lg font-semibold">Coverage ledger</h2>

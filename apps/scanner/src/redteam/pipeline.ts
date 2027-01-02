@@ -30,6 +30,10 @@ export interface PipelineStage {
   readonly principalId: string | undefined;
   readonly requester: RedteamRequester;
   readonly pipeline: RedteamPipeline | undefined;
+  /** The job's cancellation signal. A stage that was interrupted hands nothing on. */
+  readonly signal?: AbortSignal | undefined;
+  /** The scan job of this stage. A job that lost its claim hands nothing on. */
+  readonly jobId?: string | undefined;
 }
 
 export interface PipelineStep extends PipelineStage {
@@ -58,6 +62,23 @@ const STAGE_TAKEN = 'A run of the next stage was already queued or running for t
 
 /** Thrown by a stage that has already left its note and continued or ended the chain. */
 export class PipelineSettled extends Error {}
+
+/** Rolls the handoff back: the stage was interrupted or no longer holds its job. */
+class PipelineInterrupted extends Error {}
+
+/**
+ * Whether this stage may still hand on. The job loop records an interrupted or expired job as
+ * failed; a successor queued by such a job would continue an assessment that its parent did
+ * not finish. Checked inside the handoff transaction, right before anything is committed.
+ */
+async function stillOwned(tx: TransactionSql, step: PipelineStage): Promise<boolean> {
+  if (step.signal?.aborted === true) return false;
+  if (step.jobId === undefined) return true;
+  const [job] = await tx<{ state: string }[]>`
+    select state from scan_jobs where id = ${step.jobId} for share`;
+  // A job row that is gone or no longer claimed is not this stage's to continue.
+  return job?.state === 'claimed';
+}
 
 // The time is the wall clock, not the transaction's start: two notes of one transaction must
 // still read in the order they were written.
@@ -112,7 +133,22 @@ export async function endPipeline(
 export async function continuePipeline(db: Sql, step: PipelineStep): Promise<PipelineResult> {
   const pipeline = step.pipeline;
   if (pipeline === undefined) return NOTHING;
+  try {
+    return await handOn(db, step, pipeline);
+  } catch (error) {
+    if (!(error instanceof PipelineInterrupted)) throw error;
+    // Nothing of the handoff was committed. The chain ends with the interrupted stage.
+    return endPipeline(db, step, ADMISSION_REFUSALS.cancelled);
+  }
+}
+
+async function handOn(
+  db: Sql,
+  step: PipelineStep,
+  pipeline: RedteamPipeline
+): Promise<PipelineResult> {
   return db.begin('isolation level read committed', async (tx) => {
+    if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
     const [workflow] = await tx<{ write_acknowledged: boolean; execution_mode: string }[]>`
       select write_acknowledged, execution_mode from redteam_workflows where id = ${step.workflowId}`;
     // Consent was withdrawn while this stage ran: neither accept nor continue.
@@ -176,15 +212,20 @@ export async function continuePipeline(db: Sql, step: PipelineStep): Promise<Pip
           lease_seconds: 1800,
         }
       );
-      if (!round.deduplicated) {
-        await note(
-          tx,
-          step,
-          `The active stage runs again for the ${accepted} surfaces it accepted (round ${rounds + 1} of ${REDTEAM_ASSESSMENT_ACTIVE_ROUNDS}).`,
-          { next_stage: 'active', active_round: rounds + 1 }
-        );
-        return { accepted_surfaces: accepted, next_stage: 'active' };
+      // The round's place is held by another assessment of this workflow. That job does not
+      // carry this chain, so going on to the next stage would skip the round this one needs.
+      if (round.deduplicated) {
+        await endPipeline(tx, step, STAGE_TAKEN);
+        return { accepted_surfaces: accepted, next_stage: null };
       }
+      if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
+      await note(
+        tx,
+        step,
+        `The active stage runs again for the ${accepted} surfaces it accepted (round ${rounds + 1} of ${REDTEAM_ASSESSMENT_ACTIVE_ROUNDS}).`,
+        { next_stage: 'active', active_round: rounds + 1 }
+      );
+      return { accepted_surfaces: accepted, next_stage: 'active' };
     }
     const [next, ...rest] = pipeline.steps;
     if (next === undefined) {
@@ -219,6 +260,8 @@ export async function continuePipeline(db: Sql, step: PipelineStep): Promise<Pip
       await endPipeline(tx, step, STAGE_TAKEN);
       return { accepted_surfaces: accepted, next_stage: null };
     }
+    // Once more at the end: an interruption during the writes above undoes all of them.
+    if (!(await stillOwned(tx, step))) throw new PipelineInterrupted();
     return { accepted_surfaces: accepted, next_stage: stage };
   });
 }

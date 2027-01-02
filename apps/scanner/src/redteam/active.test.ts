@@ -336,6 +336,7 @@ const SURFACES: Record<string, SurfaceSeed> = {
   broken: { location: '/broken', params: [{ name: 'x', in: 'query', tags: [] }] },
   packed: { location: '/packed', params: [{ name: 'x', in: 'query', tags: [] }] },
   listing: { location: '/listing', params: [] },
+  envfile: { location: '/.env', params: [] },
 };
 
 /** The administrator who answers for the runs of each seeded workflow. */
@@ -905,6 +906,10 @@ describe('active red-team checks', () => {
           )
         ).toBe(true);
         expect(JSON.stringify(findings)).not.toContain('synthetic-active-principal');
+        // The candidate of the other origin says what was true there: no principal was sent.
+        expect(
+          findings.some((entry) => entry.reproduction.includes('Sent without credentials.'))
+        ).toBe(true);
         // A principal has one home: the workflow's base URL. Without one it is not used at all.
         const homeless = await seed(owner, 'https://range.example.test', ['accounts'], {
           scopes: [{ pattern: 'range.example.test' }],
@@ -1094,6 +1099,40 @@ describe('active red-team checks', () => {
       }
     }));
 
+  it('stops a check whose class is forbidden while it runs', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const app = await startApp('fixed');
+      try {
+        const { workflowId } = await seed(owner, app.origin, ['search']);
+        const { activeRequest } = await import('./active-transport.js');
+        let sent = 0;
+        const request: ActiveRequest = async (options) => {
+          sent += 1;
+          // After the start page, the baseline pair and two probes, the class is forbidden.
+          if (sent === 6)
+            await owner`update redteam_workflows set forbidden_classes = array['sqli']
+              where id = ${workflowId}`;
+          return activeRequest(options);
+        };
+        const summary = await runActive(
+          scanner,
+          workflowId,
+          { check_classes: ['sqli'] },
+          { request }
+        );
+        // Nothing of the class was sent after the rule changed, and it decided nothing.
+        expect(sent).toBe(6);
+        expect(summary.resisted).toBe(0);
+        expect(summary.results[0]?.reason).toContain('Excluded by the engagement rules.');
+        const [check] = await owner<{ status: string }[]>`
+          select status from redteam_checks
+          where workflow_id = ${workflowId} and check_class = 'sqli'`;
+        expect(check?.status).toBe('todo');
+      } finally {
+        await app.close();
+      }
+    }));
+
   it('halts when the target throttles and passes nothing it could not evaluate', () =>
     withScannerTestDb(async (scanner, owner) => {
       const app = await startApp('fixed');
@@ -1217,10 +1256,25 @@ describe('active red-team checks', () => {
         expect(notes.map((entry) => entry.summary)).toEqual([
           `Active check exposure-file (env-file) at ${app.origin}/.env: inconclusive. A path that cannot exist is answered with the same kind of content, so this is a catch-all answer and not the file.`,
         ]);
-        // The control path is asked once per origin, not once per file.
+        // The control path is asked once per origin by the sweep, not once per file.
         expect(app.log.filter((entry) => entry.path.startsWith('/.panoptes-control-')).length).toBe(
           1
         );
+        // A surface that maps the path is proven by content too, so it asks the same control.
+        const mapped = await seed(owner, app.origin, ['envfile']);
+        const direct = await runActive(scanner, mapped.workflowId, { check_classes: ['exposure'] });
+        expect(direct.vulnerable).toBe(0);
+        expect(direct.results).toMatchObject([
+          {
+            check_class: 'exposure',
+            verdict: 'inconclusive',
+            reason: expect.stringContaining('catch-all answer') as unknown,
+          },
+        ]);
+        const [filed] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_findings
+          where workflow_id = ${mapped.workflowId}`;
+        expect(filed?.count).toBe(0);
       } finally {
         await app.close();
       }
@@ -1291,6 +1345,36 @@ describe('active red-team checks', () => {
         expect((await queued(last.workflowId)).map((row) => row.kind)).toEqual([
           'redteam.templates',
         ]);
+        // A route that an earlier run left waiting for review is discovered again. The
+        // assessment that accepts what it discovers accepts it too, although it is not new.
+        const earlier = await seed(owner, app.origin, ['listing']);
+        const standalone = (await redteamActive()(
+          job(earlier.workflowId, { check_classes: ['exposure'] }),
+          context(scanner)
+        )) as Summary & { surfaces_still_pending: number; accepted_surfaces: number };
+        expect(standalone.accepted_surfaces).toBe(0);
+        expect(standalone.surfaces_still_pending).toBe(standalone.discovered_surfaces);
+        expect(standalone.surfaces_still_pending).toBeGreaterThan(0);
+        const opted = (await redteamActive()(
+          job(earlier.workflowId, {
+            check_classes: ['exposure'],
+            recheck: true,
+            pipeline: { accept_discovered: true, steps: [templates], active_rounds: 2 },
+          }),
+          context(scanner)
+        )) as Summary & {
+          surfaces_still_pending: number;
+          accepted_surfaces: number;
+          rediscovered_pending: number;
+        };
+        expect(opted.discovered_surfaces).toBe(0);
+        expect(opted.rediscovered_pending).toBe(standalone.discovered_surfaces);
+        expect(opted.accepted_surfaces).toBe(standalone.discovered_surfaces);
+        expect(opted.surfaces_still_pending).toBe(0);
+        const [waiting] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_surfaces
+          where workflow_id = ${earlier.workflowId} and review_status = 'pending'`;
+        expect(waiting?.count).toBe(0);
         // Without the opt-in nothing is accepted, so there is nothing to run again for.
         const reviewing = await seed(owner, app.origin, ['listing']);
         const held = (await redteamActive()(

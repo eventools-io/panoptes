@@ -194,6 +194,15 @@ const REPLY_TEXT: Readonly<Record<number, string>> = {
 type Outcome = EgressReceipt['outcome'];
 type HeaderBag = Record<string, string | string[]>;
 
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/;
+/**
+ * Whether a header name that the other side sent may be relayed: an HTTP token of a bounded
+ * length. Any other name is dropped, whatever parser let it through.
+ */
+export function relayableHeaderName(name: string): boolean {
+  return HEADER_NAME.test(name);
+}
+
 /** What one admitted request dials and sends: captured before admission so it cannot drift. */
 interface Target {
   readonly href: string;
@@ -310,7 +319,7 @@ function upstreamHeaders(
   for (let index = 0; index + 1 < req.rawHeaders.length; index += 2) {
     const name = req.rawHeaders[index] ?? '';
     const lower = name.toLowerCase();
-    if (drop.has(lower) || overridesTarget(lower)) continue;
+    if (!relayableHeaderName(name) || drop.has(lower) || overridesTarget(lower)) continue;
     const entry = grouped.get(lower) ?? { name, values: [] };
     entry.values.push(req.rawHeaders[index + 1] ?? '');
     grouped.set(lower, entry);
@@ -332,10 +341,16 @@ function upstreamHeaders(
   else if (req.headers['transfer-encoding'] !== undefined)
     entries.push(['transfer-encoding', 'chunked']);
   else if (declared !== null) entries.push(['content-length', String(declared)]);
-  // fromEntries defines own properties, so a header named `__proto__` stays an ordinary header.
+  // Every client name here is an HTTP token. fromEntries defines own properties, so a header
+  // named `__proto__` stays an ordinary header.
   return Object.fromEntries(entries);
 }
 
+/**
+ * The headers of a target's response that go back to the tool. The names come from the target.
+ * Only HTTP tokens are relayed, as a flat list of name and value for the HTTP writer; a name is
+ * never used as an object key.
+ */
 function downstreamHeaders(response: IncomingMessage): string[] {
   const drop = hopByHop(response);
   // Only the proxy may set its marker, so a target cannot imitate a proxy verdict.
@@ -343,7 +358,7 @@ function downstreamHeaders(response: IncomingMessage): string[] {
   const headers: string[] = [];
   for (let index = 0; index + 1 < response.rawHeaders.length; index += 2) {
     const name = response.rawHeaders[index] ?? '';
-    if (drop.has(name.toLowerCase())) continue;
+    if (!relayableHeaderName(name) || drop.has(name.toLowerCase())) continue;
     headers.push(name, response.rawHeaders[index + 1] ?? '');
   }
   return headers;

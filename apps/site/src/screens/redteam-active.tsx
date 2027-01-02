@@ -5,8 +5,22 @@
 //
 // A queued job is not executed work, a candidate is not a finding, and everything a run or a tool
 // reported is outside text: it is only ever rendered as a text node.
+//
+// The panel makes three reads, each with its own state, so that one that fails or is slow does
+// not take the others with it: the list of waiting candidates, the ledgers of surfaces and
+// evidence, and the classes of the checks that the listed candidates name. The panel stays
+// mounted for its workflow while the red-team panel reads another ledger page, so a review note
+// that is typed but not sent is kept. Another workflow is another panel.
 
-import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  type Ref,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { type ApiClient, errorCodeOf } from '../api.js';
 import { formatTime } from '../format.js';
 import { useLoad } from '../load.js';
@@ -14,6 +28,7 @@ import { Button, Dialog, Field, INPUT, Link, Mark, useApp } from '../ui.js';
 import { StatusPill } from './parity-ui.js';
 import { actionLink, ErrorLine, hint, useAction } from './workflow-ui.js';
 import {
+  redteamCandidateListSchema,
   redteamFindingReviewResultSchema,
   redteamWorkflowDetailSchema,
   type RedteamAssessmentResult,
@@ -30,23 +45,40 @@ import {
 import {
   ACTIVE_RUNS,
   ACTIVE_RUN_KINDS,
+  CANDIDATE_OPERATION,
+  CANDIDATE_PAGE_SIZE,
+  MORE_CANDIDATES_FAILED,
   activeCheckSurfaces,
   assessmentQueuedSentence,
   REVIEW_CONFLICT_SENTENCE,
   REVIEW_NOTE_MAX,
   canReviewCandidates,
+  candidateCheckIds,
+  candidateCheckLabel,
+  candidateCountSentence,
+  candidateMerge,
+  candidateNext,
+  candidateQuery,
+  candidateSurfaceLabel,
+  candidateView,
+  checkClassMerge,
+  checkClassQuery,
+  checkClassRestart,
+  checkClassStart,
   launchBlockerSentence,
   launchBlockers,
   ledgerMerge,
   ledgerQuery,
   ledgerStart,
-  ledgerView,
   queuedSentence,
   reviewErrorSentence,
   sealedPrincipals,
-  type ActiveLedger,
+  ledgerView,
   type ActiveRunKind,
   type CandidateItem,
+  type CandidateList,
+  type CheckClassProgress,
+  type LedgerProgress,
 } from './redteam-active-model.js';
 
 const LAUNCHES: Readonly<Record<ActiveRunKind, { action: string; about: string }>> = {
@@ -73,12 +105,57 @@ const ASSESSMENT_LAUNCH = {
 };
 
 /** Follows the ledger cursors of one workflow to the end, or to the bound of the read. */
-async function readLedger(api: ApiClient, workflowId: string): Promise<ActiveLedger> {
+async function readLedger(api: ApiClient, workflowId: string): Promise<LedgerProgress> {
   let progress = ledgerStart();
   for (;;) {
     const query = ledgerQuery(workflowId, progress);
-    if (query === null) return ledgerView(progress);
+    if (query === null) return progress;
     progress = ledgerMerge(
+      progress,
+      await api.call('redteam.workflow_get', query, redteamWorkflowDetailSchema)
+    );
+  }
+}
+
+/** Reads the waiting candidates of one workflow from the oldest until the list holds `depth`. */
+async function readCandidates(
+  api: ApiClient,
+  workflowId: string,
+  depth: number
+): Promise<CandidateList> {
+  let list = candidateMerge(
+    null,
+    await api.call(
+      CANDIDATE_OPERATION,
+      candidateQuery(workflowId, null, depth),
+      redteamCandidateListSchema
+    )
+  );
+  for (;;) {
+    const query = candidateNext(workflowId, list, depth);
+    if (query === null) return list;
+    const held = list.candidates.length;
+    list = candidateMerge(
+      list,
+      await api.call(CANDIDATE_OPERATION, query, redteamCandidateListSchema)
+    );
+    // A page that adds nothing would be asked for again without end.
+    if (list.candidates.length === held) return list;
+  }
+}
+
+/** Reads on in the check ledger until the class of every needed check is known. */
+async function readCheckClasses(
+  api: ApiClient,
+  workflowId: string,
+  from: CheckClassProgress,
+  checkIds: readonly string[]
+): Promise<CheckClassProgress> {
+  let progress = from;
+  for (;;) {
+    const query = checkClassQuery(workflowId, progress, checkIds);
+    if (query === null) return progress;
+    progress = checkClassMerge(
       progress,
       await api.call('redteam.workflow_get', query, redteamWorkflowDetailSchema)
     );
@@ -87,36 +164,42 @@ async function readLedger(api: ApiClient, workflowId: string): Promise<ActiveLed
 
 function Candidate({
   candidate,
-  ledger,
+  surface,
+  checkClass,
   canReview,
   busy,
   rejecting,
   note,
   problem,
+  focusTarget,
   setNote,
   onAccept,
   onReject,
 }: {
   candidate: CandidateItem;
-  ledger: ActiveLedger;
+  /** The linked surface and the class of the linked check, in words. */
+  surface: string;
+  checkClass: string;
   canReview: boolean;
   busy: boolean;
   /** The rejection of this candidate is pending. Its button keeps focus meanwhile. */
   rejecting: boolean;
   note: string;
   problem: string | null;
+  /** Set for the row that takes focus when the control that added it leaves the page. */
+  focusTarget: Ref<HTMLLIElement> | undefined;
   setNote: (note: string) => void;
   onAccept: () => void;
   onReject: () => void;
 }): ReactNode {
   const id = useId();
-  const surface =
-    candidate.surface_id === null
-      ? null
-      : ledger.surfaces.find((item) => item.id === candidate.surface_id);
-  const checkClass = candidate.check_id === null ? null : ledger.checkClasses[candidate.check_id];
   return (
-    <li className="flex min-w-0 flex-col gap-2 border-b border-line py-3">
+    <li
+      ref={focusTarget}
+      tabIndex={focusTarget === undefined ? undefined : -1}
+      aria-labelledby={`${id}-title`}
+      className="flex min-w-0 scroll-mt-20 flex-col gap-2 border-b border-line py-3"
+    >
       <div className="flex flex-wrap items-center gap-2">
         <strong id={`${id}-title`} className="min-w-0">
           {candidate.title.text}
@@ -127,19 +210,9 @@ function Candidate({
       </div>
       <dl className="grid gap-x-3 gap-y-1 text-sm md:grid-cols-[max-content_1fr]">
         <dt className="text-muted">Surface</dt>
-        <dd className="min-w-0">
-          {surface === null
-            ? 'None linked'
-            : surface === undefined
-              ? 'Linked, but not among the surfaces this panel read'
-              : `${surface.method ?? surface.kind} ${surface.location.text}`}
-        </dd>
+        <dd className="min-w-0">{surface}</dd>
         <dt className="text-muted">Check class</dt>
-        <dd className="min-w-0">
-          {checkClass === null
-            ? 'None linked'
-            : (checkClass ?? 'Linked, but not among the checks this panel read')}
-        </dd>
+        <dd className="min-w-0">{checkClass}</dd>
         <dt className="text-muted">Recorded</dt>
         <dd>
           <time dateTime={candidate.created_at}>{formatTime(candidate.created_at)}</time>
@@ -208,8 +281,11 @@ export function RedteamActivePanel({
   onChanged,
 }: {
   workflow: RedteamWorkflowItem;
-  /** The detail the red-team panel shows. A new one means the workflow was read again. */
-  detail: RedteamWorkflowDetail;
+  /**
+   * The detail the red-team panel shows, or null while it reads another page of a ledger. A new
+   * one means the workflow was read again. The panel keeps the last one meanwhile.
+   */
+  detail: RedteamWorkflowDetail | null;
   /** A write of the surrounding panel is pending. */
   busy: boolean;
   /** Asks the surrounding panel to read the workflow again. */
@@ -219,6 +295,7 @@ export function RedteamActivePanel({
   const id = useId();
   const launch = useAction();
   const review = useAction();
+  const more = useAction();
   const [openKind, setOpenKind] = useState<ActiveRunKind | 'assessment' | null>(null);
   // What the last queue call answered, in the panel's own words. An answer that queued nothing
   // new is marked, so that it reads differently from a queued job.
@@ -235,35 +312,93 @@ export function RedteamActivePanel({
   const [outcome, setOutcome] = useState<{ conflict: boolean; text: string } | null>(null);
   const candidatesHeading = useRef<HTMLHeadingElement>(null);
   const moveFocus = useRef(false);
-  const ledgerLoad = useLoad(() => readLedger(api, workflow.id), workflow.id);
+  // The last detail the red-team panel read for this workflow. While it reads another ledger
+  // page it has none to give, and the panel goes on with this one.
+  const [known, setKnown] = useState(detail);
+  if (detail !== null && detail !== known) setKnown(detail);
+  // The panel reads nothing before the red-team panel has read the workflow once: its first
+  // request is then never ahead of the read that decides whether the workflow can be shown.
+  const started = known !== null;
+
+  // How many candidates a read from the start asks for: what Show more has put on screen. A
+  // refresh therefore keeps the rows a reviewer reached, with their notes.
+  const depth = useRef(CANDIDATE_PAGE_SIZE);
+  const candidateLoad = useLoad(
+    () => readCandidates(api, workflow.id, depth.current),
+    `candidates:${workflow.id}`,
+    { enabled: started }
+  );
+  // Pages that Show more added to the list of the last read from the start. A newer read from
+  // the start replaces both.
+  const [grown, setGrown] = useState<{ base: CandidateList; list: CandidateList } | null>(null);
+  // The first candidate of the last page, which takes focus when Show more leaves the page.
+  const [arrivedId, setArrivedId] = useState<string | null>(null);
+  const arrived = useRef<HTMLLIElement>(null);
+  const list =
+    candidateLoad.data !== null && grown !== null && grown.base === candidateLoad.data
+      ? grown.list
+      : candidateLoad.data;
+  const view = list === null ? null : candidateView(list, settled);
+  const candidates = view?.shown ?? [];
+
+  const ledgerLoad = useLoad(() => readLedger(api, workflow.id), `ledger:${workflow.id}`, {
+    enabled: started,
+  });
+  const ledger = ledgerLoad.data === null ? null : ledgerView(ledgerLoad.data);
+
+  // The classes of the checks that the listed candidates name. The read goes on from where it
+  // stopped when the list grows, and starts over for what is still missing after a refresh.
+  const checkIds = candidateCheckIds(candidates);
+  const checkProgress = useRef(checkClassStart());
+  const checkFromStart = useRef(false);
+  const checkLoad = useLoad(
+    async () => {
+      const from = checkFromStart.current
+        ? checkClassRestart(checkProgress.current)
+        : checkProgress.current;
+      checkFromStart.current = false;
+      const progress = await readCheckClasses(api, workflow.id, from, checkIds);
+      checkProgress.current = progress;
+      return progress;
+    },
+    `checks:${workflow.id}:${checkIds.join(',')}`,
+    { enabled: started && checkIds.length > 0, keepPreviousData: true }
+  );
+
+  const reloadCandidates = candidateLoad.reload;
   const reloadLedger = ledgerLoad.reload;
-  const readDetail = useRef(detail);
+  const reloadChecks = checkLoad.reload;
+  const forgetMore = more.reset;
+  const readDetail = useRef(known);
   useEffect(() => {
-    if (readDetail.current === detail) return;
-    readDetail.current = detail;
+    if (known === null || readDetail.current === known) return;
+    // The first detail starts the reads. Every later one reads again.
+    const first = readDetail.current === null;
+    readDetail.current = known;
+    if (first) return;
+    reloadCandidates();
     reloadLedger();
-  }, [detail, reloadLedger]);
-  // A decision removes the row that held focus. Hand focus to the heading of the list in the
-  // render that removes it, after the confirmation dialog has closed.
+    checkFromStart.current = true;
+    reloadChecks();
+    // The read from the start asks for every page that Show more asked for, also one that failed.
+    forgetMore();
+  }, [known, reloadCandidates, reloadLedger, reloadChecks, forgetMore]);
+  // A decision removes the row that held focus, and so does a last page that adds no row. Hand
+  // focus to the heading of the list in the render that removes it, after the confirmation
+  // dialog has closed.
   useLayoutEffect(() => {
     if (!moveFocus.current) return;
     moveFocus.current = false;
     candidatesHeading.current?.focus({ preventScroll: true });
-  }, [settled, accepting]);
+  }, [settled, accepting, grown]);
+  // The last page removes Show more, which held focus. Its first candidate takes it.
+  useLayoutEffect(() => {
+    if (arrivedId !== null) arrived.current?.focus();
+  }, [arrivedId]);
 
   const isAdmin = account.role === 'admin';
   const canReview = canReviewCandidates(account.role);
-  const blockers = launchBlockers({
-    isAdmin,
-    executionMode: workflow.execution_mode,
-    writeAcknowledged: workflow.write_acknowledged,
-    includeRules: detail.scopes.filter((scope) => !scope.exclude).length,
-  });
-  const ledger = ledgerLoad.data;
-  const candidates = (ledger?.candidates ?? []).filter(
-    (candidate) => settled[candidate.id] === undefined
-  );
-  const principals = sealedPrincipals(detail.principals);
+  const principals = sealedPrincipals(known?.principals ?? []);
   // Null while the surfaces are unread: the dialog then says so instead of listing none.
   const surfaces = ledger === null ? null : activeCheckSurfaces(ledger.surfaces);
   // A pending launch sits behind its own modal dialog, so it does not disable the page: the
@@ -284,6 +419,8 @@ export function RedteamActivePanel({
     },
   };
   const assessmentNote = ledger?.assessmentNote ?? null;
+  const classes = checkLoad.data?.classes ?? null;
+  const classState = checkLoad.loading ? 'reading' : checkLoad.error === null ? 'read' : 'failed';
 
   function closeAccept(): void {
     if (review.busy || accepting === null) return;
@@ -325,6 +462,36 @@ export function RedteamActivePanel({
     });
   }
 
+  function showMore(): void {
+    const base = candidateLoad.data;
+    if (base === null || list === null || list.nextCursor === null) return;
+    const cursor = list.nextCursor;
+    const held = new Set(list.candidates.map((candidate) => candidate.id));
+    // A read from the start that begins meanwhile reads this page too.
+    depth.current = list.candidates.length + CANDIDATE_PAGE_SIZE;
+    more.run(async () => {
+      const page = await api.call(
+        CANDIDATE_OPERATION,
+        candidateQuery(workflow.id, cursor),
+        redteamCandidateListSchema
+      );
+      // An answer that arrives after a newer read from the start is not shown: that read asked
+      // for this page as well.
+      setGrown({ base, list: candidateMerge(list, page) });
+      if (page.next_cursor !== null) return;
+      const first = page.candidates.find((candidate) => !held.has(candidate.id));
+      if (first === undefined) moveFocus.current = true;
+      setArrivedId(first?.id ?? null);
+    });
+  }
+
+  if (known === null) return null;
+  const blockers = launchBlockers({
+    isAdmin,
+    executionMode: workflow.execution_mode,
+    writeAcknowledged: workflow.write_acknowledged,
+    includeRules: known.scopes.filter((scope) => !scope.exclude).length,
+  });
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-labelledby={`${id}-title`}>
       <h2 id={`${id}-title`} className="text-lg font-semibold">
@@ -424,8 +591,6 @@ export function RedteamActivePanel({
         </p>
       )}
 
-      <ErrorLine error={ledgerLoad.error} retry={reloadLedger} />
-
       <div className="flex min-w-0 flex-col gap-2">
         <h3
           id={`${id}-candidates`}
@@ -450,34 +615,30 @@ export function RedteamActivePanel({
             {outcome.text}
           </p>
         )}
-        {ledger === null ? (
-          <p className="text-sm text-muted" role={ledgerLoad.loading ? 'status' : undefined}>
-            {ledgerLoad.loading
+        <ErrorLine error={candidateLoad.error} retry={reloadCandidates} />
+        {view === null ? (
+          <p className="text-sm text-muted" role={candidateLoad.loading ? 'status' : undefined}>
+            {candidateLoad.loading
               ? 'Reading candidates...'
               : 'Candidates were not read. Select Retry.'}
           </p>
         ) : (
           <>
-            {ledger.partial.findings ? (
-              <p className="text-sm text-warn" role="status">
-                This workflow holds more than {ledger.rowBound} findings. This list reads the oldest{' '}
-                {ledger.rowBound}, so later candidates are missing from it. Use the Findings pages
-                below to reach them.
-              </p>
-            ) : null}
-            {candidates.length === 0 ? (
-              <p className="text-sm text-muted">
-                {ledger.partial.findings
-                  ? 'No candidate waits for review among the findings this list read.'
-                  : 'No candidate waits for review.'}
-              </p>
-            ) : (
+            <p className="text-sm text-muted" role="status">
+              {candidateCountSentence(view)}
+            </p>
+            {candidates.length === 0 ? null : (
               <ul aria-labelledby={`${id}-candidates`}>
                 {candidates.map((candidate) => (
                   <Candidate
                     key={candidate.id}
                     candidate={candidate}
-                    ledger={ledger}
+                    surface={candidateSurfaceLabel(
+                      candidate,
+                      ledger?.surfaces ?? null,
+                      ledgerLoad.loading
+                    )}
+                    checkClass={candidateCheckLabel(candidate, classes, classState)}
                     canReview={canReview}
                     busy={disabled}
                     rejecting={review.busy && accepting === null && actingId === candidate.id}
@@ -487,6 +648,7 @@ export function RedteamActivePanel({
                         ? reviewErrorSentence(review.error)
                         : null
                     }
+                    focusTarget={candidate.id === arrivedId ? arrived : undefined}
                     setNote={(note) =>
                       setNotes((current) => ({ ...current, [candidate.id]: note }))
                     }
@@ -500,6 +662,22 @@ export function RedteamActivePanel({
                 ))}
               </ul>
             )}
+            {view.more ? (
+              <div className="flex min-w-0 flex-col items-start gap-2">
+                {more.error === null ? null : (
+                  <p className="text-sm text-danger" role="alert">
+                    {MORE_CANDIDATES_FAILED}
+                  </p>
+                )}
+                <Button
+                  disabled={disabled || candidateLoad.loading}
+                  busy={more.busy}
+                  onClick={showMore}
+                >
+                  Show more candidates
+                </Button>
+              </div>
+            ) : null}
           </>
         )}
       </div>
@@ -510,6 +688,7 @@ export function RedteamActivePanel({
           The newest summary that each kind of run wrote when it ended. A job that is queued,
           running or failed has written none.
         </p>
+        <ErrorLine error={ledgerLoad.error} retry={reloadLedger} />
         {ledger === null ? (
           <p className="text-sm text-muted" role={ledgerLoad.loading ? 'status' : undefined}>
             {ledgerLoad.loading

@@ -24,7 +24,17 @@ import {
 } from '@panoptes/core';
 import type { TransactionSql } from '@panoptes/db';
 import { z } from 'zod';
-import { actorAllows, defineCapability, storedTextSchema, type HandlerCtx } from './define.js';
+import {
+  CURSOR_TIME_FORMAT,
+  actorAllows,
+  cursorSchema,
+  cursorTimePart,
+  cursorUuidPart,
+  defineCapability,
+  encodeCursor,
+  storedTextSchema,
+  type HandlerCtx,
+} from './define.js';
 import { fileFinding } from './findings.js';
 import {
   redteamFindingFromRow,
@@ -293,6 +303,27 @@ export const redteamFindingReview = defineCapability({
     if (candidate.review_status !== 'pending') {
       if (candidate.review_status !== input.decision)
         throw new PanoptesError('conflict', 'Only a pending candidate can be reviewed.');
+      // The same decision again is a retry, or a second reviewer who agrees. Their note is
+      // kept as evidence unless this exact note is already there, so a reply of success never
+      // stands for a note that was dropped.
+      const repeated =
+        input.note === undefined || input.note.length === 0
+          ? null
+          : `Candidate ${input.decision} in review: ${input.note}`;
+      if (repeated !== null) {
+        const digest = createHash('sha256').update(repeated, 'utf8').digest('hex');
+        await ctx.db`
+          insert into redteam_evidence
+            (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256,
+             created_at)
+          select ${candidate.workflow_id}, ${candidate.check_id}, 'manual', ${repeated},
+            ${ctx.db.json({ redteam_finding_id: candidate.id, decision: input.decision, reviewed_by_kind: ctx.actor.kind })},
+            '{}'::jsonb, ${digest}, ${ctx.now()}
+          where not exists (
+            select 1 from redteam_evidence
+            where workflow_id = ${candidate.workflow_id} and digest_sha256 = ${digest}
+              and request_meta ->> 'redteam_finding_id' = ${candidate.id})`;
+      }
       return { finding: redteamFindingFromRow(existing) };
     }
     const now = ctx.now();
@@ -410,10 +441,64 @@ export const redteamFindingReview = defineCapability({
   },
 });
 
+const candidateCursorSchema = cursorSchema(z.tuple([cursorTimePart, cursorUuidPart]));
+
+export const redteamCandidateList = defineCapability({
+  name: 'redteam.candidate_list',
+  title: 'List red-team candidates that wait for review',
+  description:
+    'Lists the candidates that the active-testing lanes recorded for a workflow and that still wait for review, oldest first, in pages, with the number that wait in all. Decided candidates and agent drafts are not listed. Review one with redteam.finding_review.',
+  scope: 'read',
+  write: false,
+  input: z.strictObject({
+    workflow_id: uuid,
+    limit: z.int().min(1).max(200).default(50),
+    cursor: candidateCursorSchema.optional(),
+  }),
+  output: z.object({
+    candidates: z.array(redteamFindingSchema),
+    next_cursor: z.string().nullable(),
+    waiting: z.int().min(0),
+  }),
+  async handler(ctx, input) {
+    const [workflow] = await ctx.db`
+      select id from redteam_workflows where id = ${input.workflow_id}`;
+    if (!workflow) throw new PanoptesError('not_found', 'No red-team workflow has this ID.');
+    const [rows, [total]] = await Promise.all([
+      ctx.db<(z.output<typeof findingRow> & { stamp: string })[]>`
+        select *, to_char(created_at at time zone 'UTC', ${CURSOR_TIME_FORMAT}) as stamp
+        from redteam_findings
+        where workflow_id = ${input.workflow_id} and review_status = 'pending'
+          and agent_run_id is null
+          ${
+            input.cursor === undefined
+              ? ctx.db``
+              : ctx.db`and (created_at, id) > (${input.cursor[0]}::timestamptz, ${input.cursor[1]}::uuid)`
+          }
+        order by created_at, id limit ${input.limit + 1}`,
+      ctx.db<{ count: number }[]>`
+        select count(*)::int as count from redteam_findings
+        where workflow_id = ${input.workflow_id} and review_status = 'pending'
+          and agent_run_id is null`,
+    ]);
+    const page = rows.slice(0, input.limit);
+    const last = page.at(-1);
+    return {
+      candidates: page.map((row) => redteamFindingFromRow(row)),
+      next_cursor:
+        rows.length > input.limit && last !== undefined
+          ? encodeCursor([last.stamp, last.id])
+          : null,
+      waiting: total?.count ?? 0,
+    };
+  },
+});
+
 export const redteamActiveCapabilities = [
   redteamAssessmentQueue,
   redteamActiveQueue,
   redteamCrawlQueue,
   redteamTemplatesQueue,
+  redteamCandidateList,
   redteamFindingReview,
 ] as const;

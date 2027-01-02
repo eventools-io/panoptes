@@ -447,7 +447,7 @@ Keep **Pentests -> Red team** inside the existing screen and shared design syste
 
 ### Evidence and human review
 
-Show check execution outcome and human review separately. Keep `todo`, `queued`, `running`, `blocked`, `failed`, `not_run`, and `pass` distinct with existing tokens and text labels. Retain unsaved row decisions across reloads and disable writes during a save. Preserve draft findings, confirmed findings, and recheck history as separate facts in both the console and report. Offer the optional review note for every candidate, with or without a linked check.
+Show check execution outcome and human review separately. Keep `todo`, `queued`, `running`, `blocked`, `failed`, `not_run`, and `pass` distinct with existing tokens and text labels. Retain unsaved row decisions across reloads and disable writes during a save. Preserve draft findings, confirmed findings, and recheck history as separate facts in both the console and report. Offer the optional review note for every candidate, with or without a linked check. List every waiting candidate with the total and **Show more candidates**; keep a typed note when a ledger page changes.
 
 ### Draft actions
 

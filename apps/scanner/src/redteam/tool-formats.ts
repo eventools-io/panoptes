@@ -1,8 +1,10 @@
 // Argument vectors and output parsers for the bundled crawling and template tools.
 //
 // Pure and side-effect free, so the packaged-binary compatibility check can run the same code
-// against a new upstream release. Tool output is untrusted: every field is bounded, URLs lose
-// their credentials and query strings, and nothing here is executed or followed.
+// against a new upstream release. Tool output is untrusted: every stored field is bounded, URLs
+// lose their credentials and query strings, and nothing here is executed or followed. A URL is
+// read whole and the path of a crawled endpoint is kept whole: a cut path names another
+// endpoint. The size of one output line bounds both.
 
 import { createHash } from 'node:crypto';
 import { isMethodOverrideName, type RedteamTemplateProfile } from '@panoptes/core';
@@ -104,7 +106,7 @@ export function katanaArgs(options: KatanaArgsOptions): string[] {
 export interface ToolEndpoint {
   readonly method: 'GET' | 'POST';
   readonly origin: string;
-  /** Path only. */
+  /** Path only, and the whole path. A caller that stores it drops a path that is too long. */
   readonly path: string;
   readonly params: readonly { name: string; in: 'query' | 'form'; value: string }[];
 }
@@ -126,12 +128,12 @@ function text(value: unknown, max: number): string | null {
   return typeof value === 'string' && value.length > 0 ? value.slice(0, max) : null;
 }
 
+/** The URL a tool reported, whole, without its credentials and its fragment. */
 function cleanUrl(value: unknown): URL | null {
-  const raw = text(value, 4000);
-  if (raw === null) return null;
+  if (typeof value !== 'string' || value.length === 0) return null;
   let url: URL;
   try {
-    url = new URL(raw);
+    url = new URL(value);
   } catch {
     return null;
   }
@@ -208,7 +210,7 @@ export function parseKatanaOutput(stdout: string, limit = 2000): ToolParse<ToolE
         add({
           method: 'GET',
           origin: url.origin,
-          path: url.pathname.slice(0, 2000),
+          path: url.pathname,
           params: [...url.searchParams.entries()]
             .filter(([name]) => validName(name))
             .slice(0, 40)
@@ -230,7 +232,7 @@ export function parseKatanaOutput(stdout: string, limit = 2000): ToolParse<ToolE
       add({
         method,
         origin: action.origin,
-        path: action.pathname.slice(0, 2000),
+        path: action.pathname,
         params: names
           .filter((name): name is string => typeof name === 'string' && validName(name))
           .slice(0, 40)

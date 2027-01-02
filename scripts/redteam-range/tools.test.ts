@@ -165,7 +165,17 @@ describe.skipIf(!enabled || nucleiBin === undefined || templatesRoot === undefin
             expect(range.requests().every((entry) => entry.method === 'GET')).toBe(true);
             expect(found.every((entry) => entry.review_status === 'pending')).toBe(true);
             const git = found.filter((entry) => entry.title.includes('/.git/config'));
-            expect(git.length > 0).toBe(mode === 'vulnerable');
+            // The fixed range exposes nothing, so any candidate there is a false positive. On
+            // the vulnerable range every candidate must name one of the two exposed files.
+            if (mode === 'fixed') expect(found).toEqual([]);
+            else {
+              expect(git.length).toBeGreaterThan(0);
+              expect(
+                found.filter(
+                  (entry) => !entry.title.includes('/.git/config') && !entry.title.includes('/.env')
+                )
+              ).toEqual([]);
+            }
             const [filed] = await owner<{ count: number }[]>`
               select count(*)::int as count from findings`;
             expect(filed?.count).toBe(0);
@@ -192,6 +202,29 @@ describe.skipIf(!enabled || nucleiBin === undefined || templatesRoot === undefin
           expect(range.requests().every((entry) => entry.method === 'GET')).toBe(true);
           expect(Number(summary.requests)).toBeLessThanOrEqual(4000);
           expect(found.every((entry) => entry.review_status === 'pending')).toBe(true);
+          // Against the ground truth: a candidate is expected at the path of a planted,
+          // vulnerable weakness. One decoy is the known exception. Its page shows database
+          // error text whatever the request says, and an error-based template cannot tell
+          // that from an injection. The native check leaves that page undecided for the
+          // same reason; a template match is evidence for a reviewer, not a proof.
+          const planted = range.cases.filter(
+            (entry) => range.expected(entry.id) === 'vulnerable' && !entry.path.includes('{')
+          );
+          const decoy = range.cases.find((entry) => entry.id === 'decoy-sql-docs')!;
+          // A title is "<template> at <origin><path>", with " (parameter <name>)" after it
+          // when the match names one.
+          const at = (entry: { path: string }, title: string): boolean => {
+            const marker = ` at ${range.origin}${entry.path}`;
+            const index = title.indexOf(marker);
+            if (index === -1) return false;
+            const rest = title.slice(index + marker.length);
+            return rest === '' || rest.startsWith(' (parameter ');
+          };
+          const unexpected = found.filter(
+            (candidate) => !planted.some((entry) => at(entry, candidate.title))
+          );
+          expect(unexpected.filter((candidate) => !at(decoy, candidate.title))).toEqual([]);
+          expect(found.length - unexpected.length).toBeGreaterThanOrEqual(5);
         }),
       TIMEOUT_MS
     );

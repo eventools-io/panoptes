@@ -74,6 +74,7 @@ describe('active red-team capabilities', () => {
       ['redteam.active_queue', 'run'],
       ['redteam.crawl_queue', 'run'],
       ['redteam.templates_queue', 'run'],
+      ['redteam.candidate_list', 'read'],
       ['redteam.finding_review', 'triage'],
     ]);
   });
@@ -562,6 +563,83 @@ describe('active red-team capabilities', () => {
       expect(await state()).toEqual({ status: 'finding', review_status: 'pending' });
       await call(app, reviewer, 'redteam.finding_review', { id: second, decision: 'accepted' });
       expect(await state()).toEqual({ status: 'finding', review_status: 'accepted' });
+    }));
+
+  it('lists the candidates that wait for review in pages, and nothing else', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const other = await seed(owner);
+      const reader = tokenActor(randomUUID(), ['read']);
+      const made: string[] = [];
+      for (let index = 0; index < 5; index += 1)
+        made.push(await candidate(owner, ids, `Synthetic candidate ${index}`));
+      // Not listed: a decided candidate, an agent draft, and a candidate of another workflow.
+      await owner`update redteam_findings set review_status = 'rejected' where id = ${made[1]!}`;
+      const [run] = await owner<{ id: string }[]>`
+        insert into redteam_agent_runs (workflow_id, role) values (${ids.workflowId}, 'recon')
+        returning id`;
+      await owner`update redteam_findings set agent_run_id = ${run!.id} where id = ${made[3]!}`;
+      await candidate(owner, other, 'Synthetic candidate elsewhere');
+      const list = (input: object) =>
+        call(app, reader, 'redteam.candidate_list', {
+          workflow_id: ids.workflowId,
+          ...input,
+        }) as Promise<{
+          candidates: { id: string; title: string }[];
+          next_cursor: string | null;
+          waiting: number;
+        }>;
+      const first = await list({ limit: 2 });
+      expect(first.candidates.map((entry) => entry.id)).toEqual([made[0], made[2]]);
+      expect(first.waiting).toBe(3);
+      expect(first.next_cursor).not.toBeNull();
+      const second = await list({ limit: 2, cursor: first.next_cursor });
+      expect(second.candidates.map((entry) => entry.id)).toEqual([made[4]]);
+      expect(second.next_cursor).toBeNull();
+      // A decision takes the candidate off the list.
+      await call(app, tokenActor(randomUUID(), ['read', 'triage']), 'redteam.finding_review', {
+        id: made[0],
+        decision: 'rejected',
+      });
+      const after = await list({});
+      expect(after.candidates.map((entry) => entry.id)).toEqual([made[2], made[4]]);
+      expect(after.waiting).toBe(2);
+      await expectCode(
+        call(app, reader, 'redteam.candidate_list', { workflow_id: randomUUID() }),
+        'not_found'
+      );
+      for (const bad of [{ limit: 0 }, { limit: 201 }, { cursor: 'not-a-cursor' }])
+        await expectCode(list(bad), 'invalid_input');
+    }));
+
+  it('keeps the note of a second reviewer who agrees, once', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const ids = await seed(owner);
+      const findingId = await candidate(owner, ids);
+      const reviewer = tokenActor(randomUUID(), ['read', 'triage']);
+      const review = (note?: string) =>
+        call(app, reviewer, 'redteam.finding_review', {
+          id: findingId,
+          decision: 'accepted',
+          ...(note === undefined ? {} : { note }),
+        });
+      await review('Reproduced on the staging copy.');
+      // The same request again is a retry. A second reviewer adds a note of their own. A
+      // different decision is a conflict.
+      await review('Reproduced on the staging copy.');
+      await review('Also reproduced with the second test account.');
+      await review();
+      await expectCode(
+        call(app, reviewer, 'redteam.finding_review', { id: findingId, decision: 'rejected' }),
+        'conflict'
+      );
+      const notes = await owner<{ summary: string }[]>`
+        select summary from redteam_evidence
+        where workflow_id = ${ids.workflowId} and kind = 'manual' order by created_at, id`;
+      expect(notes.map((entry) => entry.summary).sort()).toEqual([
+        'Candidate accepted in review: Also reproduced with the second test account.',
+        'Candidate accepted in review: Reproduced on the staging copy.',
+      ]);
     }));
 
   it('files an accepted candidate once and links the check to it', () =>

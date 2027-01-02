@@ -8,7 +8,7 @@
 // admission gate first, so scope, DNS pinning, the shared rate limit, the request budget and
 // current consent hold for each one.
 
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import {
@@ -124,10 +124,10 @@ const TOKEN_CHARACTERS = `${TOKEN_LETTERS}0123456789`;
 /** Unpredictable markers, so a target cannot pre-compute a response that looks like proof. */
 export const cryptoActiveRandom: ActiveRandom = {
   token: () => {
-    const bytes = randomBytes(8);
-    let token = TOKEN_LETTERS[bytes[0]! % TOKEN_LETTERS.length]!;
+    // randomInt draws without the bias that a remainder of a random byte has.
+    let token = TOKEN_LETTERS[randomInt(TOKEN_LETTERS.length)]!;
     for (let index = 1; index < 8; index += 1)
-      token += TOKEN_CHARACTERS[bytes[index]! % TOKEN_CHARACTERS.length]!;
+      token += TOKEN_CHARACTERS[randomInt(TOKEN_CHARACTERS.length)]!;
     return token;
   },
   int: (min, max) => randomInt(min, max + 1),
@@ -221,7 +221,11 @@ function receipt(probe: string, response: ActiveResponse): ResponseReceipt {
   };
 }
 
-async function send(run: Run, spec: ActiveRequestSpec): Promise<Sent> {
+/**
+ * Sends one admitted request. `checkClass` names the class the request serves, so that a class
+ * an administrator forbids while its check runs is refused from the next request on.
+ */
+async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Promise<Sent> {
   if (run.halted !== null) return { ok: false, reason: run.halted, fatal: true };
   if (performance.now() >= run.stopAt) {
     run.halted = 'The run reached its time limit.';
@@ -242,6 +246,7 @@ async function send(run: Run, spec: ActiveRequestSpec): Promise<Sent> {
     method: spec.method,
     credentialed: authorization !== undefined,
     body: spec.body,
+    checkClass,
   });
   if (!admission.allow) {
     const fatal = FATAL_REFUSALS.has(admission.reason);
@@ -415,13 +420,16 @@ async function runCase(
   let requests = 0;
   const sendProbes = async (probes: ActiveCase['primary']): Promise<string | null> => {
     for (const probe of probes) {
+      // The benign repeat is the baseline request itself, built the same way, so that a
+      // typed value (a number in a JSON body) is not sent as another type.
       const override =
-        testCase.point === null || probe.value === undefined
+        testCase.point === null || probe.value === undefined || probe.id === 'base-again'
           ? null
           : { point: testCase.point, value: probe.value };
       const sent = await send(
         run,
-        buildActiveRequest(surface, baseline.bases, override, probe.headers)
+        buildActiveRequest(surface, baseline.bases, override, probe.headers),
+        testCase.check_class
       );
       if (!sent.ok) return sent.reason;
       requests += 1;
@@ -451,7 +459,11 @@ async function runCase(
       screening.facts.true_matches_baseline === false &&
       baselines[0] !== undefined
     ) {
-      const fresh = await send(run, buildActiveRequest(surface, baseline.bases));
+      const fresh = await send(
+        run,
+        buildActiveRequest(surface, baseline.bases),
+        testCase.check_class
+      );
       if (fresh.ok) requests += 1;
       if (
         !fresh.ok ||
@@ -477,6 +489,57 @@ async function runCase(
       requests,
     };
   }
+  // A surface that maps a sensitive path is proven by the content of the answer. A target that
+  // answers a path that cannot exist with the same kind of content exposes no file, so the
+  // same control as in the sweep is asked before the proof is accepted.
+  if (testCase.oracle.kind === 'exposed-file') {
+    const fileId = testCase.oracle.file;
+    const file = ACTIVE_EXPOSED_FILES.find((entry) => entry.id === fileId);
+    const origin = surfaceOrigin(surface, run.workflow.base_url);
+    if (origin === null)
+      return {
+        testCase,
+        verdict: 'inconclusive',
+        reason: 'The target has no origin to ask a control path of.',
+        facts: screening.facts,
+        receipts,
+        requests,
+      };
+    const control = await send(
+      run,
+      {
+        method: 'GET',
+        location: `${origin}/.panoptes-control-${run.random.token()}${run.random.token()}`,
+      },
+      testCase.check_class
+    );
+    // A refused control is a refusal like any other: the gate's reason decides what follows.
+    if (!control.ok)
+      return {
+        testCase,
+        verdict: 'blocked',
+        reason: control.reason,
+        facts: screening.facts,
+        receipts,
+        requests,
+      };
+    requests += 1;
+    const first = observations.first;
+    const catchAll =
+      file !== undefined &&
+      (exposedFileMatches(file, observation(control.response)) ||
+        (first !== undefined && control.response.body === first.body));
+    if (catchAll)
+      return {
+        testCase,
+        verdict: 'inconclusive',
+        reason:
+          'A path that cannot exist is answered with the same kind of content, so this is a catch-all answer and not the file.',
+        facts: screening.facts,
+        receipts,
+        requests,
+      };
+  }
   const refusedConfirm = await sendProbes(testCase.confirm);
   if (refusedConfirm !== null)
     return {
@@ -496,6 +559,13 @@ async function runCase(
     receipts,
     requests,
   };
+}
+
+/** The principal that a request to this origin carries: only the base origin gets one. */
+function principalAt(run: Run, origin: string | null): Principal | null {
+  return run.authorization !== undefined && origin !== null && origin === run.baseOrigin
+    ? run.principal
+    : null;
 }
 
 function targetLabel(surface: Surface, baseUrl: string | null): string {
@@ -576,7 +646,10 @@ async function recordCandidate(
     { verdict: 'vulnerable', reason: outcome.reason, facts: outcome.facts },
     {
       ...place,
-      authenticated: run.authorization !== undefined,
+      // Whether this target got the principal, not whether the run has one.
+      authenticated:
+        principalAt(run, resolveTarget(place.location, run.workflow.base_url)?.origin ?? null) !==
+        null,
       base_sensitive:
         surface !== null &&
         point !== null &&
@@ -644,8 +717,10 @@ async function runTask(
     check_class: task.check_class,
     target: targetLabel(surface, run.workflow.base_url),
     method: surface.method ?? 'GET',
-    principal: run.principal?.name ?? 'anonymous',
-    principal_fingerprint: run.principal?.authorization_fingerprint ?? null,
+    principal: principalAt(run, surfaceOrigin(surface, run.workflow.base_url))?.name ?? 'anonymous',
+    principal_fingerprint:
+      principalAt(run, surfaceOrigin(surface, run.workflow.base_url))?.authorization_fingerprint ??
+      null,
   };
   let requests = 0;
   let baseline = baselines.get(surface.id);
@@ -695,6 +770,12 @@ async function runTask(
       // A fatal refusal ended this case early; it says nothing about the target.
       if (run.halted !== null && outcome.verdict === 'blocked') {
         unfinished = run.halted;
+        break;
+      }
+      // The class was forbidden while its check ran. Nothing more of it is sent, and what
+      // ran so far decides nothing.
+      if (outcome.verdict === 'blocked' && outcome.reason === ADMISSION_REFUSALS.forbiddenClass) {
+        unfinished = 'Excluded by the engagement rules.';
         break;
       }
       outcomes.push(outcome);
@@ -863,8 +944,8 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
     variant: file.id,
     target: `${origin}${file.path}`,
     method: 'GET',
-    principal: run.principal?.name ?? 'anonymous',
-    principal_fingerprint: run.principal?.authorization_fingerprint ?? null,
+    principal: principalAt(run, origin)?.name ?? 'anonymous',
+    principal_fingerprint: principalAt(run, origin)?.authorization_fingerprint ?? null,
     requests,
   });
   for (const origin of origins) {
@@ -892,7 +973,7 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
       );
       if (mapped) continue;
       const spec = { method: 'GET' as const, location: `${origin}${file.path}` };
-      const first = await send(run, spec);
+      const first = await send(run, spec, 'exposure');
       if (!first.ok) continue;
       sweep.tested += 1;
       sweep.requests += 1;
@@ -911,10 +992,14 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
           { verdict: 'inconclusive', reason }
         );
       if (control === undefined) {
-        const asked = await send(run, {
-          method: 'GET',
-          location: `${origin}/.panoptes-control-${run.random.token()}${run.random.token()}`,
-        });
+        const asked = await send(
+          run,
+          {
+            method: 'GET',
+            location: `${origin}/.panoptes-control-${run.random.token()}${run.random.token()}`,
+          },
+          'exposure'
+        );
         control = asked.ok ? asked.response : null;
         if (asked.ok) sweep.requests += 1;
       }
@@ -932,7 +1017,7 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
         );
         continue;
       }
-      const second = await send(run, spec);
+      const second = await send(run, spec, 'exposure');
       if (!second.ok) {
         await undecided(`The first signal could not be reproduced: ${second.reason}`, 1);
         continue;
@@ -973,8 +1058,11 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
  * the database refuses costs that row only. A route that already waits for review gains the
  * parameters this run saw in addition.
  */
-async function storeDiscovered(run: Run): Promise<string[]> {
+async function storeDiscovered(run: Run): Promise<{ ids: string[]; held: string[] }> {
   const stored: string[] = [];
+  // Routes that an earlier run stored and that still wait for review. An assessment that
+  // accepts what it discovers accepts these too; they were discovered again just now.
+  const held: string[] = [];
   const { drafts, invalid } = activeDiscoveredSurfaces(
     [...run.discovered.values()],
     run.baseOrigin
@@ -1002,12 +1090,13 @@ async function storeDiscovered(run: Run): Promise<string[]> {
         stored.push(inserted[0].id);
         continue;
       }
-      const [held] = await run.db<{ id: string; params: unknown; review_status: string }[]>`
+      const [row] = await run.db<{ id: string; params: unknown; review_status: string }[]>`
         select id, params, review_status from redteam_surfaces
         where dedupe_key = ${key} and workflow_id = ${run.workflow.id}`;
-      if (held === undefined || held.review_status !== 'pending' || !Array.isArray(held.params))
-        continue;
-      const params = z.array(redteamSurfaceParamSchema).safeParse(held.params);
+      if (row === undefined || row.review_status !== 'pending') continue;
+      held.push(row.id);
+      if (!Array.isArray(row.params)) continue;
+      const params = z.array(redteamSurfaceParamSchema).safeParse(row.params);
       if (!params.success) continue;
       const merged = [...params.data];
       for (const param of draft.params)
@@ -1019,12 +1108,12 @@ async function storeDiscovered(run: Run): Promise<string[]> {
       if (merged.length > params.data.length)
         await run.db`
           update redteam_surfaces set params = ${run.db.json(merged)}, updated_at = ${now}
-          where id = ${held.id} and review_status = 'pending'`;
+          where id = ${row.id} and review_status = 'pending'`;
     } catch {
       run.discoveredInvalid += 1;
     }
   }
-  return stored;
+  return { ids: stored, held };
 }
 
 /**
@@ -1093,6 +1182,8 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
       principalId: input.principal_id,
       requester,
       pipeline,
+      signal: ctx.signal,
+      jobId: job.id,
     };
     return withPipeline(ctx.db, stage, async () => {
       const [rawWorkflow] =
@@ -1263,8 +1354,9 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         run.halted === ADMISSION_REFUSALS.cancelled ||
         run.halted === ADMISSION_REFUSALS.policy ||
         run.halted === ADMISSION_REFUSALS.principal;
-      const discoveredIds = ended ? [] : await storeDiscovered(run);
-      const discovered = discoveredIds.length;
+      const found = ended ? { ids: [], held: [] } : await storeDiscovered(run);
+      const discoveredIds = [...found.ids, ...found.held];
+      const discovered = found.ids.length;
       const tally = (verdict: RedteamActiveResult['verdict']): number =>
         results.filter((entry) => entry.verdict === verdict).length;
       const summary = {
@@ -1284,6 +1376,7 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         exposed_file_candidates: sweep.candidates,
         discovered_surfaces: discovered,
         discovered_not_storable: run.discoveredInvalid,
+        rediscovered_pending: found.held.length,
         halted: run.halted,
       };
       await recordEvidence(
@@ -1318,6 +1411,9 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
       return {
         ...summary,
         accepted_surfaces: continued.accepted_surfaces,
+        // What this stage discovered, now or earlier, and what no stage will test until a
+        // person accepts it.
+        surfaces_still_pending: discoveredIds.length - continued.accepted_surfaces,
         next_stage: continued.next_stage,
         results,
         skipped_checks: plan.skipped.slice(0, 200),

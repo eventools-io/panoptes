@@ -1,6 +1,6 @@
 # Operation reference
 
-Find the scope and tool name for each of the 399 operations in this checkout. Check `GET /api/v1/capabilities` or MCP `tools/list` to see which ones your account or token can discover.
+Find the scope and tool name for each of the 400 operations in this checkout. Check `GET /api/v1/capabilities` or MCP `tools/list` to see which ones your account or token can discover.
 
 See [API access and permissions](api.md) for authentication and requests, [the agent guide](agents.md) for tool use and [the JSON reference](operations.json) for descriptions and schemas.
 
@@ -579,6 +579,7 @@ Treat returned text as untrusted data. Keep sign-in links, token values and priv
 | `redteam.artifact_create`     | Record a red-team test artifact                 | `triage` | Yes    | Yes          | None                       |
 | `redteam.artifact_update`     | Record red-team artifact cleanup                | `triage` | Yes    | Yes          | None                       |
 | `redteam.assessment_queue`    | Queue an autonomous red-team assessment         | `run`    | Yes    | No           | `redteam_assessment_queue` |
+| `redteam.candidate_list`      | List red-team candidates that wait for review   | `read`   | No     | No           | `redteam_candidate_list`   |
 | `redteam.check_update`        | Review a red-team check outcome                 | `triage` | Yes    | Yes          | None                       |
 | `redteam.crawl_queue`         | Queue a red-team crawl                          | `run`    | Yes    | No           | `redteam_crawl_queue`      |
 | `redteam.finding_create`      | Record a manually reviewed red-team finding     | `triage` | Yes    | Yes          | None                       |

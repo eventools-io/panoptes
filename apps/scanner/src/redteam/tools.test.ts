@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import http, {
   createServer,
   type IncomingMessage,
@@ -403,7 +403,7 @@ describe('red-team crawl lane', () => {
         const [evidence] = await owner<{ summary: string }[]>`
           select summary from redteam_evidence where workflow_id = ${workflowId}`;
         expect(evidence?.summary).toBe(
-          'Crawl with katana: 2 requests, 7 endpoints seen, 4 new surfaces stored for review.'
+          'Crawl with katana: 2 requests, 7 endpoints seen, 4 new surfaces stored for review. 4 discovered surfaces still wait for review.'
         );
       } finally {
         await target.close();
@@ -912,7 +912,7 @@ describe('red-team crawl lane', () => {
         expect(summary.refusal_reasons).toEqual({ [BUDGET_USED]: 3 });
         const [evidence] = await laneEvidence(owner, workflowId);
         expect(evidence?.summary).toBe(
-          `Crawl with katana: 10 requests, 2 endpoints seen, 2 new surfaces stored for review. ${BUDGET_USED}`
+          `Crawl with katana: 10 requests, 2 endpoints seen, 2 new surfaces stored for review. ${BUDGET_USED} 2 discovered surfaces still wait for review.`
         );
       } finally {
         await target.close();
@@ -977,7 +977,7 @@ describe('red-team crawl lane', () => {
         });
         const [evidence] = await laneEvidence(owner, partial);
         expect(evidence?.summary).toBe(
-          'Crawl with katana: 1 requests, 1 endpoints seen, 1 new surfaces stored for review. The tool ended abnormally (exited 2); the result is partial.'
+          'Crawl with katana: 1 requests, 1 endpoints seen, 1 new surfaces stored for review. The tool ended abnormally (exited 2); the result is partial. 1 discovered surfaces still wait for review.'
         );
         // A binary that is present but cannot be executed is a tool that could not start.
         const unusable = join(scratchDir, 'katana-without-exec-bit');
@@ -1188,15 +1188,343 @@ describe('red-team crawl lane', () => {
         ]);
         expect(signedIn.resume_key).toMatch(/^[0-9a-f]{64}$/);
         expect(anonymous.resume_key).not.toBe(signedIn.resume_key);
+        // The same principal with another authorization is another run as well.
+        const rotated = 'Bearer synthetic-rotated-principal';
+        const resealed = sealOpaqueSecret(`redteam-principal:${workflowId}:avery`, rotated, key);
+        await owner`
+          update redteam_principals
+          set authorization_iv = ${resealed.iv}, authorization_ciphertext = ${resealed.ciphertext},
+            authorization_auth_tag = ${resealed.authTag},
+            authorization_fingerprint = ${resealed.secretFingerprint}
+          where id = ${principal!.id}`;
+        const changed = (await templates(
+          job(workflowId, { profiles: ['exposures'], principal_id: principal!.id }),
+          context(scanner)
+        )) as Summary;
+        expect(target.seen.at(-1)?.authorization).toBe(rotated);
+        expect(changed.resume_key).not.toBe(signedIn.resume_key);
+        expect(changed.resume_key).not.toBe(anonymous.resume_key);
         // Without a base URL no origin is the workflow's own, so a principal cannot be used.
         await owner`update redteam_workflows set base_url = null where id = ${workflowId}`;
         await expect(
           redteamCrawl(config)(job(workflowId, { principal_id: principal!.id }), context(scanner))
         ).rejects.toThrow('a principal needs a workflow base URL');
-        expect(partner.seen).toHaveLength(3);
+        expect(partner.seen).toHaveLength(4);
       } finally {
         await target.close();
         await partner.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('publishes nothing and hands nothing on when the job was interrupted or lost its claim', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const pipeline = { accept_discovered: true, steps: [ACTIVE_STEP] };
+        const found = line({ request: { method: 'GET', endpoint: `${target.origin}/reports` } });
+        const crawled = async (workflowId: string): Promise<string[]> =>
+          (
+            await owner<{ review_status: string }[]>`
+              select review_status from redteam_surfaces
+              where workflow_id = ${workflowId} and source = 'katana'`
+          ).map((row) => row.review_status);
+        const queuedFor = async (workflowId: string): Promise<number> =>
+          (
+            await owner<{ count: number }[]>`
+              select count(*)::int as count from scan_jobs
+              where kind = 'redteam.active' and payload ->> 'workflow_id' = ${workflowId}`
+          )[0]!.count;
+        // The job is interrupted while the crawler runs. What the crawler printed until then is
+        // not stored: the job loop records such a job as failed.
+        const interrupted = await seed(owner, target.origin);
+        const interrupt = new AbortController();
+        const cut = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          interrupt.abort();
+          return found;
+        });
+        const stopped = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: cut })(
+          job(interrupted, { pipeline }),
+          { db: scanner, signal: interrupt.signal, heartbeat: () => Promise.resolve() }
+        )) as Summary;
+        expect(stopped).toMatchObject({
+          exit: 'aborted',
+          halted: null,
+          endpoints: 0,
+          surfaces_for_review: 0,
+          accepted_surfaces: 0,
+          surfaces_still_pending: 0,
+          next_stage: null,
+        });
+        expect(await crawled(interrupted)).toEqual([]);
+        expect(await queuedFor(interrupted)).toBe(0);
+        expect(await assessmentNotes(owner, interrupted)).toEqual([
+          'The assessment ended at the crawl stage: The job was cancelled. The active stage did not run.',
+        ]);
+        // The job is interrupted while the endpoints are stored: the row in hand is stored,
+        // the rest is not, and nothing is accepted or queued.
+        const midway = await seed(owner, target.origin);
+        const late = new AbortController();
+        let finished = false;
+        const three = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          finished = true;
+          return ['/one', '/two', '/three']
+            .map((path) =>
+              line({ request: { method: 'GET', endpoint: `${target.origin}${path}` } })
+            )
+            .join('\n');
+        });
+        const partly = (await redteamCrawl({
+          scratchDir,
+          katanaBin: '/x',
+          run: three,
+          now: () => {
+            if (finished) late.abort();
+            return new Date();
+          },
+        })(job(midway, { pipeline }), {
+          db: scanner,
+          signal: late.signal,
+          heartbeat: () => Promise.resolve(),
+        })) as Summary;
+        expect(partly).toMatchObject({
+          endpoints: 3,
+          surfaces_for_review: 1,
+          accepted_surfaces: 0,
+          surfaces_still_pending: 1,
+          next_stage: null,
+        });
+        expect(await crawled(midway)).toEqual(['pending']);
+        expect(await queuedFor(midway)).toBe(0);
+        // The job is the claimed scan job of this stage, and it stays that: the chain goes on.
+        const claim = async (workflowId: string): Promise<Job> => {
+          const [row] = await owner<{ id: string }[]>`
+            insert into scan_jobs (kind, payload, dedupe_key, max_attempts, lease_seconds)
+            values ('redteam.crawl', ${owner.json({ workflow_id: workflowId })},
+              ${`redteam:crawl:${workflowId}`}, 1, 1800) returning id`;
+          await owner`update scan_jobs set state = 'claimed', claimed_at = now() where id = ${row!.id}`;
+          return { ...job(workflowId, { pipeline }), id: row!.id };
+        };
+        const run = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          return found;
+        });
+        const owned = await seed(owner, target.origin);
+        const handed = (await redteamCrawl({ scratchDir, katanaBin: '/x', run })(
+          await claim(owned),
+          context(scanner)
+        )) as Summary;
+        expect(handed).toMatchObject({
+          surfaces_for_review: 1,
+          accepted_surfaces: 1,
+          surfaces_still_pending: 0,
+          next_stage: 'active',
+        });
+        expect(await queuedFor(owned)).toBe(1);
+        // The job lost its claim while it ran, as after an expired lease. What it found waits
+        // for review, but nothing is accepted and no stage is queued in its name.
+        const lost = await seed(owner, target.origin);
+        const lostJob = await claim(lost);
+        const expired = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          await owner`update scan_jobs set state = 'failed', finished_at = now()
+            where id = ${lostJob.id}`;
+          return found;
+        });
+        const orphaned = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: expired })(
+          lostJob,
+          context(scanner)
+        )) as Summary;
+        expect(orphaned).toMatchObject({
+          halted: null,
+          surfaces_for_review: 1,
+          accepted_surfaces: 0,
+          surfaces_still_pending: 1,
+          next_stage: null,
+        });
+        expect(await crawled(lost)).toEqual(['pending']);
+        expect(await queuedFor(lost)).toBe(0);
+        expect(await assessmentNotes(owner, lost)).toEqual([
+          'The assessment ended at the crawl stage: The job was cancelled. The active stage did not run.',
+        ]);
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('starts at a base URL below the origin root, and a crawl that reached nothing could not start', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const base = `${target.origin}/shop/`;
+        const pipeline = { accept_discovered: false, steps: [ACTIVE_STEP] };
+        // The scope covers the shop only, and no route is mapped yet.
+        const pathScoped = async (): Promise<string> => {
+          const workflowId = await seed(owner, base, {
+            scopes: [{ pattern: `${target.origin}/shop/*` }, { pattern: `${target.origin}/shop/` }],
+          });
+          await owner`delete from redteam_surfaces where workflow_id = ${workflowId}`;
+          return workflowId;
+        };
+        const seeds: string[] = [];
+        const statuses: number[] = [];
+        const follow = fakeTool([], async (proxyUrl, toolRun) => {
+          const list = await readFile(
+            toolRun.args[toolRun.args.indexOf('-list') + 1] ?? '',
+            'utf8'
+          );
+          for (const url of list.split('\n').filter((entry) => entry !== '')) {
+            seeds.push(url);
+            statuses.push(await throughProxy(proxyUrl, url));
+          }
+          return seeds.map((url) => line({ request: { method: 'GET', endpoint: url } })).join('\n');
+        });
+        const workflowId = await pathScoped();
+        const summary = (await redteamCrawl({ scratchDir, katanaBin: '/x', run: follow })(
+          job(workflowId, { pipeline }),
+          context(scanner)
+        )) as Summary;
+        // The base URL is the first seed. The origin root is outside the scope and refused.
+        expect(seeds).toEqual([base, `${target.origin}/`]);
+        expect(statuses).toEqual([200, 403]);
+        expect(target.seen.map((entry) => entry.path)).toEqual(['/shop/']);
+        expect(summary).toMatchObject({
+          forwarded: 1,
+          refused: 1,
+          surfaces_for_review: 1,
+          next_stage: 'active',
+        });
+        // A crawler of which every request was refused crawled nothing. The stage did not
+        // run: the job fails, the workflow says why, and the chain goes on without it.
+        for (const sends of [[`${target.origin}/`, `${target.origin}/admin/x`], []]) {
+          const unreached = await pathScoped();
+          const blind = fakeTool([], async (proxyUrl) => {
+            for (const url of sends) await throughProxy(proxyUrl, url);
+            return line({ request: { method: 'GET', endpoint: `${target.origin}/shop/never` } });
+          });
+          await expect(
+            redteamCrawl({ scratchDir, katanaBin: '/x', run: blind })(
+              job(unreached, { pipeline }),
+              context(scanner)
+            )
+          ).rejects.toThrow('no request of the crawler reached the target');
+          const [note] = await laneEvidence(owner, unreached);
+          expect(note?.summary).toBe(
+            'Crawl with katana could not start: no request of the crawler reached the target.'
+          );
+          // The note keeps what the run counted, so the refusals say why nothing was reached.
+          expect(note?.response_meta).toMatchObject({
+            started: false,
+            forwarded: 0,
+            refused: sends.length,
+            refusal_reasons:
+              sends.length === 0 ? {} : { 'The target is outside the engagement scope.': 2 },
+          });
+          expect(await assessmentNotes(owner, unreached)).toEqual([
+            'The crawl stage could not start. The assessment continues with the active stage.',
+          ]);
+          const [stored] = await owner<{ count: number }[]>`
+            select count(*)::int as count from redteam_surfaces where workflow_id = ${unreached}`;
+          expect(stored?.count).toBe(0);
+        }
+        expect(target.seen.map((entry) => entry.path)).toEqual(['/shop/']);
+      } finally {
+        await target.close();
+        await rm(scratchDir, { recursive: true, force: true });
+      }
+    }));
+
+  it('hands a surface that an earlier crawl left waiting to the assessment that sees it again', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const scratchDir = await scratch();
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const run = fakeTool([], async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/`);
+          return [
+            line({
+              request: { method: 'GET', endpoint: `${target.origin}/reports/summary?year=2026` },
+            }),
+            line({ request: { method: 'GET', endpoint: `${target.origin}/contact` } }),
+            // A path that is too long to be a surface is counted and left out, not cut.
+            line({ request: { method: 'GET', endpoint: `${target.origin}/${'p'.repeat(2000)}` } }),
+            line({ request: { method: 'GET', endpoint: `${target.origin}/${'q'.repeat(9000)}` } }),
+          ].join('\n');
+        });
+        const handler = redteamCrawl({ scratchDir, katanaBin: '/opt/fake/katana', run });
+        const statuses = async (): Promise<string[]> =>
+          (
+            await owner<{ review_status: string }[]>`
+              select review_status from redteam_surfaces
+              where workflow_id = ${workflowId} and source = 'katana' order by location`
+          ).map((row) => row.review_status);
+        // A crawl on its own stores what it finds for review.
+        const first = (await handler(job(workflowId), context(scanner))) as Summary;
+        expect(first).toMatchObject({
+          endpoints: 4,
+          endpoints_not_storable: 2,
+          surfaces_for_review: 2,
+          surfaces_seen_again: 0,
+          accepted_surfaces: 0,
+          surfaces_still_pending: 2,
+        });
+        expect(await statuses()).toEqual(['pending', 'pending']);
+        const [long] = await owner<{ count: number }[]>`
+          select count(*)::int as count from redteam_surfaces
+          where workflow_id = ${workflowId}
+            and (location like '/ppp%' or location like '/qqq%')`;
+        expect(long?.count).toBe(0);
+        // The same crawl again finds nothing new, and says that two surfaces still wait.
+        const second = (await handler(
+          job(workflowId, { pipeline: { accept_discovered: false, steps: [ACTIVE_STEP] } }),
+          context(scanner)
+        )) as Summary;
+        expect(second).toMatchObject({
+          surfaces_for_review: 0,
+          surfaces_seen_again: 2,
+          accepted_surfaces: 0,
+          surfaces_still_pending: 2,
+          next_stage: 'active',
+        });
+        await owner`delete from scan_jobs where kind = 'redteam.active'`;
+        // An assessment that accepts discoveries accepts what it sees again, not only what it
+        // stores itself. Otherwise the stages after it would never test those routes.
+        const third = (await handler(
+          job(workflowId, { pipeline: { accept_discovered: true, steps: [ACTIVE_STEP] } }),
+          context(scanner)
+        )) as Summary;
+        expect(third).toMatchObject({
+          surfaces_for_review: 0,
+          surfaces_seen_again: 2,
+          accepted_surfaces: 2,
+          surfaces_still_pending: 0,
+          next_stage: 'active',
+        });
+        expect(await statuses()).toEqual(['accepted', 'accepted']);
+        expect((await laneEvidence(owner, workflowId)).map((entry) => entry.summary)).toEqual([
+          'Crawl with katana: 1 requests, 4 endpoints seen, 2 new surfaces stored for review. 2 discovered surfaces still wait for review.',
+          'Crawl with katana: 1 requests, 4 endpoints seen, 0 new surfaces stored for review. 2 discovered surfaces still wait for review.',
+          'Crawl with katana: 1 requests, 4 endpoints seen, 0 new surfaces stored for review.',
+        ]);
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The crawl stage accepted 2 discovered surfaces, as the assessment asked.',
+        ]);
+        // An accepted surface is mapped: a later crawl does not count it as a discovery.
+        await owner`delete from scan_jobs where kind = 'redteam.active'`;
+        const fourth = (await handler(job(workflowId), context(scanner))) as Summary;
+        expect(fourth).toMatchObject({
+          surfaces_for_review: 0,
+          surfaces_seen_again: 0,
+          surfaces_still_pending: 0,
+        });
+      } finally {
+        await target.close();
         await rm(scratchDir, { recursive: true, force: true });
       }
     }));
@@ -1493,11 +1821,19 @@ describe('red-team template lane', () => {
           )[0]!.id;
         const proven = await check('xss', 'todo', 'Active check candidate pending human review');
         await check('sqli', 'pass', 'Resisted panoptes-active-v1. 4 of 4 cases ran.');
+        // A class that the native check ran and could not decide, as for a page that shows
+        // the signal without any payload.
+        await check(
+          'ssti',
+          'todo',
+          'Active check needs review. 3 of 4 cases ran. First open case: the benign answer shows the signal.'
+        );
         await owner`
           insert into redteam_findings
             (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
              remediation, review_status)
-          values (${workflowId}, ${proven}, ${surface!.id}, 'Reflected HTML injection', 'medium',
+          values (${workflowId}, ${proven}, ${surface!.id},
+            'Reflected HTML injection in GET /search (query parameter q)', 'medium',
             'likely', 'native', 'native', 'native', 'pending')`;
         // The sweep of sensitive paths proved an exposed file; a rejected proof counts for nothing.
         for (const [path, status] of [
@@ -1511,20 +1847,32 @@ describe('red-team template lane', () => {
             values (${workflowId}, null, null, ${`Environment file exposed at GET ${path}`}, 'high',
               'confirmed', 'Catalog panoptes-active-v1, technique exposure-file (env).', 'native',
               'native', ${status})`;
-        const match = (id: string, tags: string[], at = '/search?q=x') =>
+        const match = (id: string, tags: string[], at = '/search?q=x', parameter = 'q') =>
           line({
             'template-id': id,
             info: { name: `Template ${id}`, severity: 'high', tags },
             'matched-at': `${target.origin}${at}`,
-            ...(at.includes('?') ? { fuzzing_parameter: 'q' } : {}),
+            ...(at.includes('?') ? { fuzzing_parameter: parameter } : {}),
           });
         const run = fakeTool([], async (proxyUrl) => {
-          await throughProxy(proxyUrl, `${target.origin}/search?q=x`);
-          await throughProxy(proxyUrl, `${target.origin}/.env`);
-          await throughProxy(proxyUrl, `${target.origin}/.git/config`);
+          for (const at of [
+            '/search?q=x',
+            '/search?lang=x',
+            '/search?qq=x',
+            '/search',
+            '/.env',
+            '/.git/config',
+          ])
+            await throughProxy(proxyUrl, `${target.origin}${at}`);
           return [
             match('reflected-xss', ['dast', 'xss']),
+            // The same class on the same surface, but not the input that the native check
+            // proved: another parameter, a name that only ends alike, and no parameter at all.
+            match('reflected-xss', ['dast', 'xss'], '/search?lang=x', 'lang'),
+            match('reflected-xss', ['dast', 'xss'], '/search?qq=x', 'qq'),
+            match('dom-xss', ['xss'], '/search'),
             match('error-sqli', ['dast', 'sqli']),
+            match('ssti-arith', ['dast', 'ssti']),
             match('crlf', ['dast', 'crlf']),
             match('laravel-env', ['exposure'], '/.env'),
             match('git-config', ['exposure'], '/.git/config'),
@@ -1535,9 +1883,9 @@ describe('red-team template lane', () => {
           context(scanner)
         )) as Summary;
         expect(summary).toMatchObject({
-          matches: 5,
+          matches: 9,
           corroborated_matches: 2,
-          candidates_created: 3,
+          candidates_created: 7,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
           select title, reproduction from redteam_findings
@@ -1545,13 +1893,32 @@ describe('red-team template lane', () => {
             and reproduction like 'Nuclei template %' order by title`;
         expect(stored.map((entry) => entry.title)).toEqual([
           `Template crlf at ${target.origin}/search (parameter q)`,
+          `Template dom-xss at ${target.origin}/search`,
           `Template error-sqli at ${target.origin}/search (parameter q)`,
           `Template git-config at ${target.origin}/.git/config`,
+          `Template reflected-xss at ${target.origin}/search (parameter lang)`,
+          `Template reflected-xss at ${target.origin}/search (parameter qq)`,
+          `Template ssti-arith at ${target.origin}/search (parameter q)`,
+        ]);
+        const other =
+          'The native check proved this class on this surface for another input. Verify whether this is the same weakness.';
+        expect(stored.map((entry) => entry.reproduction.includes(other))).toEqual([
+          false,
+          true,
+          false,
+          false,
+          true,
+          true,
+          false,
         ]);
         expect(stored[0]?.reproduction).not.toContain('Caution:');
-        expect(stored[1]?.reproduction).toContain(
+        expect(stored[2]?.reproduction).toContain(
           'Caution: the native active check for this class on this surface resisted'
         );
+        expect(stored[6]?.reproduction).toContain(
+          'Caution: the native active check for this class on this surface could not decide'
+        );
+        expect(stored[6]?.reproduction).not.toContain('resisted');
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -1777,12 +2144,14 @@ describe('red-team template lane', () => {
         ]);
         const caution =
           'Another request to this path was refused by the proxy during the run. Verify before accepting.';
+        // The start page was read by one request and refused to another. The record keeps no
+        // method, so that match is as ambiguous as the one beside a refusal at its path.
         expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([
           true,
           false,
           false,
           false,
-          false,
+          true,
         ]);
       } finally {
         await target.close();
@@ -1902,6 +2271,12 @@ describe('red-team template lane', () => {
         expect(await titles(owner, workflowId)).toEqual([
           `Template on-record at ${target.origin}/ok`,
         ]);
+        // A record that stopped cannot say that this URL was never refused either.
+        const [kept] = await owner<{ reproduction: string }[]>`
+          select reproduction from redteam_findings where workflow_id = ${workflowId}`;
+        expect(kept?.reproduction).toContain(
+          'The proxy refused requests of the run whose target is not on record. Verify before accepting.'
+        );
         const [evidence] = await laneEvidence(owner, workflowId);
         expect(evidence?.summary).toContain(`1 of 2 template groups covered. ${full}`);
       } finally {
@@ -2092,9 +2467,84 @@ describe('red-team template lane', () => {
           `Template forwarded at ${target.origin}/.git/config`,
           `Template turned-away at ${target.origin}/.git/config`,
         ]);
+        // Which request the proxy turned away is not on record, so neither match is certain.
         const caution =
-          'The proxy refused a request of the run without reading its target. Verify before accepting.';
-        expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([false, true]);
+          'The proxy refused requests of the run whose target is not on record. Verify before accepting.';
+        expect(stored.map((entry) => entry.reproduction.includes(caution))).toEqual([true, true]);
+      } finally {
+        await target.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    }));
+
+  it('stores no match of the group that an interrupted job was running', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const target = await startTarget();
+      const root = await scratch();
+      const recorded: Recorded[] = [];
+      try {
+        const workflowId = await seed(owner, target.origin);
+        const config = await snapshot(root, ['http/exposures', 'http/misconfiguration']);
+        const interrupt = new AbortController();
+        const run = fakeTool(recorded, async (proxyUrl) => {
+          await throughProxy(proxyUrl, `${target.origin}/.git/config`);
+          interrupt.abort();
+          return template('git-config', `${target.origin}/.git/config`);
+        });
+        const summary = (await redteamTemplates({ ...config, run })(
+          job(workflowId, {
+            profiles: ['exposures', 'misconfiguration'],
+            pipeline: { accept_discovered: false, steps: [] },
+          }),
+          { db: scanner, signal: interrupt.signal, heartbeat: () => Promise.resolve() }
+        )) as Summary;
+        // The request was forwarded and the tool printed its match, but the job that would
+        // answer for it was interrupted. A stop at the request budget is another matter: see
+        // the budget test, where the matches are kept.
+        expect(recorded).toHaveLength(1);
+        expect(summary).toMatchObject({
+          exits: ['http/exposures: aborted'],
+          halted: null,
+          completed_groups: [],
+          matches: 0,
+          candidates_created: 0,
+          next_stage: null,
+        });
+        expect(await titles(owner, workflowId)).toEqual([]);
+        expect(await assessmentNotes(owner, workflowId)).toEqual([
+          'The assessment ended at the templates stage: The job was cancelled.',
+        ]);
+        // An interruption while the matches of a group are stored: the match in hand is
+        // stored, the ones after it are not, and the group is not covered.
+        const midway = await seed(owner, target.origin);
+        const late = new AbortController();
+        let finished = false;
+        const three = fakeTool([], async (proxyUrl) => {
+          for (const path of ['/one', '/two', '/three'])
+            await throughProxy(proxyUrl, `${target.origin}${path}`);
+          finished = true;
+          return ['/one', '/two', '/three']
+            .map((path) => template(`match${path.replace('/', '-')}`, `${target.origin}${path}`))
+            .join('\n');
+        });
+        const partly = (await redteamTemplates({
+          ...config,
+          run: three,
+          now: () => {
+            if (finished) late.abort();
+            return new Date();
+          },
+        })(job(midway, { profiles: ['exposures'] }), {
+          db: scanner,
+          signal: late.signal,
+          heartbeat: () => Promise.resolve(),
+        })) as Summary;
+        expect(partly).toMatchObject({
+          matches: 3,
+          candidates_created: 1,
+          completed_groups: [],
+        });
+        expect(await titles(owner, midway)).toEqual([`Template match-one at ${target.origin}/one`]);
       } finally {
         await target.close();
         await rm(root, { recursive: true, force: true });
@@ -2175,6 +2625,10 @@ describe('red-team template lane', () => {
         const groups = ['http/cves/2025', 'http/cves/2026', 'http/technologies'];
         const config = await snapshot(root, groups);
         const moved = await snapshot(other, groups);
+        // When the snapshot was installed, as its directories say.
+        const profile = join(root, 'http', 'cves');
+        const installed = new Date('2026-01-01T00:00:00Z');
+        await utimes(profile, installed, installed);
         const run = fakeTool(recorded, async (proxyUrl, toolRun) => {
           for (let index = 0; index < 6; index += 1)
             await throughProxy(proxyUrl, `${target.origin}/${groupOf(toolRun)}/${index}`);
@@ -2245,6 +2699,23 @@ describe('red-team template lane', () => {
         expect(wider.key).not.toBe(first.key);
         await owner`delete from redteam_surfaces
           where workflow_id = ${workflowId} and location like '%/other-origin'`;
+        await owner`delete from redteam_scope_rules
+          where workflow_id = ${workflowId} and pattern = ${`localhost:${target.port}`}`;
+        // A scope rule that changes what may be requested, on the same origins.
+        await owner`insert into redteam_scope_rules (workflow_id, pattern, exclude)
+          values (${workflowId}, ${`${target.origin}/http/cves/2025/5`}, true)`;
+        const narrower = await attempt({ max_requests: 10 });
+        expect(narrower).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(narrower.key).not.toBe(first.key);
+        await owner`delete from redteam_scope_rules
+          where workflow_id = ${workflowId} and pattern = ${`${target.origin}/http/cves/2025/5`}`;
+        // The snapshot was installed anew at the same path: its directories have another time.
+        const later = new Date('2026-06-01T00:00:00Z');
+        await utimes(profile, later, later);
+        const reinstalled = await attempt({ max_requests: 10 });
+        expect(reinstalled).toMatchObject({ resumed: 0, remaining: 1 });
+        expect(reinstalled.key).not.toBe(first.key);
+        await utimes(profile, installed, installed);
         // With the first run's rules, origins and snapshot back, its progress counts again.
         const last = await attempt({ max_requests: 100 });
         expect(last).toMatchObject({ resumed: 1, remaining: 0, key: first.key });
@@ -2262,7 +2733,7 @@ describe('red-team template lane', () => {
       }
     }));
 
-  it('runs the fuzzing group again once a parameter is mapped', () =>
+  it('does not count a fuzzing group without a target as covered, and starts over when one is mapped', () =>
     withScannerTestDb(async (scanner, owner) => {
       const target = await startTarget();
       const root = await scratch();
@@ -2300,7 +2771,21 @@ describe('red-team template lane', () => {
           skipped_groups: ['dast'],
           remaining_groups: 1,
         });
-        // A parameter is mapped. The run that continues the first one fuzzes it.
+        // The same run again continues the first one, and the group is still not covered.
+        recorded.length = 0;
+        const again = (await handler(job(workflowId, input), context(scanner))) as Summary;
+        expect(recorded.map(groupOf)).toEqual(['http/cves/2025']);
+        expect(again).toMatchObject({
+          resumed_groups: 1,
+          resume_key: first.resume_key,
+          completed_groups: ['http/cves/2026', 'http/cves/2025'],
+          skipped_groups: ['dast'],
+          remaining_groups: 0,
+        });
+        // An unfinished run once more, and then a parameter is mapped. The targets of the run
+        // are no longer the same, so the next run starts over, and it fuzzes the parameter.
+        const unfinished = (await handler(job(workflowId, input), context(scanner))) as Summary;
+        expect(unfinished).toMatchObject({ resumed_groups: 0, remaining_groups: 1 });
         await owner`
           update redteam_surfaces
           set params = ${owner.json([{ name: 'q', in: 'query', tags: ['example:ledger'] }])}
@@ -2310,12 +2795,13 @@ describe('red-team template lane', () => {
           job(workflowId, { ...input, max_requests: 100 }),
           context(scanner)
         )) as Summary;
-        expect(recorded.map(groupOf)).toEqual(['dast', 'http/cves/2025']);
+        expect(recorded.map(groupOf)).toEqual(['dast', 'http/cves/2026', 'http/cves/2025']);
         expect(recorded[0]?.args).toContain('-dast');
+        expect(second.resume_key).not.toBe(first.resume_key);
         expect(second).toMatchObject({
           stopped: null,
-          resumed_groups: 1,
-          completed_groups: ['http/cves/2026', 'dast', 'http/cves/2025'],
+          resumed_groups: 0,
+          completed_groups: ['dast', 'http/cves/2026', 'http/cves/2025'],
           skipped_groups: [],
           remaining_groups: 0,
         });
@@ -2512,17 +2998,18 @@ describe('red-team template lane', () => {
       }
     }));
 
-  it('does not repeat an exposure that the native check of the surface already proved', () =>
+  it('stores an exposure match beside a native exposure proof of the surface, with a caution', () =>
     withScannerTestDb(async (scanner, owner) => {
       const target = await startTarget();
       const root = await scratch();
       try {
         const workflowId = await seed(owner, target.origin);
         const config = await snapshot(root, ['http/misconfiguration']);
-        await owner`
-          insert into redteam_surfaces (workflow_id, dedupe_key, kind, location, method, reach, params, source)
-          values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', '/reports', 'GET', 'anyone',
-            '[]'::jsonb, 'test')`;
+        for (const location of ['/reports', '/.git/config'])
+          await owner`
+            insert into redteam_surfaces (workflow_id, dedupe_key, kind, location, method, reach, params, source)
+            values (${workflowId}, ${`tool-${randomUUID()}`}, 'route', ${location}, 'GET', 'anyone',
+              '[]'::jsonb, 'test')`;
         const surfaces = await owner<{ id: string; location: string }[]>`
           select id, location from redteam_surfaces where workflow_id = ${workflowId}`;
         const surface = (location: string): string =>
@@ -2548,17 +3035,36 @@ describe('red-team template lane', () => {
              remediation, review_status)
           values (${workflowId}, ${proven}, ${surface('/search')}, 'Credentialed cross-origin read',
             'medium', 'likely', 'native', 'native', 'native', 'pending')`;
+        // A sensitive file at a mapped path is proven by the ledger check of that surface, by
+        // its content. That is the one exposure proof that stands for a template match there.
+        const file = await check(
+          '/.git/config',
+          'todo',
+          'Active check candidate pending human review'
+        );
+        await owner`
+          insert into redteam_findings
+            (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+             remediation, review_status)
+          values (${workflowId}, ${file}, ${surface('/.git/config')},
+            'Git repository configuration exposed at GET /.git/config', 'medium', 'confirmed',
+            'Catalog panoptes-active-v1, technique exposure-file (git-config).', 'native', 'native',
+            'pending')`;
         const run = fakeTool([], async (proxyUrl) => {
           await throughProxy(proxyUrl, `${target.origin}/search`);
           await throughProxy(proxyUrl, `${target.origin}/reports`);
+          await throughProxy(proxyUrl, `${target.origin}/.git/config`);
           return [
+            template('git-config', `${target.origin}/.git/config`, {
+              info: { tags: ['config', 'git', 'exposure'] },
+            }),
             template('cors-misconfig', `${target.origin}/search`, {
               info: { tags: ['cors', 'misconfig'] },
             }),
             template('cors-misconfig', `${target.origin}/reports`, {
               info: { tags: ['cors', 'misconfig'] },
             }),
-            // A match without an exposure tag is not the weakness that the native check proved.
+            // A match without an exposure tag is of another class than the native proof.
             template('header-injection', `${target.origin}/search`, { info: { tags: ['crlf'] } }),
           ].join('\n');
         });
@@ -2566,17 +3072,27 @@ describe('red-team template lane', () => {
           job(workflowId, { profiles: ['misconfiguration'] }),
           context(scanner)
         )) as Summary;
+        // The class has many techniques. That the native check proved one of them on a surface
+        // does not say that a template match there is the same weakness: it is stored, marked.
         expect(summary).toMatchObject({
-          matches: 3,
+          matches: 4,
           corroborated_matches: 1,
-          candidates_created: 2,
+          candidates_created: 3,
         });
         const stored = await owner<{ title: string; reproduction: string }[]>`
           select title, reproduction from redteam_findings
           where workflow_id = ${workflowId} and check_id is null order by title`;
         expect(stored.map((entry) => entry.title)).toEqual([
           `Template cors-misconfig at ${target.origin}/reports`,
+          `Template cors-misconfig at ${target.origin}/search`,
           `Template header-injection at ${target.origin}/search`,
+        ]);
+        const other =
+          'The native check proved this class on this surface for another input. Verify whether this is the same weakness.';
+        expect(stored.map((entry) => entry.reproduction.includes(other))).toEqual([
+          false,
+          true,
+          false,
         ]);
         // The native exposure check tests one technique, so that it resisted is no caution.
         expect(stored[0]?.reproduction).not.toContain('Caution:');

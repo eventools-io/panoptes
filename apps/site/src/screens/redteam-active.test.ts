@@ -20,6 +20,8 @@ import {
   ACTIVE_RUNS,
   ASSESSMENT_LIMITS,
   ASSESSMENT_STAGE_LABELS,
+  CANDIDATE_LIMIT_MAX,
+  CANDIDATE_PAGE_SIZE,
   LEDGER_MAX_READS,
   LEDGER_PAGE_SIZE,
   NO_RUNS,
@@ -27,7 +29,20 @@ import {
   assessmentErrorSentence,
   assessmentQueuedSentence,
   REVIEW_CONFLICT_SENTENCE,
+  REVIEW_NOTE_MAX,
   canReviewCandidates,
+  candidateCheckIds,
+  candidateCheckLabel,
+  candidateCountSentence,
+  candidateMerge,
+  candidateNext,
+  candidateQuery,
+  candidateSurfaceLabel,
+  candidateView,
+  checkClassMerge,
+  checkClassQuery,
+  checkClassRestart,
+  checkClassStart,
   defaultActiveChecksForm,
   defaultAssessmentForm,
   defaultCrawlForm,
@@ -40,7 +55,6 @@ import {
   ledgerQuery,
   ledgerStart,
   ledgerView,
-  pendingCandidates,
   queueErrorSentence,
   queuedSentence,
   reviewErrorSentence,
@@ -50,23 +64,41 @@ import {
   validateCrawl,
   validateTemplates,
   wholeNumber,
-  type ActiveLedger,
+  type CandidateList,
+  type CheckClassProgress,
+  type LedgerProgress,
 } from './redteam-active-model.js';
 import {
   redteamAssessmentResultSchema,
+  redteamCandidateListSchema,
   redteamQueueResultSchema,
   redteamWorkflowDetailSchema,
   type RedteamWorkflowDetail,
 } from './redteam-api.js';
 
-const loadMock = vi.hoisted((): { data: unknown; loading: boolean; error: string | null } => ({
-  data: null,
-  loading: false,
-  error: null,
+// The panel makes three reads, and each load names its read at the start of its key.
+type Read = 'candidates' | 'ledger' | 'checks';
+interface LoadState {
+  data: unknown;
+  loading: boolean;
+  error: string | null;
+}
+const loadMock = vi.hoisted((): Record<Read, LoadState> => ({
+  candidates: { data: null, loading: false, error: null },
+  ledger: { data: null, loading: false, error: null },
+  checks: { data: null, loading: false, error: null },
 }));
 vi.mock('../load.js', () => ({
-  useLoad: () => ({ ...loadMock, reload: () => {} }),
+  useLoad: (_load: unknown, key: string) => ({
+    ...loadMock[key.slice(0, key.indexOf(':')) as Read],
+    reload: () => {},
+  }),
 }));
+/** What the three reads of the panel answer in the next render. A read left out has no answer. */
+function setReads(reads: Partial<Record<Read, Partial<LoadState>>>): void {
+  for (const read of ['candidates', 'ledger', 'checks'] as const)
+    loadMock[read] = { data: null, loading: false, error: null, ...reads[read] };
+}
 
 const WORKFLOW_ID = '00000000-0000-4000-8000-000000000001';
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -694,7 +726,7 @@ describe('active-testing availability and wording', () => {
 });
 
 describe('active-testing records', () => {
-  it('selects sealed principals, reviewed surfaces and pending candidates', () => {
+  it('selects sealed principals and reviewed surfaces', () => {
     const parsed = detail({
       principals: [principal(1, true), principal(2, false)],
       surfaces: [
@@ -708,7 +740,6 @@ describe('active-testing records', () => {
         { ...surface(8, 'accepted'), kind: 'service', method: null },
         { ...surface(9, 'accepted'), kind: 'datastore', method: null },
       ],
-      findings: [finding(1, 'pending'), finding(2, 'accepted'), finding(3, 'rejected')],
     });
     expect(sealedPrincipals(parsed.principals).map((item) => item.name.text)).toEqual(['user-1']);
     // What the planner tests: reviewed HTTP routes and services, never HEAD or DELETE.
@@ -717,9 +748,6 @@ describe('active-testing records', () => {
       '/api/ledger/3',
       '/api/ledger/5',
       '/api/ledger/8',
-    ]);
-    expect(pendingCandidates(parsed.findings).map((item) => item.title.text)).toEqual([
-      'Synthetic candidate 1',
     ]);
   });
 
@@ -840,50 +868,183 @@ describe('active-testing records', () => {
   });
 });
 
-describe('active-testing ledger read', () => {
-  it('asks for the widest page of each ledger first and one row of the lists it ignores', () => {
-    expect(ledgerQuery(WORKFLOW_ID, ledgerStart())).toEqual({
-      id: WORKFLOW_ID,
-      agent_limit: 1,
-      artifact_limit: 1,
-      finding_limit: LEDGER_PAGE_SIZE,
-      evidence_limit: LEDGER_PAGE_SIZE,
-      surface_limit: LEDGER_PAGE_SIZE,
-      check_limit: LEDGER_PAGE_SIZE,
+describe('candidates that wait for review', () => {
+  const page = (numbers: number[], next_cursor: string | null, waiting: number) =>
+    redteamCandidateListSchema.parse({
+      candidates: numbers.map((n) => finding(n, 'pending', n % 2 === 0 ? uuid(4000 + n) : null)),
+      next_cursor,
+      waiting,
+    });
+  const titles = (list: { readonly candidates?: readonly { title: { text: string } }[] }) =>
+    (list.candidates ?? []).map((item) => item.title.text);
+
+  it('asks for one page at first and never for more than the operation returns', () => {
+    expect(candidateQuery(WORKFLOW_ID, null)).toEqual({
+      workflow_id: WORKFLOW_ID,
+      limit: CANDIDATE_PAGE_SIZE,
+    });
+    expect(candidateQuery(WORKFLOW_ID, 'after-50', 120)).toEqual({
+      workflow_id: WORKFLOW_ID,
+      limit: 120,
+      cursor: 'after-50',
+    });
+    expect(candidateQuery(WORKFLOW_ID, null, 2050).limit).toBe(CANDIDATE_LIMIT_MAX);
+    expect(candidateQuery(WORKFLOW_ID, null, 0).limit).toBe(1);
+  });
+
+  it('adds each page once and takes the count and the cursor of the newest page', () => {
+    const first = candidateMerge(null, page([1, 2], 'after-2', 5));
+    expect(titles(first)).toEqual(['Synthetic candidate 1', 'Synthetic candidate 2']);
+    expect(first).toMatchObject({ nextCursor: 'after-2', waiting: 5 });
+    // A candidate that both pages hold is listed once, and the later count is the truer one.
+    const second = candidateMerge(first, page([2, 3, 4], 'after-4', 6));
+    expect(titles(second)).toEqual([
+      'Synthetic candidate 1',
+      'Synthetic candidate 2',
+      'Synthetic candidate 3',
+      'Synthetic candidate 4',
+    ]);
+    expect(second).toMatchObject({ nextCursor: 'after-4', waiting: 6 });
+    const last = candidateMerge(second, page([5, 6], null, 6));
+    expect(last.candidates).toHaveLength(6);
+    expect(last.nextCursor).toBeNull();
+  });
+
+  it('reads from the start to the depth that was on screen, in answers of at most 200', () => {
+    const shallow = candidateMerge(null, page([1, 2], 'after-2', 300));
+    expect(candidateNext(WORKFLOW_ID, shallow, 2)).toBeNull();
+    expect(candidateNext(WORKFLOW_ID, shallow, 100)).toEqual({
+      workflow_id: WORKFLOW_ID,
+      limit: 98,
+      cursor: 'after-2',
+    });
+    expect(candidateNext(WORKFLOW_ID, shallow, 300)?.limit).toBe(CANDIDATE_LIMIT_MAX);
+    // The queue ended before the depth: there is nothing more to ask for.
+    expect(candidateNext(WORKFLOW_ID, candidateMerge(null, page([1], null, 1)), 100)).toBeNull();
+  });
+
+  it('removes a decided candidate from the list and the count once, also after a fresh read', () => {
+    const read = candidateMerge(null, page([1, 2, 3], 'after-3', 7));
+    expect(candidateView(read, {})).toMatchObject({ waiting: 7, more: true });
+    const decided = { [uuid(1002)]: true } as const;
+    const view = candidateView(read, decided);
+    expect(titles({ candidates: view.shown })).toEqual([
+      'Synthetic candidate 1',
+      'Synthetic candidate 3',
+    ]);
+    expect(view.waiting).toBe(6);
+    // The next read from the start no longer holds the candidate, and the server no longer
+    // counts it. The decision of this session must not lower that count again.
+    const fresh = candidateMerge(null, page([1, 3, 4], 'after-4', 6));
+    expect(candidateView(fresh, decided)).toMatchObject({ waiting: 6, more: true });
+    expect(candidateView(fresh, decided).shown).toHaveLength(3);
+    // A decision made elsewhere between two pages can leave the count behind the list.
+    expect(candidateView(candidateMerge(null, page([1, 2], 'after-2', 1)), {}).waiting).toBe(3);
+    // Without a next page the list is the whole queue, whatever an earlier count said.
+    const whole = candidateMerge(null, page([1, 2], null, 9));
+    expect(candidateView(whole, {})).toMatchObject({ waiting: 2, more: false });
+    expect(candidateView(whole, { [uuid(1001)]: true, [uuid(1002)]: true })).toEqual({
+      shown: [],
+      waiting: 0,
+      more: false,
     });
   });
 
-  it('finishes after one read when every ledger fits one page', () => {
+  it('states how many wait and how many the list shows, in the singular and the plural', () => {
+    const sentence = (numbers: number[], next: string | null, waiting: number, decided = {}) =>
+      candidateCountSentence(
+        candidateView(candidateMerge(null, page(numbers, next, waiting)), decided)
+      );
+    expect(sentence([], null, 0)).toBe('No candidate waits for review.');
+    expect(sentence([1], null, 1)).toBe('1 candidate waits for review.');
+    expect(sentence([1, 2], null, 2)).toBe('2 candidates wait for review.');
+    expect(sentence([1, 2], 'after-2', 56)).toBe(
+      '56 candidates wait for review. This list shows the oldest 2.'
+    );
+    // Every listed candidate is decided and more wait: that is not an empty queue.
+    expect(sentence([1], 'after-1', 3, { [uuid(1001)]: true })).toBe(
+      '2 candidates wait for review. None of them is listed yet. Select Show more candidates.'
+    );
+    expect(sentence([1], 'after-1', 2, { [uuid(1001)]: true })).toBe(
+      '1 candidate waits for review. None of them is listed yet. Select Show more candidates.'
+    );
+  });
+
+  it('names the surface and the check class of a candidate, or why it cannot', () => {
+    const linked = { ...finding(1, 'pending', uuid(4001)), surface_id: uuid(3001) };
+    const candidates = redteamCandidateListSchema.parse({
+      candidates: [linked, finding(2, 'pending'), { ...linked, id: uuid(1003) }],
+      next_cursor: null,
+      waiting: 3,
+    }).candidates;
+    const [first, unlinked] = candidates;
+    const surfaces = detail({ surfaces: [surface(1, 'accepted')] }).surfaces;
+    expect(candidateCheckIds(candidates)).toEqual([uuid(4001)]);
+    expect(candidateSurfaceLabel(first!, surfaces, false)).toBe('GET /api/ledger/1');
+    expect(candidateSurfaceLabel(first!, [], false)).toBe(
+      'Linked, but not among the surfaces this panel read'
+    );
+    expect(candidateSurfaceLabel(first!, null, true)).toBe('Reading surfaces...');
+    expect(candidateSurfaceLabel(first!, null, false)).toBe(
+      'Linked, but the surfaces were not read'
+    );
+    expect(candidateSurfaceLabel(unlinked!, null, true)).toBe('None linked');
+    expect(candidateCheckLabel(first!, { [uuid(4001)]: 'sqli' }, 'reading')).toBe('sqli');
+    expect(candidateCheckLabel(first!, {}, 'reading')).toBe('Reading the check class...');
+    expect(candidateCheckLabel(first!, null, 'failed')).toBe(
+      'Linked, but the checks were not read'
+    );
+    expect(candidateCheckLabel(first!, {}, 'read')).toBe(
+      'Linked, but not among the checks this panel read'
+    );
+    expect(candidateCheckLabel(unlinked!, null, 'failed')).toBe('None linked');
+  });
+});
+
+describe('active-testing ledger read', () => {
+  const UNWANTED = {
+    agent_limit: 1,
+    artifact_limit: 1,
+    finding_limit: 1,
+    check_limit: 1,
+  };
+
+  it('asks for the widest page of evidence and surfaces and one row of the lists it ignores', () => {
+    expect(ledgerQuery(WORKFLOW_ID, ledgerStart())).toEqual({
+      id: WORKFLOW_ID,
+      ...UNWANTED,
+      evidence_limit: LEDGER_PAGE_SIZE,
+      surface_limit: LEDGER_PAGE_SIZE,
+    });
+  });
+
+  it('finishes after one read when both ledgers fit one page, whatever the findings hold', () => {
     const progress = ledgerMerge(
       ledgerStart(),
       detail({
-        findings: [finding(1, 'pending', uuid(4001)), finding(2, 'accepted')],
+        // The one row of findings and checks that the answer carries is not read, and a longer
+        // findings ledger does not keep the read going: candidates have a list of their own.
+        findings: [finding(1, 'pending', uuid(4001))],
+        findings_next_cursor: 'findings-2',
         checks: [check(1, 'sqli')],
+        checks_next_cursor: 'checks-2',
         surfaces: [surface(1, 'accepted')],
         evidence: [evidence(1, 'Active checks run: 5 requests.', '2026-01-03T00:00:00Z')],
       })
     );
     expect(ledgerQuery(WORKFLOW_ID, progress)).toBeNull();
     const view = ledgerView(progress);
-    expect(view.candidates.map((item) => item.title.text)).toEqual(['Synthetic candidate 1']);
-    expect(view.checkClasses[uuid(4001)]).toBe('sqli');
     expect(view.surfaces).toHaveLength(1);
     expect(view.runs.active?.summary.text).toBe('Active checks run: 5 requests.');
     expect(view.assessmentNote).toBeNull();
-    expect(view.partial).toEqual({
-      findings: false,
-      evidence: false,
-      surfaces: false,
-      checks: false,
-    });
+    expect(view.partial).toEqual({ evidence: false, surfaces: false });
+    expect(view).not.toHaveProperty('candidates');
   });
 
-  it('follows each cursor to its end and stops reading checks once every class is known', () => {
+  it('follows each cursor to its end', () => {
     let progress = ledgerMerge(
       ledgerStart(),
       detail({
-        findings: [finding(1, 'pending', uuid(4001))],
-        findings_next_cursor: 'findings-2',
         evidence: [
           evidence(1, 'Active checks run: old.', '2026-01-03T00:00:00Z'),
           assessmentNote(
@@ -893,21 +1054,14 @@ describe('active-testing ledger read', () => {
           ),
         ],
         evidence_next_cursor: 'evidence-2',
-        checks: [check(1, 'sqli')],
-        checks_next_cursor: 'checks-2',
       })
     );
     expect(ledgerQuery(WORKFLOW_ID, progress)).toEqual({
       id: WORKFLOW_ID,
-      agent_limit: 1,
-      artifact_limit: 1,
-      finding_limit: LEDGER_PAGE_SIZE,
-      finding_cursor: 'findings-2',
+      ...UNWANTED,
       evidence_limit: LEDGER_PAGE_SIZE,
       evidence_cursor: 'evidence-2',
       surface_limit: 1,
-      check_limit: LEDGER_PAGE_SIZE,
-      check_cursor: 'checks-2',
     });
     progress = ledgerMerge(
       progress,
@@ -915,7 +1069,6 @@ describe('active-testing ledger read', () => {
         // The surface list ended on the first read. Its one-row answer here is not merged.
         surfaces: [surface(9, 'accepted')],
         surfaces_next_cursor: 'ignored',
-        findings: [finding(2, 'pending', uuid(4002))],
         evidence: [
           evidence(2, 'Active checks run: new.', '2026-01-08T00:00:00Z'),
           assessmentNote(
@@ -925,45 +1078,17 @@ describe('active-testing ledger read', () => {
             'active'
           ),
         ],
-        evidence_next_cursor: 'evidence-3',
-        checks: [check(2, 'xss')],
-        checks_next_cursor: 'checks-3',
       })
-    );
-    expect(ledgerView(progress).surfaces).toEqual([]);
-    // Findings ended and both candidates have a class, so checks stop while evidence goes on.
-    expect(ledgerQuery(WORKFLOW_ID, progress)).toEqual({
-      id: WORKFLOW_ID,
-      agent_limit: 1,
-      artifact_limit: 1,
-      finding_limit: 1,
-      evidence_limit: LEDGER_PAGE_SIZE,
-      evidence_cursor: 'evidence-3',
-      surface_limit: 1,
-      check_limit: 1,
-    });
-    progress = ledgerMerge(
-      progress,
-      detail({ findings: [finding(3, 'pending')], checks: [check(3, 'ssti')] })
     );
     expect(ledgerQuery(WORKFLOW_ID, progress)).toBeNull();
     const view = ledgerView(progress);
-    expect(view.candidates.map((item) => item.title.text)).toEqual([
-      'Synthetic candidate 1',
-      'Synthetic candidate 2',
-    ]);
-    expect(view.checkClasses).toEqual({ [uuid(4001)]: 'sqli', [uuid(4002)]: 'xss' });
+    expect(view.surfaces).toEqual([]);
     expect(view.runs.active?.summary.text).toBe('Active checks run: new.');
     // The note on the last evidence page the read reached, not the one on the first page.
     expect(view.assessmentNote?.summary.text).toBe(
       'The assessment finished with the active stage.'
     );
-    expect(view.partial).toEqual({
-      findings: false,
-      evidence: false,
-      surfaces: false,
-      checks: false,
-    });
+    expect(view.partial).toEqual({ evidence: false, surfaces: false });
   });
 
   it('stops at the bound and reports each unfinished ledger as partly read', () => {
@@ -974,20 +1099,74 @@ describe('active-testing ledger read', () => {
       progress = ledgerMerge(
         progress,
         detail({
-          findings: [finding(reads, 'pending', uuid(4900))],
-          findings_next_cursor: `findings-${reads}`,
           evidence_next_cursor: `evidence-${reads}`,
           surfaces_next_cursor: `surfaces-${reads}`,
-          checks: [check(reads, 'sqli')],
-          checks_next_cursor: `checks-${reads}`,
         })
       );
     }
     expect(reads).toBe(LEDGER_MAX_READS);
     const view = ledgerView(progress);
-    expect(view.candidates).toHaveLength(LEDGER_MAX_READS);
     expect(view.rowBound).toBe(LEDGER_PAGE_SIZE * LEDGER_MAX_READS);
-    expect(view.partial).toEqual({ findings: true, evidence: true, surfaces: true, checks: true });
+    expect(view.partial).toEqual({ evidence: true, surfaces: true });
+  });
+});
+
+describe('check classes of the listed candidates', () => {
+  const CHECKS = {
+    id: WORKFLOW_ID,
+    agent_limit: 1,
+    artifact_limit: 1,
+    finding_limit: 1,
+    evidence_limit: 1,
+    surface_limit: 1,
+    check_limit: LEDGER_PAGE_SIZE,
+  };
+
+  it('reads nothing while no listed candidate names a check', () => {
+    expect(checkClassQuery(WORKFLOW_ID, checkClassStart(), [])).toBeNull();
+  });
+
+  it('reads check pages until every needed class is known, and goes on when the list grows', () => {
+    let progress = checkClassStart();
+    expect(checkClassQuery(WORKFLOW_ID, progress, [uuid(4001)])).toEqual(CHECKS);
+    progress = checkClassMerge(
+      progress,
+      detail({ checks: [check(1, 'sqli'), check(2, 'xss')], checks_next_cursor: 'checks-2' })
+    );
+    expect(progress.classes).toEqual({ [uuid(4001)]: 'sqli', [uuid(4002)]: 'xss' });
+    // Every needed class is known, so the long check ledger is not read further.
+    expect(checkClassQuery(WORKFLOW_ID, progress, [uuid(4001), uuid(4002)])).toBeNull();
+    // Show more lists a candidate whose check is on a later page: the read goes on from there.
+    expect(checkClassQuery(WORKFLOW_ID, progress, [uuid(4001), uuid(4005)])).toEqual({
+      ...CHECKS,
+      check_cursor: 'checks-2',
+    });
+    progress = checkClassMerge(progress, detail({ checks: [check(5, 'ssti')] }));
+    expect(progress.classes[uuid(4005)]).toBe('ssti');
+    // The ledger ended. A check that is not in it is not asked for again.
+    expect(checkClassQuery(WORKFLOW_ID, progress, [uuid(4009)])).toBeNull();
+  });
+
+  it('starts over for a missing class after a refresh and keeps the classes it knows', () => {
+    const ended = checkClassMerge(checkClassStart(), detail({ checks: [check(1, 'sqli')] }));
+    const restarted = checkClassRestart(ended);
+    expect(restarted).toEqual({ reads: 0, cursor: undefined, classes: { [uuid(4001)]: 'sqli' } });
+    expect(checkClassQuery(WORKFLOW_ID, restarted, [uuid(4001)])).toBeNull();
+    expect(checkClassQuery(WORKFLOW_ID, restarted, [uuid(4001), uuid(4009)])).toEqual(CHECKS);
+  });
+
+  it('stops at the bound of the read', () => {
+    let progress = checkClassStart();
+    let reads = 0;
+    while (checkClassQuery(WORKFLOW_ID, progress, [uuid(4999)]) !== null) {
+      reads += 1;
+      progress = checkClassMerge(
+        progress,
+        detail({ checks: [check(reads, 'sqli')], checks_next_cursor: `checks-${reads}` })
+      );
+    }
+    expect(reads).toBe(LEDGER_MAX_READS);
+    expect(Object.keys(progress.classes)).toHaveLength(LEDGER_MAX_READS);
   });
 });
 
@@ -1031,7 +1210,8 @@ describe('active-testing browser contracts', () => {
 
 function renderPanel(
   role: Account['role'],
-  parts: { execution_mode?: string; write_acknowledged?: boolean } = {}
+  parts: { execution_mode?: string; write_acknowledged?: boolean } = {},
+  known = true
 ): string {
   const never = (): Promise<never> => new Promise<never>(() => {});
   const api: ApiClient = {
@@ -1058,7 +1238,7 @@ function renderPanel(
       { value: { api, analytics, account, cloudflareAccess: false } },
       createElement(RedteamActivePanel, {
         workflow: shown.workflow,
-        detail: shown,
+        detail: known ? shown : null,
         busy: false,
         onChanged: () => {},
       })
@@ -1067,19 +1247,34 @@ function renderPanel(
 }
 
 describe('active-testing panel', () => {
-  const ledger: ActiveLedger = ledgerView(
-    ledgerMerge(
-      ledgerStart(),
-      detail({
-        findings: [finding(1, 'pending', uuid(4001))],
-        checks: [check(1, 'sqli')],
-        evidence: [evidence(1, 'Active checks run: 5 requests.', '2026-01-03T00:00:00Z')],
+  const waiting = (numbers: number[], next_cursor: string | null = null, total = numbers.length) =>
+    candidateMerge(
+      null,
+      redteamCandidateListSchema.parse({
+        candidates: numbers.map((n) => ({
+          ...finding(n, 'pending', n === 1 ? uuid(4001) : null),
+          surface_id: n === 1 ? uuid(3001) : null,
+        })),
+        next_cursor,
+        waiting: total,
       })
-    )
+    );
+  const list: CandidateList = waiting([1]);
+  const ledger: LedgerProgress = ledgerMerge(
+    ledgerStart(),
+    detail({
+      surfaces: [surface(1, 'accepted')],
+      evidence: [evidence(1, 'Active checks run: 5 requests.', '2026-01-03T00:00:00Z')],
+    })
   );
+  const checks: CheckClassProgress = checkClassMerge(
+    checkClassStart(),
+    detail({ checks: [check(1, 'sqli')] })
+  );
+  const read = { candidates: { data: list }, ledger: { data: ledger }, checks: { data: checks } };
 
   it('offers the three runs to an administrator of an acknowledged offensive workflow', () => {
-    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    setReads(read);
     const html = renderPanel('admin');
     for (const name of [
       'Run full assessment',
@@ -1090,15 +1285,19 @@ describe('active-testing panel', () => {
       expect(html).toContain(`>${name}</button>`);
     expect(html).not.toContain('cannot be queued on this workflow yet');
     expect(html).not.toContain('Latest full assessment note');
+    expect(html).toContain('1 candidate waits for review.');
     expect(html).toContain('Synthetic candidate 1');
+    expect(html).toContain('GET /api/ledger/1');
+    expect(html).toContain('>sqli</dd>');
     expect(html).toContain('Accept candidate');
     expect(html).toContain('Reject candidate');
+    expect(html).not.toContain('>Show more candidates</button>');
     expect(html).toContain('Active checks run: 5 requests.');
     expect(html).toContain('No run summary recorded.');
   });
 
   it('explains what is missing instead of showing unavailable run buttons', () => {
-    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    setReads(read);
     const html = renderPanel('admin', { execution_mode: 'hybrid', write_acknowledged: false });
     expect(html).toContain('cannot be queued on this workflow yet');
     expect(html).toContain('uses the hybrid execution mode');
@@ -1115,7 +1314,7 @@ describe('active-testing panel', () => {
   });
 
   it('hides queueing from a member and keeps candidate review', () => {
-    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    setReads(read);
     const html = renderPanel('member');
     expect(html).toContain('Only an active administrator can queue');
     expect(html).toContain('You can still review the candidates below.');
@@ -1126,26 +1325,24 @@ describe('active-testing panel', () => {
   });
 
   it('shows the newest assessment note to every reader, and nothing without one', () => {
-    const noted: ActiveLedger = ledgerView(
-      ledgerMerge(
-        ledgerStart(),
-        detail({
-          evidence: [
-            assessmentNote(
-              1,
-              'The crawl stage accepted 27 discovered surfaces, as the assessment asked.',
-              '2026-01-03T00:00:00Z'
-            ),
-            assessmentNote(
-              2,
-              'The assessment ended at the crawl stage: <b>Synthetic reason</b> The active and templates stages did not run.',
-              '2026-01-04T00:00:00Z'
-            ),
-          ],
-        })
-      )
+    const noted: LedgerProgress = ledgerMerge(
+      ledgerStart(),
+      detail({
+        evidence: [
+          assessmentNote(
+            1,
+            'The crawl stage accepted 27 discovered surfaces, as the assessment asked.',
+            '2026-01-03T00:00:00Z'
+          ),
+          assessmentNote(
+            2,
+            'The assessment ended at the crawl stage: <b>Synthetic reason</b> The active and templates stages did not run.',
+            '2026-01-04T00:00:00Z'
+          ),
+        ],
+      })
     );
-    Object.assign(loadMock, { data: noted, loading: false, error: null });
+    setReads({ ...read, ledger: { data: noted } });
     // A chain that ended because consent was revoked is read on a workflow that offers no run.
     for (const html of [
       renderPanel('admin'),
@@ -1161,55 +1358,93 @@ describe('active-testing panel', () => {
       expect(html).toContain('<time dateTime="2026-01-04T00:00:00Z">');
       expect(html).not.toContain('a later note can be missing');
     }
-    Object.assign(loadMock, {
-      data: { ...noted, partial: { ...noted.partial, evidence: true } },
-      loading: false,
-      error: null,
+    // The evidence read stopped at its bound: a later note can exist.
+    setReads({
+      ...read,
+      ledger: { data: { ...noted, cursors: { ...noted.cursors, evidence: 'evidence-11' } } },
     });
     expect(renderPanel('admin')).toContain(
       'This panel read the oldest 2000 evidence records, so a later note can be missing.'
     );
-    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    setReads(read);
     expect(renderPanel('admin')).not.toContain('Latest full assessment note');
-    Object.assign(loadMock, { data: null, loading: true, error: null });
+    setReads({ ...read, ledger: { loading: true } });
     expect(renderPanel('admin')).not.toContain('Latest full assessment note');
   });
 
   it('offers the review note for a candidate with no linked check', () => {
-    const unlinked: ActiveLedger = ledgerView(
-      ledgerMerge(ledgerStart(), detail({ findings: [finding(2, 'pending')] }))
-    );
-    Object.assign(loadMock, { data: unlinked, loading: false, error: null });
+    setReads({ ...read, candidates: { data: waiting([2]) } });
     const html = renderPanel('member');
     expect(html).toContain('Synthetic candidate 2');
     expect(html).toContain('Review note (optional)');
+    expect(html).toContain(`maxLength="${REVIEW_NOTE_MAX}"`);
     expect(html).toContain(
       'Kept in the workflow evidence with your decision when you accept or reject.'
     );
     expect(html).not.toContain('saved as the note of the linked check');
     expect(html).not.toContain('no linked check');
-    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    setReads(read);
     expect(renderPanel('member')).toContain('and saved as the note of the linked check.');
   });
 
   it('never shows an empty review queue for a read that failed or is still running', () => {
-    Object.assign(loadMock, { data: null, loading: true, error: null });
+    setReads({ candidates: { loading: true }, ledger: { loading: true } });
     let html = renderPanel('admin');
     expect(html).toContain('Reading candidates...');
+    expect(html).toContain('Reading run summaries...');
     expect(html).not.toContain('No candidate waits for review');
-    Object.assign(loadMock, { data: null, loading: false, error: 'internal' });
+    setReads({ candidates: { error: 'internal' }, ledger: { error: 'internal' } });
     html = renderPanel('admin');
     expect(html).toContain('Candidates were not read.');
     expect(html).toContain('Run summaries were not read.');
-    expect(html).toContain('>Retry</button>');
+    expect(html.split('>Retry</button>')).toHaveLength(3);
     expect(html).not.toContain('No candidate waits for review');
     expect(html).not.toContain('No run summary recorded.');
-    Object.assign(loadMock, {
-      data: { ...ledger, candidates: [] },
-      loading: false,
-      error: null,
-    });
+    setReads({ ...read, candidates: { data: waiting([]) } });
     html = renderPanel('admin');
     expect(html).toContain('No candidate waits for review.');
+    expect(html).not.toContain('Accept candidate');
+  });
+
+  it('lists candidates with their total and a way to the rest, whatever the other reads do', () => {
+    // 56 wait and the first page is listed: the count says so and Show more reaches the rest.
+    setReads({ ...read, candidates: { data: waiting([1, 2, 3], 'after-3', 56) } });
+    let html = renderPanel('member');
+    expect(html).toContain('56 candidates wait for review. This list shows the oldest 3.');
+    expect(html).toContain('>Show more candidates</button>');
+    expect(html.split('>Accept candidate</button>')).toHaveLength(4);
+    // The ledger read failed and the class read is running: the rows are there to decide, and
+    // only their labels say what is missing. The failed read has its own Retry.
+    setReads({
+      candidates: { data: list },
+      ledger: { error: 'internal' },
+      checks: { loading: true },
+    });
+    html = renderPanel('member');
+    expect(html).toContain('1 candidate waits for review.');
+    expect(html).toContain('Linked, but the surfaces were not read');
+    expect(html).toContain('Reading the check class...');
+    expect(html).toContain('>Accept candidate</button>');
+    expect(html).toContain('Run summaries were not read.');
+    expect(html.split('>Retry</button>')).toHaveLength(2);
+    setReads({
+      candidates: { data: list },
+      ledger: { loading: true },
+      checks: { error: 'internal' },
+    });
+    html = renderPanel('member');
+    expect(html).toContain('Reading surfaces...');
+    expect(html).toContain('Linked, but the checks were not read');
+    // The candidate read failed: the run summaries are still shown.
+    setReads({ ...read, candidates: { error: 'internal' } });
+    html = renderPanel('member');
+    expect(html).toContain('Candidates were not read.');
+    expect(html).toContain('Active checks run: 5 requests.');
+    expect(html).not.toContain('Accept candidate');
+  });
+
+  it('renders nothing before the red-team panel has read the workflow once', () => {
+    setReads(read);
+    expect(renderPanel('admin', {}, false)).toBe('');
   });
 });

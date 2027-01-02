@@ -1112,11 +1112,13 @@ test('a reviewer accepts one candidate, rejects another, and sees a decision mad
   expect(errors).toEqual([]);
 });
 
-test('candidates and run summaries past the first ledger page are listed, and a bounded read says so', async ({
+test('every waiting candidate is counted, listed and decided, however long the ledgers are', async ({
   page,
   desk,
 }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
   const seeded = await seedWorkflow(page, desk, {
     name: 'Northwind Ledger long ledger',
     execution_mode: 'offensive',
@@ -1148,7 +1150,10 @@ test('candidates and run summaries past the first ledger page are listed, and a 
   await openPanel(page, desk.origin);
   const panel = activePanel(page);
   const queue = panel.getByRole('list', { name: 'Candidates awaiting review' });
+  const row = (title: string) => queue.getByRole('listitem').filter({ hasText: title });
+  const waiting = (sentence: string) => panel.getByText(sentence, { exact: true });
   await expect(queue.getByRole('listitem')).toHaveCount(1);
+  await expect(waiting('1 candidate waits for review.')).toBeVisible();
   await expect(queue.getByText('Synthetic newest candidate', { exact: true })).toBeVisible();
   await expect(queue.getByText('sqli', { exact: true })).toBeVisible();
   await expect(
@@ -1161,7 +1166,9 @@ test('candidates and run summaries past the first ledger page are listed, and a 
   await expect(findings.getByText('Review: pending', { exact: true })).toHaveCount(0);
   await accessible(page, 'long-ledger');
 
-  // Past the bound of the read the list says what it did not read. It does not claim an empty queue.
+  // 1,800 more decided findings put every candidate past the 2,000 findings that a bounded read
+  // of the findings ledger covers. 55 more candidates wait behind the first one. A finding that
+  // belongs to an agent run waits too, but it is an agent draft and not a candidate of a run.
   await desk.owner`
     insert into redteam_findings
       (workflow_id, title, severity, confidence, reproduction, impact, remediation, review_status,
@@ -1169,18 +1176,119 @@ test('candidates and run summaries past the first ledger page are listed, and a 
     select ${seeded.workflowId}, 'Synthetic bulk finding ' || n, 'info', 'likely', 'Step one',
       'Synthetic impact', 'Review scope', 'not_required', now() - (9000 - n) * interval '1 minute'
     from generate_series(1, 1800) n`;
+  await desk.owner`
+    insert into redteam_findings
+      (workflow_id, title, severity, confidence, reproduction, impact, remediation, review_status,
+       created_at)
+    select ${seeded.workflowId}, 'Synthetic queued candidate ' || lpad(n::text, 2, '0'), 'medium',
+      'likely', 'Request the synthetic page.', 'Synthetic impact', 'Review the synthetic page.',
+      'pending', now() + n * interval '1 millisecond'
+    from generate_series(1, 55) n`;
+  const [agentRun] = await desk.owner<{ id: string }[]>`
+    insert into redteam_agent_runs (workflow_id, role, state, review_status, error)
+    values (${seeded.workflowId}, 'hunt', 'failed', 'not_required', 'Synthetic failure')
+    returning id`;
+  await desk.owner`
+    insert into redteam_findings
+      (workflow_id, agent_run_id, title, severity, confidence, reproduction, impact, remediation,
+       review_status, created_at)
+    values (${seeded.workflowId}, ${agentRun!.id}, 'Synthetic agent draft finding', 'high',
+      'likely', 'Step one', 'Synthetic impact', 'Review scope', 'pending',
+      now() + interval '1 second')`;
   await button(page, 'Refresh').click();
   await expect(
-    panel.getByRole('status').filter({ hasText: 'This workflow holds more than 2000 findings.' })
-  ).toContainText('Use the Findings pages below to reach them.');
-  await expect(
-    panel.getByText('No candidate waits for review among the findings this list read.', {
-      exact: true,
-    })
+    waiting('56 candidates wait for review. This list shows the oldest 50.')
   ).toBeVisible();
-  await expect(panel.getByText('No candidate waits for review.', { exact: true })).toHaveCount(0);
-  await expect(queue).toHaveCount(0);
+  await expect(queue.getByRole('listitem')).toHaveCount(50);
+  await expect(queue.getByRole('listitem').first()).toContainText('Synthetic newest candidate');
+  await expect(row('Synthetic queued candidate 49')).toHaveCount(1);
+  await expect(row('Synthetic queued candidate 50')).toHaveCount(0);
+  // The list is not cut off by the findings ledger, so it has no warning about its bound.
+  await expect(panel.getByText('2000 findings', { exact: false })).toHaveCount(0);
   await expect(page.getByRole('group', { name: 'Findings pages', exact: true })).toBeVisible();
+
+  // The rows, the count and the control fit the narrowest supported width.
+  const size = page.viewportSize()!;
+  await page.setViewportSize({ width: 320, height: 844 });
+  const more = button(panel, 'Show more candidates');
+  await expect(more).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth))
+    .toBeLessThanOrEqual(1);
+  await page.setViewportSize(size);
+
+  // A note typed on a listed row stays while the rest of the queue is read. The last page
+  // removes the control, and its first candidate takes the focus.
+  const firstNote = row('Synthetic newest candidate').getByLabel('Review note (optional)');
+  await firstNote.fill('Synthetic note typed before the rest was listed.');
+  await more.focus();
+  await page.keyboard.press('Enter');
+  await expect(queue.getByRole('listitem')).toHaveCount(56);
+  await expect(waiting('56 candidates wait for review.')).toBeVisible();
+  await expect(more).toHaveCount(0);
+  await expect(row('Synthetic queued candidate 50')).toBeFocused();
+  await expect(firstNote).toHaveValue('Synthetic note typed before the rest was listed.');
+  await expect(queue.getByRole('listitem').last()).toContainText('Synthetic queued candidate 55');
+  await expect(page.getByText('Synthetic agent draft finding', { exact: false })).toHaveCount(0);
+  await accessible(page, 'candidates-all');
+
+  // The last candidate lies past 2,000 older findings. Rejecting it stores the decision and the
+  // note, the row leaves and the count drops once.
+  const candidateId = async (title: string) => {
+    const [found] = await desk.owner<{ id: string }[]>`
+      select id from redteam_findings
+      where workflow_id = ${seeded.workflowId} and title = ${title}`;
+    return found!.id;
+  };
+  const lastId = await candidateId('Synthetic queued candidate 55');
+  const last = row('Synthetic queued candidate 55');
+  await last.getByLabel('Review note (optional)').fill('Synthetic duplicate of a filed finding.');
+  await button(last, 'Reject candidate').press('Enter');
+  await expect(
+    panel.getByRole('status').filter({ hasText: 'Rejected the candidate. No finding was filed.' })
+  ).toBeVisible();
+  await expect(last).toHaveCount(0);
+  await expect(waiting('55 candidates wait for review.')).toBeVisible();
+  await expect(queue.getByRole('listitem')).toHaveCount(55);
+  expect(await candidateState(desk.owner, lastId)).toEqual({
+    review_status: 'rejected',
+    finding_id: null,
+  });
+  expect(await reviewNotes(desk.owner, lastId)).toEqual([
+    {
+      check_id: null,
+      kind: 'manual',
+      summary: 'Candidate rejected in review: Synthetic duplicate of a filed finding.',
+    },
+  ]);
+
+  // Accepting another one past the bound files it. The list was read again after the first
+  // decision, to the depth that was on screen, and kept the note that is not sent yet.
+  const acceptedId = await candidateId('Synthetic queued candidate 54');
+  await button(row('Synthetic queued candidate 54'), 'Accept candidate').click();
+  const confirm = page.getByRole('dialog', { name: 'Accept this candidate?' });
+  await button(confirm, 'Accept candidate').click();
+  await expect(confirm).toBeHidden();
+  await expect(
+    panel.getByRole('status').filter({ hasText: 'Accepted the candidate.' })
+  ).toBeVisible();
+  await expect(waiting('54 candidates wait for review.')).toBeVisible();
+  await expect(queue.getByRole('listitem')).toHaveCount(54);
+  const accepted = await candidateState(desk.owner, acceptedId);
+  expect(accepted.review_status).toBe('accepted');
+  expect(accepted.finding_id).toBeTruthy();
+  expect(await filedFindings(desk.owner)).toBe(1);
+  await expect(firstNote).toHaveValue('Synthetic note typed before the rest was listed.');
+
+  // A refresh reads the queue from its start again and agrees with what was decided.
+  await button(page, 'Refresh').click();
+  await expect(
+    panel.getByText('Template run with nuclei (exposures): 90 requests', { exact: false })
+  ).toBeVisible();
+  await expect(waiting('54 candidates wait for review.')).toBeVisible();
+  await expect(queue.getByRole('listitem')).toHaveCount(54);
+  await expect(row('Synthetic queued candidate 53')).toHaveCount(1);
+  expect(errors).toEqual([]);
 });
 
 test('a member cannot queue a run and keeps candidate review', async ({ page, desk }) => {
@@ -1239,4 +1347,103 @@ test('a member cannot queue a run and keeps candidate review', async ({ page, de
     finding_id: null,
   });
   expect(await filedFindings(desk.owner)).toBe(0);
+});
+
+test('a typed review note survives a ledger page change and is discarded with the workflow', async ({
+  page,
+  desk,
+}) => {
+  test.setTimeout(180_000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const other = await seedWorkflow(page, desk, {
+    name: 'Northwind Ledger other review',
+    execution_mode: 'offensive',
+    write_acknowledged: true,
+  });
+  const seeded = await seedWorkflow(page, desk, {
+    name: 'Northwind Ledger paged review',
+    execution_mode: 'offensive',
+    write_acknowledged: true,
+  });
+  const candidateId = await seedCandidate(desk.owner, seeded, {
+    title: 'Synthetic SQL injection in paged ledger',
+    check: 'sqli',
+  });
+  // The screen shows 50 evidence records a page, so 60 give the Evidence ledger a second page.
+  await desk.owner`
+    insert into redteam_evidence (workflow_id, kind, summary, digest_sha256, created_at)
+    select ${seeded.workflowId}, 'manual', 'Synthetic paged evidence ' || n, ${'b'.repeat(64)},
+      now() - (500 - n) * interval '1 minute'
+    from generate_series(1, 60) n`;
+  await openPanel(page, desk.origin);
+  const workflow = page.getByLabel('Workflow', { exact: true });
+  await workflow.selectOption(seeded.workflowId);
+  const panel = activePanel(page);
+  const queue = panel.getByRole('list', { name: 'Candidates awaiting review' });
+  const note = queue.getByLabel('Review note (optional)');
+  const evidence = page.getByRole('heading', { name: 'Evidence', exact: true }).locator('..');
+  const evidencePages = page.getByRole('group', { name: 'Evidence pages', exact: true });
+  await expect(queue.getByRole('listitem')).toHaveCount(1);
+  await expect(evidence.getByText('Synthetic paged evidence 1', { exact: true })).toBeVisible();
+
+  // Another workflow is another review: a note typed for this one does not follow there or back.
+  await note.fill('Synthetic note that belongs to the first visit.');
+  await workflow.selectOption(other.workflowId);
+  await expect(panel.getByText('No candidate waits for review.', { exact: true })).toBeVisible();
+  await workflow.selectOption(seeded.workflowId);
+  await expect(queue.getByRole('listitem')).toHaveCount(1);
+  await expect(note).toHaveValue('');
+
+  // The next Evidence page is read while the note is typed. The read of that page is held, so
+  // that the state in between is the one under test.
+  await note.fill('Checked against the evidence');
+  const release = Promise.withResolvers<void>();
+  let held = 0;
+  await page.route(capability('redteam.workflow_get'), async (route) => {
+    const input = route.request().postDataJSON() as Record<string, unknown>;
+    if (input.evidence_limit === 50 && typeof input.evidence_cursor === 'string') {
+      held += 1;
+      await release.promise;
+    }
+    await route.continue();
+  });
+  try {
+    await button(evidencePages, 'Next page').click();
+    await expect.poll(() => held).toBeGreaterThan(0);
+    await expect(page.getByText('Loading workflow details...', { exact: true })).toBeVisible();
+    await expect(evidence).toHaveCount(0);
+    // The candidate and its note stay on screen and stay editable while the page loads.
+    await expect(queue.getByText('Synthetic SQL injection in paged ledger')).toBeVisible();
+    await expect(note).toHaveValue('Checked against the evidence');
+    await note.pressSequentially(' on the next page.');
+  } finally {
+    release.resolve();
+  }
+  await expect(evidence.getByText('Synthetic paged evidence 60', { exact: true })).toBeVisible();
+  await expect(evidence.getByText('Synthetic paged evidence 1', { exact: true })).toHaveCount(0);
+  await expect(note).toHaveValue('Checked against the evidence on the next page.');
+  await accessible(page, 'note-kept');
+
+  // Back to the first page, and the note is still the reviewer's to send.
+  await button(evidencePages, 'Previous page').click();
+  await expect(evidence.getByText('Synthetic paged evidence 1', { exact: true })).toBeVisible();
+  await expect(note).toHaveValue('Checked against the evidence on the next page.');
+  await page.unroute(capability('redteam.workflow_get'));
+  await button(queue, 'Reject candidate').press('Enter');
+  await expect(
+    panel.getByRole('status').filter({ hasText: 'Rejected the candidate. No finding was filed.' })
+  ).toBeVisible();
+  expect(await candidateState(desk.owner, candidateId)).toEqual({
+    review_status: 'rejected',
+    finding_id: null,
+  });
+  expect(await reviewNotes(desk.owner, candidateId)).toEqual([
+    {
+      check_id: filedCheck(seeded, 'sqli'),
+      kind: 'manual',
+      summary: 'Candidate rejected in review: Checked against the evidence on the next page.',
+    },
+  ]);
+  expect(errors).toEqual([]);
 });

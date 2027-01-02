@@ -48,6 +48,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expect(score.unexpected_candidates).toEqual([]);
       expect(score.precision).toBe(1);
       expect(score.recall).toBe(1);
+      expect(score.unexpected_template_candidates).toEqual([]);
       // Every proven weakness waits for review as a candidate; nothing is filed by the chain.
       expect(score.candidates).toBe(13);
       expect(score.surfaces_accepted).toBeGreaterThan(0);
@@ -67,6 +68,7 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expect(score.tp).toBe(0);
       expect(score.fp).toBe(0);
       expect(score.candidates).toBe(0);
+      expect(score.template_candidates).toEqual([]);
       expect(score.unexpected_candidates).toEqual([]);
       // The silence is earned: everything was discovered, tested and decided, except the two
       // decoys that no run may decide.
@@ -97,14 +99,36 @@ describe('a whole assessment against the Northwind Ledger range', () => {
       expectChain(score.ran);
       expect(score.cases.filter((entry) => entry.outcome === 'fp')).toEqual([]);
       expect(score.unexpected_candidates).toEqual([]);
+      // A template candidate anywhere but at a planted, vulnerable path is a false positive.
+      expect(score.unexpected_template_candidates).toEqual([]);
       expect(score.canary_hits).toBe(0);
-      // The real crawler decides what is discovered; what it finds must still be proven.
+      // The same requirement as with the stand-in crawler: every weakness that needs no
+      // sign-in is discovered by the real crawler and proven.
+      expect(score.undiscovered).toEqual([]);
       expect(
-        score.cases.filter(
-          (entry) => entry.kind === 'weakness' && entry.discovered && entry.outcome !== 'tp'
-        )
+        score.cases.filter((entry) => entry.kind === 'weakness' && entry.outcome !== 'tp')
       ).toEqual([]);
-      expect(score.tp).toBeGreaterThanOrEqual(10);
+      expect(score.tp).toBe(13);
+    },
+    TIMEOUT_MS
+  );
+
+  it.skipIf(!realTools)(
+    'reports nothing on the fixed range with the bundled binaries either',
+    async () => {
+      const score = await runRangeAssessment('fixed', {
+        katanaBin: process.env.PANOPTES_SCANNER_KATANA_BIN,
+        nucleiBin: process.env.PANOPTES_SCANNER_NUCLEI_BIN,
+        templatesRoot: process.env.PANOPTES_SCANNER_NUCLEI_TEMPLATES,
+      });
+      await keep(score);
+      expectChain(score.ran);
+      expect(score.tp).toBe(0);
+      expect(score.fp).toBe(0);
+      expect(score.candidates).toBe(0);
+      expect(score.template_candidates).toEqual([]);
+      expect(score.unexpected_candidates).toEqual([]);
+      expect(score.canary_hits).toBe(0);
     },
     TIMEOUT_MS
   );

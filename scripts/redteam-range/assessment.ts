@@ -60,6 +60,8 @@ export interface AssessmentScore {
   readonly candidates: number;
   /** The candidates that came from a template match and not from a proof of the catalog. */
   readonly template_candidates: readonly string[];
+  /** Template candidates at a place where the ground truth plants no weakness. */
+  readonly unexpected_template_candidates: readonly string[];
   /** Candidates for something the ground truth does not list at all. */
   readonly unexpected_candidates: readonly string[];
   readonly notes: readonly string[];
@@ -277,7 +279,9 @@ export async function runRangeAssessment(
         if (next === undefined) break;
         await owner`update scan_jobs set state = 'claimed', claimed_at = now() where id = ${next.id}`;
         const summary = (await handlers[next.kind](
-          { payload: { text: JSON.stringify(next.payload) } } as unknown as Job,
+          // The job's own id, so that a stage proves it still holds its claimed job before
+          // it accepts anything or queues the next stage, as under the scanner's loop.
+          { id: next.id, payload: { text: JSON.stringify(next.payload) } } as unknown as Job,
           context
         )) as {
           requests?: number;
@@ -374,6 +378,19 @@ export async function runRangeAssessment(
           .length,
         candidates: candidates?.count ?? 0,
         template_candidates: templated.map((row) => row.title),
+        // A template candidate is expected only at the path of a planted weakness that is
+        // vulnerable in this mode. Anything else is a false positive of the template lane.
+        unexpected_template_candidates: templated
+          .map((row) => row.title)
+          .filter(
+            (title) =>
+              !open.some(
+                (entry) =>
+                  range.expected(entry.id) === 'vulnerable' &&
+                  !entry.path.includes('{') &&
+                  title.includes(`${range.origin}${entry.path}`)
+              )
+          ),
         unexpected_candidates: unexpected,
         notes: notes.map((row) => row.summary),
         requests,
