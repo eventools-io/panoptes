@@ -526,7 +526,12 @@ describe('active red-team checks', () => {
         expect(app.state).toMatchObject({ posts: 0, canary: 0 });
         expect(app.log.every((entry) => entry.method === 'GET')).toBe(true);
         const sent = app.log.map((entry) => decodeURIComponent(entry.query)).join('\n');
-        expect(/ OR |UNION|SLEEP|DROP|;\s*(rm|curl|wget)/i.test(sent)).toBe(false);
+        expect(/ OR |UNION|DROP|WAITFOR|BENCHMARK|;\s*(rm|curl|wget)/i.test(sent)).toBe(false);
+        // A wait is asked for only where a database runs it once for the statement, or as a
+        // bare sleep of a shell.
+        const waits = /\(SELECT\(SLEEP\([0-9.]+\)\)\)|FROM PG_SLEEP\([0-9.]+\)|sleep [0-9.]+/g;
+        expect(sent).toMatch(waits);
+        expect(/sleep/i.test(sent.replace(waits, ''))).toBe(false);
         // Evidence holds metadata and digests, never a response body.
         const evidence = await owner<
           { summary: string; response_meta: unknown; request_meta: unknown }[]

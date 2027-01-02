@@ -17,6 +17,8 @@ import {
   ACTIVE_EXPOSED_FILES,
   REDTEAM_ACTIVE_CATALOG_VERSION,
   activeControlUnusable,
+  activeDelayRefuted,
+  activeTimingUnusable,
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
   activeBaseValue,
@@ -42,6 +44,7 @@ import {
   redteamSurfaceParamSchema,
   screenActiveCase,
   type ActiveCase,
+  type ActiveCaseOptions,
   type ActiveDiscoveredAt,
   type ActiveFacts,
   type ActiveObservation,
@@ -115,6 +118,8 @@ export interface RedteamActiveConfig {
   readonly maxRunMs?: number;
   /** An additional trust root for a synthetic HTTPS target in tests. */
   readonly ca?: string | Buffer;
+  /** Other delays than three and five seconds for the delay payloads, for tests. */
+  readonly timingDelays?: readonly [number, number];
 }
 
 function sha256(value: string): string {
@@ -142,10 +147,15 @@ interface ResponseReceipt {
   readonly body_bytes: number;
   readonly body_sha256: string;
   readonly truncated: boolean;
+  /** Milliseconds from sending the request to the end of the answer. */
+  readonly elapsed_ms: number;
 }
 
+/** A response with the time it took, measured after the request was admitted. */
+type TimedResponse = ActiveResponse & { readonly elapsed_ms: number };
+
 type Sent =
-  | { readonly ok: true; readonly response: ActiveResponse; readonly url: URL }
+  | { readonly ok: true; readonly response: TimedResponse; readonly url: URL }
   | { readonly ok: false; readonly reason: string; readonly fatal: boolean };
 
 interface Run {
@@ -157,6 +167,8 @@ interface Run {
   readonly gate: AdmissionGate;
   readonly request: ActiveRequest;
   readonly random: ActiveRandom;
+  /** Whether delay payloads are sent, and the delays they ask for. */
+  readonly caseOptions: ActiveCaseOptions;
   readonly now: () => Date;
   readonly timeoutMs: number;
   readonly ca: string | Buffer | undefined;
@@ -204,23 +216,25 @@ function surfaceOrigin(surface: Surface, baseUrl: string | null): string | null 
   return redteamProbeInternals.targetFor(surface, baseUrl)?.origin ?? null;
 }
 
-function observation(response: ActiveResponse): ActiveObservation {
+function observation(response: TimedResponse): ActiveObservation {
   return {
     status: response.status,
     headers: response.headers,
     body: response.body,
     truncated: response.truncated,
     ...(response.undecoded === true ? { undecoded: true } : {}),
+    elapsed_ms: response.elapsed_ms,
   };
 }
 
-function receipt(probe: string, response: ActiveResponse): ResponseReceipt {
+function receipt(probe: string, response: TimedResponse): ResponseReceipt {
   return {
     probe,
     status: response.status,
     body_bytes: response.body_bytes,
     body_sha256: response.body_sha256,
     truncated: response.truncated,
+    elapsed_ms: Math.round(response.elapsed_ms),
   };
 }
 
@@ -257,7 +271,9 @@ async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Pro
     return { ok: false, reason: admission.reason, fatal };
   }
   try {
-    const response = await run.request({
+    // The clock starts after admission, so a wait for a rate slot is never read as a delay.
+    const started = performance.now();
+    const answered = await run.request({
       url,
       addresses: admission.addresses,
       method: admission.method,
@@ -269,6 +285,7 @@ async function send(run: Run, spec: ActiveRequestSpec, checkClass?: string): Pro
       timeoutMs: run.timeoutMs,
       ...(run.ca === undefined ? {} : { ca: run.ca }),
     });
+    const response: TimedResponse = { ...answered, elapsed_ms: performance.now() - started };
     if (response.status === 429 || response.status === 503) {
       run.throttled += 1;
       if (run.throttled >= THROTTLE_LIMIT) run.halted = ACTIVE_THROTTLED;
@@ -349,7 +366,7 @@ function basesFor(run: Run, surface: Surface): Map<string, string> {
 
 interface Baseline {
   readonly bases: Map<string, string>;
-  readonly responses: readonly ActiveResponse[];
+  readonly responses: readonly TimedResponse[];
   readonly blocked: string | null;
   readonly requests: number;
 }
@@ -357,7 +374,7 @@ interface Baseline {
 async function baselineFor(run: Run, surface: Surface): Promise<Baseline> {
   const bases = basesFor(run, surface);
   const spec = buildActiveRequest(surface, bases);
-  const responses: ActiveResponse[] = [];
+  const responses: TimedResponse[] = [];
   let requests = 0;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const sent = await send(run, spec);
@@ -443,9 +460,24 @@ async function runCase(
       requests += 1;
       observations[probe.id] = observation(sent.response);
       receipts.push(receipt(probe.id, sent.response));
+      // A control that is slow as well decided the case. The longer delay is not asked for.
+      if (activeDelayRefuted(testCase, observations)) break;
     }
     return null;
   };
+  // A page that is slow by itself cannot show a delay, so it is not asked to wait at all.
+  if (testCase.oracle.kind === 'timing') {
+    const unusable = activeTimingUnusable(baselines, testCase.oracle.delays_ms[0]);
+    if (unusable !== null)
+      return {
+        testCase,
+        verdict: 'inconclusive',
+        reason: unusable,
+        facts: {},
+        receipts,
+        requests,
+      };
+  }
   const refusedPrimary = await sendProbes(testCase.primary);
   if (refusedPrimary !== null)
     return {
@@ -773,7 +805,14 @@ async function runTask(
   const targets = task.points.length === 0 ? [null] : task.points;
   for (const point of targets) {
     const base = point === null ? '' : (baseline.bases.get(`${point.in}:${point.name}`) ?? '');
-    const cases = activeCases(task.check_class, point, base, run.random, surface.location);
+    const cases = activeCases(
+      task.check_class,
+      point,
+      base,
+      run.random,
+      surface.location,
+      run.caseOptions
+    );
     planned += cases.length;
     for (const testCase of cases) {
       if (run.halted !== null) {
@@ -979,7 +1018,7 @@ async function sweepExposedFiles(run: Run, origins: ReadonlySet<string>): Promis
   for (const origin of origins) {
     // What this origin answers for a path that cannot exist. Asked once, and only when a file
     // looks exposed: a target that answers every path with the same content exposes none.
-    let control: ActiveResponse | null | undefined;
+    let control: TimedResponse | null | undefined;
     for (const file of ACTIVE_EXPOSED_FILES) {
       if (run.halted !== null) return sweep;
       // The sweep is an exposure test like any other: the rules are read again for each path.
@@ -1314,6 +1353,10 @@ export function redteamActive(config: RedteamActiveConfig = {}): JobHandler {
         }),
         request,
         random: config.random ?? cryptoActiveRandom,
+        caseOptions: {
+          timing: input.include_timing,
+          ...(config.timingDelays === undefined ? {} : { delays: config.timingDelays }),
+        },
         now,
         timeoutMs: config.timeoutMs ?? REQUEST_TIMEOUT_MS,
         ca: config.ca,

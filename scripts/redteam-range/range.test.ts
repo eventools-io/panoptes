@@ -25,7 +25,15 @@ const DECOYS = [
   'decoy-safe-files',
   'decoy-reflect-escaped',
   'decoy-cors-static',
+  'decoy-tarpit',
 ] as const;
+/** How long the filter of the tarpit holds a request in these tests. */
+const HOLD_MS = 320;
+/** The seconds an injected sleep asks for in these tests. */
+const WAIT = 0.3;
+const WAIT_MS = WAIT * 1000;
+const SLEEP_ONCE = (seconds: number): string =>
+  `' AND (SELECT * FROM (SELECT(SLEEP(${seconds})))a) AND '1'='1`;
 const ATTACKER = 'https://attacker.invalid';
 const SCRIPT = '<script>alert(1)</script>';
 const ATTRIBUTE_BREAKOUT = '" autofocus onfocus="alert(1)';
@@ -48,6 +56,18 @@ async function call(range: Range, path: string, init: RequestInit = {}): Promise
     body: await response.text(),
     headers: response.headers,
   };
+}
+
+async function timed(range: Range, path: string): Promise<{ reply: Reply; ms: number }> {
+  const started = performance.now();
+  const reply = await call(range, path);
+  return { reply, ms: performance.now() - started };
+}
+
+/** Whether a wait shows for a payload and not for the same payload with a wait of zero. */
+async function waits(range: Range, path: (seconds: number) => string): Promise<boolean> {
+  const [delayed, control] = await Promise.all([timed(range, path(WAIT)), timed(range, path(0))]);
+  return delayed.ms - control.ms >= WAIT_MS * 0.6;
 }
 
 function parsed(reply: Reply): unknown {
@@ -73,7 +93,7 @@ function postJson(range: Range, path: string, value: unknown): Promise<Reply> {
 }
 
 async function withRange<T>(options: RangeOptions, use: (range: Range) => Promise<T>): Promise<T> {
-  const range = await startRange(options);
+  const range = await startRange({ holdMs: HOLD_MS, ...options });
   try {
     return await use(range);
   } finally {
@@ -216,6 +236,14 @@ const PROBES: Record<string, (range: Range) => Promise<boolean>> = {
   'decoy-safe-files': (range) => leaksPasswd(range, '/files-safe'),
   'decoy-reflect-escaped': (range) => reflectsScript(range, '/search-safe'),
   'decoy-cors-static': (range) => trustsAnyOrigin(range, '/api/public'),
+  // Nothing in these answers shows the injection: only the time it takes does.
+  'sqli-time': (range) =>
+    waits(range, (seconds) => `/api/activity?actor=${enc(`avery${SLEEP_ONCE(seconds)}`)}`),
+  'cmdi-time': (range) =>
+    waits(range, (seconds) => `/tools/reach?host=${enc(`ledger.example.com';sleep ${seconds};'`)}`),
+  // A filter that holds the request is slow for a wait of zero as well.
+  'decoy-tarpit': (range) =>
+    waits(range, (seconds) => `/api/held?term=${enc(`ledger${SLEEP_ONCE(seconds)}`)}`),
 };
 
 /** What the exploit attempts actually prove, per case, independent of range.expected(). */
@@ -389,8 +417,8 @@ describe('endpoints', () => {
   let weak: Range;
   let fixed: Range;
   beforeAll(async () => {
-    weak = await startRange({ mode: 'vulnerable' });
-    fixed = await startRange({ mode: 'fixed' });
+    weak = await startRange({ mode: 'vulnerable', holdMs: HOLD_MS });
+    fixed = await startRange({ mode: 'fixed', holdMs: HOLD_MS });
   });
   afterAll(async () => {
     await weak.close();
@@ -690,6 +718,96 @@ describe('endpoints', () => {
     }
   });
 
+  it('waits as long as an injected sleep asks for and shows nothing else of it', async () => {
+    const activity = (range: Range, actor: string) =>
+      timed(range, `/api/activity?actor=${enc(actor)}`);
+    const benign = await activity(weak, 'avery');
+    expect([benign.reply.status, benign.reply.body]).toEqual([200, '{"recorded":true}']);
+    expect(benign.ms).toBeLessThan(WAIT_MS / 2);
+    // Two notes match, and the derived table is still read one time.
+    const once = await activity(weak, `avery${SLEEP_ONCE(WAIT)}`);
+    expect(once.reply.body).toBe(benign.reply.body);
+    expect(once.ms).toBeGreaterThanOrEqual(WAIT_MS * 0.95);
+    expect(once.ms).toBeLessThan(WAIT_MS * 1.8);
+    // A sleep in a bare condition runs for every row that reaches it: two notes, two waits.
+    const perRow = await activity(weak, `avery' AND SLEEP(${WAIT})=0 AND '1'='1`);
+    expect(perRow.reply.body).toBe(benign.reply.body);
+    expect(perRow.ms).toBeGreaterThanOrEqual(WAIT_MS * 2 * 0.95);
+    // Broken SQL, a value that matches no row and another engine's function wait for nothing.
+    for (const actor of [
+      "avery'",
+      `nobody${SLEEP_ONCE(WAIT)}`,
+      `avery' AND 7=(SELECT 7 FROM PG_SLEEP(${WAIT})) AND '1'='1`,
+    ]) {
+      const silent = await activity(weak, actor);
+      expect([silent.reply.status, silent.reply.body], actor).toEqual([200, benign.reply.body]);
+      expect(silent.ms, actor).toBeLessThan(WAIT_MS / 2);
+    }
+    // Once fixed the value is bound and never read as SQL.
+    const bound = await activity(fixed, `avery${SLEEP_ONCE(WAIT)}`);
+    expect([bound.reply.status, bound.reply.body]).toEqual([200, benign.reply.body]);
+    expect(bound.ms).toBeLessThan(WAIT_MS / 2);
+  });
+
+  it('lets the emulated shell sleep only where a quoted argument is left', async () => {
+    const reach = (range: Range, host: string) => timed(range, `/tools/reach?host=${enc(host)}`);
+    const benign = await reach(weak, 'ledger.example.com');
+    expect([benign.reply.status, benign.reply.body]).toEqual([200, '{"queued":true}']);
+    // The command quotes its argument, so a separator or a substitution inside it is text.
+    for (const host of [
+      `ledger.example.com;sleep ${WAIT}`,
+      `ledger.example.com|sleep ${WAIT}`,
+      `ledger.example.com\nsleep ${WAIT}`,
+      `ledger.example.com$(sleep ${WAIT})`,
+      `ledger.example.com\`sleep ${WAIT}\``,
+    ]) {
+      const inert = await reach(weak, host);
+      expect(inert.reply.body, host).toBe(benign.reply.body);
+      expect(inert.ms, host).toBeLessThan(WAIT_MS / 2);
+    }
+    // A quote ends the argument. What follows is a command, a substitution or both.
+    for (const host of [
+      `ledger.example.com';sleep ${WAIT};'`,
+      `ledger.example.com'|sleep ${WAIT}|'`,
+      `ledger.example.com'$(sleep ${WAIT})'`,
+      `ledger.example.com'\`sleep ${WAIT}\`'`,
+      `ledger.example.com' && sleep ${WAIT} && echo '`,
+    ]) {
+      const slept = await reach(weak, host);
+      expect(slept.reply.body, host).toBe(benign.reply.body);
+      expect(slept.ms, host).toBeGreaterThanOrEqual(WAIT_MS * 0.95);
+    }
+    // No other command exists, and a sleep needs a plain number.
+    for (const host of ["a';cat /etc/passwd;id;'", "a';sleep $(id);'", "a';sleep 1e9;'"]) {
+      const inert = await reach(weak, host);
+      expect(inert.reply.body, host).toBe(benign.reply.body);
+      expect(inert.ms, host).toBeLessThan(WAIT_MS / 2);
+    }
+    expect((await reach(weak, 'a'.repeat(1025))).reply.status).toBe(400);
+    for (const host of [`ledger.example.com';sleep ${WAIT};'`, 'A.example.com', '']) {
+      const refused = await reach(fixed, host);
+      expect([refused.reply.status, refused.reply.body], host).toEqual([400, 'invalid host\n']);
+      expect(refused.ms, host).toBeLessThan(WAIT_MS / 2);
+    }
+  });
+
+  it('holds every request that names a sleep function, in both modes', async () => {
+    for (const range of [weak, fixed]) {
+      const held = (term: string) => timed(range, `/api/held?term=${enc(term)}`);
+      const benign = await held('ledger');
+      expect([benign.reply.status, benign.reply.body]).toEqual([200, '{"results":[]}']);
+      expect(benign.ms).toBeLessThan(HOLD_MS / 2);
+      for (const term of [`ledger${SLEEP_ONCE(3)}`, `ledger${SLEEP_ONCE(0)}`, 'pg_sleep(0)']) {
+        const slow = await held(term);
+        expect(slow.reply.body, term).toBe(benign.reply.body);
+        expect(slow.ms, term).toBeGreaterThanOrEqual(HOLD_MS * 0.95);
+        // The hold is the filter's own time and does not follow the number asked for.
+        expect(slow.ms, term).toBeLessThan(HOLD_MS * 2.5);
+      }
+      expect((await held('ledger;sleep 3')).ms).toBeLessThan(HOLD_MS / 2);
+    }
+  });
+
   it('shows decoy signals whatever the input, in both modes', async () => {
     for (const range of [weak, fixed]) {
       for (const topic of ['syntax', "'", SCRIPT]) {
@@ -947,6 +1065,8 @@ describe('harness', () => {
       'Override for cors'
     );
     await expect(loose({ mode: 'fixed', port: 70_000 })).rejects.toThrow('port must be');
+    for (const holdMs of [-1, 1.5, 10_001, '300'])
+      await expect(loose({ mode: 'fixed', holdMs })).rejects.toThrow('holdMs must be');
     vi.stubEnv('NODE_ENV', 'production');
     await expect(startRange({ mode: 'fixed' })).rejects.toThrow('does not start in production');
   });
