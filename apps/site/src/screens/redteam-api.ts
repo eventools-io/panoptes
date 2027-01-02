@@ -251,3 +251,31 @@ export const redteamReportResultSchema = z.object({
   report: outside,
 });
 export const redteamActionResultSchema = action;
+
+// Active testing. A queue call answers with the job it queued or found already waiting, never
+// with results. A candidate review answers with the red-team finding as the server stored it.
+export const redteamQueueResultSchema = z.object({
+  workflow: redteamWorkflowItemSchema,
+  scan_job: z.object({
+    id,
+    kind: z.string(),
+    state: z.string(),
+    deduplicated: z.boolean(),
+  }),
+});
+export type RedteamQueueResult = z.infer<typeof redteamQueueResultSchema>;
+// A full assessment answers with the job of its first stage and with its stages in the order
+// they run. A job of that stage that was already waiting is a conflict, never an answer.
+export const redteamAssessmentResultSchema = redteamQueueResultSchema.extend({
+  stages: z.array(z.enum(['crawl', 'active', 'templates'])),
+});
+export type RedteamAssessmentResult = z.infer<typeof redteamAssessmentResultSchema>;
+export const redteamFindingReviewResultSchema = z.object({ finding: redteamFindingItemSchema });
+// One page of the candidates that still wait for review, oldest first, with the number that wait
+// in all. Decided candidates and agent drafts are never in it.
+export const redteamCandidateListSchema = z.object({
+  candidates: z.array(redteamFindingItemSchema),
+  next_cursor: z.string().nullable(),
+  waiting: z.number().int().min(0),
+});
+export type RedteamCandidatePage = z.infer<typeof redteamCandidateListSchema>;

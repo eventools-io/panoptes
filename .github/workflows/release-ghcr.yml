@@ -69,7 +69,7 @@ jobs:
           pnpm build
 
   scanner-compat:
-    name: Live 9-binary scanner compatibility gate
+    name: Live 10-binary scanner compatibility gate
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -84,6 +84,7 @@ jobs:
       zizmor: ${{ steps.versions.outputs.zizmor }}
       actionlint: ${{ steps.versions.outputs.actionlint }}
       nuclei: ${{ steps.versions.outputs.nuclei }}
+      katana: ${{ steps.versions.outputs.katana }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,7 +106,7 @@ jobs:
             github_token=${{ secrets.GITHUB_TOKEN }}
           cache-from: type=gha,scope=release-scanner
 
-      - name: Extract resolved scanner versions and run live 9-binary compatibility proof
+      - name: Extract resolved scanner versions and run live 10-binary compatibility proof
         id: versions
         run: |
           set -euo pipefail
@@ -123,6 +124,7 @@ jobs:
               ["zizmor", "zizmor"],
               ["actionlint", "actionlint"],
               ["nuclei", "nuclei"],
+              ["katana", "katana"],
             ];
             for (const [tool, outKey] of mapping) {
               const tag = manifest.tools?.[tool]?.tag;
@@ -218,6 +220,7 @@ jobs:
             ZIZMOR_VERSION=${{ needs.scanner-compat.outputs.zizmor }}
             ACTIONLINT_VERSION=${{ needs.scanner-compat.outputs.actionlint }}
             NUCLEI_VERSION=${{ needs.scanner-compat.outputs.nuclei }}
+            KATANA_VERSION=${{ needs.scanner-compat.outputs.katana }}
           secrets: |
             github_token=${{ secrets.GITHUB_TOKEN }}
           cache-from: type=gha,scope=release-${{ matrix.name }}

@@ -37,6 +37,8 @@ Include:
 Default scanners are defensive and non-destructive. The [red-team offensive mode](docs/redteam.md#offensive-actions) is a separate, off-by-default boundary:
 
 - Offensive HTTP actions require an active signed-in administrator, explicit scope, workflow and action acknowledgements, fresh admission checks, and one-attempt execution. Model drafts never execute by themselves.
+- Active testing (the built-in checks, the bundled `katana` crawler, the bundled template checks and the assessment that chains them) runs only on a workflow that an administrator put into `offensive` mode with the active-testing acknowledgement. An active administrator starts a run, or an API token with the `run` scope that an active administrator owns; no token can hold `admin`. Every request passes one [admission gate](docs/redteam.md#the-admission-gate) that reads consent, requester, scope, method and class rules again, pins DNS answers, and applies the rate limit and the request budget. Revoking consent or the token, or disabling or demoting the requester, stops a run at its next request. A `DELETE` request and a request that names a method override are never sent. Results are candidates and become findings only when a reviewer accepts them.
+- The bundled tools send their requests through a loopback proxy that exists for one run and asks the admission gate about each request. That a tool obeys its proxy setting is checked in the image compatibility test and against the synthetic range; the kernel does not enforce it.
 - Repository builds require the isolated Linux Bubblewrap runner and verified delegated cgroup-v2 resource limits, a private size-limited checkout, no network or scanner secret mounts, bounded output and runtime, and process cleanup. Missing runner support blocks execution.
 - Every optional scanner engine, outbound probe, cloud/Kubernetes/host posture collector, provider feed, alert sink, and LLM provider starts **off** by default.
 - Passive surface checks and outbound webhooks enforce strict HTTPS/host allowlists, disable unexpected redirects, and block private, loopback, link-local, and cloud metadata IP ranges.
@@ -55,7 +57,7 @@ For concurrent [behavioral reviews](docs/api.md#query-the-live-rest-contract), s
 
 ## Supply-chain verification and maintenance
 
-Scanner images bind their notice labels to the resolved engine manifest and pinned verbatim license/notice texts. The [scanner notice gate](docs/agents/scanners.md#scanner-notice-provenance) refuses unreviewed upstream tags before generating the artifact. Parser compatibility and a verified release-asset download do not replace that release-specific license review.
+Scanner images bind their notice labels to the resolved engine manifest and pinned verbatim license/notice texts. The [scanner notice gate](docs/agents/scanners.md#scanner-notice-provenance) refuses unreviewed upstream tags before generating the artifact. Parser compatibility and a verified release-asset download do not replace that release-specific license review. The scanner image also bundles one `nuclei-templates` snapshot, pinned by release tag and archive SHA-256, unpacked by the installer itself from a fixed list of paths and held to the same gate with its reviewed license text. The scanner never downloads or updates templates at run time.
 
 The public repository enforces automated security controls on every change:
 

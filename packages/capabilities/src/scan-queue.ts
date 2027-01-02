@@ -52,6 +52,9 @@ export const REDTEAM_MAP = 'redteam.map';
 export const REDTEAM_TEST = 'redteam.test';
 export const REDTEAM_AGENT = 'redteam.agent';
 export const REDTEAM_OFFENSIVE = 'redteam.offensive';
+export const REDTEAM_ACTIVE = 'redteam.active';
+export const REDTEAM_CRAWL = 'redteam.crawl';
+export const REDTEAM_TEMPLATES = 'redteam.templates';
 export const SCAN_KINDS = [
   INVENTORY_SYNC,
   INTEL_MATCH,
@@ -89,6 +92,9 @@ export const SCAN_KINDS = [
   REDTEAM_TEST,
   REDTEAM_AGENT,
   REDTEAM_OFFENSIVE,
+  REDTEAM_ACTIVE,
+  REDTEAM_CRAWL,
+  REDTEAM_TEMPLATES,
 ] as const;
 export type ScanKind = (typeof SCAN_KINDS)[number];
 

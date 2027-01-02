@@ -32,7 +32,7 @@ export const SCANNER_NOTICE_PROVENANCE = [
     repo: 'mongodb/kingfisher',
     baselineVersion: '2.23.0',
     license: 'Apache-2.0',
-    reviewedTags: ['v2.23.0', 'v2.25.0'],
+    reviewedTags: ['v2.23.0', 'v2.25.0', 'v2.26.0'],
     files: [
       {
         name: 'kingfisher-NOTICE',
@@ -126,4 +126,44 @@ export const SCANNER_NOTICE_PROVENANCE = [
       },
     ],
   },
+  {
+    name: 'katana',
+    repo: 'projectdiscovery/katana',
+    baselineVersion: '1.9.0',
+    license: 'MIT',
+    reviewedTags: ['v1.9.0'],
+    files: [
+      {
+        name: 'katana-LICENSE',
+        sha256: '49982116f64385bdf8582a379e591a19d6040dec22e50e29dc311596d357af23',
+      },
+    ],
+  },
 ];
+
+// Reviewed template snapshots. A snapshot is pinned, so each reviewed tag carries the SHA-256 of
+// its source archive: the Dockerfile ARGs NUCLEI_TEMPLATES_VERSION and NUCLEI_TEMPLATES_SHA256
+// must name one of these pairs. Review the LICENSE.md of a new tag and the layout of its archive
+// before adding a pair. The first file is the verbatim LICENSE.md of the snapshot.
+export const SCANNER_TEMPLATE_NOTICE_PROVENANCE = [
+  {
+    name: 'nuclei-templates',
+    repo: 'projectdiscovery/nuclei-templates',
+    baselineVersion: '10.5.7',
+    license: 'MIT',
+    reviewedArchives: {
+      'v10.5.7': '121066e536e2337ab68d7f2b91893b914b63cd5f1853d29fcfe8a1b5b008250e',
+    },
+    files: [
+      {
+        name: 'nuclei-templates-LICENSE',
+        sha256: '5fa6644d2dd1987a79c06f4af210d2cf8cfc4ee799999029d0f9980c9cf95a2c',
+      },
+    ],
+  },
+];
+
+// The heading of a snapshot's notice section, shared by the base and the scanner notices.
+export function templateNoticeLabel(snapshot, version) {
+  return `${snapshot.name}@${version} (${snapshot.license}, unmodified template snapshot)`;
+}

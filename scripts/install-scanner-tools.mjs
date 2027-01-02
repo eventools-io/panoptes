@@ -1,11 +1,17 @@
-// Downloads and verifies the 9 optional Panoptes scanner binaries from upstream GitHub
-// Releases for a target Linux architecture (`amd64` or `arm64`).
+// Downloads and verifies the 10 optional Panoptes scanner binaries from upstream GitHub
+// Releases for a target Linux architecture (`amd64` or `arm64`), and one pinned snapshot of the
+// nuclei-templates repository.
 //
 // Each tool defaults to the latest upstream release (`<TOOL>_VERSION=latest`) and can be
 // overridden by environment variable or build ARG. While the latest release is still without its
 // files, the newest earlier release is used. Every download is verified against the release
 // asset's live SHA-256 digest from the GitHub Releases API (or a release checksum file when an
 // older release lacks an API digest) before extraction.
+//
+// The template snapshot never follows `latest`. Its release tag and the SHA-256 of that tag's
+// source archive are both set by the caller (`NUCLEI_TEMPLATES_VERSION`,
+// `NUCLEI_TEMPLATES_SHA256`; the Dockerfile pins them). The archive must match that digest and
+// the checksums file of the release, and only the listed paths are unpacked.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -17,11 +23,13 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 
 function isMainModule() {
   if (typeof import.meta.main === 'boolean') return import.meta.main;
@@ -143,6 +151,55 @@ export const SCANNER_TOOLS = [
       arm64: /^nuclei_[^/]+_linux_arm64\.zip$/,
     },
   },
+  // Used only by the authorized red-team crawl lane, never by a default scan.
+  {
+    name: 'katana',
+    bin: 'katana',
+    repo: 'projectdiscovery/katana',
+    envVar: 'KATANA_VERSION',
+    license: 'MIT',
+    format: 'zip',
+    patterns: {
+      amd64: /^katana_[^/]+_linux_amd64\.zip$/,
+      arm64: /^katana_[^/]+_linux_arm64\.zip$/,
+    },
+  },
+];
+
+const MEBIBYTE = 1024 * 1024;
+
+// Template data for the authorized red-team template lane. It is never a trusted root of the
+// passive nuclei engine. Only `directories` and `files` leave the source archive, unmodified,
+// because official templates are signed.
+export const SCANNER_TEMPLATE_SNAPSHOTS = [
+  {
+    name: 'nuclei-templates',
+    repo: 'projectdiscovery/nuclei-templates',
+    versionEnvVar: 'NUCLEI_TEMPLATES_VERSION',
+    sha256EnvVar: 'NUCLEI_TEMPLATES_SHA256',
+    license: 'MIT',
+    licenseFile: 'LICENSE.md',
+    dir: 'nuclei-templates',
+    directories: [
+      'http/cves',
+      'http/exposures',
+      'http/misconfiguration',
+      'http/exposed-panels',
+      'http/technologies',
+      'http/vulnerabilities',
+      'http/default-logins',
+      'dast',
+      'helpers',
+    ],
+    files: ['.nuclei-ignore', 'LICENSE.md'],
+    limits: {
+      archiveBytes: 64 * MEBIBYTE,
+      tarBytes: 256 * MEBIBYTE,
+      files: 25_000,
+      bytes: 128 * MEBIBYTE,
+      fileBytes: 32 * MEBIBYTE,
+    },
+  },
 ];
 
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
@@ -255,11 +312,19 @@ function readGithubToken(env = process.env) {
   return fromEnv || null;
 }
 
-export async function fetchWithRetry(url, init = {}, attempts = 3, fetchImpl = fetch) {
+// `validate` replaces the default host allowlist for one request and each of its redirects. Only
+// the source archive download passes one, so no binary download can reach another host.
+export async function fetchWithRetry(
+  url,
+  init = {},
+  attempts = 3,
+  fetchImpl = fetch,
+  validate = null
+) {
   let lastError;
   let currentInit = init;
   const isApiRequest = new URL(url).hostname === 'api.github.com';
-  const validateUrl = isApiRequest ? assertSafeApiOrReleaseUrl : assertSafeReleaseUrl;
+  const validateUrl = validate ?? (isApiRequest ? assertSafeApiOrReleaseUrl : assertSafeReleaseUrl);
   validateUrl(url);
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -357,30 +422,41 @@ function findBinaryRecursive(dir, targetName, depth = 0) {
   return null;
 }
 
-async function resolveExpectedSha256(asset, releaseAssets, downloadHeaders) {
-  const direct = parseApiDigest(asset.digest);
-  if (direct) return direct;
+const CHECKSUM_ASSET_RE = /(?:checksums?\.txt|sha256sums(?:\.txt)?)$/i;
 
-  const checksumAsset = (releaseAssets ?? []).find(
-    (entry) =>
-      typeof entry?.name === 'string' &&
-      /(?:checksums?\.txt|sha256sums(?:\.txt)?)$/i.test(entry.name)
-  );
-  if (!checksumAsset) {
-    throw new Error(`Release asset ${asset.name} has no API digest and no checksums file.`);
-  }
+// Reads the entry for `fileName` from a release checksums file. The file itself is checked against
+// its API digest when the release has one.
+async function readReleaseChecksum(checksumAsset, fileName, downloadHeaders, fetchImpl = fetch) {
   const checksumUrl = assertSafeReleaseUrl(checksumAsset.browser_download_url);
-  const checksumResp = await fetchWithRetry(checksumUrl, { headers: downloadHeaders });
+  const checksumResp = await fetchWithRetry(
+    checksumUrl,
+    { headers: downloadHeaders },
+    3,
+    fetchImpl
+  );
   const checksumBuf = Buffer.from(await checksumResp.arrayBuffer());
   const checksumAssetDigest = parseApiDigest(checksumAsset.digest);
   if (checksumAssetDigest) {
     verifyBufferSha256(checksumBuf, checksumAssetDigest, checksumAsset.name);
   }
-  const parsed = parseChecksumFile(checksumBuf.toString('utf8'), asset.name);
+  const parsed = parseChecksumFile(checksumBuf.toString('utf8'), fileName);
   if (!parsed) {
-    throw new Error(`Checksum entry for ${asset.name} not found in ${checksumAsset.name}.`);
+    throw new Error(`Checksum entry for ${fileName} not found in ${checksumAsset.name}.`);
   }
   return parsed;
+}
+
+async function resolveExpectedSha256(asset, releaseAssets, downloadHeaders, fetchImpl = fetch) {
+  const direct = parseApiDigest(asset.digest);
+  if (direct) return direct;
+
+  const checksumAsset = (releaseAssets ?? []).find(
+    (entry) => typeof entry?.name === 'string' && CHECKSUM_ASSET_RE.test(entry.name)
+  );
+  if (!checksumAsset) {
+    throw new Error(`Release asset ${asset.name} has no API digest and no checksums file.`);
+  }
+  return readReleaseChecksum(checksumAsset, asset.name, downloadHeaders, fetchImpl);
 }
 
 function escapeRegExp(value) {
@@ -547,9 +623,472 @@ export async function fetchToolRelease(
   return earlier;
 }
 
-export async function installAllScannerTools({ arch, outDir, env = process.env }) {
+export function resolveSnapshotPin(snapshot, env = process.env) {
+  const tag = String(env[snapshot.versionEnvVar] ?? '').trim();
+  const sha256 = String(env[snapshot.sha256EnvVar] ?? '')
+    .trim()
+    .toLowerCase();
+  if (!/^v\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(tag)) {
+    throw new Error(
+      `Set ${snapshot.versionEnvVar} to one reviewed ${snapshot.name} release tag such as v10.5.7. The snapshot never follows latest.`
+    );
+  }
+  if (!/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new Error(
+      `Set ${snapshot.sha256EnvVar} to the SHA-256 of the ${snapshot.name} ${tag} source archive.`
+    );
+  }
+  return { tag, version: tag.slice(1), sha256 };
+}
+
+export function buildSourceArchiveUrl(repo, tag) {
+  return `https://github.com/${repo}/archive/refs/tags/${tag}.tar.gz`;
+}
+
+// GitHub serves a source archive from codeload.github.com. Only the two exact addresses of the
+// pinned repository and tag pass, so that host is open to nothing else.
+export function assertSafeSourceArchiveUrl(rawUrl, repo, tag) {
+  const parsed = new URL(rawUrl);
+  const expectedPath =
+    parsed.hostname === 'github.com'
+      ? `/${repo}/archive/refs/tags/${tag}.tar.gz`
+      : parsed.hostname === 'codeload.github.com'
+        ? `/${repo}/tar.gz/refs/tags/${tag}`
+        : null;
+  if (
+    parsed.protocol !== 'https:' ||
+    expectedPath === null ||
+    parsed.pathname !== expectedPath ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    throw new Error(`Refusing source archive URL outside the pinned repository and tag: ${rawUrl}`);
+  }
+  return parsed.toString();
+}
+
+async function readBodyCapped(response, maxBytes, label) {
+  const tooLarge = () => new Error(`${label} is larger than its limit of ${maxBytes} bytes.`);
+  const declared = Number(response.headers?.get?.('content-length') ?? Number.NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const whole = Buffer.from(await response.arrayBuffer());
+    if (whole.length > maxBytes) throw tooLarge();
+    return whole;
+  }
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+const TAR_BLOCK = 512;
+
+function printable(name) {
+  return JSON.stringify(String(name).slice(0, 200));
+}
+
+function tarText(field) {
+  const end = field.indexOf(0);
+  return field.subarray(0, end === -1 ? field.length : end).toString('utf8');
+}
+
+function tarNumber(field, label) {
+  const text = tarText(field).trim();
+  if ((field[0] & 0x80) !== 0 || !/^[0-7]*$/.test(text)) {
+    throw new Error(`Unsupported tar ${label} field.`);
+  }
+  return text === '' ? 0 : Number.parseInt(text, 8);
+}
+
+function isZeroFilled(bytes) {
+  for (const byte of bytes) if (byte !== 0) return false;
+  return true;
+}
+
+function parsePaxRecords(data) {
+  const records = new Map();
+  let offset = 0;
+  while (offset < data.length) {
+    const space = data.indexOf(0x20, offset);
+    const lengthText = space === -1 ? '' : data.subarray(offset, space).toString('latin1');
+    const end = offset + Number(lengthText);
+    if (!/^[1-9][0-9]{0,9}$/.test(lengthText) || end > data.length || data[end - 1] !== 0x0a) {
+      throw new Error('Malformed pax header in tar archive.');
+    }
+    const record = data.subarray(space + 1, end - 1).toString('utf8');
+    const equals = record.indexOf('=');
+    if (equals <= 0) throw new Error('Malformed pax header in tar archive.');
+    records.set(record.slice(0, equals), record.slice(equals + 1));
+    offset = end;
+  }
+  return records;
+}
+
+// Reads a POSIX tar (ustar and pax, which is what `git archive` writes) without unpacking it.
+// Every header checksum must hold, and a GNU header, a GNU extension or a size that only a pax
+// record can hold stops the read.
+export function listTarEntries(tar) {
+  const entries = [];
+  let offset = 0;
+  let extended = null;
+  let ended = false;
+  while (offset + TAR_BLOCK <= tar.length) {
+    const header = tar.subarray(offset, offset + TAR_BLOCK);
+    if (isZeroFilled(header)) {
+      ended = true;
+      break;
+    }
+    let sum = 0;
+    for (let index = 0; index < TAR_BLOCK; index += 1) {
+      sum += index >= 148 && index < 156 ? 0x20 : header[index];
+    }
+    if (sum !== tarNumber(header.subarray(148, 156), 'checksum')) {
+      throw new Error('Corrupt tar header: checksum mismatch.');
+    }
+    const size = tarNumber(header.subarray(124, 136), 'size');
+    const start = offset + TAR_BLOCK;
+    const end = start + size;
+    if (end > tar.length) throw new Error('Truncated tar archive.');
+    offset = start + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+
+    const flag = header[156] === 0 ? '0' : String.fromCharCode(header[156]);
+    if (flag === 'g' || flag === 'x') {
+      const records = parsePaxRecords(tar.subarray(start, end));
+      if (
+        records.has('size') ||
+        (flag === 'g' && (records.has('path') || records.has('linkpath')))
+      ) {
+        throw new Error('Unsupported pax header in tar archive.');
+      }
+      if (flag === 'x') {
+        if (extended !== null) throw new Error('Malformed pax header in tar archive.');
+        extended = records;
+      }
+      continue;
+    }
+    // Only a POSIX header has a name prefix at this offset. The old GNU header keeps other
+    // fields there, so it is refused instead of being read as a path.
+    if (header.subarray(257, 263).toString('latin1') !== 'ustar\0') {
+      throw new Error('Unsupported tar header: not POSIX ustar.');
+    }
+    let name = tarText(header.subarray(0, 100));
+    const prefix = tarText(header.subarray(345, 500));
+    if (prefix !== '') name = `${prefix}/${name}`;
+    if (extended?.has('path')) name = extended.get('path');
+    extended = null;
+    // Links, devices and pipes are named so that a caller can refuse them. Anything else, such
+    // as a GNU long name, is not part of the format this reader accepts.
+    const type =
+      flag === '0' ? 'file' : flag === '5' ? 'directory' : '12346'.includes(flag) ? 'other' : null;
+    if (type === null || (type === 'directory' && size !== 0)) {
+      throw new Error(`Unsupported tar entry type ${printable(flag)}.`);
+    }
+    entries.push({ path: name, type, start, end: type === 'file' ? end : start });
+  }
+  if (extended !== null) throw new Error('Malformed pax header in tar archive.');
+  if (!ended) throw new Error('The tar archive has no end marker.');
+  if (!isZeroFilled(tar.subarray(offset))) {
+    throw new Error('The tar archive has data after its end marker.');
+  }
+  return entries;
+}
+
+// Splits an entry name into its segments. An absolute path, a parent or empty segment, a
+// backslash and a control character are refused wherever they are in the archive.
+export function safeArchivePath(name) {
+  const text = typeof name === 'string' ? name : '';
+  const trimmed = text.endsWith('/') ? text.slice(0, -1) : text;
+  const segments = trimmed.split('/');
+  let plain = true;
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const code = trimmed.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f || code === 0x5c) plain = false;
+  }
+  if (
+    !plain ||
+    trimmed.length === 0 ||
+    trimmed.length > 4096 ||
+    trimmed.startsWith('/') ||
+    segments.some((segment) => segment === '' || segment === '.' || segment === '..')
+  ) {
+    throw new Error(`Refusing unsafe path in archive: ${printable(text)}`);
+  }
+  return segments;
+}
+
+// Chooses the regular files under the listed paths. A link or special entry there stops the
+// install; an entry elsewhere in the archive is never written.
+export function selectSnapshotFiles(tar, snapshot, version) {
+  const root = `${snapshot.repo.split('/')[1]}-${version}`;
+  const { limits } = snapshot;
+  const listedFiles = new Set(snapshot.files);
+  const perPath = new Map([...snapshot.directories, ...snapshot.files].map((path) => [path, 0]));
+  const seen = new Set();
+  const files = [];
+  let bytes = 0;
+  for (const entry of listTarEntries(tar)) {
+    const segments = safeArchivePath(entry.path);
+    if (segments[0] !== root) {
+      throw new Error(`Refusing archive entry outside ${root}/: ${printable(entry.path)}`);
+    }
+    const rel = segments.slice(1).join('/');
+    const owner = listedFiles.has(rel)
+      ? rel
+      : snapshot.directories.find((directory) => rel.startsWith(`${directory}/`));
+    if (owner === undefined) continue;
+    if (entry.type === 'directory' && owner !== rel) continue;
+    if (entry.type !== 'file') {
+      throw new Error(
+        `Refusing an entry that is not a regular file in the ${snapshot.name} snapshot: ${printable(rel)}`
+      );
+    }
+    const size = entry.end - entry.start;
+    if (seen.has(rel)) {
+      throw new Error(
+        `Refusing duplicate entry in the ${snapshot.name} snapshot: ${printable(rel)}`
+      );
+    }
+    seen.add(rel);
+    bytes += size;
+    if (size > limits.fileBytes || files.length >= limits.files || bytes > limits.bytes) {
+      throw new Error(
+        `The ${snapshot.name} snapshot is over its limit of ${limits.files} files, ${limits.bytes} bytes in all or ${limits.fileBytes} bytes in one file.`
+      );
+    }
+    files.push({ rel, start: entry.start, end: entry.end });
+    perPath.set(owner, perPath.get(owner) + 1);
+  }
+  const missing = [...perPath].filter(([, count]) => count === 0).map(([path]) => path);
+  if (missing.length > 0) {
+    throw new Error(
+      `The ${snapshot.name} ${version} archive has no files for ${missing.join(', ')}. Review the layout of that release before changing the pin.`
+    );
+  }
+  return { root, files, bytes };
+}
+
+// Unpacks the listed paths into a new directory beside `destDir`, then moves it into place, so a
+// refused archive leaves nothing behind. Files are written by this process: no archive tool runs,
+// no link is ever created, and modes never come from the archive.
+export function extractTemplateSnapshot(archive, snapshot, version, destDir) {
+  let tar;
+  try {
+    tar = gunzipSync(archive, { maxOutputLength: snapshot.limits.tarBytes });
+  } catch (error) {
+    throw new Error(
+      `Could not unpack the ${snapshot.name} archive within ${snapshot.limits.tarBytes} bytes: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error }
+    );
+  }
+  const plan = selectSnapshotFiles(tar, snapshot, version);
+  mkdirSync(dirname(destDir), { recursive: true });
+  const staging = mkdtempSync(join(dirname(destDir), `.${snapshot.dir}-`));
+  try {
+    let licenseSha256 = null;
+    for (const file of plan.files) {
+      const dest = join(staging, ...file.rel.split('/'));
+      if (!dest.startsWith(staging + sep)) {
+        throw new Error(`Refusing to write outside the snapshot directory: ${printable(file.rel)}`);
+      }
+      const data = tar.subarray(file.start, file.end);
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o755 });
+      writeFileSync(dest, data, { flag: 'wx', mode: 0o644 });
+      if (file.rel === snapshot.licenseFile) {
+        licenseSha256 = createHash('sha256').update(data).digest('hex');
+      }
+    }
+    chmodSync(staging, 0o755);
+    rmSync(destDir, { recursive: true, force: true });
+    renameSync(staging, destDir);
+    return { files: plan.files.length, bytes: plan.bytes, licenseSha256 };
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function installTemplateSnapshot(
+  snapshot,
+  { outDir, env = process.env, apiHeaders, downloadHeaders, fetchImpl = fetch }
+) {
+  const pin = resolveSnapshotPin(snapshot, env);
+  const release = await fetchReleaseMetadata(
+    snapshot.repo,
+    pin.tag,
+    apiHeaders,
+    downloadHeaders,
+    fetchImpl
+  );
+  if (release.tag_name !== pin.tag || release.draft === true || release.prerelease === true) {
+    throw new Error(`${snapshot.name} ${pin.tag} is not a published stable release.`);
+  }
+  const archiveName = `${snapshot.repo.split('/')[1]}-${pin.version}.tar.gz`;
+  const checksumAssets = (release.assets ?? []).filter(
+    (entry) => typeof entry?.name === 'string' && CHECKSUM_ASSET_RE.test(entry.name)
+  );
+  if (checksumAssets.length !== 1) {
+    throw new Error(
+      `Expected exactly 1 checksums file in the ${snapshot.name} ${pin.tag} release, found ${checksumAssets.length}.`
+    );
+  }
+  const published = await readReleaseChecksum(
+    checksumAssets[0],
+    archiveName,
+    downloadHeaders,
+    fetchImpl
+  );
+  if (published !== pin.sha256) {
+    throw new Error(
+      `${snapshot.sha256EnvVar} is ${pin.sha256}, but the ${snapshot.name} ${pin.tag} release publishes ${published} for ${archiveName}. Review the release before changing the pin.`
+    );
+  }
+
+  const archiveUrl = buildSourceArchiveUrl(snapshot.repo, pin.tag);
+  const response = await fetchWithRetry(
+    archiveUrl,
+    { headers: downloadHeaders },
+    3,
+    fetchImpl,
+    (url) => assertSafeSourceArchiveUrl(url, snapshot.repo, pin.tag)
+  );
+  const archive = await readBodyCapped(response, snapshot.limits.archiveBytes, archiveName);
+  const verifiedSha256 = verifyBufferSha256(
+    archive,
+    pin.sha256,
+    `${snapshot.name} (${archiveName})`
+  );
+  const unpacked = extractTemplateSnapshot(
+    archive,
+    snapshot,
+    pin.version,
+    join(resolve(outDir), snapshot.dir)
+  );
+  console.log(
+    `Installed ${snapshot.name} ${pin.tag} (${unpacked.files} files) sha256:${verifiedSha256.slice(0, 12)}...`
+  );
+  return [
+    snapshot.name,
+    {
+      repo: snapshot.repo,
+      tag: pin.tag,
+      asset: archiveName,
+      url: archiveUrl,
+      sha256: verifiedSha256,
+      license: snapshot.license,
+      license_sha256: unpacked.licenseSha256,
+      files: unpacked.files,
+      bytes: unpacked.bytes,
+      paths: [...snapshot.directories, ...snapshot.files],
+    },
+  ];
+}
+
+async function installScannerTool(
+  tool,
+  { arch, targetDir, workDir, env, apiHeaders, downloadHeaders, fetchImpl }
+) {
+  const requestedVersion = resolveToolVersion(tool, env);
+  const release = await fetchToolRelease(
+    tool,
+    requestedVersion,
+    apiHeaders,
+    downloadHeaders,
+    fetchImpl
+  );
+  const tag = String(release.tag_name ?? '');
+  if (!tag) throw new Error(`Missing tag_name in release metadata for ${tool.repo}`);
+
+  const asset = selectReleaseAsset(tool, release.assets, arch);
+  const expectedSha256 = await resolveExpectedSha256(
+    asset,
+    release.assets,
+    downloadHeaders,
+    fetchImpl
+  );
+
+  const downloadUrl = assertSafeReleaseUrl(asset.browser_download_url);
+  const binResp = await fetchWithRetry(downloadUrl, { headers: downloadHeaders }, 3, fetchImpl);
+  const buffer = Buffer.from(await binResp.arrayBuffer());
+  const verifiedSha256 = verifyBufferSha256(buffer, expectedSha256, `${tool.name} (${asset.name})`);
+
+  const destBin = join(targetDir, tool.bin);
+  if (tool.format === 'raw') {
+    writeFileSync(destBin, buffer, { mode: 0o755 });
+  } else {
+    const archivePath = join(workDir, `${tool.name}-${asset.name}`);
+    const extractDir = join(workDir, `${tool.name}-extract`);
+    mkdirSync(extractDir, { recursive: true });
+    writeFileSync(archivePath, buffer);
+    if (tool.format === 'tar.gz') {
+      execFileSync('tar', ['--no-same-owner', '-xzf', archivePath, '-C', extractDir], {
+        stdio: 'pipe',
+      });
+    } else if (tool.format === 'zip') {
+      execFileSync('unzip', ['-q', '-o', archivePath, '-d', extractDir], {
+        stdio: 'pipe',
+      });
+    } else {
+      throw new Error(`Unsupported archive format for ${tool.name}: ${tool.format}`);
+    }
+    const extractedBin = findBinaryRecursive(extractDir, tool.bin);
+    if (!extractedBin) {
+      throw new Error(`Could not locate binary ${tool.bin} inside ${asset.name}`);
+    }
+    copyFileSync(extractedBin, destBin);
+    rmSync(extractDir, { recursive: true, force: true });
+    rmSync(archivePath, { force: true });
+  }
+  chmodSync(destBin, 0o755);
+
+  console.log(`Installed ${tool.name} ${tag} (${arch}) sha256:${verifiedSha256.slice(0, 12)}...`);
+  return [
+    tool.name,
+    {
+      repo: tool.repo,
+      tag,
+      asset: asset.name,
+      url: downloadUrl,
+      sha256: verifiedSha256,
+      license: tool.license,
+    },
+  ];
+}
+
+// `only` names a subset of the binaries and snapshots, to check one item outside an image build.
+// Its manifest is incomplete, and the scanner notice step refuses an incomplete manifest.
+export async function installAllScannerTools({
+  arch,
+  outDir,
+  env = process.env,
+  fetchImpl = fetch,
+  only = null,
+}) {
   const normalizedArch = normalizeArch(arch);
   const targetDir = resolve(outDir);
+  const known = [...SCANNER_TOOLS, ...SCANNER_TEMPLATE_SNAPSHOTS].map((item) => item.name);
+  if (only !== null && (only.length === 0 || only.some((name) => !known.includes(name)))) {
+    throw new Error(`--only takes names from this list: ${known.join(', ')}`);
+  }
+  const chosen = (item) => only === null || only.includes(item.name);
+  // A missing or malformed version or pin stops the install before any download starts.
+  for (const tool of SCANNER_TOOLS.filter(chosen)) resolveToolVersion(tool, env);
+  for (const snapshot of SCANNER_TEMPLATE_SNAPSHOTS.filter(chosen)) {
+    resolveSnapshotPin(snapshot, env);
+  }
   mkdirSync(targetDir, { recursive: true });
 
   const token = readGithubToken(env);
@@ -568,77 +1107,30 @@ export async function installAllScannerTools({ arch, outDir, env = process.env }
     arch: normalizedArch,
     generated_at: new Date().toISOString(),
     tools: {},
+    templates: {},
   };
 
   const workDir = mkdtempSync(join(tmpdir(), 'panoptes-engines-'));
   try {
-    const installed = await Promise.all(
-      SCANNER_TOOLS.map(async (tool) => {
-        const requestedVersion = resolveToolVersion(tool, env);
-        const release = await fetchToolRelease(tool, requestedVersion, apiHeaders, downloadHeaders);
-        const tag = String(release.tag_name ?? '');
-        if (!tag) throw new Error(`Missing tag_name in release metadata for ${tool.repo}`);
+    const shared = { env, apiHeaders, downloadHeaders, fetchImpl };
+    const [tools, templates] = await Promise.all([
+      Promise.all(
+        SCANNER_TOOLS.filter(chosen).map((tool) =>
+          installScannerTool(tool, { ...shared, arch: normalizedArch, targetDir, workDir })
+        )
+      ),
+      Promise.all(
+        SCANNER_TEMPLATE_SNAPSHOTS.filter(chosen).map((snapshot) =>
+          installTemplateSnapshot(snapshot, { ...shared, outDir: targetDir })
+        )
+      ),
+    ]);
 
-        const asset = selectReleaseAsset(tool, release.assets, normalizedArch);
-        const expectedSha256 = await resolveExpectedSha256(asset, release.assets, downloadHeaders);
-
-        const downloadUrl = assertSafeReleaseUrl(asset.browser_download_url);
-        const binResp = await fetchWithRetry(downloadUrl, { headers: downloadHeaders });
-        const buffer = Buffer.from(await binResp.arrayBuffer());
-        const verifiedSha256 = verifyBufferSha256(
-          buffer,
-          expectedSha256,
-          `${tool.name} (${asset.name})`
-        );
-
-        const destBin = join(targetDir, tool.bin);
-        if (tool.format === 'raw') {
-          writeFileSync(destBin, buffer, { mode: 0o755 });
-        } else {
-          const archivePath = join(workDir, `${tool.name}-${asset.name}`);
-          const extractDir = join(workDir, `${tool.name}-extract`);
-          mkdirSync(extractDir, { recursive: true });
-          writeFileSync(archivePath, buffer);
-          if (tool.format === 'tar.gz') {
-            execFileSync('tar', ['--no-same-owner', '-xzf', archivePath, '-C', extractDir], {
-              stdio: 'pipe',
-            });
-          } else if (tool.format === 'zip') {
-            execFileSync('unzip', ['-q', '-o', archivePath, '-d', extractDir], {
-              stdio: 'pipe',
-            });
-          } else {
-            throw new Error(`Unsupported archive format for ${tool.name}: ${tool.format}`);
-          }
-          const extractedBin = findBinaryRecursive(extractDir, tool.bin);
-          if (!extractedBin) {
-            throw new Error(`Could not locate binary ${tool.bin} inside ${asset.name}`);
-          }
-          copyFileSync(extractedBin, destBin);
-          rmSync(extractDir, { recursive: true, force: true });
-          rmSync(archivePath, { force: true });
-        }
-        chmodSync(destBin, 0o755);
-
-        console.log(
-          `Installed ${tool.name} ${tag} (${normalizedArch}) sha256:${verifiedSha256.slice(0, 12)}...`
-        );
-        return [
-          tool.name,
-          {
-            repo: tool.repo,
-            tag,
-            asset: asset.name,
-            url: downloadUrl,
-            sha256: verifiedSha256,
-            license: tool.license,
-          },
-        ];
-      })
-    );
-
-    for (const [name, entry] of installed) {
+    for (const [name, entry] of tools) {
       manifest.tools[name] = entry;
+    }
+    for (const [name, entry] of templates) {
+      manifest.templates[name] = entry;
     }
 
     writeFileSync(join(targetDir, 'versions.json'), JSON.stringify(manifest, null, 2) + '\n', {
@@ -653,6 +1145,7 @@ export async function installAllScannerTools({ arch, outDir, env = process.env }
 function parseCliArgs(argv) {
   let arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
   let outDir = '/engines';
+  let only = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') return { help: true };
@@ -660,21 +1153,27 @@ function parseCliArgs(argv) {
       arch = argv[++i];
     } else if (arg === '--out' && argv[i + 1]) {
       outDir = argv[++i];
+    } else if (arg === '--only' && argv[i + 1]) {
+      only = argv[++i].split(',').map((name) => name.trim());
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { help: false, arch, outDir };
+  return { help: false, arch, outDir, only };
 }
 
 if (isMainModule()) {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.help) {
-    console.log('Usage: node scripts/install-scanner-tools.mjs --arch <amd64|arm64> --out <dir>');
+    console.log(
+      'Usage: node scripts/install-scanner-tools.mjs --arch <amd64|arm64> --out <dir> [--only <name,...>]'
+    );
   } else {
-    void installAllScannerTools({ arch: args.arch, outDir: args.outDir }).catch((error) => {
-      console.error(error instanceof Error ? error.message : String(error));
-      process.exitCode = 1;
-    });
+    void installAllScannerTools({ arch: args.arch, outDir: args.outDir, only: args.only }).catch(
+      (error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
+    );
   }
 }

@@ -71,13 +71,20 @@ COPY packages/ packages/
 RUN pnpm --filter @panoptes/api --filter @panoptes/scanner --filter @panoptes/worker --filter @panoptes/site run build && \
   NODE_PATH=/src/packages/db/node_modules pnpm exec esbuild scripts/demo-seed.mjs --bundle --platform=node --target=node24 --format=esm --outfile=apps/api/dist/bin/demo-seed.js --banner:js="import {createRequire as __panoptesCreateRequire} from 'node:module'; const require=__panoptesCreateRequire(import.meta.url);"
 
-# Fetches the 9 optional scanner binaries for TARGETARCH from their official GitHub Releases
+# Fetches the 10 optional scanner binaries for TARGETARCH from their official GitHub Releases
 # (defaulting to latest, overridable via *_VERSION ARGs) and verifies every download against
 # the release asset's live SHA-256 digest before extracting to /engines/ and writing
 # /engines/versions.json. While the latest release is still without its files, latest means the
 # newest earlier release. Only the optional scanner stage copies them; the default runtime
 # image for the API and worker never includes them. The stage runs on the build machine's own
 # platform, because Node can crash under emulation and nothing here runs a downloaded binary.
+#
+# The nuclei-templates snapshot never follows latest. NUCLEI_TEMPLATES_VERSION and
+# NUCLEI_TEMPLATES_SHA256 pin one release tag and the SHA-256 of its source archive; the pair must
+# be a reviewed one in scripts/scanner-notices-data.mjs, so change the three together. The archive
+# must also match the checksums file of that release. Only the template paths listed in
+# scripts/install-scanner-tools.mjs are unpacked, unmodified, to /engines/nuclei-templates/.
+# katana and the snapshot serve the authorized red-team lanes only, never a default scan.
 FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS engines
 ARG TARGETARCH
 ARG SCANNER_CACHE_BUST=
@@ -90,6 +97,9 @@ ARG OSV_SCANNER_VERSION=latest
 ARG ZIZMOR_VERSION=latest
 ARG ACTIONLINT_VERSION=latest
 ARG NUCLEI_VERSION=latest
+ARG KATANA_VERSION=latest
+ARG NUCLEI_TEMPLATES_VERSION=v10.5.7
+ARG NUCLEI_TEMPLATES_SHA256=121066e536e2337ab68d7f2b91893b914b63cd5f1853d29fcfe8a1b5b008250e
 RUN set -eu; \
   node -e 'require("node:fs").writeFileSync("/tmp/node-ca.crt", require("node:tls").rootCertificates.join("\n") + "\n")'; \
   printf 'Acquire::https::CaInfo "/tmp/node-ca.crt";\n' > /etc/apt/apt.conf.d/99bootstrap-ca; \
@@ -112,11 +122,21 @@ RUN --mount=type=secret,id=github_token,required=false set -eu; \
   ZIZMOR_VERSION="${ZIZMOR_VERSION}" \
   ACTIONLINT_VERSION="${ACTIONLINT_VERSION}" \
   NUCLEI_VERSION="${NUCLEI_VERSION}" \
+  KATANA_VERSION="${KATANA_VERSION}" \
+  NUCLEI_TEMPLATES_VERSION="${NUCLEI_TEMPLATES_VERSION}" \
+  NUCLEI_TEMPLATES_SHA256="${NUCLEI_TEMPLATES_SHA256}" \
   node /tmp/install-scanner-tools.mjs --arch "${TARGETARCH}" --out /engines; \
   rm -f /tmp/install-scanner-tools.mjs; \
-  for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei; do \
+  for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei katana; do \
     test -x "/engines/$b"; \
   done; \
+  for d in http/cves http/exposures http/misconfiguration http/exposed-panels http/technologies \
+    http/vulnerabilities http/default-logins dast helpers; do \
+    test -d "/engines/nuclei-templates/$d"; \
+  done; \
+  test -f /engines/nuclei-templates/.nuclei-ignore; \
+  test -f /engines/nuclei-templates/LICENSE.md; \
+  test -z "$(find /engines/nuclei-templates ! -type f ! -type d)"; \
   test -f /engines/versions.json
 
 # The scanner's exact binary manifest selects reviewed license identities. This branch of build
@@ -145,8 +165,11 @@ RUN set -eu; \
   rm -f /etc/apt/apt.conf.d/99bootstrap-ca /tmp/node-ca.crt; \
   test "$(git --version)" = "git version 2.39.5"; \
   test "$(bwrap --version)" = "bubblewrap 0.8.0"
-COPY --from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/opengrep /engines/gitleaks /engines/kingfisher /engines/trivy /engines/syft /engines/osv-scanner /engines/zizmor /engines/actionlint /engines/nuclei /usr/local/bin/
+COPY --from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/opengrep /engines/gitleaks /engines/kingfisher /engines/trivy /engines/syft /engines/osv-scanner /engines/zizmor /engines/actionlint /engines/nuclei /engines/katana /usr/local/bin/
 COPY --from=engines --chown=root:node --chmod=u=r,g=r,o= /engines/versions.json /opt/desk/scanner-versions.json
+# Template data for the authorized red-team template lane only. The passive nuclei engine keeps
+# its own trusted root, /opt/desk/rules/nuclei-passive, and never reads this directory.
+COPY --from=engines --chown=root:node --chmod=u=rX,g=rX,o= /engines/nuclei-templates/ rules/nuclei-templates/
 COPY --from=dependencies --chown=root:node --chmod=u=rX,g=rX,o= /usr/local/lib/pnpm/ /usr/local/lib/pnpm/
 COPY --chown=root:node --chmod=u=rX,g=rX,o= rules/opengrep/ rules/opengrep/
 ENV PANOPTES_SCANNER_OPENGREP_BIN=/usr/local/bin/opengrep \
@@ -158,6 +181,8 @@ ENV PANOPTES_SCANNER_OPENGREP_BIN=/usr/local/bin/opengrep \
   PANOPTES_SCANNER_ZIZMOR_BIN=/usr/local/bin/zizmor \
   PANOPTES_SCANNER_ACTIONLINT_BIN=/usr/local/bin/actionlint \
   PANOPTES_SCANNER_NUCLEI_BIN=/usr/local/bin/nuclei \
+  PANOPTES_SCANNER_KATANA_BIN=/usr/local/bin/katana \
+  PANOPTES_SCANNER_NUCLEI_TEMPLATES=/opt/desk/rules/nuclei-templates \
   PANOPTES_SCANNER_OPENGREP_RULES=/opt/desk/rules/opengrep
 COPY --from=build --chown=root:node --chmod=u=rX,g=rX,o= /src/apps/scanner/dist/ scanner/
 COPY --from=build --chown=root:node --chmod=u=rX,g=rX,o= /src/vendor/cloudflare-security-audit-skill/ vendor/cloudflare-security-audit-skill/

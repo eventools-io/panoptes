@@ -5,7 +5,11 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SCANNER_NOTICE_PROVENANCE } from './scanner-notices-data.mjs';
+import {
+  SCANNER_NOTICE_PROVENANCE,
+  SCANNER_TEMPLATE_NOTICE_PROVENANCE,
+  templateNoticeLabel,
+} from './scanner-notices-data.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const check = process.argv[2] === '--check';
@@ -126,6 +130,16 @@ for (const engine of SCANNER_NOTICE_PROVENANCE) {
     [
       name + ' (' + engine.license + ')',
       ...engine.files.map((file) => pinnedFile('scanner', file.name, file.sha256)),
+    ].join('\n\n')
+  );
+}
+// Template data bundled beside the scanner binaries, pinned by tag and archive SHA-256.
+for (const snapshot of SCANNER_TEMPLATE_NOTICE_PROVENANCE) {
+  sections.set(
+    snapshot.name + '@' + snapshot.baselineVersion,
+    [
+      templateNoticeLabel(snapshot, snapshot.baselineVersion),
+      ...snapshot.files.map((file) => pinnedFile('scanner', file.name, file.sha256)),
     ].join('\n\n')
   );
 }

@@ -255,7 +255,7 @@ jobs:
         run: pnpm exec vitest run scripts/recovery.test.ts scripts/db-upgrade.test.ts
 
   docker-smoke:
-    name: Docker hardening and 9-binary scanner smoke
+    name: Docker hardening and 10-binary scanner smoke
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -297,9 +297,10 @@ jobs:
             test -f /opt/desk/worker/bin/main.js
             test -f /opt/desk/site/NOTICE.txt
             ! command -v git >/dev/null 2>&1
-            for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei; do
-              ! command -v "$b" >/dev/null 2>&1
+            for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei katana; do
+              if command -v "$b" >/dev/null 2>&1; then echo "unexpected $b in the desk image" >&2; exit 1; fi
             done
+            if test -e /opt/desk/rules/nuclei-templates; then echo "unexpected template snapshot in the desk image" >&2; exit 1; fi
           '
 
       - name: Build scanner image smoke
@@ -315,7 +316,7 @@ jobs:
           cache-from: type=gha,scope=scanner-smoke
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=scanner-smoke' || '' }}
 
-      - name: Verify scanner image hardening and live 9-binary compatibility
+      - name: Verify scanner image hardening and live 10-binary compatibility
         run: |
           set -euo pipefail
           docker run --rm --entrypoint sh panoptes-scanner:ci-smoke -c '
@@ -324,9 +325,13 @@ jobs:
             test -f /opt/desk/scanner/bin/compat-parsers.js
             test -f /opt/desk/scanner-versions.json
             test -f /opt/desk/NOTICE.txt
-            for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei; do
-              test -x "/usr/local/bin/$b"
+            for b in opengrep gitleaks kingfisher trivy syft osv-scanner zizmor actionlint nuclei katana; do
+              test -x "/usr/local/bin/$b" || { echo "missing $b in the scanner image" >&2; exit 1; }
             done
+            for f in LICENSE.md .nuclei-ignore http/cves dast helpers; do
+              test -r "/opt/desk/rules/nuclei-templates/$f" || { echo "missing $f in the template snapshot" >&2; exit 1; }
+            done
+            if test -w /opt/desk/rules/nuclei-templates; then echo "the template snapshot is writable" >&2; exit 1; fi
           '
           docker run --rm \
             -v "$PWD/scripts/scanner-live-compat.mjs:/tmp/scanner-live-compat.mjs:ro" \
@@ -385,7 +390,7 @@ jobs:
             echo "| Unit, database and autoupdate tests | \`${RES_TESTS}\` |"
             echo "| Playwright E2E and WCAG 2.2 AA accessibility | \`${RES_E2E}\` |"
             echo "| Backup, interruption and recovery proof | \`${RES_RECOVERY}\` |"
-            echo "| Docker hardening and 9-binary scanner smoke | \`${RES_DOCKER}\` |"
+            echo "| Docker hardening and 10-binary scanner smoke | \`${RES_DOCKER}\` |"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 

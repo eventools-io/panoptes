@@ -555,7 +555,7 @@ export const PORTAL_GUIDES = [
     section: 'Engineering',
     group: 'Engineering handbooks',
     summary:
-      '9 pinned external binaries, 13 core toggles, 5 flagship native analyzers, static package reachability, SHA-256 verification, and Postgres security_monitor.',
+      '10 bundled external binaries, a pinned template snapshot, 13 core toggles, 5 flagship native analyzers, static package reachability, SHA-256 verification, and Postgres security_monitor.',
   },
   {
     source: 'docs/agents/providers-and-integrations.md',

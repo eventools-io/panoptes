@@ -42,7 +42,7 @@ SOFTWARE.
 
 ## Optional scanner container binaries
 
-All nine scanner binaries bundled in the optional `scanner` container target default to upstream `latest` GitHub Releases in `Dockerfile` (overridable via `*_VERSION` build ARGs; the newest earlier release while the latest one has no files yet), are verified at build time against each official release asset's SHA-256 digest by [scripts/install-scanner-tools.mjs](scripts/install-scanner-tools.mjs), and have their exact resolved release tags and SHA-256 checksums recorded inside the image at `/opt/desk/scanner-versions.json`. Verbatim upstream license and notice texts below are verified by [scripts/notices.mjs](scripts/notices.mjs) against the reviewed baseline versions:
+All ten scanner binaries bundled in the optional `scanner` container target default to upstream `latest` GitHub Releases in `Dockerfile` (overridable via `*_VERSION` build ARGs; the newest earlier release while the latest one has no files yet), are verified at build time against each official release asset's SHA-256 digest by [scripts/install-scanner-tools.mjs](scripts/install-scanner-tools.mjs), and have their exact resolved release tags and SHA-256 checksums recorded inside the image at `/opt/desk/scanner-versions.json`. Verbatim upstream license and notice texts below are verified by [scripts/notices.mjs](scripts/notices.mjs) against the reviewed baseline versions:
 
 | Engine      | Reviewed baseline | Repository                                   | License                                 | Verbatim Notice Files                                                                                                    |
 | ----------- | ----------------- | -------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -55,3 +55,19 @@ All nine scanner binaries bundled in the optional `scanner` container target def
 | Zizmor      | `1.33.1`          | `https://github.com/zizmorcore/zizmor`       | MIT                                     | [zizmor-LICENSE](third-party/scanner/zizmor-LICENSE)                                                                     |
 | Actionlint  | `1.7.12`          | `https://github.com/rhysd/actionlint`        | MIT                                     | [actionlint-LICENSE](third-party/scanner/actionlint-LICENSE)                                                             |
 | Nuclei      | `3.11.1`          | `https://github.com/projectdiscovery/nuclei` | MIT                                     | [nuclei-LICENSE](third-party/scanner/nuclei-LICENSE)                                                                     |
+| Katana      | `1.9.0`           | `https://github.com/projectdiscovery/katana` | MIT                                     | [katana-LICENSE](third-party/scanner/katana-LICENSE)                                                                     |
+
+Katana is the crawler of the authorized red-team crawl lane. No default scan runs it.
+
+## Optional scanner container template snapshot
+
+The optional `scanner` container target also bundles one pinned snapshot of `nuclei-templates`, used only by the authorized red-team template lane and never by a default scan or by the passive Nuclei engine.
+
+- Repository: `https://github.com/projectdiscovery/nuclei-templates`
+- Pinned release: `v10.5.7`, source archive `nuclei-templates-10.5.7.tar.gz`
+- Source archive SHA-256: `121066e536e2337ab68d7f2b91893b914b63cd5f1853d29fcfe8a1b5b008250e`
+- Bundled paths, unmodified: `http/cves`, `http/exposures`, `http/misconfiguration`, `http/exposed-panels`, `http/technologies`, `http/vulnerabilities`, `http/default-logins`, `dast`, `helpers`, `.nuclei-ignore`, `LICENSE.md`
+- Location in the image: `/opt/desk/rules/nuclei-templates`
+- License: MIT ([nuclei-templates-LICENSE](third-party/scanner/nuclei-templates-LICENSE))
+
+The tag and the digest are build ARGs of the `Dockerfile` (`NUCLEI_TEMPLATES_VERSION`, `NUCLEI_TEMPLATES_SHA256`). [scripts/install-scanner-tools.mjs](scripts/install-scanner-tools.mjs) checks the archive against that digest and against the checksums file of the release, and [scripts/scanner-notices.mjs](scripts/scanner-notices.mjs) stops the build unless the pair is a reviewed one in [scripts/scanner-notices-data.mjs](scripts/scanner-notices-data.mjs). The image records the tag, the digest and the file count at `/opt/desk/scanner-versions.json`.

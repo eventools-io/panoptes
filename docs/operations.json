@@ -11288,7 +11288,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -15209,7 +15212,10 @@
                   "redteam.map",
                   "redteam.test",
                   "redteam.agent",
-                  "redteam.offensive"
+                  "redteam.offensive",
+                  "redteam.active",
+                  "redteam.crawl",
+                  "redteam.templates"
                 ]
               },
               "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -15742,7 +15748,10 @@
                   "redteam.map",
                   "redteam.test",
                   "redteam.agent",
-                  "redteam.offensive"
+                  "redteam.offensive",
+                  "redteam.active",
+                  "redteam.crawl",
+                  "redteam.templates"
                 ]
               },
               "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -22848,7 +22857,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "repo": { "type": ["string", "null"] },
@@ -43295,7 +43307,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -46195,6 +46210,274 @@
       }
     },
     {
+      "name": "redteam.active_queue",
+      "title": "Queue active red-team checks",
+      "description": "Queues one bounded run of the non-destructive active check catalog against the reviewed surfaces of an offensive-mode workflow. Proven weaknesses become candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
+      "scope": "run",
+      "write": true,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "redteam_active_queue",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "acknowledged": { "type": "boolean", "const": true },
+          "surface_ids": {
+            "minItems": 1,
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+            }
+          },
+          "check_classes": {
+            "minItems": 1,
+            "maxItems": 7,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["sqli", "xss", "ssti", "path-traversal", "open-redirect", "cmdi", "exposure"]
+            }
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "coverage": { "default": "full", "type": "string", "enum": ["full", "ledger"] },
+          "include_mutating": { "default": false, "type": "boolean" },
+          "recheck": { "default": false, "type": "boolean" },
+          "discover": { "default": true, "type": "boolean" },
+          "max_requests": { "default": 400, "type": "integer", "minimum": 10, "maximum": 2000 }
+        },
+        "required": ["workflow_id", "acknowledged"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "engagement_id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "name": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "mode": { "type": "string", "enum": ["internal", "bounty"] },
+              "environment": { "type": "string", "enum": ["local", "staging", "prod"] },
+              "source_repo": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_branch": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_commit": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "base_url": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "rate_limit": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "forbidden_classes": { "type": "array", "items": { "type": "string" } },
+              "forbidden_methods": { "type": "array", "items": { "type": "string" } },
+              "write_acknowledged": { "type": "boolean" },
+              "execution_mode": {
+                "type": "string",
+                "enum": ["scans", "agents", "hybrid", "offensive"]
+              },
+              "auto_advance": { "type": "boolean" },
+              "budget_micros": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "spent_micros": { "type": "string", "pattern": "^[0-9]+$" },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "intake",
+                  "mapping",
+                  "planned",
+                  "testing",
+                  "review",
+                  "closing",
+                  "reported",
+                  "failed"
+                ]
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_markdown": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_digest_sha256": {
+                "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }]
+              },
+              "created_by": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "created_at": { "type": "string", "format": "date-time" },
+              "updated_at": { "type": "string", "format": "date-time" }
+            },
+            "required": [
+              "id",
+              "engagement_id",
+              "name",
+              "mode",
+              "environment",
+              "source_repo",
+              "source_branch",
+              "source_commit",
+              "base_url",
+              "rate_limit",
+              "forbidden_classes",
+              "forbidden_methods",
+              "write_acknowledged",
+              "execution_mode",
+              "auto_advance",
+              "budget_micros",
+              "spent_micros",
+              "stage",
+              "summary",
+              "report_markdown",
+              "report_digest_sha256",
+              "created_by",
+              "created_at",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          },
+          "scan_job": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "kind": { "type": "string" },
+              "state": { "type": "string" },
+              "deduplicated": { "type": "boolean" }
+            },
+            "required": ["id", "kind", "state", "deduplicated"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["workflow", "scan_job"],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "redteam.agent_queue",
       "title": "Queue a red-team agent draft",
       "description": "Queues recon, hunt or verify work on a selected local or cloud model profile. Output remains a draft pending human review.",
@@ -47667,6 +47950,467 @@
       }
     },
     {
+      "name": "redteam.assessment_queue",
+      "title": "Queue an autonomous red-team assessment",
+      "description": "Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. The template stage runs the exposures, misconfiguration and dast profiles unless profiles says otherwise; dast sends upstream fuzzing payloads with delays and OR conditions. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
+      "scope": "run",
+      "write": true,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "redteam_assessment_queue",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "acknowledged": { "type": "boolean", "const": true },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "stages": {
+            "default": ["crawl", "active", "templates"],
+            "minItems": 1,
+            "maxItems": 3,
+            "type": "array",
+            "items": { "type": "string", "enum": ["crawl", "active", "templates"] }
+          },
+          "accept_discovered": { "default": false, "type": "boolean" },
+          "include_mutating": { "default": false, "type": "boolean" },
+          "coverage": { "default": "full", "type": "string", "enum": ["full", "ledger"] },
+          "depth": { "default": 3, "type": "integer", "minimum": 1, "maximum": 5 },
+          "profiles": {
+            "default": ["exposures", "misconfiguration", "dast"],
+            "minItems": 1,
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "exposures",
+                "misconfiguration",
+                "exposed-panels",
+                "technologies",
+                "cves",
+                "vulnerabilities",
+                "default-logins",
+                "dast"
+              ]
+            }
+          },
+          "crawl_max_requests": {
+            "default": 1000,
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 5000
+          },
+          "active_max_requests": {
+            "default": 2000,
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 2000
+          },
+          "templates_max_requests": {
+            "default": 3000,
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 20000
+          }
+        },
+        "required": ["workflow_id", "acknowledged"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "engagement_id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "name": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "mode": { "type": "string", "enum": ["internal", "bounty"] },
+              "environment": { "type": "string", "enum": ["local", "staging", "prod"] },
+              "source_repo": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_branch": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_commit": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "base_url": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "rate_limit": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "forbidden_classes": { "type": "array", "items": { "type": "string" } },
+              "forbidden_methods": { "type": "array", "items": { "type": "string" } },
+              "write_acknowledged": { "type": "boolean" },
+              "execution_mode": {
+                "type": "string",
+                "enum": ["scans", "agents", "hybrid", "offensive"]
+              },
+              "auto_advance": { "type": "boolean" },
+              "budget_micros": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "spent_micros": { "type": "string", "pattern": "^[0-9]+$" },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "intake",
+                  "mapping",
+                  "planned",
+                  "testing",
+                  "review",
+                  "closing",
+                  "reported",
+                  "failed"
+                ]
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_markdown": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_digest_sha256": {
+                "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }]
+              },
+              "created_by": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "created_at": { "type": "string", "format": "date-time" },
+              "updated_at": { "type": "string", "format": "date-time" }
+            },
+            "required": [
+              "id",
+              "engagement_id",
+              "name",
+              "mode",
+              "environment",
+              "source_repo",
+              "source_branch",
+              "source_commit",
+              "base_url",
+              "rate_limit",
+              "forbidden_classes",
+              "forbidden_methods",
+              "write_acknowledged",
+              "execution_mode",
+              "auto_advance",
+              "budget_micros",
+              "spent_micros",
+              "stage",
+              "summary",
+              "report_markdown",
+              "report_digest_sha256",
+              "created_by",
+              "created_at",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          },
+          "scan_job": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "kind": { "type": "string" },
+              "state": { "type": "string" },
+              "deduplicated": { "type": "boolean" }
+            },
+            "required": ["id", "kind", "state", "deduplicated"],
+            "additionalProperties": false
+          },
+          "stages": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["crawl", "active", "templates"] }
+          }
+        },
+        "required": ["workflow", "scan_job", "stages"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "redteam.candidate_list",
+      "title": "List red-team candidates that wait for review",
+      "description": "Lists the candidates that the active-testing lanes recorded for a workflow and that still wait for review, oldest first, in pages, with the number that wait in all. Decided candidates and agent drafts are not listed. Review one with redteam.finding_review.",
+      "scope": "read",
+      "write": false,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "redteam_candidate_list",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "limit": { "default": 50, "type": "integer", "minimum": 1, "maximum": 200 },
+          "cursor": { "type": "string", "maxLength": 512 }
+        },
+        "required": ["workflow_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                },
+                "workflow_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                },
+                "check_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "surface_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "title": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": ["critical", "high", "medium", "low", "info"]
+                },
+                "confidence": { "type": "string", "enum": ["confirmed", "likely"] },
+                "reproduction": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "impact": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "remediation": {
+                  "readOnly": true,
+                  "type": "object",
+                  "properties": {
+                    "untrusted": { "type": "boolean", "const": true },
+                    "text": { "type": "string" }
+                  },
+                  "required": ["untrusted", "text"],
+                  "additionalProperties": false
+                },
+                "finding_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "agent_run_id": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                    },
+                    { "type": "null" }
+                  ]
+                },
+                "rechecked": { "type": "boolean" },
+                "review_status": {
+                  "type": "string",
+                  "enum": ["not_required", "pending", "accepted", "rejected", "superseded"]
+                },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+              },
+              "required": [
+                "id",
+                "workflow_id",
+                "check_id",
+                "surface_id",
+                "title",
+                "severity",
+                "confidence",
+                "reproduction",
+                "impact",
+                "remediation",
+                "finding_id",
+                "agent_run_id",
+                "rechecked",
+                "review_status",
+                "created_at",
+                "updated_at"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "next_cursor": { "type": ["string", "null"] },
+          "waiting": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+        },
+        "required": ["candidates", "next_cursor", "waiting"],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "redteam.check_update",
       "title": "Review a red-team check outcome",
       "description": "Records a human check decision, review state and an explicit explanation for blocked or not-done work.",
@@ -47843,6 +48587,252 @@
       }
     },
     {
+      "name": "redteam.crawl_queue",
+      "title": "Queue a red-team crawl",
+      "description": "Queues one bounded crawl of the in-scope origins of an offensive-mode workflow with the bundled katana crawler. Every request passes the scope-enforcing proxy and no form is submitted. Endpoints it finds are stored as surfaces that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
+      "scope": "run",
+      "write": true,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "redteam_crawl_queue",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "acknowledged": { "type": "boolean", "const": true },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "depth": { "default": 3, "type": "integer", "minimum": 1, "maximum": 5 },
+          "max_requests": { "default": 1000, "type": "integer", "minimum": 10, "maximum": 5000 }
+        },
+        "required": ["workflow_id", "acknowledged"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "engagement_id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "name": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "mode": { "type": "string", "enum": ["internal", "bounty"] },
+              "environment": { "type": "string", "enum": ["local", "staging", "prod"] },
+              "source_repo": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_branch": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_commit": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "base_url": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "rate_limit": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "forbidden_classes": { "type": "array", "items": { "type": "string" } },
+              "forbidden_methods": { "type": "array", "items": { "type": "string" } },
+              "write_acknowledged": { "type": "boolean" },
+              "execution_mode": {
+                "type": "string",
+                "enum": ["scans", "agents", "hybrid", "offensive"]
+              },
+              "auto_advance": { "type": "boolean" },
+              "budget_micros": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "spent_micros": { "type": "string", "pattern": "^[0-9]+$" },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "intake",
+                  "mapping",
+                  "planned",
+                  "testing",
+                  "review",
+                  "closing",
+                  "reported",
+                  "failed"
+                ]
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_markdown": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_digest_sha256": {
+                "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }]
+              },
+              "created_by": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "created_at": { "type": "string", "format": "date-time" },
+              "updated_at": { "type": "string", "format": "date-time" }
+            },
+            "required": [
+              "id",
+              "engagement_id",
+              "name",
+              "mode",
+              "environment",
+              "source_repo",
+              "source_branch",
+              "source_commit",
+              "base_url",
+              "rate_limit",
+              "forbidden_classes",
+              "forbidden_methods",
+              "write_acknowledged",
+              "execution_mode",
+              "auto_advance",
+              "budget_micros",
+              "spent_micros",
+              "stage",
+              "summary",
+              "report_markdown",
+              "report_digest_sha256",
+              "created_by",
+              "created_at",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          },
+          "scan_job": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "kind": { "type": "string" },
+              "state": { "type": "string" },
+              "deduplicated": { "type": "boolean" }
+            },
+            "required": ["id", "kind", "state", "deduplicated"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["workflow", "scan_job"],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "redteam.finding_create",
       "title": "Record a manually reviewed red-team finding",
       "description": "Files a finding linked to the workflow and, by default, to the existing PTaaS finding lifecycle.",
@@ -47899,6 +48889,166 @@
           "file_global": { "default": true, "type": "boolean" }
         },
         "required": ["workflow_id", "finding"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "finding": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "workflow_id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "check_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "surface_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "title": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "severity": {
+                "type": "string",
+                "enum": ["critical", "high", "medium", "low", "info"]
+              },
+              "confidence": { "type": "string", "enum": ["confirmed", "likely"] },
+              "reproduction": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "impact": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "remediation": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "finding_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "agent_run_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "rechecked": { "type": "boolean" },
+              "review_status": {
+                "type": "string",
+                "enum": ["not_required", "pending", "accepted", "rejected", "superseded"]
+              },
+              "created_at": { "type": "string", "format": "date-time" },
+              "updated_at": { "type": "string", "format": "date-time" }
+            },
+            "required": [
+              "id",
+              "workflow_id",
+              "check_id",
+              "surface_id",
+              "title",
+              "severity",
+              "confidence",
+              "reproduction",
+              "impact",
+              "remediation",
+              "finding_id",
+              "agent_run_id",
+              "rechecked",
+              "review_status",
+              "created_at",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": ["finding"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "redteam.finding_review",
+      "title": "Review a candidate red-team finding",
+      "description": "Accepts or rejects a candidate that an active-testing lane recorded. Accepting files it into the linked PTaaS finding lifecycle; rejecting leaves no finding. A decided candidate cannot be decided again. Agent drafts are not reviewed here.",
+      "scope": "triage",
+      "write": true,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "redteam_finding_review",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "decision": { "type": "string", "enum": ["accepted", "rejected"] },
+          "note": { "type": "string", "minLength": 0, "maxLength": 9900 }
+        },
+        "required": ["id", "decision"],
         "additionalProperties": false
       },
       "output_schema": {
@@ -48974,6 +50124,271 @@
           "created_at",
           "updated_at"
         ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "redteam.templates_queue",
+      "title": "Queue red-team template checks",
+      "description": "Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. The dast profile sends the fuzzing payloads of the upstream templates, which include delays and OR conditions; leave it out where a GET request can change data. Matches are stored as candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.",
+      "scope": "run",
+      "write": true,
+      "account_only": false,
+      "roles": ["admin", "member"],
+      "mcp": true,
+      "mcp_name": "redteam_templates_queue",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "acknowledged": { "type": "boolean", "const": true },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+          },
+          "profiles": {
+            "default": ["exposures", "misconfiguration"],
+            "minItems": 1,
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "exposures",
+                "misconfiguration",
+                "exposed-panels",
+                "technologies",
+                "cves",
+                "vulnerabilities",
+                "default-logins",
+                "dast"
+              ]
+            }
+          },
+          "include_mutating": { "default": false, "type": "boolean" },
+          "max_requests": { "default": 3000, "type": "integer", "minimum": 10, "maximum": 20000 }
+        },
+        "required": ["workflow_id", "acknowledged"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workflow": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "engagement_id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "name": {
+                "readOnly": true,
+                "type": "object",
+                "properties": {
+                  "untrusted": { "type": "boolean", "const": true },
+                  "text": { "type": "string" }
+                },
+                "required": ["untrusted", "text"],
+                "additionalProperties": false
+              },
+              "mode": { "type": "string", "enum": ["internal", "bounty"] },
+              "environment": { "type": "string", "enum": ["local", "staging", "prod"] },
+              "source_repo": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_branch": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "source_commit": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "base_url": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "rate_limit": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "forbidden_classes": { "type": "array", "items": { "type": "string" } },
+              "forbidden_methods": { "type": "array", "items": { "type": "string" } },
+              "write_acknowledged": { "type": "boolean" },
+              "execution_mode": {
+                "type": "string",
+                "enum": ["scans", "agents", "hybrid", "offensive"]
+              },
+              "auto_advance": { "type": "boolean" },
+              "budget_micros": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "spent_micros": { "type": "string", "pattern": "^[0-9]+$" },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "intake",
+                  "mapping",
+                  "planned",
+                  "testing",
+                  "review",
+                  "closing",
+                  "reported",
+                  "failed"
+                ]
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_markdown": {
+                "anyOf": [
+                  {
+                    "readOnly": true,
+                    "type": "object",
+                    "properties": {
+                      "untrusted": { "type": "boolean", "const": true },
+                      "text": { "type": "string" }
+                    },
+                    "required": ["untrusted", "text"],
+                    "additionalProperties": false
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "report_digest_sha256": {
+                "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }]
+              },
+              "created_by": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "created_at": { "type": "string", "format": "date-time" },
+              "updated_at": { "type": "string", "format": "date-time" }
+            },
+            "required": [
+              "id",
+              "engagement_id",
+              "name",
+              "mode",
+              "environment",
+              "source_repo",
+              "source_branch",
+              "source_commit",
+              "base_url",
+              "rate_limit",
+              "forbidden_classes",
+              "forbidden_methods",
+              "write_acknowledged",
+              "execution_mode",
+              "auto_advance",
+              "budget_micros",
+              "spent_micros",
+              "stage",
+              "summary",
+              "report_markdown",
+              "report_digest_sha256",
+              "created_by",
+              "created_at",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          },
+          "scan_job": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+              },
+              "kind": { "type": "string" },
+              "state": { "type": "string" },
+              "deduplicated": { "type": "boolean" }
+            },
+            "required": ["id", "kind", "state", "deduplicated"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["workflow", "scan_job"],
         "additionalProperties": false
       }
     },
@@ -57521,7 +58936,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -57870,7 +59288,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "status": { "type": "string", "enum": ["ok", "partial", "failing", "not_run"] },
@@ -58040,7 +59461,10 @@
               "redteam.map",
               "redteam.test",
               "redteam.agent",
-              "redteam.offensive"
+              "redteam.offensive",
+              "redteam.active",
+              "redteam.crawl",
+              "redteam.templates"
             ]
           },
           "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -58304,7 +59728,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -58371,7 +59798,10 @@
               "redteam.map",
               "redteam.test",
               "redteam.agent",
-              "redteam.offensive"
+              "redteam.offensive",
+              "redteam.active",
+              "redteam.crawl",
+              "redteam.templates"
             ]
           },
           "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },
@@ -58433,7 +59863,10 @@
                     "redteam.map",
                     "redteam.test",
                     "redteam.agent",
-                    "redteam.offensive"
+                    "redteam.offensive",
+                    "redteam.active",
+                    "redteam.crawl",
+                    "redteam.templates"
                   ]
                 },
                 "state": { "type": "string", "enum": ["queued", "claimed", "done", "failed"] },

@@ -126,4 +126,73 @@ describe('red-team database roles', () => {
         scanner`select * from public.handoff_redteam_agent(${otherWorkflowId}, ${run!.id})`
       ).rejects.toMatchObject({ code: '22023' });
     }));
+
+  it('answers whether a requester may still run active tests, and grants the scanner nothing else', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const [privileges] = await owner`
+        select
+          has_function_privilege(
+            'panoptes_scanner', 'public.redteam_requester_active(uuid,uuid)', 'EXECUTE'
+          ) as scanner,
+          has_function_privilege(
+            'panoptes_app', 'public.redteam_requester_active(uuid,uuid)', 'EXECUTE'
+          ) as app,
+          has_function_privilege(
+            'public', 'public.redteam_requester_active(uuid,uuid)', 'EXECUTE'
+          ) as anyone,
+          has_table_privilege('panoptes_scanner', 'public.accounts', 'SELECT') as accounts,
+          has_table_privilege('panoptes_scanner', 'public.api_tokens', 'SELECT') as tokens,
+          (select prosecdef from pg_proc where proname = 'redteam_requester_active') as definer,
+          (select proconfig from pg_proc where proname = 'redteam_requester_active') as settings`;
+      expect(privileges).toEqual({
+        scanner: true,
+        app: false,
+        anyone: false,
+        accounts: false,
+        tokens: false,
+        definer: true,
+        settings: ['search_path=pg_catalog'],
+      });
+      const person = async (role: string, disabled = false): Promise<string> =>
+        (
+          await owner<{ id: string }[]>`
+            insert into accounts (email, display_name, role, disabled_at)
+            values (${`${role}-${disabled}-${Math.random()}@example.com`}, 'Synthetic', ${role},
+              ${disabled ? owner`now()` : null}) returning id`
+        )[0]!.id;
+      const admin = await person('admin');
+      const member = await person('member');
+      const gone = await person('admin', true);
+      const token = async (
+        account: string,
+        extra: { scopes?: string[]; expires?: string; revoked?: boolean } = {}
+      ): Promise<string> =>
+        (
+          await owner<{ id: string }[]>`
+            insert into api_tokens
+              (name, owner_account_id, prefix, token_hash, scopes, expires_at, revoked_at)
+            values ('synthetic', ${account}, 'Ab3dE6gH', ${`hash-${Math.random()}`},
+              ${extra.scopes ?? ['run']}, now() + ${extra.expires ?? '1 hour'}::interval,
+              ${extra.revoked === true ? owner`now()` : null})
+            returning id`
+        )[0]!.id;
+      const ask = async (account: string | null, tokenId: string | null): Promise<unknown> =>
+        (
+          await scanner<{ active: boolean | null }[]>`
+            select redteam_requester_active(${account}::uuid, ${tokenId}::uuid) as active`
+        )[0]?.active;
+      expect(await ask(admin, null)).toBe(true);
+      expect(await ask(admin, await token(admin))).toBe(true);
+      expect(await ask(member, null)).toBe(false);
+      expect(await ask(gone, null)).toBe(false);
+      expect(await ask(null, null)).toBe(false);
+      expect(await ask('00000000-0000-4000-8000-000000000001', null)).toBe(false);
+      expect(await ask(admin, await token(admin, { scopes: ['read', 'triage'] }))).toBe(false);
+      expect(await ask(admin, await token(admin, { expires: '-1 second' }))).toBe(false);
+      expect(await ask(admin, await token(admin, { revoked: true }))).toBe(false);
+      // A token counts only with the account that owns it, and an unknown token never counts.
+      expect(await ask(admin, await token(member))).toBe(false);
+      expect(await ask(member, await token(admin))).toBe(false);
+      expect(await ask(admin, '00000000-0000-4000-8000-000000000002')).toBe(false);
+    }));
 });

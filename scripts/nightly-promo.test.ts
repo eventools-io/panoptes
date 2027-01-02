@@ -73,9 +73,35 @@ describe('nightly-promo', () => {
 
     expect(body).toContain(PROMOTION_MARKER);
     expect(body).toContain('PASS (38 pages, 400 actions, 0 findings)');
-    expect(body).toContain('PASS (2 live binaries + parsers verified)');
+    expect(body).toContain(
+      '| Live 10-binary scanner compatibility & parser contracts | PASS (2 live binaries + parsers verified) |'
+    );
     expect(body).toContain('`1234567` feat(scanner): refresh parser contract');
     expect(body).toContain('| `opengrep` | `opengrep/opengrep` | `v2.2.0` | LGPL-2.1 |');
+    expect(body).not.toContain('template snapshot');
+
+    // A manifest of the current installer also records the pinned template snapshot.
+    const withSnapshot = buildPromotionPrBody({
+      versions: {
+        ...sampleVersions,
+        templates: {
+          'nuclei-templates': {
+            repo: 'projectdiscovery/nuclei-templates',
+            tag: 'v10.5.7',
+            license: 'MIT',
+            sha256: 'c'.repeat(64),
+            files: 11450,
+          },
+        },
+      },
+      dateStamp: '2026-12-19',
+    });
+    expect(withSnapshot).toContain(
+      'PASS (2 live binaries + parsers verified, 1 pinned template snapshot loaded)'
+    );
+    expect(withSnapshot).toContain(
+      '| `nuclei-templates` (pinned template snapshot, 11450 files) | `projectdiscovery/nuclei-templates` | `v10.5.7` | MIT | `cccccccccccc` |'
+    );
     expect(body).toContain('Create a merge commit');
     expect(body).toContain('no blind auto-merge');
     expect(body).toContain('`0` commits in `nightly..main`');

@@ -611,7 +611,8 @@ function CreateTokenForm({
           </div>
           <p className="text-sm leading-5 text-muted">
             These permissions apply across every workspace. Read returns records, Triage changes
-            work items and Run starts jobs or imports data.
+            work items and Run starts jobs or imports data. Run also lets the token start active
+            red-team testing on a workflow that an administrator put into offensive mode.
           </p>
         </fieldset>
       ) : (

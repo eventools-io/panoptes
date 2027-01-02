@@ -85,6 +85,17 @@ export function formatScannerVersionsTable(versions) {
       `| \`${name}\` | \`${info.repo ?? 'unknown'}\` | \`${info.tag ?? 'unknown'}\` | ${info.license ?? 'unknown'} | ${sha} |`
     );
   }
+  // Pinned template snapshots sit beside the binaries in the same manifest.
+  const templates =
+    versions.templates && typeof versions.templates === 'object' ? versions.templates : {};
+  for (const name of Object.keys(templates).sort()) {
+    const info = templates[name] ?? {};
+    const sha = typeof info.sha256 === 'string' ? `\`${info.sha256.slice(0, 12)}\`` : 'n/a';
+    const files = Number.isSafeInteger(info.files) ? `, ${info.files} files` : '';
+    lines.push(
+      `| \`${name}\` (pinned template snapshot${files}) | \`${info.repo ?? 'unknown'}\` | \`${info.tag ?? 'unknown'}\` | ${info.license ?? 'unknown'} | ${sha} |`
+    );
+  }
   return lines.join('\n');
 }
 
@@ -110,8 +121,11 @@ export function buildPromotionPrBody({
     ? `PASS (${bmStats.pagesVisited ?? 0} pages, ${bmStats.actionsTaken ?? 0} actions, ${Array.isArray(buttonmash.findings) ? buttonmash.findings.length : 0} findings)`
     : 'PASS (0 findings)';
   const toolCount = versions?.tools ? Object.keys(versions.tools).length : 0;
+  const snapshotCount = versions?.templates ? Object.keys(versions.templates).length : 0;
   const scannerSummary =
-    toolCount > 0 ? `PASS (${toolCount} live binaries + parsers verified)` : 'PASS';
+    toolCount > 0
+      ? `PASS (${toolCount} live binaries + parsers verified${snapshotCount > 0 ? `, ${snapshotCount} pinned template snapshot loaded` : ''})`
+      : 'PASS';
   const deskRef = deskDigest ? `\`${deskDigest}\`` : '_not recorded_';
   const scannerRef = scannerDigest ? `\`${scannerDigest}\`` : '_not recorded_';
   const behindCount = Number.isFinite(behindBy) && behindBy > 0 ? Math.trunc(behindBy) : 0;
@@ -150,7 +164,7 @@ export function buildPromotionPrBody({
     '| Static, lint, typecheck, docs, brand, build, and Postgres 19 tests | PASS |',
     '| Playwright E2E, WCAG 2.2 AA accessibility, and backup/recovery proof | PASS |',
     `| Buttonmash UI chaos crawl (\`--fail-on info\`) | ${bmSummary} |`,
-    `| Live 9-binary scanner compatibility & parser contracts | ${scannerSummary} |`,
+    `| Live 10-binary scanner compatibility & parser contracts | ${scannerSummary} |`,
     `| Multi-arch \`:nightly\` desk digest | ${deskRef} |`,
     `| Multi-arch \`:nightly\` scanner digest | ${scannerRef} |`,
     `| Commits on \`${base}\` missing from \`${head}\` (\`${head}..${base}\`) | ${behindCount} |`,

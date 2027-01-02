@@ -547,19 +547,22 @@ main:focus-visible {
   flex-basis: 100%;
   gap: 6px;
 }
+/* A chip is one line while it fits. A chip that is wider than the page wraps inside it, so a
+   long label never makes a narrow page scroll sideways. */
 .page-chips > li {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 22px;
-  padding: 0 8px;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 2px 8px;
   border: 1px solid var(--ink-3);
   border-radius: 999px;
   color: var(--ink-fg-2);
-  font: 500 11px/1 var(--face-data);
+  font: 500 11px/1.3 var(--face-data);
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 /* A sheet: the areas on a phone, the rundown inspector below 1280 px. */
 dialog.desk-sheet {

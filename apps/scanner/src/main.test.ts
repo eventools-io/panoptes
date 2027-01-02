@@ -30,9 +30,12 @@ describe('engine registration', () => {
   it('registers no handler by default, and the exact kinds for each engine switched on', () => {
     expect(kinds({})).toEqual([]);
     expect(kinds({ PANOPTES_SCANNER_REDTEAM_ENABLED: 'true' })).toEqual([
+      'redteam.active',
       'redteam.agent',
+      'redteam.crawl',
       'redteam.map',
       'redteam.offensive',
+      'redteam.templates',
       'redteam.test',
     ]);
     expect(kinds({ PANOPTES_SCANNER_REDTEAM_ENABLED: '1' })).toEqual([]);

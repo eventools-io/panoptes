@@ -24,7 +24,7 @@ Activity jobs, including `redteam.agent` handoffs, are restored as queued work. 
 
 ## Unshipped red-team preview databases
 
-Current red-team migrations `0101` through `0107` follow nightly's installed `0100` prefix. An unshipped preview database that applied the earlier `0092` red-team migration names does not have that release history. Stop the upgrade and preserve its database backup and matching preview checkout before planning a separate migration or rebuilding a disposable preview. Do not rename applied migrations or edit `schema_migrations` to bypass prefix verification; the normal upgrade path does not convert that preview history.
+Current red-team migrations `0101` through `0108` follow nightly's installed `0100` prefix. An unshipped preview database that applied the earlier `0092` red-team migration names does not have that release history. Stop the upgrade and preserve its database backup and matching preview checkout before planning a separate migration or rebuilding a disposable preview. Do not rename applied migrations or edit `schema_migrations` to bypass prefix verification; the normal upgrade path does not convert that preview history.
 
 ## Restore beside the current database
 

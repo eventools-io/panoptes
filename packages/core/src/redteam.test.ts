@@ -20,6 +20,72 @@ const rules = [
 ];
 
 describe('red team scope language', () => {
+  it('keeps an exclude against the path readings of lenient servers', () => {
+    const rules = [
+      { pattern: 'app.example.test', exclude: false },
+      { pattern: 'app.example.test/admin/*', exclude: true },
+      { pattern: 'app.example.test/admin', exclude: true },
+    ];
+    const allowed = (path: string): boolean =>
+      redteamScopeAllowsUrl(rules, `https://app.example.test${path}`);
+    // A capital letter, a path parameter, a trailing dot or space: servers that route these
+    // to the excluded handler exist, so none of them may pass.
+    for (const path of [
+      '/admin/x',
+      '/Admin/x',
+      '/ADMIN',
+      '/public/..;/admin/x',
+      '/admin;x=1/x',
+      '/;/admin/x',
+      '/admin./x',
+      '/admin%20/x',
+      '/admin%2E/x',
+      '/public/..%3B/admin/x',
+      '//admin/x',
+      '/%61dmin/x',
+      '/x/%2e%2e/admin/x',
+      '/x/..%2fadmin/x',
+      '/x/..%5cadmin/x',
+      '/x/%252e%252e/admin/x',
+      '/\uff41dmin/x',
+    ])
+      expect(allowed(path), path).toBe(false);
+    // A NUL or another control character makes the path unreadable: it is refused.
+    for (const path of ['/admin%00/x', '/public%00', '/public/a%0ab', '/public/%7f'])
+      expect(allowed(path), path).toBe(false);
+    for (const path of ['/', '/public/x', '/public/v1.0/report.pdf', '/administrators', '/a;b/c'])
+      expect(allowed(path), path).toBe(true);
+    // A path-scoped include cannot be left through a path parameter either, and stays exact
+    // about case.
+    const scoped = [{ pattern: 'app.example.test/public/*', exclude: false }];
+    const inside = (path: string): boolean =>
+      redteamScopeAllowsUrl(scoped, `https://app.example.test${path}`);
+    for (const path of [
+      '/public/..;/admin/x',
+      '/public/x/..;/..;/admin',
+      '/Public/x',
+      '/public%00/x',
+    ])
+      expect(inside(path), path).toBe(false);
+    for (const path of ['/public/x', '/public/a;b=1/c', '/public/file.'])
+      expect(inside(path), path).toBe(true);
+    // An include rule is read as written. Its own path parameter or trailing dot must not
+    // come to admit a path that the rule does not name.
+    for (const pattern of ['/reports/*;type=public', '/reports;v=1/*', '/reports./*']) {
+      const narrow = [{ pattern: `app.example.test${pattern}`, exclude: false }];
+      expect(
+        redteamScopeAllowsUrl(narrow, 'https://app.example.test/reports/secret'),
+        pattern
+      ).toBe(false);
+    }
+    expect(
+      redteamScopeAllowsUrl(
+        [{ pattern: 'app.example.test/\uff41pp/*', exclude: false }],
+        'https://app.example.test/app/x'
+      )
+    ).toBe(false);
+  });
+
   it('requires an explicit include and gives excludes precedence', () => {
     expect(redteamScopeAllowsUrl(rules, 'https://example.test/api/users')).toBe(true);
     expect(redteamScopeAllowsUrl(rules, 'https://example.test/admin/users')).toBe(false);

@@ -32,9 +32,12 @@ import {
   INVENTORY_SYNC,
   K8S_POSTURE_SCAN,
   NUCLEI_PASSIVE_SCAN,
+  REDTEAM_ACTIVE,
   REDTEAM_AGENT,
+  REDTEAM_CRAWL,
   REDTEAM_OFFENSIVE,
   REDTEAM_MAP,
+  REDTEAM_TEMPLATES,
   REDTEAM_TEST,
   PQC_SCAN,
   PQC_TLS_PROBE,
@@ -95,10 +98,12 @@ import {
   registryUserAgent,
 } from './supply/registry.js';
 import { surfaceCheck } from './surface/check.js';
+import { redteamActive } from './redteam/active.js';
 import { redteamAgent } from './redteam/agent.js';
 import { redteamMap } from './redteam/map.js';
 import { redteamOffensive } from './redteam/offensive.js';
 import { redteamProbe } from './redteam/probe.js';
+import { redteamCrawl, redteamTemplates } from './redteam/tools.js';
 import { nucleiPassiveScan } from './thirdparty/nuclei-passive.js';
 import { sbomGenerate } from './thirdparty/syft.js';
 import { type TokenSource, tokenSource } from './token.js';
@@ -634,6 +639,19 @@ export function handlersFor(
         token: () => token.read(),
       })
     );
+    handlers.set(REDTEAM_ACTIVE, redteamActive());
+    // The bundled tools run only behind the per-run proxy that these handlers start. A scanner
+    // without the binary or the template snapshot fails such a job with a fixed message.
+    const tools = {
+      scratchDir: settings.scratchDir,
+      ...(settings.katanaBin === undefined ? {} : { katanaBin: settings.katanaBin }),
+      ...(settings.nucleiBin === undefined ? {} : { nucleiBin: settings.nucleiBin }),
+      ...(settings.nucleiTemplatesDir === undefined
+        ? {}
+        : { templatesRoot: settings.nucleiTemplatesDir }),
+    };
+    handlers.set(REDTEAM_CRAWL, redteamCrawl(tools));
+    handlers.set(REDTEAM_TEMPLATES, redteamTemplates(tools));
   }
   return handlers;
 }

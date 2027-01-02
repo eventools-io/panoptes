@@ -447,7 +447,7 @@ Keep **Pentests -> Red team** inside the existing screen and shared design syste
 
 ### Evidence and human review
 
-Show check execution outcome and human review separately. Keep `todo`, `queued`, `running`, `blocked`, `failed`, `not_run`, and `pass` distinct with existing tokens and text labels. Retain unsaved row decisions across reloads and disable writes during a save. Preserve draft findings, confirmed findings, and recheck history as separate facts in both the console and report.
+Show check execution outcome and human review separately. Keep `todo`, `queued`, `running`, `blocked`, `failed`, `not_run`, and `pass` distinct with existing tokens and text labels. Retain unsaved row decisions across reloads and disable writes during a save. Preserve draft findings, confirmed findings, and recheck history as separate facts in both the console and report. Offer the optional review note for every candidate, with or without a linked check. List every waiting candidate with the total and **Show more candidates**; keep a typed note when a ledger page changes.
 
 ### Draft actions
 
@@ -455,7 +455,7 @@ Display the complete model proposal before acceptance. **Review and queue action
 
 ### Consent and complete ledgers
 
-Hide administrator-only controls from members and explain the role. **Revoke execution consent** blocks future dispatches; an in-flight request or build may finish. Recon drafts remain available. Each large ledger has independent **Previous page** and **Next page** controls. A partial page is never the complete record. See [the red-team workflow](redteam.md).
+Hide administrator-only controls from members and explain the role. **Revoke execution consent** blocks future dispatches; an in-flight request or build may finish. Recon drafts remain available. Under **Active testing**, **Run full assessment** joins **Run active checks**, **Crawl for endpoints**, and **Run template checks** behind the same blockers. Its dialog fixes the stage order and keeps **Accept discovered surfaces without review** and write methods off by default, each with its consequence. Show the newest assessment note as plain text. Each large ledger has independent **Previous page** and **Next page** controls. A partial page is never the complete record. See [the red-team workflow](redteam.md).
 
 ## Verify without a mouse.
 

@@ -18,9 +18,11 @@
 !third-party/scanner/bubblewrap-LICENSE
 !third-party/scanner/bubblewrap-NOTICE
 !third-party/scanner/gitleaks-LICENSE
+!third-party/scanner/katana-LICENSE
 !third-party/scanner/kingfisher-LICENSE
 !third-party/scanner/kingfisher-NOTICE
 !third-party/scanner/nuclei-LICENSE
+!third-party/scanner/nuclei-templates-LICENSE
 !third-party/scanner/opengrep-LICENSE
 !third-party/scanner/pnpm-LICENSE
 !third-party/scanner/osv-scanner-LICENSE

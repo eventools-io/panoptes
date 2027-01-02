@@ -35,6 +35,7 @@ import {
   type RedteamWorkflowDetail,
   type RedteamWorkflowItem,
 } from './redteam-api.js';
+import { RedteamActivePanel } from './redteam-active.js';
 
 const actionSchema = redteamActionResultSchema;
 const profileOptions = ['investigation', 'audit_review', 'triage', 'search', 'unit_rank'] as const;
@@ -780,7 +781,8 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
           Start requires an active administrator and explicit acknowledgement. Automatic probes are
           GET/HEAD only. Offensive actions are separate opt-in jobs with their own acknowledgement,
           scope checks, and one-attempt queues. Manual safe probes remain available in agents-only
-          mode.
+          mode. In offensive mode with the acknowledgement, active testing can also be started by an
+          API token with the run scope that an active administrator owns.
         </span>
       </div>
       {!isAdmin ? (
@@ -1001,7 +1003,7 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
           </section>
           {pendingSurfaces.length > 0 ? (
             <section>
-              <h2 className="text-lg font-semibold">Agent-suggested surfaces</h2>
+              <h2 className="text-lg font-semibold">Discovered and agent-suggested surfaces</h2>
               {pendingSurfaces.map((surface) => (
                 <div
                   key={surface.id}
@@ -1011,6 +1013,7 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
                     {surface.kind} {text(surface.location)}
                   </span>
                   <span className="text-xs text-muted">{text(surface.note)}</span>
+                  <span className="text-xs text-muted">Source: {text(surface.source)}</span>
                   <Button
                     disabled={action.busy}
                     onClick={() => reviewSurface(surface.id, 'accepted')}
@@ -1027,6 +1030,21 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
               ))}
             </section>
           ) : null}
+        </>
+      ) : null}
+      {/* Outside the detail, so that it stays mounted for its workflow while another ledger page
+          loads: a review note that is typed but not sent is then kept. */}
+      {active ? (
+        <RedteamActivePanel
+          key={active.id}
+          workflow={active}
+          detail={detail}
+          busy={action.busy}
+          onChanged={reload}
+        />
+      ) : null}
+      {detail ? (
+        <>
           <section>
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-lg font-semibold">Coverage ledger</h2>
@@ -1229,7 +1247,15 @@ export function RedteamPanel({ onClose }: { onClose: () => void }): ReactNode {
                 {detail.findings.map((finding) => (
                   <li key={finding.id} className="border-b border-line py-2">
                     <strong>{text(finding.title)}</strong> - {finding.severity} /{' '}
-                    {finding.confidence}
+                    {finding.confidence}{' '}
+                    <StatusPill tone={toneForStatus(finding.review_status)}>
+                      Review: {finding.review_status.replaceAll('_', ' ')}
+                    </StatusPill>
+                    {finding.review_status === 'pending' ? (
+                      <p className="text-xs text-muted">
+                        Candidate awaiting review. It is not filed as a finding.
+                      </p>
+                    ) : null}
                     <p className="text-muted">{text(finding.impact)}</p>
                     <p className="whitespace-pre-wrap">
                       Reproduction: {text(finding.reproduction)}
