@@ -12,6 +12,7 @@ import {
   REDTEAM_ASSESSMENT_STAGES,
   redteamActiveInputSchema,
   redteamAssessmentInputSchema,
+  REDTEAM_REVIEW_NOTE_MAX,
   redteamAssessmentPlan,
   redteamCrawlInputSchema,
   redteamForbiddenTemplateProfiles,
@@ -274,7 +275,7 @@ export const redteamFindingReview = defineCapability({
   input: z.strictObject({
     id: uuid,
     decision: z.enum(['accepted', 'rejected']),
-    note: storedTextSchema(0, 10000).optional(),
+    note: storedTextSchema(0, REDTEAM_REVIEW_NOTE_MAX).optional(),
   }),
   output: z.object({ finding: redteamFindingSchema }),
   async handler(ctx, input) {
@@ -299,7 +300,7 @@ export const redteamFindingReview = defineCapability({
     const note = input.note === undefined || input.note.length === 0 ? null : input.note;
     // The note is kept with the evidence, so it survives for a candidate that has no check.
     if (note !== null) {
-      const summary = `Candidate ${input.decision} in review: ${note}`.slice(0, 10_000);
+      const summary = `Candidate ${input.decision} in review: ${note}`;
       await ctx.db`
         insert into redteam_evidence
           (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)

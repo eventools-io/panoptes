@@ -20,7 +20,7 @@ Runs a deterministic, multi-engine scanning and posture pipeline across code, se
 
 ### Where it stops
 
-Panoptes is defensive by default, authorized, and non-destructive outside the explicitly acknowledged red-team `offensive` mode. That mode requires scoped, admin-only, one-attempt actions and human review; it does not make other scans or agents offensive. A scan, control check, or report describes a specific revision at a specific time. A check that did not run is never a pass, and a draft never replaces a human decision. State the evidence, the timestamp, and the gaps.
+Panoptes is defensive by default, authorized, and non-destructive outside the explicitly acknowledged red-team `offensive` mode. That mode requires scoped, acknowledged, one-attempt work and human review of every result: offensive actions are queued by an administrator, and active testing is started by an administrator or by an API token with the `run` scope that one owns. It does not make other scans or agents offensive. Say that active testing proves and reproduces a weakness and stores a candidate; never call a candidate or a template match a finding. A scan, control check, or report describes a specific revision at a specific time. A check that did not run is never a pass, and a draft never replaces a human decision. State the evidence, the timestamp, and the gaps.
 
 ## Lead with the operator decision.
 
@@ -333,7 +333,7 @@ Public screenshots, demo videos, test fixtures, and documentation examples MUST 
 | Synthetic IPs and secrets | RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) and clearly synthetic markers (`sk-or-v1-...demo`)                 | Live or rotated keys, real hashes, bearer tokens, or private IPs from production logs. |
 | Privacy capture hygiene   | Apply `.ph-no-capture` on any sensitive pane, secret form, evidence drawer, or operator detail when optional analytics is enabled | Allowing session replay or capture tools to record evidence text or secret inputs.     |
 
-Offensive red-team forms use the same tokens, labels, shared controls, and privacy-capture rules as every other form. Do not add a new color, icon, or warning treatment for offensive actions; make the acknowledgement and consequences visible in the existing dialog. Name the controlled authorization-suffix action **Credential variations**, keeping its total attempt bound and exact transformation visible before acknowledgement.
+Offensive red-team forms use the same tokens, labels, shared controls, and privacy-capture rules as every other form. Do not add a new color, icon, or warning treatment for offensive actions; make the acknowledgement and consequences visible in the existing dialog. The active-testing dialogs (**Run full assessment**, **Run active checks**, **Crawl for endpoints**, **Run template checks**) follow the same rule, and state each opt-in (write methods, accepting discovered surfaces without review) with its consequence in plain text. Name the controlled authorization-suffix action **Credential variations**, keeping its total attempt bound and exact transformation visible before acknowledgement.
 
 Capture release screenshots from an isolated disposable database seeded solely with synthetic fixtures at `2x` Retina (`1440 px` desktop, plus `375 px` mobile when documenting responsive views) with zero loading spinners, zero error banners, and zero clipped text.
 

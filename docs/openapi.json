@@ -64327,7 +64327,7 @@
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
                     "type": "string"
                   },
-                  "note": { "maxLength": 10000, "minLength": 0, "type": "string" }
+                  "note": { "maxLength": 9900, "minLength": 0, "type": "string" }
                 },
                 "required": ["id", "decision"],
                 "type": "object"

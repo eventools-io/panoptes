@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { REDTEAM_REVIEW_NOTE_MAX } from '@panoptes/core';
 import { withRuntimeTestDb, type Sql } from '@panoptes/db';
 import { describe, expect, it } from 'vitest';
 import type { Actor } from './define.js';
@@ -470,6 +471,34 @@ describe('active red-team capabilities', () => {
            'Synthetic remediation.', 'pending')
         returning id`;
       const reviewer = tokenActor(randomUUID(), ['read', 'triage']);
+      // A note one character over the limit is refused; the longest note is kept whole.
+      await expectCode(
+        call(app, reviewer, 'redteam.finding_review', {
+          id: row!.id,
+          decision: 'rejected',
+          note: 'n'.repeat(REDTEAM_REVIEW_NOTE_MAX + 1),
+        }),
+        'invalid_input'
+      );
+      const [longest] = await owner<{ id: string }[]>`
+        insert into redteam_findings
+          (workflow_id, check_id, surface_id, title, severity, confidence, reproduction, impact,
+           remediation, review_status)
+        values
+          (${ids.workflowId}, null, null, 'Synthetic candidate with a long note', 'low', 'likely',
+           'Synthetic reproduction.', 'Synthetic impact.', 'Synthetic remediation.', 'pending')
+        returning id`;
+      const long = 'n'.repeat(REDTEAM_REVIEW_NOTE_MAX);
+      await call(app, reviewer, 'redteam.finding_review', {
+        id: longest!.id,
+        decision: 'accepted',
+        note: long,
+      });
+      const [kept] = await owner<{ summary: string }[]>`
+        select summary from redteam_evidence
+        where workflow_id = ${ids.workflowId} and request_meta ->> 'redteam_finding_id' = ${longest!.id}`;
+      expect(kept?.summary).toBe(`Candidate accepted in review: ${long}`);
+      await owner`delete from redteam_evidence where workflow_id = ${ids.workflowId}`;
       await call(app, reviewer, 'redteam.finding_review', {
         id: row!.id,
         decision: 'rejected',

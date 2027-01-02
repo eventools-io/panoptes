@@ -1,31 +1,43 @@
 // Launch dialogs for active testing on an authorized red-team workflow: the native check catalog,
-// the bundled katana crawl and bundled nuclei templates. Each dialog shows every option of its
-// capability input, the limits that hold for the run, and an acknowledgement that starts clear
-// every time the dialog opens. A dialog queues a job. It never reports a result.
+// the bundled katana crawl, bundled nuclei templates, and the full assessment that runs the three
+// as a chain. Each dialog of a run shows every option of its capability input; the assessment
+// dialog shows the choices of the chain and states the depth and budgets it runs with. Every
+// dialog shows the limits that hold, and an acknowledgement that starts clear every time it
+// opens. A dialog queues a job. It never reports a result.
 
 import { type FormEvent, type ReactNode, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
+  REDTEAM_ASSESSMENT_STAGES,
   REDTEAM_TEMPLATE_PROFILES,
   REDTEAM_TOOL_LIMITS,
+  type RedteamTemplateProfile,
 } from '@panoptes/core/redteam-active';
 import { Button, Dialog, Field, INPUT, useApp } from '../ui.js';
 import { check, hint, Problem, type useAction } from './workflow-ui.js';
 import {
+  redteamAssessmentResultSchema,
   redteamQueueResultSchema,
+  type RedteamAssessmentResult,
   type RedteamQueueResult,
   type RedteamWorkflowItem,
 } from './redteam-api.js';
 import {
   ACTIVE_CLASS_LABELS,
   ACTIVE_RUNS,
+  ASSESSMENT_LIMITS,
+  ASSESSMENT_OPERATION,
+  ASSESSMENT_STAGE_LABELS,
   TEMPLATE_PROFILE_LABELS,
+  assessmentErrorSentence,
   defaultActiveChecksForm,
+  defaultAssessmentForm,
   defaultCrawlForm,
   defaultTemplatesForm,
   queueErrorSentence,
   validateActiveChecks,
+  validateAssessment,
   validateCrawl,
   validateTemplates,
   wholeNumber,
@@ -49,15 +61,26 @@ export interface LaunchDialogProps {
 }
 type LaunchFormProps = Omit<LaunchDialogProps, 'open'>;
 
+export interface AssessmentDialogProps extends Omit<LaunchDialogProps, 'onQueued'> {
+  onQueued: (result: RedteamAssessmentResult) => void;
+}
+type AssessmentFormProps = Omit<AssessmentDialogProps, 'open'>;
+
 const legend = 'text-sm font-medium';
 // The console's own rule for form borders comes after the invalid-field rule of parts.css and
 // wins over it, so a failing field states its `--status-stop` border here.
 const INVALID_BORDER = 'aria-[invalid=true]:border-stop!';
 const group = 'flex min-w-0 flex-col gap-1';
-const WRITE_METHODS_OFF =
-  'Write methods (POST, PUT, PATCH) are off for this run. Tick Send write methods to allow them.';
-const WRITE_METHODS_ON = 'Write methods (POST, PUT, PATCH) are on for this run.';
+function writeMethodsLine(on: boolean, subject = 'this run'): string {
+  return on
+    ? `Write methods (POST, PUT, PATCH) are on for ${subject}.`
+    : `Write methods (POST, PUT, PATCH) are off for ${subject}. Tick Send write methods to allow them.`;
+}
 const ONE_RUN = 'A workflow holds one queued or running run of this kind. The job has one attempt.';
+const DISCOVERED_WAIT =
+  'Discovered surfaces wait for review. A stage tests only surfaces that are past review.';
+const DISCOVERED_ACCEPTED =
+  'Discovered surfaces are accepted without review: in-scope surfaces that the crawl or the active checks discover are tested by the stages that follow.';
 
 function budgetLine(requests: number | null, min: number, max: number): string {
   return requests === null
@@ -70,12 +93,11 @@ function scopeLine(workflow: RedteamWorkflowItem): string {
 }
 
 /** Validates in place, moves focus to the first field that failed, and queues on success. */
-function useLaunch<Name extends string, Input extends object>(
-  kind: ActiveRunKind,
-  props: LaunchFormProps,
-  validate: () => Validation<Name, Input>
+function useQueueForm<Name extends string, Input extends object>(
+  action: Action,
+  validate: () => Validation<Name, Input>,
+  queue: (input: Input) => Promise<void>
 ) {
-  const { api } = useApp();
   const form = useRef<HTMLFormElement>(null);
   const [errors, setErrors] = useState<FieldErrors<Name>>({});
   const [attempt, setAttempt] = useState(0);
@@ -86,29 +108,45 @@ function useLaunch<Name extends string, Input extends object>(
     event.preventDefault();
     const result = validate();
     if (!result.ok) {
-      props.action.reset();
+      action.reset();
       setErrors(result.errors);
       setAttempt((count) => count + 1);
       return;
     }
     setErrors({});
-    props.action.run(async () => {
-      const queued = await api.call(
-        ACTIVE_RUNS[kind].operation,
-        result.input,
-        redteamQueueResultSchema
-      );
-      props.onQueued(kind, queued);
-    });
+    action.run(() => queue(result.input));
   }
   return { form, errors, submit };
 }
 
-function RunLimits({ id, items }: { id: string; items: readonly string[] }): ReactNode {
+/** The form of one run: it queues with the operation of its kind. */
+function useLaunch<Name extends string, Input extends object>(
+  kind: ActiveRunKind,
+  props: LaunchFormProps,
+  validate: () => Validation<Name, Input>
+) {
+  const { api } = useApp();
+  return useQueueForm(props.action, validate, async (input) => {
+    props.onQueued(
+      kind,
+      await api.call(ACTIVE_RUNS[kind].operation, input, redteamQueueResultSchema)
+    );
+  });
+}
+
+function RunLimits({
+  id,
+  title = 'Limits of this run',
+  items,
+}: {
+  id: string;
+  title?: string;
+  items: readonly string[];
+}): ReactNode {
   return (
     <div id={id} className="rounded-[var(--radius-control)] border border-line p-3">
       <h3 id={`${id}-title`} className="text-sm font-medium">
-        Limits of this run
+        {title}
       </h3>
       <ul aria-labelledby={`${id}-title`} className="mt-1 list-disc pl-5 text-sm text-muted">
         {items.map((item) => (
@@ -271,11 +309,14 @@ function LaunchFooter({
   action,
   problem,
   submitLabel,
+  sentence = queueErrorSentence,
   onClose,
 }: {
   action: Action;
   problem: string | undefined;
   submitLabel: string;
+  /** The sentence for a refusal of this request. */
+  sentence?: (code: string) => string;
   onClose: () => void;
 }): ReactNode {
   return (
@@ -287,7 +328,7 @@ function LaunchFooter({
       )}
       {action.error === null ? null : (
         <p className="text-sm text-danger" role="alert">
-          {queueErrorSentence(action.error)}
+          {sentence(action.error)}
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-2">
@@ -306,6 +347,46 @@ function toggled<Value extends string>(values: readonly Value[], value: Value, o
   return on
     ? [...values.filter((item) => item !== value), value]
     : values.filter((item) => item !== value);
+}
+
+function TemplateProfiles({
+  id,
+  selected,
+  problem,
+  disabled,
+  set,
+}: {
+  id: string;
+  selected: readonly RedteamTemplateProfile[];
+  problem: string | undefined;
+  disabled: boolean;
+  set: (profiles: RedteamTemplateProfile[]) => void;
+}): ReactNode {
+  return (
+    <fieldset
+      className={group}
+      aria-describedby={problem === undefined ? `${id}-help` : `${id}-help ${id}-error`}
+    >
+      <legend className={legend}>Template profiles</legend>
+      <p id={`${id}-help`} className="text-xs text-muted">
+        Tick at least one group of templates. Default logins is refused unless Send write methods is
+        ticked.
+      </p>
+      {REDTEAM_TEMPLATE_PROFILES.map((name) => (
+        <label key={name} className={check}>
+          <input
+            type="checkbox"
+            disabled={disabled}
+            checked={selected.includes(name)}
+            aria-invalid={problem !== undefined}
+            onChange={(event) => set(toggled(selected, name, event.target.checked))}
+          />
+          <span>{TEMPLATE_PROFILE_LABELS[name]}</span>
+        </label>
+      ))}
+      <Problem id={`${id}-error`} text={problem} />
+    </fieldset>
+  );
 }
 
 function ActiveChecksForm({
@@ -494,7 +575,7 @@ function ActiveChecksForm({
           ),
           scopeLine(props.workflow),
           'DELETE is never sent.',
-          values.include_mutating ? WRITE_METHODS_ON : WRITE_METHODS_OFF,
+          writeMethodsLine(values.include_mutating),
           'Results wait for review: a proven weakness is stored as a candidate, and it is filed as a finding only when a reviewer accepts it.',
           ONE_RUN,
         ]}
@@ -615,38 +696,13 @@ function TemplatesForm(props: LaunchFormProps): ReactNode {
         origins of this workflow through a proxy that enforces the workflow scope. This dialog
         queues the run. It does not show a result.
       </p>
-      <fieldset
-        className={group}
-        aria-describedby={
-          errors.profiles === undefined
-            ? `${id}-profiles-help`
-            : `${id}-profiles-help ${id}-profiles-error`
-        }
-      >
-        <legend className={legend}>Template profiles</legend>
-        <p id={`${id}-profiles-help`} className="text-xs text-muted">
-          Tick at least one group of templates. Default logins is refused unless Send write methods
-          is ticked.
-        </p>
-        {REDTEAM_TEMPLATE_PROFILES.map((name) => (
-          <label key={name} className={check}>
-            <input
-              type="checkbox"
-              disabled={busy}
-              checked={values.profiles.includes(name)}
-              aria-invalid={errors.profiles !== undefined}
-              onChange={(event) =>
-                setValues({
-                  ...values,
-                  profiles: toggled(values.profiles, name, event.target.checked),
-                })
-              }
-            />
-            <span>{TEMPLATE_PROFILE_LABELS[name]}</span>
-          </label>
-        ))}
-        <Problem id={`${id}-profiles-error`} text={errors.profiles} />
-      </fieldset>
+      <TemplateProfiles
+        id={`${id}-profiles`}
+        selected={values.profiles}
+        problem={errors.profiles}
+        disabled={busy}
+        set={(profiles) => setValues({ ...values, profiles })}
+      />
       <Option
         id={`${id}-mutating`}
         label="Send write methods (POST, PUT, PATCH)"
@@ -681,7 +737,7 @@ function TemplatesForm(props: LaunchFormProps): ReactNode {
           ),
           scopeLine(props.workflow),
           'DELETE is never sent.',
-          values.include_mutating ? WRITE_METHODS_ON : WRITE_METHODS_OFF,
+          writeMethodsLine(values.include_mutating),
           'Results wait for review: a template match is stored as a candidate, and it is filed as a finding only when a reviewer accepts it.',
           ONE_RUN,
         ]}
@@ -705,9 +761,142 @@ function TemplatesForm(props: LaunchFormProps): ReactNode {
   );
 }
 
+function AssessmentForm(props: AssessmentFormProps): ReactNode {
+  const id = useId();
+  const { api } = useApp();
+  const [values, setValues] = useState(defaultAssessmentForm);
+  const { form, errors, submit } = useQueueForm(
+    props.action,
+    () => validateAssessment(props.workflow.id, values),
+    async (input) => {
+      props.onQueued(await api.call(ASSESSMENT_OPERATION, input, redteamAssessmentResultSchema));
+    }
+  );
+  const busy = props.action.busy;
+  const crawl = values.stages.includes('crawl');
+  const active = values.stages.includes('active');
+  const templates = values.stages.includes('templates');
+  return (
+    <form ref={form} noValidate className="flex flex-col gap-3" onSubmit={submit}>
+      <p className={hint}>
+        A full assessment runs the selected stages as a chain in a fixed order: the crawl, then the
+        active checks, then the template checks. Each stage is a job of its own and queues the next
+        one when it ends. This dialog queues the first stage. It does not show a result.
+      </p>
+      <fieldset
+        className={group}
+        aria-describedby={
+          errors.stages === undefined ? `${id}-stages-help` : `${id}-stages-help ${id}-stages-error`
+        }
+      >
+        <legend className={legend}>Stages</legend>
+        <p id={`${id}-stages-help`} className="text-xs text-muted">
+          Tick at least one stage. A stage you clear is left out. The order cannot be changed,
+          because discovery comes before testing.
+        </p>
+        {REDTEAM_ASSESSMENT_STAGES.map((stage) => (
+          <label key={stage} className={check}>
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={values.stages.includes(stage)}
+              aria-invalid={errors.stages !== undefined}
+              onChange={(event) =>
+                setValues({
+                  ...values,
+                  stages: toggled(values.stages, stage, event.target.checked),
+                })
+              }
+            />
+            <span>{ASSESSMENT_STAGE_LABELS[stage]}</span>
+          </label>
+        ))}
+        <Problem id={`${id}-stages-error`} text={errors.stages} />
+      </fieldset>
+      <fieldset className="flex min-w-0 flex-col gap-2">
+        <legend className={legend}>Assessment options</legend>
+        <Option
+          id={`${id}-accept`}
+          label="Accept discovered surfaces without review"
+          help="Off: discovered surfaces wait for review. On: in-scope surfaces that the crawl or the active checks discover are accepted and tested without a person reviewing them first; every weakness a stage finds still waits for review as a candidate."
+          checked={values.accept_discovered}
+          disabled={busy}
+          set={(accept_discovered) => setValues({ ...values, accept_discovered })}
+        />
+        <Option
+          id={`${id}-mutating`}
+          label="Send write methods (POST, PUT, PATCH)"
+          help="Off: the active checks test only surfaces read with GET, and a POST, PUT or PATCH request of a template is refused. On: such surfaces are tested and such requests are sent, which can change data on the target. DELETE is never sent, and the crawl sends no write method."
+          checked={values.include_mutating}
+          disabled={busy}
+          set={(include_mutating) => setValues({ ...values, include_mutating })}
+        />
+      </fieldset>
+      {templates ? (
+        <TemplateProfiles
+          id={`${id}-profiles`}
+          selected={values.profiles}
+          problem={errors.profiles}
+          disabled={busy}
+          set={(profiles) => setValues({ ...values, profiles })}
+        />
+      ) : null}
+      <PrincipalField
+        id={`${id}-principal`}
+        principals={props.principals}
+        value={values.principal_id}
+        disabled={busy}
+        set={(principal_id) => setValues({ ...values, principal_id })}
+      />
+      <RunLimits
+        id={`${id}-limits`}
+        title="Limits of this assessment"
+        items={[
+          ...(crawl
+            ? [
+                `Crawl: depth ${ASSESSMENT_LIMITS.depth}, at most ${ASSESSMENT_LIMITS.crawl_max_requests} requests. The crawler reads pages. It does not submit forms.`,
+              ]
+            : []),
+          ...(active
+            ? [
+                `Active checks: ${ASSESSMENT_LIMITS.coverage} coverage, at most ${ASSESSMENT_LIMITS.active_max_requests} requests.`,
+              ]
+            : []),
+          ...(templates
+            ? [`Template checks: at most ${ASSESSMENT_LIMITS.templates_max_requests} requests.`]
+            : []),
+          'Each stage has its own request budget. A refused request is not counted.',
+          scopeLine(props.workflow),
+          'DELETE is never sent.',
+          writeMethodsLine(values.include_mutating, 'this assessment'),
+          values.accept_discovered ? DISCOVERED_ACCEPTED : DISCOVERED_WAIT,
+          'Results wait for review: a weakness a stage finds is stored as a candidate, and it is filed as a finding only when a reviewer accepts it.',
+          'Each stage is one job with one attempt. The assessment is refused while a run of its first stage is queued or running for this workflow.',
+        ]}
+      />
+      <Acknowledgement
+        id={`${id}-acknowledge`}
+        limitsId={`${id}-limits`}
+        text="I authorize this full assessment within the workflow scope."
+        checked={values.acknowledged}
+        problem={errors.acknowledged}
+        disabled={busy}
+        set={(acknowledged) => setValues({ ...values, acknowledged })}
+      />
+      <LaunchFooter
+        action={props.action}
+        problem={errors.form}
+        submitLabel="Queue full assessment"
+        sentence={assessmentErrorSentence}
+        onClose={props.onClose}
+      />
+    </form>
+  );
+}
+
 // Each form mounts when its dialog opens, so every opening starts from the defaults with the
 // acknowledgement clear. A pending request keeps the dialog open.
-function close(props: LaunchDialogProps): () => void {
+function close(props: Pick<LaunchDialogProps, 'action' | 'onClose'>): () => void {
   return () => {
     if (!props.action.busy) props.onClose();
   };
@@ -743,6 +932,15 @@ export function TemplatesDialog(props: LaunchDialogProps): ReactNode {
   return (
     <Dialog open={open} title="Run template checks" onClose={close(props)}>
       <TemplatesForm {...form} />
+    </Dialog>
+  );
+}
+
+export function AssessmentDialog(props: AssessmentDialogProps): ReactNode {
+  const { open, ...form } = props;
+  return (
+    <Dialog open={open} title="Run full assessment" onClose={close(props)}>
+      <AssessmentForm {...form} />
     </Dialog>
   );
 }

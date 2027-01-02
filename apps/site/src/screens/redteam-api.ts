@@ -264,4 +264,10 @@ export const redteamQueueResultSchema = z.object({
   }),
 });
 export type RedteamQueueResult = z.infer<typeof redteamQueueResultSchema>;
+// A full assessment answers with the job of its first stage and with its stages in the order
+// they run. A job of that stage that was already waiting is a conflict, never an answer.
+export const redteamAssessmentResultSchema = redteamQueueResultSchema.extend({
+  stages: z.array(z.enum(['crawl', 'active', 'templates'])),
+});
+export type RedteamAssessmentResult = z.infer<typeof redteamAssessmentResultSchema>;
 export const redteamFindingReviewResultSchema = z.object({ finding: redteamFindingItemSchema });

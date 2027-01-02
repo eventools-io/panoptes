@@ -274,6 +274,12 @@ export const redteamTemplatesInputSchema = z
   });
 export type RedteamTemplatesInput = z.output<typeof redteamTemplatesInputSchema>;
 
+/**
+ * The longest review note of a candidate. The note is kept as one evidence summary behind a
+ * short fixed prefix, so it is a little shorter than a summary may be and is never cut.
+ */
+export const REDTEAM_REVIEW_NOTE_MAX = 9_900;
+
 export const REDTEAM_ASSESSMENT_STAGES = ['crawl', 'active', 'templates'] as const;
 export type RedteamAssessmentStage = (typeof REDTEAM_ASSESSMENT_STAGES)[number];
 

@@ -1,6 +1,7 @@
 // Active testing for an authorized red-team workflow, mounted by the red-team panel for the
-// selected workflow: the three runs an administrator can queue, the candidates those runs recorded
-// that wait for a reviewer, and the newest summary of each run.
+// selected workflow: the three runs an administrator can queue, the full assessment that runs
+// them as a chain, the newest note such a chain left, the candidates the runs recorded that wait
+// for a reviewer, and the newest summary of each run.
 //
 // A queued job is not executed work, a candidate is not a finding, and everything a run or a tool
 // reported is outside text: it is only ever rendered as a text node.
@@ -15,15 +16,22 @@ import { actionLink, ErrorLine, hint, useAction } from './workflow-ui.js';
 import {
   redteamFindingReviewResultSchema,
   redteamWorkflowDetailSchema,
+  type RedteamAssessmentResult,
   type RedteamQueueResult,
   type RedteamWorkflowDetail,
   type RedteamWorkflowItem,
 } from './redteam-api.js';
-import { ActiveChecksDialog, CrawlDialog, TemplatesDialog } from './redteam-active-dialogs.js';
+import {
+  ActiveChecksDialog,
+  AssessmentDialog,
+  CrawlDialog,
+  TemplatesDialog,
+} from './redteam-active-dialogs.js';
 import {
   ACTIVE_RUNS,
   ACTIVE_RUN_KINDS,
   activeCheckSurfaces,
+  assessmentQueuedSentence,
   REVIEW_CONFLICT_SENTENCE,
   REVIEW_NOTE_MAX,
   canReviewCandidates,
@@ -57,6 +65,11 @@ const LAUNCHES: Readonly<Record<ActiveRunKind, { action: string; about: string }
     about:
       'Bundled nuclei templates. Requests known exposure and vulnerability patterns and stores matches as candidates for review.',
   },
+};
+const ASSESSMENT_LAUNCH = {
+  action: 'Run full assessment',
+  about:
+    'One acknowledgement for the three runs as a chain: a crawl, then active checks, then template checks. Each stage is a bounded job that queues the next one. Every weakness a stage finds waits for review as a candidate.',
 };
 
 /** Follows the ledger cursors of one workflow to the end, or to the bound of the read. */
@@ -144,28 +157,26 @@ function Candidate({
       </details>
       {canReview ? (
         <>
-          {candidate.check_id === null ? (
-            <p className="text-xs text-muted">
-              This candidate has no linked check, so a review note cannot be stored with it.
-            </p>
-          ) : (
-            <Field
-              label="Review note (optional)"
-              htmlFor={`${id}-note`}
-              hint="Saved as the note of the linked check when you accept or reject."
-            >
-              <textarea
-                id={`${id}-note`}
-                className={`${INPUT} py-2`}
-                rows={2}
-                maxLength={REVIEW_NOTE_MAX}
-                disabled={busy}
-                value={note}
-                aria-describedby={`${id}-title`}
-                onChange={(event) => setNote(event.target.value)}
-              />
-            </Field>
-          )}
+          <Field
+            label="Review note (optional)"
+            htmlFor={`${id}-note`}
+            hint={
+              candidate.check_id === null
+                ? 'Kept in the workflow evidence with your decision when you accept or reject.'
+                : 'Kept in the workflow evidence with your decision when you accept or reject, and saved as the note of the linked check.'
+            }
+          >
+            <textarea
+              id={`${id}-note`}
+              className={`${INPUT} py-2`}
+              rows={2}
+              maxLength={REVIEW_NOTE_MAX}
+              disabled={busy}
+              value={note}
+              aria-describedby={`${id}-title`}
+              onChange={(event) => setNote(event.target.value)}
+            />
+          </Field>
           {problem === null ? null : (
             <p className="text-sm text-danger" role="alert">
               {problem}
@@ -208,8 +219,10 @@ export function RedteamActivePanel({
   const id = useId();
   const launch = useAction();
   const review = useAction();
-  const [openKind, setOpenKind] = useState<ActiveRunKind | null>(null);
-  const [queued, setQueued] = useState<{ kind: ActiveRunKind; deduplicated: boolean } | null>(null);
+  const [openKind, setOpenKind] = useState<ActiveRunKind | 'assessment' | null>(null);
+  // What the last queue call answered, in the panel's own words. An answer that queued nothing
+  // new is marked, so that it reads differently from a queued job.
+  const [queued, setQueued] = useState<{ text: string; deduplicated: boolean } | null>(null);
   const [notes, setNotes] = useState<Readonly<Record<string, string>>>({});
   // Candidates this session decided, or learned that someone else decided. The server confirmed
   // each one, so it leaves the list at once instead of waiting for the next read.
@@ -263,10 +276,14 @@ export function RedteamActivePanel({
     onClose: () => setOpenKind(null),
     onQueued: (kind: ActiveRunKind, result: RedteamQueueResult) => {
       setOpenKind(null);
-      setQueued({ kind, deduplicated: result.scan_job.deduplicated });
+      setQueued({
+        text: queuedSentence(kind, result.scan_job.deduplicated),
+        deduplicated: result.scan_job.deduplicated,
+      });
       onChanged();
     },
   };
+  const assessmentNote = ledger?.assessmentNote ?? null;
 
   function closeAccept(): void {
     if (review.busy || accepting === null) return;
@@ -277,7 +294,7 @@ export function RedteamActivePanel({
   }
 
   function decide(candidate: CandidateItem, decision: 'accepted' | 'rejected'): void {
-    const note = candidate.check_id === null ? '' : (notes[candidate.id] ?? '').trim();
+    const note = (notes[candidate.id] ?? '').trim();
     setOutcome(null);
     setActingId(candidate.id);
     review.run(async () => {
@@ -315,7 +332,9 @@ export function RedteamActivePanel({
       </h2>
       <p className={hint}>
         Active testing sends requests that try to prove a weakness in the authorized scope. A run is
-        queued for the scanner service, and everything it finds waits for a reviewer.
+        queued for the scanner service, and every weakness it finds waits for a reviewer. A surface
+        it discovers waits for review too, unless a full assessment was queued to accept discovered
+        surfaces.
       </p>
       {blockers.length > 0 ? (
         <div className="v2-callout" data-tone="neutral">
@@ -323,7 +342,8 @@ export function RedteamActivePanel({
             {isAdmin ? (
               <>
                 <span>
-                  Active checks, a crawl and template checks cannot be queued on this workflow yet.
+                  Active checks, a crawl, template checks and a full assessment cannot be queued on
+                  this workflow yet.
                 </span>
                 <ul className="list-disc pl-5">
                   {blockers.map((blocker) => (
@@ -339,6 +359,21 @@ export function RedteamActivePanel({
         </div>
       ) : (
         <ul className="grid gap-3 md:grid-cols-3">
+          <li className="flex min-w-0 flex-col items-start gap-2 rounded-[var(--radius-control)] border border-line bg-surface p-3 md:col-span-3">
+            <Button
+              disabled={disabled}
+              aria-describedby={`${id}-assessment-about`}
+              onClick={() => {
+                launch.reset();
+                setOpenKind('assessment');
+              }}
+            >
+              {ASSESSMENT_LAUNCH.action}
+            </Button>
+            <p id={`${id}-assessment-about`} className="text-xs text-muted">
+              {ASSESSMENT_LAUNCH.about}
+            </p>
+          </li>
           {ACTIVE_RUN_KINDS.map((kind) => (
             <li
               key={kind}
@@ -364,13 +399,29 @@ export function RedteamActivePanel({
       {queued === null ? null : (
         <div className="v2-callout" data-tone={queued.deduplicated ? 'warn' : 'neutral'}>
           <p role="status" className="min-w-0">
-            {queuedSentence(queued.kind, queued.deduplicated)}{' '}
+            {queued.text}{' '}
             <Link to="/jobs" className={`${actionLink} underline`}>
               Open Jobs
             </Link>{' '}
             to follow the state of the job.
           </p>
         </div>
+      )}
+      {ledger === null || assessmentNote === null ? null : (
+        <p className="min-w-0 text-sm">
+          <span className="font-medium">Latest full assessment note:</span>{' '}
+          <span>{assessmentNote.summary.text}</span>{' '}
+          <span className="text-muted">
+            Recorded{' '}
+            <time dateTime={assessmentNote.created_at}>
+              {formatTime(assessmentNote.created_at)}
+            </time>
+            .
+            {ledger.partial.evidence
+              ? ` This panel read the oldest ${ledger.rowBound} evidence records, so a later note can be missing.`
+              : ''}
+          </span>
+        </p>
       )}
 
       <ErrorLine error={ledgerLoad.error} retry={reloadLedger} />
@@ -509,6 +560,18 @@ export function RedteamActivePanel({
       />
       <CrawlDialog open={openKind === 'crawl'} {...dialog} />
       <TemplatesDialog open={openKind === 'templates'} {...dialog} />
+      <AssessmentDialog
+        open={openKind === 'assessment'}
+        workflow={workflow}
+        principals={principals}
+        action={launch}
+        onClose={() => setOpenKind(null)}
+        onQueued={(result: RedteamAssessmentResult) => {
+          setOpenKind(null);
+          setQueued({ text: assessmentQueuedSentence(result.stages), deduplicated: false });
+          onChanged();
+        }}
+      />
       <Dialog open={accepting !== null} title="Accept this candidate?" onClose={closeAccept}>
         {accepting === null ? null : (
           <>
@@ -519,7 +582,7 @@ export function RedteamActivePanel({
               {accepting.check_id === null ? '' : ' and marks its check as a finding'}. This records
               a human review decision. You cannot change it afterward.
             </p>
-            {accepting.check_id !== null && (notes[accepting.id] ?? '').trim() ? (
+            {(notes[accepting.id] ?? '').trim() ? (
               <p className="whitespace-pre-wrap text-sm text-muted">
                 Review note: {(notes[accepting.id] ?? '').trim()}
               </p>

@@ -1,7 +1,8 @@
-// Active testing on an authorized red-team workflow: the three queue dialogs, the review of
-// candidates and the newest run summaries, at the desktop, tablet and phone sizes of the
-// operations config. No scanner runs here: a queued job is read from `scan_jobs`, and candidates,
-// discovered surfaces and run summaries are seeded as the scanner would store them.
+// Active testing on an authorized red-team workflow: the three queue dialogs, the full assessment
+// that chains them, the review of candidates, the newest run summaries and the newest assessment
+// note, at the desktop, tablet and phone sizes of the operations config. No scanner runs here: a
+// queued job is read from `scan_jobs`, and candidates, discovered surfaces, run summaries and
+// assessment notes are seeded as the scanner would store them.
 
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import type { Locator, Page, Route } from '@playwright/test';
+import { redteamAssessmentInputSchema } from '@panoptes/core/redteam-active';
 import type { Sql } from '@panoptes/db';
 import { expect, test } from './desk.js';
 
@@ -29,6 +31,8 @@ test.afterAll(() => {
 const ACTIVE_LAUNCH = 'Run active checks';
 const CRAWL_LAUNCH = 'Crawl for endpoints';
 const TEMPLATES_LAUNCH = 'Run template checks';
+const ASSESSMENT_LAUNCH = 'Run full assessment';
+const LAUNCHES = [ASSESSMENT_LAUNCH, ACTIVE_LAUNCH, CRAWL_LAUNCH, TEMPLATES_LAUNCH];
 const UNACKNOWLEDGED = 'Acknowledge this run before you queue it.';
 
 const button = (root: Page | Locator, name: string) =>
@@ -181,6 +185,33 @@ async function candidateState(owner: Sql, id: string) {
   return { ...row };
 }
 
+/** The evidence rows that hold the review note of one candidate. */
+async function reviewNotes(owner: Sql, candidateId: string) {
+  const rows = await owner<{ check_id: string | null; kind: string; summary: string }[]>`
+    select check_id, kind, summary from redteam_evidence
+    where request_meta ->> 'redteam_finding_id' = ${candidateId} order by created_at, id`;
+  return rows.map((row) => ({ ...row }));
+}
+
+function filedCheck(seeded: Seeded, checkClass: string): string {
+  return seeded.checks.find((item) => item.check_class === checkClass)!.id;
+}
+
+/** Stores a note as a stage of a full assessment does: workflow evidence marked as such. */
+async function seedAssessmentNote(
+  owner: Sql,
+  workflowId: string,
+  note: { summary: string; stage: string; age: string }
+): Promise<void> {
+  await owner`
+    insert into redteam_evidence
+      (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)
+    values
+      (${workflowId}, null, 'probe', ${note.summary},
+       ${owner.json({ assessment: true, stage: note.stage })}, '{}'::jsonb, ${'a'.repeat(64)},
+       now() - ${note.age}::interval)`;
+}
+
 /** Findings that a red-team acceptance filed into the pentest lifecycle. */
 async function filedFindings(owner: Sql): Promise<number> {
   const [row] = await owner<{ count: number }[]>`
@@ -281,8 +312,7 @@ test('active testing is explained and unavailable until a workflow is offensive 
   await expect(
     panel.getByText('Active testing is not acknowledged on this workflow.', { exact: false })
   ).toBeVisible();
-  for (const launch of [ACTIVE_LAUNCH, CRAWL_LAUNCH, TEMPLATES_LAUNCH])
-    await expect(button(page, launch)).toHaveCount(0);
+  for (const launch of LAUNCHES) await expect(button(page, launch)).toHaveCount(0);
   // A read that succeeded and found nothing says so. It does not say that a run passed.
   await expect(panel.getByText('No candidate waits for review.', { exact: true })).toBeVisible();
   await expect(panel.getByText('No run summary recorded.', { exact: true })).toHaveCount(3);
@@ -309,11 +339,10 @@ test('active testing is explained and unavailable until a workflow is offensive 
   expect(refused.status()).toBe(400);
   expect(await jobs(desk.owner, 'redteam.active')).toEqual([]);
 
-  // With every precondition met the three runs are offered after a fresh read.
+  // With every precondition met the three runs and the assessment are offered after a fresh read.
   await desk.owner`update redteam_workflows set execution_mode = 'offensive' where id = ${seeded.workflowId}`;
   await button(page, 'Refresh').click();
-  for (const launch of [ACTIVE_LAUNCH, CRAWL_LAUNCH, TEMPLATES_LAUNCH])
-    await expect(button(panel, launch)).toBeVisible();
+  for (const launch of LAUNCHES) await expect(button(panel, launch)).toBeVisible();
   await expect(
     panel.getByText('cannot be queued on this workflow yet', { exact: false })
   ).toHaveCount(0);
@@ -335,8 +364,7 @@ test('an administrator validates and queues active checks, a crawl and template 
   });
   await openPanel(page, desk.origin);
   const panel = activePanel(page);
-  for (const launch of [ACTIVE_LAUNCH, CRAWL_LAUNCH, TEMPLATES_LAUNCH])
-    await expect(button(panel, launch)).toBeVisible();
+  for (const launch of LAUNCHES) await expect(button(panel, launch)).toBeVisible();
   await accessible(page, 'launch');
 
   // Native active checks.
@@ -433,6 +461,7 @@ test('an administrator validates and queues active checks, a crawl and template 
         recheck: true,
         discover: false,
         max_requests: 25,
+        requested_by: { account_id: desk.accountId },
       },
     },
   ]);
@@ -503,7 +532,13 @@ test('an administrator validates and queues active checks, a crawl and template 
   expect(await jobs(desk.owner, 'redteam.crawl')).toEqual([
     {
       state: 'queued',
-      payload: { workflow_id: seeded.workflowId, acknowledged: true, depth: 2, max_requests: 50 },
+      payload: {
+        workflow_id: seeded.workflowId,
+        acknowledged: true,
+        depth: 2,
+        max_requests: 50,
+        requested_by: { account_id: desk.accountId },
+      },
     },
   ]);
 
@@ -575,6 +610,7 @@ test('an administrator validates and queues active checks, a crawl and template 
         profiles: ['exposures', 'default-logins'],
         include_mutating: true,
         max_requests: 100,
+        requested_by: { account_id: desk.accountId },
       },
     },
   ]);
@@ -586,8 +622,7 @@ test('an administrator validates and queues active checks, a crawl and template 
   await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
   const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   await expect.poll(overflow).toBeLessThanOrEqual(1);
-  for (const launch of [ACTIVE_LAUNCH, CRAWL_LAUNCH, TEMPLATES_LAUNCH])
-    await expect(button(panel, launch)).toBeVisible();
+  for (const launch of LAUNCHES) await expect(button(panel, launch)).toBeVisible();
   dialog = await openByKeyboard(page, ACTIVE_LAUNCH);
   await expect.poll(overflow).toBeLessThanOrEqual(1);
   await expect
@@ -596,6 +631,265 @@ test('an administrator validates and queues active checks, a crawl and template 
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
   await expect(button(panel, ACTIVE_LAUNCH)).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test('an administrator queues a full assessment, is told of a conflict, and reads where it stands', async ({
+  page,
+  desk,
+}) => {
+  test.setTimeout(240_000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const seeded = await seedWorkflow(page, desk, {
+    name: 'Northwind Ledger full assessment',
+    execution_mode: 'offensive',
+    write_acknowledged: true,
+  });
+  // Notes of an earlier chain, and newer evidence that is not a note whatever its words say.
+  const ended =
+    'The assessment ended at the crawl stage: The stage failed. The scan job has the reason. The active and templates stages did not run.';
+  await seedAssessmentNote(desk.owner, seeded.workflowId, {
+    summary: 'The crawl stage accepted 27 discovered surfaces, as the assessment asked.',
+    stage: 'crawl',
+    age: '3 hours',
+  });
+  await seedAssessmentNote(desk.owner, seeded.workflowId, {
+    summary: ended,
+    stage: 'crawl',
+    age: '2 hours',
+  });
+  await desk.owner`
+    insert into redteam_evidence
+      (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)
+    values
+      (${seeded.workflowId}, null, 'manual', 'The assessment finished with the templates stage.',
+       '{}'::jsonb, ${desk.owner.json({ assessment: 'confirmed' })}, ${'b'.repeat(64)}, now())`;
+  await openPanel(page, desk.origin);
+  const panel = activePanel(page);
+  const launch = button(panel, ASSESSMENT_LAUNCH);
+  await expect(launch).toBeVisible();
+  await expect(panel.getByText('Latest full assessment note:', { exact: true })).toBeVisible();
+  await expect(panel.getByText(ended, { exact: true })).toBeVisible();
+  await expect(panel.getByText('accepted 27 discovered surfaces', { exact: false })).toHaveCount(0);
+  await expect(
+    panel.getByText('The assessment finished with the templates stage.', { exact: false })
+  ).toHaveCount(0);
+  await accessible(page, 'assessment-note');
+
+  await dismisses(page, ASSESSMENT_LAUNCH);
+  let dialog = await openByKeyboard(page, ASSESSMENT_LAUNCH);
+  await reachesEveryControl(page, dialog);
+  const stages = dialog.getByRole('group', { name: 'Stages', exact: true });
+  const profiles = dialog.getByRole('group', { name: 'Template profiles' });
+  const acceptDiscovered = dialog.getByLabel('Accept discovered surfaces without review');
+  const writeMethods = dialog.getByLabel('Send write methods (POST, PUT, PATCH)');
+  const acknowledge = dialog.getByLabel(
+    'I authorize this full assessment within the workflow scope.'
+  );
+  const submit = button(dialog, 'Queue full assessment');
+  // Every stage is selected, both opt-ins are off, and nothing is acknowledged.
+  await expect(stages.getByRole('checkbox')).toHaveCount(3);
+  await expect(stages.getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await expect(acceptDiscovered).not.toBeChecked();
+  await expect(writeMethods).not.toBeChecked();
+  await expect(acknowledge).not.toBeChecked();
+  await expect(profiles.getByRole('checkbox')).toHaveCount(8);
+  await expect(profiles.getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await expect(
+    dialog.getByText('are accepted and tested without a person reviewing them first', {
+      exact: false,
+    })
+  ).toContainText('every weakness a stage finds still waits for review as a candidate');
+  await expect(dialog.getByLabel('Principal (optional)').getByRole('option')).toHaveText([
+    'No principal: requests carry no authorization',
+    'user-a - user / tenant-a',
+  ]);
+  for (const limit of [
+    'Crawl: depth 3, at most 1000 requests.',
+    'Active checks: full coverage, at most 2000 requests.',
+    'Template checks: at most 3000 requests.',
+    'DELETE is never sent.',
+    'Write methods (POST, PUT, PATCH) are off for this assessment.',
+    'Discovered surfaces wait for review.',
+    'Results wait for review',
+    'The assessment is refused while a run of its first stage is queued or running',
+  ])
+    await expect(dialog.getByRole('listitem').filter({ hasText: limit })).toHaveCount(1);
+
+  await submit.press('Enter');
+  await expect(dialog.getByText(UNACKNOWLEDGED, { exact: true })).toBeVisible();
+  await expect(acknowledge).toBeFocused();
+  await expect(acknowledge).toHaveAttribute('aria-invalid', 'true');
+  // No stage: the template profiles belong to a stage that is not selected, so they are not asked.
+  for (const box of await stages.getByRole('checkbox').all()) await box.uncheck();
+  await expect(profiles).toHaveCount(0);
+  await submit.press('Enter');
+  await expect(dialog.getByText('Select at least one stage.', { exact: true })).toBeVisible();
+  await expect(stages.getByRole('checkbox').first()).toBeFocused();
+  await accessible(page, 'assessment-dialog');
+  for (const box of await stages.getByRole('checkbox').all()) await box.check();
+  await acknowledge.focus();
+  await page.keyboard.press('Space');
+  await expect(acknowledge).toBeChecked();
+
+  // The untouched form asks for exactly what the server would default to. A failed request is
+  // shown in the dialog, queues nothing and keeps every value.
+  await page.route(capability('redteam.assessment_queue'), unavailable, { times: 1 });
+  let sent = page.waitForRequest(capability('redteam.assessment_queue'));
+  await submit.press('Enter');
+  const defaults: unknown = (await sent).postDataJSON();
+  expect(defaults).toEqual({
+    workflow_id: seeded.workflowId,
+    acknowledged: true,
+    stages: ['crawl', 'active', 'templates'],
+    accept_discovered: false,
+    include_mutating: false,
+    coverage: 'full',
+    depth: 3,
+    profiles: ['exposures', 'misconfiguration', 'dast'],
+    crawl_max_requests: 1000,
+    active_max_requests: 2000,
+    templates_max_requests: 3000,
+  });
+  expect(redteamAssessmentInputSchema.parse(defaults)).toEqual(
+    redteamAssessmentInputSchema.parse({ workflow_id: seeded.workflowId, acknowledged: true })
+  );
+  await expect(
+    dialog.getByRole('alert').filter({ hasText: 'The request did not complete' })
+  ).toContainText('the assessment may or may not be queued');
+  await expect(acknowledge).toBeChecked();
+  for (const kind of ['redteam.crawl', 'redteam.active', 'redteam.templates'])
+    expect(await jobs(desk.owner, kind), kind).toEqual([]);
+
+  // A crawl queued on its own holds the place of the first stage. The server refuses the
+  // assessment, and the dialog says so and stays open.
+  await operation(page, desk.origin, 'redteam.crawl_queue', {
+    workflow_id: seeded.workflowId,
+    acknowledged: true,
+  });
+  await submit.press('Enter');
+  await expect(
+    dialog.getByRole('alert').filter({ hasText: 'so the assessment was refused' })
+  ).toHaveText(
+    'A run of the first selected stage is already queued or running for this workflow, so the assessment was refused. Nothing was queued. Queue the assessment when that run has finished.'
+  );
+  await expect(dialog).toBeVisible();
+  await expect(acknowledge).toBeChecked();
+  const alone = await jobs(desk.owner, 'redteam.crawl');
+  expect(alone).toHaveLength(1);
+  expect(alone[0]!.payload).not.toHaveProperty('pipeline');
+  for (const kind of ['redteam.active', 'redteam.templates'])
+    expect(await jobs(desk.owner, kind), kind).toEqual([]);
+  await accessible(page, 'assessment-conflict');
+  await desk.owner`
+    update scan_jobs set state = 'done', finished_at = now() where kind = 'redteam.crawl'`;
+
+  // A narrower chain with both opt-ins. Default logins needs write methods, as on the server.
+  await stages.getByLabel('Active checks', { exact: false }).uncheck();
+  await acceptDiscovered.check();
+  await expect(
+    dialog.getByRole('listitem').filter({
+      hasText: 'Discovered surfaces are accepted without review',
+    })
+  ).toContainText('are tested by the stages that follow');
+  await expect(
+    dialog.getByRole('listitem').filter({ hasText: 'Active checks: full coverage' })
+  ).toHaveCount(0);
+  for (const box of await profiles.getByRole('checkbox').all()) await box.uncheck();
+  await submit.press('Enter');
+  await expect(
+    dialog.getByText('Select at least one template profile.', { exact: true })
+  ).toBeVisible();
+  await profiles.getByLabel('Exposures', { exact: false }).check();
+  await profiles.getByLabel('Default logins', { exact: false }).check();
+  await submit.press('Enter');
+  await expect(
+    dialog.getByText(
+      'Default logins sends sign-in requests. Tick Send write methods, or clear Default logins.',
+      { exact: true }
+    )
+  ).toBeVisible();
+  await expect(profiles.getByRole('checkbox').first()).toBeFocused();
+  await writeMethods.check();
+  await expect(
+    dialog.getByText('Write methods (POST, PUT, PATCH) are on for this assessment.', {
+      exact: true,
+    })
+  ).toBeVisible();
+  await dialog
+    .getByLabel('Principal (optional)')
+    .selectOption({ label: 'user-a - user / tenant-a' });
+  sent = page.waitForRequest(capability('redteam.assessment_queue'));
+  await submitWhileBusy(page, 'redteam.assessment_queue', dialog, 'Queue full assessment');
+  const body: unknown = (await sent).postDataJSON();
+  expect(body).toEqual({
+    workflow_id: seeded.workflowId,
+    acknowledged: true,
+    principal_id: seeded.principalId,
+    stages: ['crawl', 'templates'],
+    accept_discovered: true,
+    include_mutating: true,
+    depth: 3,
+    crawl_max_requests: 1000,
+    profiles: ['exposures', 'default-logins'],
+    templates_max_requests: 3000,
+  });
+  expect(redteamAssessmentInputSchema.safeParse(body).success).toBe(true);
+
+  // The answer names the stages and says that each queues the next. Only the first is a job.
+  const queued = panel
+    .getByRole('status')
+    .filter({ hasText: 'Full assessment: the crawl stage is queued.' });
+  await expect(queued).toContainText('The stages run in this order: crawl, template checks.');
+  await expect(queued).toContainText('Each stage queues the next one when it ends.');
+  await expect(queued).toContainText('A queued job is not executed work and has no results yet.');
+  await expect(launch).toBeFocused();
+  const crawls = await jobs(desk.owner, 'redteam.crawl');
+  expect(crawls.map((job) => job.state)).toEqual(['done', 'queued']);
+  expect(crawls[1]!.payload).toMatchObject({
+    workflow_id: seeded.workflowId,
+    acknowledged: true,
+    principal_id: seeded.principalId,
+    depth: 3,
+    max_requests: 1000,
+    pipeline: {
+      accept_discovered: true,
+      steps: [
+        {
+          stage: 'templates',
+          profiles: ['exposures', 'default-logins'],
+          include_mutating: true,
+          max_requests: 3000,
+        },
+      ],
+    },
+    requested_by: { account_id: desk.accountId },
+  });
+  for (const kind of ['redteam.active', 'redteam.templates'])
+    expect(await jobs(desk.owner, kind), kind).toEqual([]);
+  // Nothing ran: the note is still the one of the earlier chain, and no run summary appeared.
+  await expect(panel.getByText(ended, { exact: true })).toBeVisible();
+  await expect(panel.getByText('No run summary recorded.', { exact: true })).toHaveCount(3);
+  await accessible(page, 'assessment-queued');
+
+  // Each opening starts from the defaults, at the narrowest supported width too.
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
+  const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  await expect.poll(overflow).toBeLessThanOrEqual(1);
+  dialog = await openByKeyboard(page, ASSESSMENT_LAUNCH);
+  await expect(stages.getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await expect(acceptDiscovered).not.toBeChecked();
+  await expect(writeMethods).not.toBeChecked();
+  await expect(acknowledge).not.toBeChecked();
+  await expect.poll(overflow).toBeLessThanOrEqual(1);
+  await expect
+    .poll(() => dialog.evaluate((element) => element.scrollWidth - element.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(launch).toBeFocused();
   expect(errors).toEqual([]);
 });
 
@@ -684,10 +978,15 @@ test('a reviewer accepts one candidate, rejects another, and sees a decision mad
   const template = row('Synthetic template match at example.test');
   await expect(template.getByText('Confidence: likely', { exact: true })).toBeVisible();
   await expect(template.getByText('None linked', { exact: true })).toHaveCount(2);
+  // A note can be entered for a candidate with no check too: it is kept with the evidence.
+  await expect(template.getByLabel('Review note (optional)')).toBeEditable();
   await expect(
-    template.getByText('This candidate has no linked check', { exact: false })
+    template.getByText(
+      'Kept in the workflow evidence with your decision when you accept or reject.',
+      { exact: true }
+    )
   ).toBeVisible();
-  await expect(template.getByLabel('Review note (optional)')).toHaveCount(0);
+  await expect(panel.getByText('no linked check', { exact: false })).toHaveCount(0);
   // Pending, accepted and rejected read differently in the findings list, in words.
   const findings = page.getByRole('heading', { name: 'Findings and artifacts' }).locator('..');
   await expect(findings.getByText('Review: pending', { exact: true })).toHaveCount(3);
@@ -752,7 +1051,18 @@ test('a reviewer accepts one candidate, rejects another, and sees a decision mad
   expect(filed?.check_note).toBe('Confirmed against the synthetic tenant.');
   expect(await filedFindings(desk.owner)).toBe(1);
 
-  // Reject: no finding is filed.
+  expect(await reviewNotes(desk.owner, acceptedId)).toEqual([
+    {
+      check_id: filedCheck(seeded, 'sqli'),
+      kind: 'manual',
+      summary: 'Candidate accepted in review: Confirmed against the synthetic tenant.',
+    },
+  ]);
+
+  // Reject: no finding is filed. The candidate has no check, and its note is stored all the same.
+  await row('Synthetic template match at example.test')
+    .getByLabel('Review note (optional)')
+    .fill('Synthetic decoy page, not an exposure.');
   await button(row('Synthetic template match at example.test'), 'Reject candidate').press('Enter');
   await expect(
     panel.getByRole('status').filter({ hasText: 'Rejected the candidate. No finding was filed.' })
@@ -763,6 +1073,13 @@ test('a reviewer accepts one candidate, rejects another, and sees a decision mad
     review_status: 'rejected',
     finding_id: null,
   });
+  expect(await reviewNotes(desk.owner, rejectedId)).toEqual([
+    {
+      check_id: null,
+      kind: 'manual',
+      summary: 'Candidate rejected in review: Synthetic decoy page, not an exposure.',
+    },
+  ]);
   expect(await filedFindings(desk.owner)).toBe(1);
 
   // Another reviewer rejects the last candidate after this reviewer read it and before the
@@ -877,21 +1194,32 @@ test('a member cannot queue a run and keeps candidate review', async ({ page, de
     title: 'Synthetic SQL injection in ledger',
     check: 'sqli',
   });
+  await seedAssessmentNote(desk.owner, seeded.workflowId, {
+    summary: 'The assessment finished with the templates stage.',
+    stage: 'templates',
+    age: '10 minutes',
+  });
   await desk.owner`update accounts set role = 'member' where id = ${desk.accountId}`;
   await openPanel(page, desk.origin);
   const panel = activePanel(page);
   await expect(
     panel.getByText('Only an active administrator can queue active checks', { exact: false })
-  ).toBeVisible();
+  ).toContainText('or a full assessment');
   await expect(panel.getByText('You can still review the candidates below.')).toBeVisible();
-  for (const launch of [ACTIVE_LAUNCH, CRAWL_LAUNCH, TEMPLATES_LAUNCH])
-    await expect(button(page, launch)).toHaveCount(0);
+  // A member reads where the latest assessment stands without being offered one.
+  await expect(panel.getByText('Latest full assessment note:', { exact: true })).toBeVisible();
+  await expect(
+    panel.getByText('The assessment finished with the templates stage.', { exact: true })
+  ).toBeVisible();
+  for (const launch of LAUNCHES) await expect(button(page, launch)).toHaveCount(0);
   await accessible(page, 'member');
-  // The server refuses a member as well, for each of the three runs.
+  // The server refuses a member as well, for each of the three runs and for the assessment,
+  // whose first job would be the crawl.
   for (const [name, kind] of [
     ['redteam.active_queue', 'redteam.active'],
     ['redteam.crawl_queue', 'redteam.crawl'],
     ['redteam.templates_queue', 'redteam.templates'],
+    ['redteam.assessment_queue', 'redteam.crawl'],
   ] as const) {
     const refused = await page.request.post(desk.origin + '/api/v1/capabilities/' + name, {
       headers: { origin: desk.origin },

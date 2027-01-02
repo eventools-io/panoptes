@@ -4,9 +4,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   REDTEAM_ACTIVE_CLASSES,
   REDTEAM_ACTIVE_LIMITS,
+  REDTEAM_ASSESSMENT_STAGES,
   REDTEAM_TEMPLATE_PROFILES,
   REDTEAM_TOOL_LIMITS,
   redteamActiveInputSchema,
+  redteamAssessmentInputSchema,
   redteamCrawlInputSchema,
   redteamTemplatesInputSchema,
 } from '@panoptes/core/redteam-active';
@@ -16,15 +18,21 @@ import { AppContext } from '../ui.js';
 import { RedteamActivePanel } from './redteam-active.js';
 import {
   ACTIVE_RUNS,
+  ASSESSMENT_LIMITS,
+  ASSESSMENT_STAGE_LABELS,
   LEDGER_MAX_READS,
   LEDGER_PAGE_SIZE,
   NO_RUNS,
   activeCheckSurfaces,
+  assessmentErrorSentence,
+  assessmentQueuedSentence,
   REVIEW_CONFLICT_SENTENCE,
   canReviewCandidates,
   defaultActiveChecksForm,
+  defaultAssessmentForm,
   defaultCrawlForm,
   defaultTemplatesForm,
+  latestAssessmentNote,
   latestRuns,
   launchBlockerSentence,
   launchBlockers,
@@ -38,12 +46,14 @@ import {
   reviewErrorSentence,
   sealedPrincipals,
   validateActiveChecks,
+  validateAssessment,
   validateCrawl,
   validateTemplates,
   wholeNumber,
   type ActiveLedger,
 } from './redteam-active-model.js';
 import {
+  redteamAssessmentResultSchema,
   redteamQueueResultSchema,
   redteamWorkflowDetailSchema,
   type RedteamWorkflowDetail,
@@ -104,19 +114,30 @@ function finding(n: number, review_status: string, check_id: string | null = nul
   };
 }
 
-function evidence(n: number, summary: string, created_at: string, check_id: string | null = null) {
+function evidence(
+  n: number,
+  summary: string,
+  created_at: string,
+  check_id: string | null = null,
+  request_meta = '{}'
+) {
   return {
     id: uuid(2000 + n),
     workflow_id: WORKFLOW_ID,
     check_id,
     kind: 'probe',
     summary: outside(summary),
-    request_meta: outside('{}'),
+    request_meta: outside(request_meta),
     response_meta: outside('{}'),
     digest_sha256: 'a'.repeat(64),
     model_call_id: null,
     created_at,
   };
+}
+
+/** A note as the scanner stores it for a full assessment, with the request record as JSON text. */
+function assessmentNote(n: number, summary: string, created_at: string, stage = 'crawl') {
+  return evidence(n, summary, created_at, null, JSON.stringify({ assessment: true, stage }));
 }
 
 function surface(n: number, review_status: string) {
@@ -407,6 +428,175 @@ describe('active-testing launch forms', () => {
     expect(defaultActiveChecksForm().check_classes).toEqual([...REDTEAM_ACTIVE_CLASSES]);
     for (const profile of defaultTemplatesForm().profiles)
       expect(REDTEAM_TEMPLATE_PROFILES).toContain(profile);
+    for (const profile of defaultAssessmentForm().profiles)
+      expect(REDTEAM_TEMPLATE_PROFILES).toContain(profile);
+    expect(Object.keys(ASSESSMENT_STAGE_LABELS)).toEqual([...REDTEAM_ASSESSMENT_STAGES]);
+  });
+});
+
+describe('full assessment launch form', () => {
+  it('starts with every stage and with both opt-ins off, and is not acknowledged', () => {
+    expect(defaultAssessmentForm()).toEqual({
+      stages: ['crawl', 'active', 'templates'],
+      accept_discovered: false,
+      include_mutating: false,
+      profiles: ['exposures', 'misconfiguration', 'dast'],
+      principal_id: '',
+      acknowledged: false,
+    });
+  });
+
+  it('sends the default assessment with every option explicit, as the schema defaults it', () => {
+    const result = validateAssessment(WORKFLOW_ID, {
+      ...defaultAssessmentForm(),
+      acknowledged: true,
+    });
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        workflow_id: WORKFLOW_ID,
+        acknowledged: true,
+        stages: ['crawl', 'active', 'templates'],
+        accept_discovered: false,
+        include_mutating: false,
+        coverage: 'full',
+        depth: REDTEAM_TOOL_LIMITS.crawlDefaultDepth,
+        profiles: ['exposures', 'misconfiguration', 'dast'],
+        crawl_max_requests: REDTEAM_TOOL_LIMITS.crawlDefaultRequests,
+        active_max_requests: REDTEAM_ACTIVE_LIMITS.maxRequests,
+        templates_max_requests: REDTEAM_TOOL_LIMITS.templatesDefaultRequests,
+      },
+    });
+    // The dialog states these limits, so they must be the ones the server would apply itself.
+    const defaults = redteamAssessmentInputSchema.parse({
+      workflow_id: WORKFLOW_ID,
+      acknowledged: true,
+    });
+    if (result.ok) expect(result.input).toEqual(defaults);
+    expect(ASSESSMENT_LIMITS).toEqual({
+      depth: defaults.depth,
+      crawl_max_requests: defaults.crawl_max_requests,
+      coverage: defaults.coverage,
+      active_max_requests: defaults.active_max_requests,
+      templates_max_requests: defaults.templates_max_requests,
+    });
+  });
+
+  it('sends stages and profiles once each in the fixed order, with the selected stages only', () => {
+    const result = validateAssessment(WORKFLOW_ID, {
+      stages: ['templates', 'crawl', 'templates'],
+      accept_discovered: true,
+      include_mutating: true,
+      profiles: ['default-logins', 'cves', 'cves'],
+      principal_id: uuid(5001),
+      acknowledged: true,
+    });
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        workflow_id: WORKFLOW_ID,
+        acknowledged: true,
+        principal_id: uuid(5001),
+        stages: ['crawl', 'templates'],
+        accept_discovered: true,
+        include_mutating: true,
+        depth: REDTEAM_TOOL_LIMITS.crawlDefaultDepth,
+        crawl_max_requests: REDTEAM_TOOL_LIMITS.crawlDefaultRequests,
+        profiles: ['cves', 'default-logins'],
+        templates_max_requests: REDTEAM_TOOL_LIMITS.templatesDefaultRequests,
+      },
+    });
+    if (result.ok) {
+      const parsed = redteamAssessmentInputSchema.safeParse(result.input);
+      expect(parsed.success).toBe(true);
+      expect(parsed.data?.stages).toEqual(['crawl', 'templates']);
+    }
+    const activeOnly = validateAssessment(WORKFLOW_ID, {
+      ...defaultAssessmentForm(),
+      stages: ['active'],
+      acknowledged: true,
+    });
+    expect(activeOnly).toEqual({
+      ok: true,
+      input: {
+        workflow_id: WORKFLOW_ID,
+        acknowledged: true,
+        stages: ['active'],
+        accept_discovered: false,
+        include_mutating: false,
+        coverage: 'full',
+        active_max_requests: REDTEAM_ACTIVE_LIMITS.maxRequests,
+      },
+    });
+  });
+
+  it('refuses an assessment with no stage or no acknowledgement', () => {
+    expect(validateAssessment(WORKFLOW_ID, { ...defaultAssessmentForm(), stages: [] })).toEqual({
+      ok: false,
+      errors: {
+        stages: 'Select at least one stage.',
+        acknowledged: 'Acknowledge this run before you queue it.',
+      },
+    });
+    expect(validateAssessment(WORKFLOW_ID, defaultAssessmentForm())).toEqual({
+      ok: false,
+      errors: { acknowledged: 'Acknowledge this run before you queue it.' },
+    });
+  });
+
+  it('checks template profiles only when the template stage is selected', () => {
+    const defaultLogins = {
+      ...defaultAssessmentForm(),
+      profiles: ['default-logins' as const],
+      acknowledged: true,
+    };
+    expect(validateAssessment(WORKFLOW_ID, defaultLogins)).toEqual({
+      ok: false,
+      errors: {
+        profiles:
+          'Default logins sends sign-in requests. Tick Send write methods, or clear Default logins.',
+      },
+    });
+    expect(validateAssessment(WORKFLOW_ID, { ...defaultLogins, include_mutating: true }).ok).toBe(
+      true
+    );
+    // Without the template stage no profile is requested, so the server rule does not apply.
+    const withoutTemplates = validateAssessment(WORKFLOW_ID, {
+      ...defaultLogins,
+      stages: ['crawl', 'active'],
+    });
+    expect(withoutTemplates.ok).toBe(true);
+    if (withoutTemplates.ok) {
+      expect(withoutTemplates.input).not.toHaveProperty('profiles');
+      expect(withoutTemplates.input).not.toHaveProperty('templates_max_requests');
+      expect(redteamAssessmentInputSchema.safeParse(withoutTemplates.input).success).toBe(true);
+    }
+    expect(validateAssessment(WORKFLOW_ID, { ...defaultLogins, profiles: [] })).toEqual({
+      ok: false,
+      errors: { profiles: 'Select at least one template profile.' },
+    });
+    expect(
+      validateAssessment(WORKFLOW_ID, { ...defaultLogins, stages: ['crawl'], profiles: [] }).ok
+    ).toBe(true);
+    // The server holds the same rules, so a form that passes here passes there.
+    for (const stages of [['templates'], ['crawl', 'active'], ['active', 'templates']] as const)
+      for (const include_mutating of [false, true]) {
+        const input = {
+          workflow_id: WORKFLOW_ID,
+          acknowledged: true,
+          stages: [...stages],
+          profiles: ['default-logins'],
+          include_mutating,
+        };
+        const form = validateAssessment(WORKFLOW_ID, {
+          ...defaultLogins,
+          stages: [...stages],
+          include_mutating,
+        });
+        expect(form.ok, `${stages.join('+')} ${include_mutating}`).toBe(
+          redteamAssessmentInputSchema.safeParse(input).success
+        );
+      }
   });
 });
 
@@ -464,6 +654,42 @@ describe('active-testing availability and wording', () => {
     expect(reviewErrorSentence('not_found')).toContain('No decision was saved');
     expect(reviewErrorSentence('internal')).toContain('may or may not be saved');
     expect(REVIEW_CONFLICT_SENTENCE).toContain('Another reviewer already decided');
+  });
+
+  it('names the stages of a queued assessment in order and says that each queues the next', () => {
+    const whole = assessmentQueuedSentence(['crawl', 'active', 'templates']);
+    expect(whole).toContain('Full assessment: the crawl stage is queued.');
+    expect(whole).toContain('The stages run in this order: crawl, active checks, template checks.');
+    expect(whole).toContain('Each stage queues the next one when it ends.');
+    expect(whole).toContain('not executed work and has no results yet');
+    // A note exists only once a stage wrote one, so the sentence does not promise one sooner.
+    expect(whole).toContain(
+      'The scanner records a note when the assessment finishes or a stage ends it early'
+    );
+    const two = assessmentQueuedSentence(['active', 'templates']);
+    expect(two).toContain('Full assessment: the active checks stage is queued.');
+    expect(two).toContain('The stages run in this order: active checks, template checks.');
+    const one = assessmentQueuedSentence(['templates']);
+    expect(one).toContain('Full assessment: the template checks stage is queued.');
+    expect(one).toContain('It is the only stage of this assessment.');
+    expect(one).not.toContain('queues the next');
+    for (const sentence of [whole, two, one, assessmentQueuedSentence([])])
+      expect(sentence).not.toMatch(
+        /completed|finished|succeeded|passed|no findings|0 findings|stages are queued/i
+      );
+  });
+
+  it('explains a refused assessment, and a conflict as a run that holds the first stage', () => {
+    expect(assessmentErrorSentence('conflict')).toBe(
+      'A run of the first selected stage is already queued or running for this workflow, so the assessment was refused. Nothing was queued. Queue the assessment when that run has finished.'
+    );
+    expect(assessmentErrorSentence('forbidden')).toContain('Nothing was queued');
+    expect(assessmentErrorSentence('invalid_input')).toContain('queued nothing');
+    expect(assessmentErrorSentence('not_found')).toContain('Nothing was queued');
+    // A lost answer is not a refusal, and a second request would be refused as a conflict.
+    expect(assessmentErrorSentence('internal')).toContain('may or may not be queued');
+    expect(assessmentErrorSentence('internal')).toContain('Open Jobs to check');
+    expect(assessmentErrorSentence('rate_limited')).toBe(queueErrorSentence('rate_limited'));
   });
 });
 
@@ -527,6 +753,91 @@ describe('active-testing records', () => {
     expect(merged.templates?.summary.text).toContain('Template run with nuclei (exposures)');
     expect(latestRuns([])).toEqual(NO_RUNS);
   });
+
+  it('picks the newest assessment note and only rows the scanner marked as one', () => {
+    const accepted = 'The crawl stage accepted 27 discovered surfaces, as the assessment asked.';
+    const ended =
+      'The assessment ended at the active stage: The stage failed. The scan job has the reason. The templates stage did not run.';
+    const parsed = detail({
+      evidence: [
+        assessmentNote(1, accepted, '2026-01-03T00:00:00Z'),
+        assessmentNote(2, ended, '2026-01-05T00:00:00Z', 'active'),
+        assessmentNote(3, 'The assessment finished with the crawl stage.', '2026-01-04T00:00:00Z'),
+        // Newer rows that are not assessment notes, whatever their words or other fields say.
+        evidence(4, 'The assessment finished with the templates stage.', '2026-01-09T00:00:00Z'),
+        evidence(5, 'Synthetic agent draft', '2026-01-09T00:00:00Z', null, '{"role":"hunt"}'),
+        evidence(
+          6,
+          'Synthetic flag as text',
+          '2026-01-09T00:00:00Z',
+          null,
+          '{"assessment":"true"}'
+        ),
+        evidence(7, 'Synthetic flag off', '2026-01-09T00:00:00Z', null, '{"assessment":false}'),
+        evidence(8, 'Synthetic list', '2026-01-09T00:00:00Z', null, '[{"assessment":true}]'),
+        evidence(9, 'Synthetic null', '2026-01-09T00:00:00Z', null, 'null'),
+        evidence(10, 'Synthetic broken record', '2026-01-09T00:00:00Z', null, '{"assessment":tr'),
+        evidence(11, 'Synthetic bare value', '2026-01-09T00:00:00Z', null, 'true'),
+      ],
+    });
+    expect(latestAssessmentNote(parsed.evidence)?.summary.text).toBe(ended);
+    expect(latestAssessmentNote([])).toBeNull();
+    expect(latestAssessmentNote(parsed.evidence.slice(3))).toBeNull();
+    // A note read on an earlier page stays until a later page holds a newer one.
+    const known = latestAssessmentNote(parsed.evidence);
+    const older = detail({
+      evidence: [assessmentNote(12, accepted, '2026-01-02T00:00:00Z')],
+    });
+    expect(latestAssessmentNote(older.evidence, known)?.summary.text).toBe(ended);
+    const newer = detail({
+      evidence: [
+        assessmentNote(
+          13,
+          'The assessment finished with the templates stage.',
+          '2026-01-06T00:00:00Z',
+          'templates'
+        ),
+      ],
+    });
+    expect(latestAssessmentNote(newer.evidence, known)?.summary.text).toBe(
+      'The assessment finished with the templates stage.'
+    );
+  });
+
+  it('lets the note about the whole assessment win over a stage note of the same time', () => {
+    // One transaction writes both, so they share a time and arrive in either order.
+    const at = '2026-01-07T00:00:00.123Z';
+    const accepted = assessmentNote(
+      1,
+      'The crawl stage accepted 3 discovered surfaces, as the assessment asked.',
+      at
+    );
+    const finished = assessmentNote(2, 'The assessment finished with the crawl stage.', at);
+    for (const rows of [
+      [accepted, finished],
+      [finished, accepted],
+    ]) {
+      const parsed = detail({ evidence: rows });
+      expect(latestAssessmentNote(parsed.evidence)?.summary.text).toBe(
+        'The assessment finished with the crawl stage.'
+      );
+    }
+    // Across pages too: the stage note can be the first row of the next page.
+    const first = detail({ evidence: [finished] });
+    const second = detail({ evidence: [accepted] });
+    expect(
+      latestAssessmentNote(second.evidence, latestAssessmentNote(first.evidence))?.summary.text
+    ).toBe('The assessment finished with the crawl stage.');
+    // Two stage notes of one time: the later row wins, as for run summaries.
+    const skipped = assessmentNote(
+      3,
+      'The crawl stage could not start. The assessment continues with the active stage.',
+      at
+    );
+    expect(
+      latestAssessmentNote(detail({ evidence: [accepted, skipped] }).evidence)?.summary.text
+    ).toContain('could not start');
+  });
 });
 
 describe('active-testing ledger read', () => {
@@ -558,6 +869,7 @@ describe('active-testing ledger read', () => {
     expect(view.checkClasses[uuid(4001)]).toBe('sqli');
     expect(view.surfaces).toHaveLength(1);
     expect(view.runs.active?.summary.text).toBe('Active checks run: 5 requests.');
+    expect(view.assessmentNote).toBeNull();
     expect(view.partial).toEqual({
       findings: false,
       evidence: false,
@@ -572,7 +884,14 @@ describe('active-testing ledger read', () => {
       detail({
         findings: [finding(1, 'pending', uuid(4001))],
         findings_next_cursor: 'findings-2',
-        evidence: [evidence(1, 'Active checks run: old.', '2026-01-03T00:00:00Z')],
+        evidence: [
+          evidence(1, 'Active checks run: old.', '2026-01-03T00:00:00Z'),
+          assessmentNote(
+            3,
+            'The crawl stage accepted 2 discovered surfaces, as the assessment asked.',
+            '2026-01-03T00:00:00Z'
+          ),
+        ],
         evidence_next_cursor: 'evidence-2',
         checks: [check(1, 'sqli')],
         checks_next_cursor: 'checks-2',
@@ -597,7 +916,15 @@ describe('active-testing ledger read', () => {
         surfaces: [surface(9, 'accepted')],
         surfaces_next_cursor: 'ignored',
         findings: [finding(2, 'pending', uuid(4002))],
-        evidence: [evidence(2, 'Active checks run: new.', '2026-01-08T00:00:00Z')],
+        evidence: [
+          evidence(2, 'Active checks run: new.', '2026-01-08T00:00:00Z'),
+          assessmentNote(
+            4,
+            'The assessment finished with the active stage.',
+            '2026-01-08T00:00:00Z',
+            'active'
+          ),
+        ],
         evidence_next_cursor: 'evidence-3',
         checks: [check(2, 'xss')],
         checks_next_cursor: 'checks-3',
@@ -627,6 +954,10 @@ describe('active-testing ledger read', () => {
     ]);
     expect(view.checkClasses).toEqual({ [uuid(4001)]: 'sqli', [uuid(4002)]: 'xss' });
     expect(view.runs.active?.summary.text).toBe('Active checks run: new.');
+    // The note on the last evidence page the read reached, not the one on the first page.
+    expect(view.assessmentNote?.summary.text).toBe(
+      'The assessment finished with the active stage.'
+    );
     expect(view.partial).toEqual({
       findings: false,
       evidence: false,
@@ -674,6 +1005,26 @@ describe('active-testing browser contracts', () => {
     });
     expect(
       redteamQueueResultSchema.safeParse({ workflow, scan_job: { id: uuid(7001) } }).success
+    ).toBe(false);
+  });
+
+  it('reads an assessment answer as the first job and the stages of the chain', () => {
+    const scan_job = {
+      id: uuid(7002),
+      kind: 'redteam.crawl',
+      state: 'queued',
+      deduplicated: false,
+    };
+    const parsed = redteamAssessmentResultSchema.parse({
+      workflow,
+      scan_job,
+      stages: ['crawl', 'templates'],
+    });
+    expect(parsed.stages).toEqual(['crawl', 'templates']);
+    expect(parsed.scan_job.kind).toBe('redteam.crawl');
+    expect(redteamAssessmentResultSchema.safeParse({ workflow, scan_job }).success).toBe(false);
+    expect(
+      redteamAssessmentResultSchema.safeParse({ workflow, scan_job, stages: ['map'] }).success
     ).toBe(false);
   });
 });
@@ -730,9 +1081,15 @@ describe('active-testing panel', () => {
   it('offers the three runs to an administrator of an acknowledged offensive workflow', () => {
     Object.assign(loadMock, { data: ledger, loading: false, error: null });
     const html = renderPanel('admin');
-    for (const name of ['Run active checks', 'Crawl for endpoints', 'Run template checks'])
+    for (const name of [
+      'Run full assessment',
+      'Run active checks',
+      'Crawl for endpoints',
+      'Run template checks',
+    ])
       expect(html).toContain(`>${name}</button>`);
     expect(html).not.toContain('cannot be queued on this workflow yet');
+    expect(html).not.toContain('Latest full assessment note');
     expect(html).toContain('Synthetic candidate 1');
     expect(html).toContain('Accept candidate');
     expect(html).toContain('Reject candidate');
@@ -746,7 +1103,12 @@ describe('active-testing panel', () => {
     expect(html).toContain('cannot be queued on this workflow yet');
     expect(html).toContain('uses the hybrid execution mode');
     expect(html).toContain('Active testing is not acknowledged on this workflow.');
-    for (const name of ['Run active checks', 'Crawl for endpoints', 'Run template checks'])
+    for (const name of [
+      'Run full assessment',
+      'Run active checks',
+      'Crawl for endpoints',
+      'Run template checks',
+    ])
       expect(html).not.toContain(`>${name}</button>`);
     // Review needs triage, not the launch preconditions.
     expect(html).toContain('Accept candidate');
@@ -759,7 +1121,75 @@ describe('active-testing panel', () => {
     expect(html).toContain('You can still review the candidates below.');
     expect(html).not.toContain('cannot be queued on this workflow yet');
     expect(html).not.toContain('>Run active checks</button>');
+    expect(html).not.toContain('>Run full assessment</button>');
     expect(html).toContain('Accept candidate');
+  });
+
+  it('shows the newest assessment note to every reader, and nothing without one', () => {
+    const noted: ActiveLedger = ledgerView(
+      ledgerMerge(
+        ledgerStart(),
+        detail({
+          evidence: [
+            assessmentNote(
+              1,
+              'The crawl stage accepted 27 discovered surfaces, as the assessment asked.',
+              '2026-01-03T00:00:00Z'
+            ),
+            assessmentNote(
+              2,
+              'The assessment ended at the crawl stage: <b>Synthetic reason</b> The active and templates stages did not run.',
+              '2026-01-04T00:00:00Z'
+            ),
+          ],
+        })
+      )
+    );
+    Object.assign(loadMock, { data: noted, loading: false, error: null });
+    // A chain that ended because consent was revoked is read on a workflow that offers no run.
+    for (const html of [
+      renderPanel('admin'),
+      renderPanel('admin', { write_acknowledged: false }),
+      renderPanel('member'),
+    ]) {
+      expect(html).toContain('Latest full assessment note:');
+      // The note is outside text, so its markup stays text.
+      expect(html).toContain(
+        'The assessment ended at the crawl stage: &lt;b&gt;Synthetic reason&lt;/b&gt; The active and templates stages did not run.'
+      );
+      expect(html).not.toContain('accepted 27 discovered surfaces');
+      expect(html).toContain('<time dateTime="2026-01-04T00:00:00Z">');
+      expect(html).not.toContain('a later note can be missing');
+    }
+    Object.assign(loadMock, {
+      data: { ...noted, partial: { ...noted.partial, evidence: true } },
+      loading: false,
+      error: null,
+    });
+    expect(renderPanel('admin')).toContain(
+      'This panel read the oldest 2000 evidence records, so a later note can be missing.'
+    );
+    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    expect(renderPanel('admin')).not.toContain('Latest full assessment note');
+    Object.assign(loadMock, { data: null, loading: true, error: null });
+    expect(renderPanel('admin')).not.toContain('Latest full assessment note');
+  });
+
+  it('offers the review note for a candidate with no linked check', () => {
+    const unlinked: ActiveLedger = ledgerView(
+      ledgerMerge(ledgerStart(), detail({ findings: [finding(2, 'pending')] }))
+    );
+    Object.assign(loadMock, { data: unlinked, loading: false, error: null });
+    const html = renderPanel('member');
+    expect(html).toContain('Synthetic candidate 2');
+    expect(html).toContain('Review note (optional)');
+    expect(html).toContain(
+      'Kept in the workflow evidence with your decision when you accept or reject.'
+    );
+    expect(html).not.toContain('saved as the note of the linked check');
+    expect(html).not.toContain('no linked check');
+    Object.assign(loadMock, { data: ledger, loading: false, error: null });
+    expect(renderPanel('member')).toContain('and saved as the note of the linked check.');
   });
 
   it('never shows an empty review queue for a read that failed or is still running', () => {

@@ -45,6 +45,8 @@ const STAGE_TAKEN = 'A run of the next stage was already queued or running for t
 /** Thrown by a stage that has already left its note and continued or ended the chain. */
 export class PipelineSettled extends Error {}
 
+// The time is the wall clock, not the transaction's start: two notes of one transaction must
+// still read in the order they were written.
 async function note(
   db: Sql | TransactionSql,
   stage: PipelineStage,
@@ -56,7 +58,7 @@ async function note(
       (workflow_id, check_id, kind, summary, request_meta, response_meta, digest_sha256, created_at)
     select id, null, 'probe', ${summary},
       ${db.json({ assessment: true, stage: stage.stage })}, ${db.json(outcome)},
-      ${createHash('sha256').update(summary).digest('hex')}, now()
+      ${createHash('sha256').update(summary).digest('hex')}, clock_timestamp()
     from redteam_workflows where id = ${stage.workflowId}`;
 }
 
