@@ -575,6 +575,37 @@ export function candidateNext(
     : candidateQuery(workflowId, list.nextCursor, missing);
 }
 
+/**
+ * The review decisions of a session, counted when the request begins and when it is answered,
+ * whatever the answer. Between the two the server may or may not have committed the decision.
+ */
+export interface CandidateReviews {
+  started: number;
+  finished: number;
+}
+
+/**
+ * What a page of candidates remembers of the decisions when it is asked for, or null when a
+ * decision is unanswered at that moment.
+ */
+export function candidatePageStamp(reviews: Readonly<CandidateReviews>): number | null {
+  return reviews.started === reviews.finished ? reviews.started : null;
+}
+
+/**
+ * Whether a page that arrives now may be added to the list. A decision takes its candidate out
+ * of the server's count when it is committed and out of the list when its answer arrives. A
+ * page that overlaps a decision may count either way, and the list may or may not hold the row
+ * still, so the two would not add up: such a page is left out, in whichever order the answers
+ * arrive. The read from the start that follows a decision reads the page again.
+ */
+export function candidatePageUsable(
+  reviews: Readonly<CandidateReviews>,
+  stamp: number | null
+): boolean {
+  return stamp !== null && reviews.started === stamp;
+}
+
 export interface CandidateView {
   /** The listed candidates that this session has not decided. */
   readonly shown: readonly CandidateItem[];

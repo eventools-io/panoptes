@@ -35,6 +35,8 @@ import {
   candidateCheckLabel,
   candidateCountSentence,
   candidateMerge,
+  candidatePageStamp,
+  candidatePageUsable,
   candidateNext,
   candidateQuery,
   candidateSurfaceLabel,
@@ -64,6 +66,7 @@ import {
   validateCrawl,
   validateTemplates,
   wholeNumber,
+  type CandidateReviews,
   type CandidateList,
   type CheckClassProgress,
   type LedgerProgress,
@@ -998,6 +1001,57 @@ describe('candidates that wait for review', () => {
       'Linked, but not among the checks this panel read'
     );
     expect(candidateCheckLabel(unlinked!, null, 'failed')).toBe('None linked');
+  });
+});
+
+describe('a page of candidates beside a review decision', () => {
+  // A decision takes a candidate out of the server's count when it is committed and out of the
+  // list when its answer arrives. A page read around it may count either way, so it is never
+  // combined with that decision, in whichever order the two answers arrive.
+  const begin = (reviews: CandidateReviews): void => {
+    reviews.started += 1;
+  };
+  const answer = (reviews: CandidateReviews): void => {
+    reviews.finished += 1;
+  };
+
+  it('is shown when no decision overlaps it', () => {
+    const reviews: CandidateReviews = { started: 0, finished: 0 };
+    expect(candidatePageUsable(reviews, candidatePageStamp(reviews))).toBe(true);
+    // A decision that was answered before the page was asked for is part of what it read.
+    begin(reviews);
+    answer(reviews);
+    expect(candidatePageUsable(reviews, candidatePageStamp(reviews))).toBe(true);
+  });
+
+  it('is left out when a decision begins after it was asked for', () => {
+    // The page arrives first, while the decision is still unanswered.
+    const early: CandidateReviews = { started: 0, finished: 0 };
+    const first = candidatePageStamp(early);
+    begin(early);
+    expect(candidatePageUsable(early, first)).toBe(false);
+    // The decision is answered first, then the page arrives.
+    const late: CandidateReviews = { started: 0, finished: 0 };
+    const second = candidatePageStamp(late);
+    begin(late);
+    answer(late);
+    expect(candidatePageUsable(late, second)).toBe(false);
+  });
+
+  it('is left out when it was asked for while a decision was unanswered', () => {
+    // The page arrives before the answer of the decision.
+    const early: CandidateReviews = { started: 0, finished: 0 };
+    begin(early);
+    const first = candidatePageStamp(early);
+    expect(candidatePageUsable(early, first)).toBe(false);
+    // The answer of the decision arrives first.
+    const late: CandidateReviews = { started: 0, finished: 0 };
+    begin(late);
+    const second = candidatePageStamp(late);
+    answer(late);
+    expect(candidatePageUsable(late, second)).toBe(false);
+    // The next page, asked for after that answer, is shown again.
+    expect(candidatePageUsable(late, candidatePageStamp(late))).toBe(true);
   });
 });
 

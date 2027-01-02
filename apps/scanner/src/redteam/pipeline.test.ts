@@ -116,6 +116,68 @@ describe('red-team assessment chain', () => {
       });
     }));
 
+  it('does not queue the active stage beside a repeat round of another assessment', () =>
+    withScannerTestDb(async (scanner, owner) => {
+      const { workflowId, accountId } = await seed(owner);
+      // Another assessment of this workflow runs its active stage again. The round holds a key
+      // of its own, so the key of a first active run is free.
+      const roundKey = `redteam:active:${workflowId}:round:1`;
+      const [round] = await owner<{ id: string }[]>`
+        insert into scan_jobs (kind, payload, state, dedupe_key, max_attempts, lease_seconds)
+        values ('redteam.active', ${owner.json({ workflow_id: workflowId })}, 'queued',
+          ${roundKey}, 1, 1800)
+        returning id`;
+      const crawlJob = async (): Promise<string> => {
+        const [row] = await owner<{ id: string }[]>`
+          insert into scan_jobs (kind, payload, state, max_attempts, lease_seconds)
+          values ('redteam.crawl', ${owner.json({ workflow_id: workflowId })}, 'claimed', 1, 1800)
+          returning id`;
+        return row!.id;
+      };
+      const handOff = async () =>
+        continuePipeline(scanner, {
+          workflowId,
+          stage: 'crawl',
+          principalId: undefined,
+          requester: { account_id: accountId },
+          pipeline: {
+            accept_discovered: false,
+            steps: [
+              { stage: 'active', coverage: 'full', include_mutating: false, max_requests: 300 },
+              ...STEPS,
+            ],
+          },
+          discovered: [],
+          now: new Date(),
+          signal: new AbortController().signal,
+          jobId: await crawlJob(),
+        });
+      const activeJobs = () =>
+        owner<{ dedupe_key: string | null; state: string }[]>`
+          select dedupe_key, state from scan_jobs
+          where kind = 'redteam.active' and payload ->> 'workflow_id' = ${workflowId}
+          order by created_at, id`;
+      for (const state of ['queued', 'claimed']) {
+        await owner`update scan_jobs set state = ${state} where id = ${round!.id}`;
+        expect(await handOff(), state).toEqual({ accepted_surfaces: 0, next_stage: null });
+        // One active run per workflow includes the round: no second active job was left.
+        expect(await activeJobs(), state).toEqual([{ dedupe_key: roundKey, state }]);
+      }
+      const notes = (await outcome(owner, workflowId)).notes;
+      expect(notes).toHaveLength(2);
+      for (const text of notes)
+        expect(text).toBe(
+          'The assessment ended at the crawl stage: A run of the next stage was already queued or running for this workflow. The active and templates stages did not run.'
+        );
+      // Once the round has finished, the same handoff queues the active stage.
+      await owner`update scan_jobs set state = 'done' where id = ${round!.id}`;
+      expect(await handOff()).toEqual({ accepted_surfaces: 0, next_stage: 'active' });
+      expect((await activeJobs()).map((job) => [job.dedupe_key, job.state])).toEqual([
+        [roundKey, 'done'],
+        [`redteam:active:${workflowId}`, 'queued'],
+      ]);
+    }));
+
   it('rolls the whole handoff back when the job is interrupted while it is made', () =>
     withScannerTestDb(async (scanner, owner) => {
       // A signal that is raised after it was read a number of times: the first check of the

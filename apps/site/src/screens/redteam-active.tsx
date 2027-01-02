@@ -58,9 +58,12 @@ import {
   candidateCountSentence,
   candidateMerge,
   candidateNext,
+  candidatePageStamp,
+  candidatePageUsable,
   candidateQuery,
   candidateSurfaceLabel,
   candidateView,
+  type CandidateReviews,
   checkClassMerge,
   checkClassQuery,
   checkClassRestart,
@@ -304,9 +307,9 @@ export function RedteamActivePanel({
   // Candidates this session decided, or learned that someone else decided. The server confirmed
   // each one, so it leaves the list at once instead of waiting for the next read.
   const [settled, setSettled] = useState<Readonly<Record<string, true>>>({});
-  // How many decisions this session has made. A page of candidates that was read while one
-  // was made may or may not count it, so such a page is not shown.
-  const decisions = useRef(0);
+  // The decisions of this session, counted when a request begins and when it is answered. A
+  // page of candidates that overlaps one may or may not count it, so such a page is not shown.
+  const reviews = useRef<CandidateReviews>({ started: 0, finished: 0 });
   const [actingId, setActingId] = useState<string | null>(null);
   // The candidate whose acceptance is being confirmed. The dialog holds it even when a fresh
   // read no longer lists it, so a confirmation never vanishes under the reviewer: the server
@@ -439,6 +442,8 @@ export function RedteamActivePanel({
     setActingId(candidate.id);
     review.run(async () => {
       let conflict = false;
+      // From here until the answer, the server may or may not have committed the decision.
+      reviews.current.started += 1;
       try {
         await api.call(
           'redteam.finding_review',
@@ -449,9 +454,10 @@ export function RedteamActivePanel({
         // Someone else decided it first. Nothing of this decision was saved.
         if (errorCodeOf(error) !== 'conflict') throw error;
         conflict = true;
+      } finally {
+        reviews.current.finished += 1;
       }
       moveFocus.current = true;
-      decisions.current += 1;
       setSettled((current) => ({ ...current, [candidate.id]: true }));
       setAccepting(null);
       setOutcome({
@@ -473,17 +479,18 @@ export function RedteamActivePanel({
     const held = new Set(list.candidates.map((candidate) => candidate.id));
     // A read from the start that begins meanwhile reads this page too.
     depth.current = list.candidates.length + CANDIDATE_PAGE_SIZE;
-    const decided = decisions.current;
+    const stamp = candidatePageStamp(reviews.current);
     more.run(async () => {
       const page = await api.call(
         CANDIDATE_OPERATION,
         candidateQuery(workflow.id, cursor),
         redteamCandidateListSchema
       );
-      // A decision was made while this page was read. Its count may already leave that
-      // candidate out, and the list still holds the row, so the two would not add up. The
-      // read from the start that follows every decision reads this page too.
-      if (decisions.current !== decided) return;
+      // A decision overlaps this page: it began after the page was asked for, or it was
+      // unanswered then. The count of the page may already leave that candidate out while the
+      // list still holds the row, so the two would not add up, whichever answer came first.
+      // The read from the start that follows a decision reads this page too.
+      if (!candidatePageUsable(reviews.current, stamp)) return;
       // An answer that arrives after a newer read from the start is not shown: that read asked
       // for this page as well.
       setGrown({ base, list: candidateMerge(list, page) });

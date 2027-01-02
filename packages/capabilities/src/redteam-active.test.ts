@@ -676,6 +676,59 @@ describe('active red-team capabilities', () => {
       expect(cleared?.status).not.toBe('finding');
     }));
 
+  it('closes the review of a check when a rejection overtakes the accept of a draft', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const admin: Actor = { kind: 'account', id: await insertAccount(owner), scopes: ['admin'] };
+      const ids = await seed(owner);
+      const lane = await candidate(owner, ids);
+      const [draftRun] = await owner<{ id: string }[]>`
+        insert into redteam_agent_runs
+          (workflow_id, check_id, surface_id, role, state, output, review_status)
+        values (${ids.workflowId}, ${ids.checkId}, ${ids.surfaceId}, 'hunt', 'done',
+          ${owner.json({
+            assessment: 'needs_evidence',
+            summary: 'Synthetic draft',
+            note: 'No finding is supported.',
+            new_surfaces: [],
+          })}, 'pending')
+        returning id`;
+      // A reviewer rejects the candidate: the check row is held, the decision is written and
+      // not yet committed.
+      let holding!: () => void;
+      const held = new Promise<void>((resolve) => {
+        holding = resolve;
+      });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const rejection = owner.begin(async (tx) => {
+        await tx`select id from redteam_checks where id = ${ids.checkId} for update`;
+        await tx`update redteam_findings set review_status = 'rejected' where id = ${lane}`;
+        holding();
+        await released;
+      });
+      await held;
+      // The accept names the status itself, so it has no other reason to read the check.
+      const accept = call(app, admin, 'redteam.agent_review', {
+        id: draftRun!.id,
+        decision: 'accepted',
+        check_status: 'pass',
+      });
+      const first = await Promise.race([
+        accept.then(() => 'accepted'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('waiting'), 400)),
+      ]);
+      expect(first).toBe('waiting');
+      release();
+      await rejection;
+      await accept;
+      // The accept decided after the rejection, and nothing waits any more.
+      const [settled] = await owner<{ status: string; review_status: string }[]>`
+        select status, review_status from redteam_checks where id = ${ids.checkId}`;
+      expect(settled).toEqual({ status: 'pass', review_status: 'accepted' });
+    }));
+
   it('counts a repeat round of an assessment as the one active run of a workflow', () =>
     withRuntimeTestDb(async (app, owner) => {
       const ids = await seed(owner);
