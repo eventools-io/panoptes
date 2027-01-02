@@ -370,7 +370,8 @@ function TemplateProfiles({
       <legend className={legend}>Template profiles</legend>
       <p id={`${id}-help`} className="text-xs text-muted">
         Tick at least one group of templates. Default logins is refused unless Send write methods is
-        ticked.
+        ticked. DAST sends the fuzzing payloads of the upstream templates, which include delays and
+        OR conditions: leave it out where a GET request can change data.
       </p>
       {REDTEAM_TEMPLATE_PROFILES.map((name) => (
         <label key={name} className={check}>

@@ -226,7 +226,7 @@ export const redteamTemplatesQueue = defineCapability({
   name: 'redteam.templates_queue',
   title: 'Queue red-team template checks',
   description:
-    'Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. Matches are stored as candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
+    'Queues one bounded run of bundled nuclei templates (exposures, misconfiguration, known vulnerabilities, default sign-ins or fuzzing) against the in-scope origins of an offensive-mode workflow. Every request passes the scope-enforcing proxy. The dast profile sends the fuzzing payloads of the upstream templates, which include delays and OR conditions; leave it out where a GET request can change data. Matches are stored as candidates that wait for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
   scope: 'run',
   write: true,
   input: redteamTemplatesInputSchema,
@@ -238,7 +238,7 @@ export const redteamAssessmentQueue = defineCapability({
   name: 'redteam.assessment_queue',
   title: 'Queue an autonomous red-team assessment',
   description:
-    'Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
+    'Queues the whole chain for an offensive-mode workflow with one acknowledgement: a crawl, then active checks, then template checks, in that order, each as a bounded job that passes the admission gate for every request. With accept_discovered, in-scope endpoints a stage finds are accepted as surfaces and tested by the following stages; without it they wait for review. The template stage runs the exposures, misconfiguration and dast profiles unless profiles says otherwise; dast sends upstream fuzzing payloads with delays and OR conditions. Everything the stages find waits for review. Requires an active administrator, or an API token with the run scope that one owns, and acknowledgement.',
   scope: 'run',
   write: true,
   input: redteamAssessmentInputSchema,

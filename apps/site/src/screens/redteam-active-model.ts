@@ -109,7 +109,7 @@ export const TEMPLATE_PROFILE_LABELS: Readonly<Record<RedteamTemplateProfile, st
   cves: 'CVEs: published vulnerabilities with a CVE identifier',
   vulnerabilities: 'Vulnerabilities: published weaknesses without a CVE identifier',
   'default-logins': 'Default logins: sign-in requests with vendor default credentials',
-  dast: 'DAST: fuzzing of the parameters the target accepts',
+  dast: 'DAST: fuzzing of the mapped parameters with upstream payloads, delays included',
 };
 
 /** Whether a role holds the triage scope that a candidate review needs. */
