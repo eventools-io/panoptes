@@ -365,6 +365,40 @@ describe('authorized red-team capabilities', () => {
       }
     }));
 
+  it('keeps the decision of a surface that is added again', () =>
+    withRuntimeTestDb(async (app, owner) => {
+      const workflowId = await seedWorkflow(owner);
+      const admin: Actor = { kind: 'account', id: await insertAccount(owner), scopes: ['admin'] };
+      const surface = {
+        kind: 'route',
+        location: '/invoices/{id}',
+        method: 'GET',
+        reach: 'user',
+        params: [{ name: 'id', in: 'path', tags: ['tenant'] }],
+        tags: ['tenant-param'],
+        source: 'code:routes.ts:10',
+      };
+      type Saved = { id: string; review_status: string };
+      const added = (await call(app, admin, 'redteam.surface_create', {
+        workflow_id: workflowId,
+        surface,
+      })) as Saved;
+      // A surface that is new counts as reviewed.
+      expect(added.review_status).toBe('not_required');
+      await call(app, admin, 'redteam.surface_review', { id: added.id, decision: 'rejected' });
+      // Adding it again changes its description and leaves the decision as it is.
+      const again = (await call(app, admin, 'redteam.surface_create', {
+        workflow_id: workflowId,
+        surface: { ...surface, note: 'Added again' },
+      })) as Saved;
+      expect(again.id).toBe(added.id);
+      expect(again.review_status).toBe('rejected');
+      await call(app, admin, 'redteam.surface_review', { id: added.id, decision: 'accepted' });
+      expect(await app`select review_status from redteam_surfaces where id = ${added.id}`).toEqual([
+        { review_status: 'accepted' },
+      ]);
+    }));
+
   it('keeps a linked check pending until the last pending draft is rejected', () =>
     withRuntimeTestDb(async (app, owner) => {
       const workflowId = await seedWorkflow(owner);
